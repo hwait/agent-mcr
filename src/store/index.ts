@@ -95,6 +95,7 @@ export function normalizeLiveList(stored: unknown): LiveListPrefs {
   return {
     hiddenFolders: strings(v.hiddenFolders), shownFolders: strings(v.shownFolders), hiddenSessions: strings(v.hiddenSessions),
     hideNoise: typeof v.hideNoise === 'boolean' ? v.hideNoise : DEFAULT_LIVE_LIST.hideNoise,
+    memoryCardDismissed: typeof v.memoryCardDismissed === 'boolean' ? v.memoryCardDismissed : DEFAULT_LIVE_LIST.memoryCardDismissed,
   };
 }
 
