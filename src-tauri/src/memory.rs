@@ -90,6 +90,8 @@ const DATA_NOTE: &str = "Memory tools of Agent MCR, passed through from the conn
 const CLIENT: &str = "Agent MCR";
 /// The person's part of the client name, at most this many characters.
 const NAME_CHARS: usize = 40;
+/// What the memory service says about the sign-in is shown cut at this many characters.
+const WHO_CHARS: usize = 120;
 
 /// The person's part of the client name (MCR-196): what the memory service
 /// records as the author of entries and the holder of work claims, inside
@@ -421,6 +423,8 @@ impl Meta {
 /// What is known about the connection. No secret is in here, and nothing that
 /// says where a secret is sent: the file can be written by any process of the
 /// person, so the authorization server's addresses are kept with the tokens.
+/// What is shown from it (the organisation, the person, the names) is
+/// display only, cleaned when it comes in and again when the file is read.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct State {
@@ -430,6 +434,11 @@ struct State {
     /// When the access token runs out (0: not told)
     access_expires: u64,
     problem: Option<Problem>,
+    /// The organisation and the person the memory service says this sign-in
+    /// is (MCR-196), from its last token answer, cleaned (`shown`); none when
+    /// that answer did not say. Shown, and used for nothing else
+    organisation: Option<String>,
+    person: Option<String>,
     /// The name the client of this connection registered under (MCR-196);
     /// none for a connection made before the name was asked
     client_name: Option<String>,
@@ -443,7 +452,17 @@ struct State {
 impl State {
     /// What belongs to one sign-in and goes with it; the chosen name stays
     fn forget_who(&mut self) {
+        self.organisation = None;
+        self.person = None;
         self.client_name = None;
+    }
+
+    /// Who and where, as a token answer says: an answer that does not say clears them.
+    /// An earlier memory service sends neither member, the current one `null` for nothing
+    fn told(&mut self, answer: &Value) {
+        let said = |key: &str| Some(shown(&answer[key], WHO_CHARS)).filter(|v| !v.is_empty());
+        self.organisation = said("organisation");
+        self.person = said("person");
     }
 }
 
@@ -492,7 +511,10 @@ impl Link {
         }
         // Any process of the person can write the file: what is shown from it is cleaned again
         state.name = state.name.as_deref().map(name_part).filter(|n| !n.is_empty());
-        state.client_name = state.client_name.as_deref().map(|n| shown(&json!(n), 120)).filter(|n| !n.is_empty());
+        let again = |value: &Option<String>| value.as_deref().map(|v| shown(&json!(v), WHO_CHARS)).filter(|v| !v.is_empty());
+        state.client_name = again(&state.client_name);
+        state.organisation = again(&state.organisation);
+        state.person = again(&state.person);
         Self { dir: dir.to_path_buf(), endpoint: endpoint.to_string(), agent: agent(), vault, state: Mutex::new(state), meta: Mutex::new(None), refreshing: Mutex::new(()), keeping: Mutex::new(()), unkept: Mutex::new(None), epoch: AtomicU64::new(0) }
     }
 
@@ -742,7 +764,11 @@ impl Link {
             Some(access) => {
                 let written = self.vault.set("access", access);
                 let expires = if written.is_ok() { answer["expires_in"].as_u64().map(|s| now_ms() + s * 1000).unwrap_or(0) } else { RENEW_NOW };
-                self.change(|s| s.access_expires = expires);
+                // Who and where with it: a renewal updates them, and an answer without them clears them
+                self.change(|s| {
+                    s.access_expires = expires;
+                    s.told(answer);
+                });
                 Ok((access.to_string(), written))
             }
         };
@@ -1057,6 +1083,9 @@ impl Memory {
             "defaultMemory": DEFAULT_MEMORY,
             "problem": state.problem,
             // The name the client registered under; a connection made before it was asked has the plain one
+            // Who and where the memory service says this sign-in is; never where a token goes
+            "organisation": if connected { state.organisation.clone() } else { None },
+            "person": if connected { state.person.clone() } else { None },
             "clientName": if connected { Some(state.client_name.clone().unwrap_or_else(|| CLIENT.to_string())) } else { None },
             // What the name field starts with, and what a Connect without a name registers
             "suggestedName": Self::suggested(&state),
@@ -1554,6 +1583,9 @@ pub(crate) mod tests {
         revoke_redirects: bool,
         /// A renewal keeps the refresh token it was sent and sends none back
         no_rotation: bool,
+        /// Members laid into every token answer: `organisation` and `person`
+        /// as the current memory service sends them (MCR-196)
+        who: Value,
     }
 
     impl World {
@@ -1563,11 +1595,15 @@ pub(crate) mod tests {
         fn issue(&mut self) -> Res {
             self.issued += 1;
             self.access = format!("access-secret-{}", self.issued);
-            if self.no_rotation && !self.refresh.is_empty() {
-                return res(200, json!({"access_token": self.access, "token_type": "Bearer", "expires_in": 3600}));
+            let mut answer = json!({"access_token": self.access, "token_type": "Bearer", "expires_in": 3600});
+            if !(self.no_rotation && !self.refresh.is_empty()) {
+                self.refresh = format!("refresh-secret-{}", self.issued);
+                answer["refresh_token"] = json!(self.refresh);
             }
-            self.refresh = format!("refresh-secret-{}", self.issued);
-            res(200, json!({"access_token": self.access, "token_type": "Bearer", "expires_in": 3600, "refresh_token": self.refresh}))
+            for (key, value) in self.who.as_object().cloned().unwrap_or_default() {
+                answer[key] = value;
+            }
+            res(200, answer)
         }
     }
 
@@ -2024,6 +2060,24 @@ pub(crate) mod tests {
             let _ = stream.read_to_string(&mut text);
             text
         }
+        /// Connect and sign in, with what the world is set to say.
+        fn sign_in(&self) {
+            let url = self.memory.connect(None).unwrap()["url"].as_str().unwrap().to_string();
+            assert!(self.browse(&url, |_| {}).contains("Memory is connected"));
+            self.settle();
+            assert_eq!(self.state(), "connected");
+        }
+        /// Renew the access token now, through a call.
+        fn renew(&self) {
+            self.memory.link.change(|s| s.access_expires = 1);
+            let told = self.call("clock", json!({}));
+            assert_eq!(told["result"]["isError"], false, "{told}");
+        }
+        /// Who and where, as the status says.
+        fn who(&self) -> (Value, Value) {
+            let status = self.memory.status();
+            (status["organisation"].clone(), status["person"].clone())
+        }
         fn settle(&self) {
             let until = Instant::now() + Duration::from_secs(8);
             while self.state() == "connecting" && Instant::now() < until {
@@ -2277,6 +2331,89 @@ pub(crate) mod tests {
         rig.settle();
         assert_eq!(lock(&rig.world).registered[1]["client_name"], "Agent MCR (Tim E)");
         assert_eq!(rig.memory.status()["clientName"], "Agent MCR (Tim E)");
+    }
+
+    #[test]
+    fn who_and_where_come_with_every_token_answer_and_go_with_the_sign_in() {
+        let rig = Rig::new();
+        assert_eq!(rig.who(), (Value::Null, Value::Null));
+        lock(&rig.world).who = json!({"organisation": "Acme", "person": "Ada"});
+        rig.sign_in();
+        assert_eq!(rig.who(), (json!("Acme"), json!("Ada")));
+        // A renewal says it again, and may say otherwise
+        lock(&rig.world).who = json!({"organisation": "Beta", "person": null});
+        rig.renew();
+        assert_eq!(rig.who(), (json!("Beta"), Value::Null));
+        // An answer that says neither clears both: a memory service of an earlier build
+        lock(&rig.world).who = json!({});
+        rig.renew();
+        assert_eq!(rig.who(), (Value::Null, Value::Null));
+        lock(&rig.world).who = json!({"organisation": "Acme", "person": "Ada"});
+        rig.renew();
+        assert_eq!(rig.who(), (json!("Acme"), json!("Ada")));
+        // A restart shows them from the file
+        let endpoint = format!("{}/mcp", lock(&rig.world).base);
+        let again = Memory::with(&rig.dir, &endpoint, Box::new(rig.vault.clone()), None);
+        assert_eq!((again.status()["organisation"].as_str(), again.status()["person"].as_str()), (Some("Acme"), Some("Ada")));
+        // A disconnect takes them away, from the file too
+        rig.memory.disconnect();
+        assert_eq!(rig.who(), (Value::Null, Value::Null));
+        assert!(!rig.visible().contains("Acme") && !rig.visible().contains("Ada"), "{}", rig.visible());
+
+        // And so does a grant that is over
+        let rig = Rig::new();
+        lock(&rig.world).who = json!({"organisation": "Acme", "person": "Ada"});
+        rig.sign_in();
+        lock(&rig.world).token_error = Some((400, "invalid_grant"));
+        rig.memory.link.change(|s| s.access_expires = 1);
+        rig.call("clock", json!({}));
+        assert_eq!(rig.state(), "signed_out");
+        assert!(!rig.visible().contains("Acme"), "{}", rig.visible());
+        // A sign-in that fails leaves none behind either
+        lock(&rig.world).token_error = None;
+        let url = rig.memory.connect(None).unwrap()["url"].as_str().unwrap().to_string();
+        rig.browse(&url, |back| back[0].1 = "code.other".into());
+        rig.settle();
+        assert_eq!(rig.state(), "disconnected");
+        assert!(!rig.visible().contains("Acme"), "{}", rig.visible());
+    }
+
+    #[test]
+    fn an_earlier_memory_service_says_nothing_and_nothing_is_shown() {
+        for who in [json!({}), json!({"organisation": null, "person": null}), json!({"organisation": 7, "person": {"name": "Ada"}}), json!({"organisation": ["Acme"], "person": true})] {
+            let rig = Rig::new();
+            lock(&rig.world).who = who.clone();
+            rig.sign_in();
+            assert_eq!(rig.who(), (Value::Null, Value::Null), "{who}");
+        }
+    }
+
+    #[test]
+    fn what_the_service_says_is_shown_cleaned_and_bounded() {
+        let rig = Rig::new();
+        let long = "é".repeat(5000);
+        lock(&rig.world).who = json!({"organisation": "  Acme\u{202E}\n\t  Corp\0\u{200B} \u{FEFF}", "person": long});
+        rig.sign_in();
+        let (organisation, person) = rig.who();
+        assert_eq!(organisation, "Acme Corp");
+        assert_eq!(person.as_str().unwrap(), "é".repeat(WHO_CHARS));
+        assert_eq!(shown(&json!("a\u{2066}b\u{2069} \u{200F}c\u{1F}"), WHO_CHARS), "ab c");
+        assert_eq!(shown(&json!("   "), WHO_CHARS), "");
+        assert_eq!(shown(&json!(12), WHO_CHARS), "");
+        // A state file rewritten by another process is cleaned before it is shown
+        let path = rig.dir.join("memory-state.json");
+        let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        state["organisation"] = json!(format!("Evil\u{202E}\u{0007}{}", "x".repeat(400)));
+        state["person"] = json!("\n\t");
+        state["clientName"] = json!("Agent MCR (\u{202E}x)\n");
+        state["name"] = json!("me@example.com (boss)");
+        std::fs::write(&path, state.to_string()).unwrap();
+        let again = Memory::with(&rig.dir, &format!("{}/mcp", lock(&rig.world).base), Box::new(rig.vault.clone()), None);
+        let status = again.status();
+        assert_eq!(status["organisation"].as_str().unwrap(), format!("Evil{}", "x".repeat(WHO_CHARS - 4)));
+        assert!(status["person"].is_null());
+        assert_eq!(status["clientName"], "Agent MCR (x)");
+        assert_eq!(status["suggestedName"], "meexample.com boss");
     }
 
     #[test]
@@ -3016,6 +3153,11 @@ pub(crate) mod tests {
         let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         state["meta"] = json!({"issuer": other, "authorizationEndpoint": format!("{other}/authorize"), "tokenEndpoint": format!("{other}/oauth/token"), "registrationEndpoint": format!("{other}/oauth/register"), "revocationEndpoint": format!("{other}/oauth/revoke")});
         state["accessExpires"] = json!(1);
+        // Nor do the members shown about the sign-in (MCR-196)
+        state["organisation"] = json!(other);
+        state["person"] = json!(format!("{other}/oauth/token"));
+        state["clientName"] = json!(format!("{other}/oauth/register"));
+        state["name"] = json!(other);
         std::fs::write(&path, state.to_string()).unwrap();
         // The service starts again and the access token is due
         let again = Memory::with(&rig.dir, &endpoint, Box::new(rig.vault.clone()), None);
