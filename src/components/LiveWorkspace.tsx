@@ -7,11 +7,12 @@ import TerminalPane, { keep } from './TerminalPane';
 import AgentMark from './AgentMark';
 import SessionStats from './SessionStats';
 import ChangesPane from './ChangesPane';
-import CockpitPanel from './CockpitPanel';
+import CockpitPanel, { useCockpit } from './CockpitPanel';
+import { ROOT_PART } from '../utils/cockpit';
 import { BackgroundGate } from './Background';
 import { cacheClass, indexedSession, useSessionMetrics } from './SessionMetrics';
 import { EarlierRow, HostedRow, hostedDetail, needsYou, ProgramLine } from './SessionRow';
-import { agentProfileTitle, canRestart, directorySections, ENDED_ROW_GRACE_MS, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, harnessApi, hostedState, isSupervisor, liveSessionLabel, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type HarnessStatus, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
+import { agentProfileTitle, canRestart, directorySections, ENDED_ROW_GRACE_MS, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, harnessApi, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type HarnessStatus, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
 import { useStore } from '../store';
 import { EMPTY_HISTORY, renamed, step, visit } from '../utils/liveHistory';
 import { liveNav } from '../utils/liveNav';
@@ -620,6 +621,30 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     finally { setStarting(false); }
   };
   const supervisor = hosted.find(h => !h.exit && isSupervisor(h));
+  // The one read of the cockpit (MCR-219): its panel over the Supervisor's terminal, and the need links in every terminal
+  const supervisorShown = !!supervisor && slotsOf(layout).some(l => { const item = itemOf(l.pane); return item?.kind === 'session' && item.id === supervisor.id; });
+  const cockpitRead = useCockpit(active && !!supervisor, supervisorShown);
+  // The open needs, as `<part>/<id>`: the same set keeps the same function, so terminals look at their links again only when it changes
+  const needKeys = supervisor ? (cockpitRead.cockpit?.actions ?? []).filter(a => a.need && a.by).map(a => `${a.by}/${a.id}`).sort().join(' ') : '';
+  const isNeed = useCallback((part: string, id: string) => needKeys.split(' ').includes(`${part}/${id}`), [needKeys]);
+  // A need link's own part in a terminal: the root Supervisor publishes under the role's key
+  const needsOf = useMemo(() => {
+    const made = new Map<string, NeedLinks>();
+    return (session: string) => {
+      const own = session === supervisor?.id ? ROOT_PART : session;
+      let links = made.get(own);
+      if (!links) { links = { open: isNeed, own }; made.set(own, links); }
+      return needKeys ? links : undefined;
+    };
+  }, [isNeed, needKeys, supervisor?.id]);
+  // A click on a need link: the Supervisor's pane, the cockpit open, the card. It answers nothing
+  const [needFocus, setNeedFocus] = useState<{ key: string; at: number } | null>(null);
+  const followNeed = (part: string, id: string) => {
+    if (!supervisor || !isNeed(part, id)) return;
+    select(supervisor.id);
+    cockpitRead.open();
+    setNeedFocus({ key: `${part}/${id}`, at: Date.now() });
+  };
   const openSupervisor = async () => {
     if (supervisor) { select(supervisor.id); return; }
     setStarting(true); setError('');
@@ -1197,12 +1222,12 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                       ? sessionHeaderOverride({ session: h, leafId: node.id, multiPane, isFocused, statsOpen: stats, toggleStats, changesOpen: side === 'changes', toggleChanges, controller, defaultRender: defaultHeader })
                       : defaultHeader())}
                     {/* The cockpit sits over the Supervisor's own terminal and nowhere else (MCR-96) */}
-                    {!parked && !h.exit && isSupervisor(h) && <CockpitPanel active={active} hosted={hosted} label={sessionLabel} onSession={follow}/>}
+                    {!parked && !h.exit && isSupervisor(h) && <CockpitPanel read={cockpitRead} hosted={hosted} label={sessionLabel} onSession={follow} focus={needFocus} onFocused={() => setNeedFocus(null)}/>}
                     {/* The terminal attaches only while its body is on screen with some size (MCR-140) */}
                     <PaneBody watching={opened.includes(h.id) && active && visible} terminal={() => {
                       // Only the selected, focused pane takes the keyboard on mount, or a link's focus
                       const selectedPane = selected === h.id && focusedItem?.kind === 'session' && focusedItem.id === h.id;
-                      return <TerminalPane key={h.id} id={h.id} name={sessionLabel(h)} active={active} focusOnMount={selectedPane} onQuit={() => quit(h)} isSession={isSession} onSession={follow} focusAt={selectedPane && linked?.id === h.id ? linked.at : undefined} onFocused={() => setLinked(l => l?.id === h.id ? null : l)}/>;
+                      return <TerminalPane key={h.id} id={h.id} name={sessionLabel(h)} active={active} focusOnMount={selectedPane} onQuit={() => quit(h)} isSession={isSession} onSession={follow} needs={needsOf(h.id)} onNeed={followNeed} focusAt={selectedPane && linked?.id === h.id ? linked.at : undefined} onFocused={() => setLinked(l => l?.id === h.id ? null : l)}/>;
                     }}>
                       {!parked && stats && isFocused && <SessionStats session={h} active={active}/>}
                       {!parked && side === 'changes' && isFocused && <ChangesPane session={h} active={active}/>}

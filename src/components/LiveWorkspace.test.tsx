@@ -12,7 +12,7 @@ import { hostedDetail } from './SessionRow';
 import { useSessionsLayout } from '../sessionsLayout';
 import { leaves } from '@lambda-house/workbench';
 
-vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), spawn: vi.fn(), signal: vi.fn(), forget: vi.fn(), restart: vi.fn(), resumable: vi.fn(), storeNoticeSeen: vi.fn(), ack: vi.fn(), supervisor: vi.fn(), background: vi.fn(), allowBackground: vi.fn(), stopBackground: vi.fn() } }));
+vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), spawn: vi.fn(), signal: vi.fn(), forget: vi.fn(), restart: vi.fn(), resumable: vi.fn(), storeNoticeSeen: vi.fn(), ack: vi.fn(), supervisor: vi.fn(), cockpit: vi.fn(), cockpitAct: vi.fn(), background: vi.fn(), allowBackground: vi.fn(), stopBackground: vi.fn() } }));
 vi.mock('./SessionRow', async importOriginal => {
   const original = await importOriginal<typeof import('./SessionRow')>();
   return { ...original, hostedDetail: vi.fn(original.hostedDetail) };
@@ -37,12 +37,12 @@ const renders: string[] = [];
 const kept = vi.hoisted(() => ({ retained: [] as string[][], retain(ids: Set<string>) { this.retained.push([...ids].sort()); }, protect: vi.fn(), forget: vi.fn() }));
 vi.mock('./TerminalPane', async () => {
   const { useEffect } = await import('react');
-  return { keep: kept, default: ({ id, onQuit, isSession, onSession, focusAt, onFocused }: { id: string; onQuit?: () => void; isSession?: (id: string) => boolean; onSession?: (id: string) => void; focusAt?: number; onFocused?: () => void }) => {
+  return { keep: kept, default: ({ id, onQuit, isSession, onSession, needs, onNeed, focusAt, onFocused }: { id: string; onQuit?: () => void; isSession?: (id: string) => boolean; onSession?: (id: string) => void; needs?: { open: (part: string, id: string) => boolean; own?: string }; onNeed?: (part: string, id: string) => void; focusAt?: number; onFocused?: () => void }) => {
     renders.push(id);
     useEffect(() => { mounts.push(id); return () => { unmounts.push(id); }; }, [id]);
     useEffect(() => { givenIsSession.push(isSession); }, [isSession]);
     useEffect(() => { if (focusAt) { focused.push(id); onFocused?.(); } }, [focusAt]); // eslint-disable-line react-hooks/exhaustive-deps
-    return <div data-terminal={id} data-focus-at={focusAt ?? ''} data-links={['r1', 'e1', 's1', 'nobody'].filter(x => isSession?.(x)).join(' ')}><button aria-label={`quit ${id}`} onClick={onQuit}/><button aria-label={`link in ${id}`} onClick={() => onSession?.(linkTo)}/></div>;
+    return <div data-terminal={id} data-focus-at={focusAt ?? ''} data-links={['r1', 'e1', 's1', 'nobody'].filter(x => isSession?.(x)).join(' ')} data-needs={needs ? `${needs.own}: ${['supervisor/pr18-q2', 'r1/fix-2', 'supervisor/gone-1'].filter(k => needs.open(k.split('/')[0], k.split('/')[1])).join(' ')}` : ''}><button aria-label={`quit ${id}`} onClick={onQuit}/><button aria-label={`link in ${id}`} onClick={() => onSession?.(linkTo)}/><button aria-label={`need link in ${id}`} onClick={() => onNeed?.('supervisor', 'pr18-q2')}/></div>;
   } };
 });
 
@@ -979,6 +979,40 @@ describe('Live workspace', () => {
     // A second click selects the running one instead of starting another
     await act(async () => (host.querySelector('.hs-supervisor-open') as HTMLButtonElement).click()); await flush();
     expect(harnessApi.supervisor).toHaveBeenCalledTimes(1);
+  });
+
+  // MCR-219: one read of the cockpit for its panel and every terminal; a need link opens the card
+  it('gives terminals the open needs from the one cockpit read, and a need link opens the Supervisor\'s cockpit at the card', async () => {
+    const boss: Hosted = { ...running, id: 'sup1', started: 1, meta: { profile: 'claude', name: 'Supervisor', role: 'supervisor' } };
+    vi.mocked(harnessApi.list).mockResolvedValue([running, boss]);
+    vi.mocked(harnessApi.cockpit).mockResolvedValue({ schema: 2, version: 1, updated: 1, sessions: {}, tracks: [], actions: [
+      { id: 'pr18-q2', title: 'Which way?', kind: 'decision', by: 'supervisor', where: { session: 'r1' }, options: ['A', 'B'], risk: 'reversible', need: true, updated: 3 },
+      { id: 'prompt:r1', title: 'At a prompt', kind: 'answer_prompt', derived: 'prompt', where: { session: 'r1' }, since: 1 },
+    ] });
+    localStorage.setItem('hs-cockpit-closed', '1');
+    const scroll = vi.spyOn(HTMLElement.prototype, 'scrollIntoView').mockImplementation(() => {});
+    try {
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+      await act(async () => rows().find(row => row.textContent?.includes('Fixing tests'))?.querySelector('button')?.click()); await flush();
+      // Its own part is its id; only open needs are named
+      expect(host.querySelector('[data-terminal="r1"]')!.getAttribute('data-needs')).toBe('r1: supervisor/pr18-q2');
+      expect(host.querySelector('.ck-panel')).toBeNull();
+      const reads = vi.mocked(harnessApi.cockpit).mock.calls.length;
+      expect(reads).toBe(1);
+      await act(async () => button('need link in r1').click()); await flush();
+      // The Supervisor's pane, its cockpit open, the card focused and marked
+      expect(host.querySelector('[data-terminal="sup1"]')).not.toBeNull();
+      expect(host.querySelector('.ck-panel')!.classList.contains('closed')).toBe(false);
+      const card = host.querySelector<HTMLElement>('[data-need="supervisor/pr18-q2"]')!;
+      expect(card.classList.contains('ck-target')).toBe(true);
+      expect(document.activeElement).toBe(card);
+      expect(scroll).toHaveBeenCalled();
+      // The Supervisor's own terminal: its bare ids are its part's
+      expect(host.querySelector('[data-terminal="sup1"]')!.getAttribute('data-needs')).toBe('supervisor: supervisor/pr18-q2');
+      // One poller: the panel reads nothing of its own, the shared read only went faster once it was shown and open
+      expect(vi.mocked(harnessApi.cockpit).mock.calls.length).toBe(reads + 1);
+      expect(harnessApi.cockpitAct).not.toHaveBeenCalled();
+    } finally { scroll.mockRestore(); localStorage.removeItem('hs-cockpit-closed'); }
   });
 
   it('resumes an earlier session from inside its folder', async () => {

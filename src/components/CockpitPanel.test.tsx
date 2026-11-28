@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import CockpitPanel, { CLOSED_POLL_MS, READ_TIMEOUT_MS } from './CockpitPanel';
+import CockpitPanel, { CLOSED_POLL_MS, READ_TIMEOUT_MS, TARGET_MARK_MS, useCockpit } from './CockpitPanel';
 import { harnessApi, type Cockpit, type Hosted } from '../utils/harness';
 import { readFileSync } from 'node:fs';
 
@@ -31,10 +31,15 @@ const doc: Cockpit = {
   ],
 };
 
+// The panel as Live draws it: with the one shared read (MCR-219)
+function Panel({ active, ...rest }: Omit<Parameters<typeof CockpitPanel>[0], 'read'> & { active: boolean }) {
+  return <CockpitPanel read={useCockpit(active)} {...rest}/>;
+}
+
 let root: Root; let host: HTMLDivElement;
 const flush = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); }); };
 const opened: string[] = [];
-const show = async () => { await act(async () => root.render(<CockpitPanel active hosted={hosted} label={label} onSession={id => opened.push(id)}/>)); await flush(); };
+const show = async () => { await act(async () => root.render(<Panel active hosted={hosted} label={label} onSession={id => opened.push(id)}/>)); await flush(); };
 
 beforeEach(() => {
   vi.resetAllMocks(); opened.length = 0;
@@ -107,7 +112,7 @@ it('offers one button per option of a decision, by its place in the list, with n
   vi.mocked(harnessApi.cockpit).mockResolvedValue({ ...doc, actions: [{ id: 'pick', title: 'Pick one', kind: 'decision', by: 'supervisor', options: ['MCR-102 launchd labels', 'MCR-97 click actions'], recommended: 'MCR-102 launchd labels', risk: 'reversible', urgency: 'today', updated: 77 }] });
   vi.mocked(harnessApi.cockpitAct).mockResolvedValue({ placed: 'sup1' });
   const withRoot = [...hosted, session('sup1', 'Root', { meta: { label: 'Claude Code', profile: 'claude', role: 'supervisor' } })];
-  await act(async () => root.render(<CockpitPanel active hosted={withRoot} label={label} onSession={id => opened.push(id)}/>)); await flush();
+  await act(async () => root.render(<Panel active hosted={withRoot} label={label} onSession={id => opened.push(id)}/>)); await flush();
   const pick = host.querySelector('[data-action="pick"]')!;
   const options = [...pick.querySelectorAll('.ck-choices button.ck-do')] as HTMLButtonElement[];
   expect(options.map(o => o.textContent)).toEqual(['MCR-102 launchd labels (recommended by its publisher)', 'MCR-97 click actions']);
@@ -267,7 +272,7 @@ it('reads a collapsed cockpit less often and refreshes immediately on opening', 
   vi.useFakeTimers();
   try {
     localStorage.setItem('hs-cockpit-closed', '1');
-    await act(async () => root.render(<CockpitPanel active hosted={hosted} label={label} onSession={() => {}}/>));
+    await act(async () => root.render(<Panel active hosted={hosted} label={label} onSession={() => {}}/>));
     expect(harnessApi.cockpit).toHaveBeenCalledTimes(1);
     await act(async () => vi.advanceTimersByTimeAsync(CLOSED_POLL_MS - 1));
     expect(harnessApi.cockpit).toHaveBeenCalledTimes(1);
@@ -277,7 +282,7 @@ it('reads a collapsed cockpit less often and refreshes immediately on opening', 
     expect(harnessApi.cockpit).toHaveBeenCalledTimes(3);
     await act(async () => vi.advanceTimersByTimeAsync(2000));
     expect(harnessApi.cockpit).toHaveBeenCalledTimes(4);
-    await act(async () => root.render(<CockpitPanel active={false} hosted={hosted} label={label} onSession={() => {}}/>));
+    await act(async () => root.render(<Panel active={false} hosted={hosted} label={label} onSession={() => {}}/>));
     await act(async () => vi.advanceTimersByTimeAsync(CLOSED_POLL_MS));
     expect(harnessApi.cockpit).toHaveBeenCalledTimes(4);
   } finally { vi.useRealTimers(); }
@@ -340,7 +345,7 @@ it('does not name the Supervisor as the publisher of a track another session lea
 it('shows a track row\'s lead whole, its age once, and the summary and "waits on" each on a line of its own (MCR-127)', async () => {
   const long = 'Vadim plugin Windows branches merge status';
   vi.mocked(harnessApi.cockpit).mockResolvedValue({ ...doc, sessions: { ...doc.sessions, b1: { name: long } }, tracks: [{ ...doc.tracks[0], by: 'supervisor' }], actions: [] });
-  await act(async () => root.render(<CockpitPanel active hosted={[session('b1', long), session('r1', 'Reviewer')]} label={label} onSession={() => {}}/>)); await flush();
+  await act(async () => root.render(<Panel active hosted={[session('b1', long), session('r1', 'Reviewer')]} label={label} onSession={() => {}}/>)); await flush();
   const row = host.querySelector('[data-track="store"]')!;
   const line = row.querySelector('.ck-track-line')!;
   expect([...line.children].map(c => c.className.split(' ')[0])).toEqual(['ck-expand', 'ck-state', 'ck-track-title', 'ck-track-meta']);
@@ -483,7 +488,7 @@ it('merges what the harness knows into the published action for the same session
 it('says that the cockpit could not be read when a read hangs, instead of showing the last one as now (MCR-118)', async () => {
   vi.useFakeTimers();
   try {
-    await act(async () => root.render(<CockpitPanel active hosted={hosted} label={label} onSession={id => opened.push(id)}/>));
+    await act(async () => root.render(<Panel active hosted={hosted} label={label} onSession={id => opened.push(id)}/>));
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
     expect(host.querySelector('.ck-head')!.textContent).toContain('2 need you');
     // The service stops answering
@@ -526,4 +531,53 @@ it('shows the action form of needs: buttons for a plain one, none for a guarded 
   // A click names the need by its ids and stamp, as for an action
   await act(async () => ([...host.querySelectorAll('[data-action="branch"] .ck-choices button.ck-do')][1] as HTMLButtonElement).click()); await flush();
   expect(vi.mocked(harnessApi.cockpitAct).mock.calls).toEqual([['b1', 'branch', 11, 'choose', 1]]);
+});
+
+// MCR-219: a need link in a terminal asks the panel for that need's card
+it('opens a need\'s card from a link: unfolds its publisher, scrolls to it, focuses and marks it, and answers nothing', async () => {
+  const many = Array.from({ length: 5 }, (_, i) => ({ id: `fix-${i}`, title: `Fix ${i}`, kind: 'decision' as const, by: 'b1', where: { session: 'b1' }, options: ['Yes', 'No'], risk: 'reversible' as const, need: true, updated: i + 1 }));
+  vi.mocked(harnessApi.cockpit).mockResolvedValue({ ...doc, actions: many });
+  await show();
+  // Folded: the fifth is not drawn
+  expect(host.querySelector('[data-need="b1/fix-4"]')).toBeNull();
+  const scrolled: string[] = [];
+  const scroll = vi.spyOn(HTMLElement.prototype, 'scrollIntoView').mockImplementation(function (this: HTMLElement) { scrolled.push(this.dataset.need ?? ''); });
+  let served = 0;
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    await act(async () => root.render(<Panel active hosted={hosted} label={label} onSession={id => opened.push(id)} focus={{ key: 'b1/fix-4', at: 1 }} onFocused={() => { served++; }}/>));
+    const card = host.querySelector<HTMLElement>('[data-need="b1/fix-4"]')!;
+    expect(card).not.toBeNull();
+    expect(scrolled).toEqual(['b1/fix-4']);
+    expect(document.activeElement).toBe(card);
+    expect(card.classList.contains('ck-target')).toBe(true);
+    expect(served).toBe(1);
+    // Marked for a moment only
+    await act(async () => { await vi.advanceTimersByTimeAsync(TARGET_MARK_MS); });
+    expect(card.classList.contains('ck-target')).toBe(false);
+  } finally { vi.useRealTimers(); scroll.mockRestore(); }
+  // Nothing was answered, placed or opened for it
+  expect(harnessApi.cockpitAct).not.toHaveBeenCalled();
+  expect(opened).toEqual([]);
+});
+
+it('waits for the card while the cockpit is collapsed and the need is not read yet', async () => {
+  const need = { id: 'pr18-q2', title: 'Which way?', kind: 'decision' as const, by: 'supervisor', where: { session: 'b1' }, options: ['A', 'B'], risk: 'reversible' as const, need: true, updated: 3 };
+  localStorage.setItem('hs-cockpit-closed', '1');
+  vi.mocked(harnessApi.cockpit).mockResolvedValue({ ...doc, actions: [] });
+  const scroll = vi.spyOn(HTMLElement.prototype, 'scrollIntoView').mockImplementation(() => {});
+  // A Live view that uncollapses the panel when asked for a card, as LiveWorkspace does
+  function Opening({ focus }: { focus: { key: string; at: number } | null }) {
+    const read = useCockpit(true);
+    return <><button aria-label="open it" onClick={read.open}/><CockpitPanel read={read} hosted={hosted} label={label} onSession={() => {}} focus={focus}/></>;
+  }
+  try {
+    await act(async () => root.render(<Opening focus={{ key: 'supervisor/pr18-q2', at: 1 }}/>)); await flush();
+    expect(scroll).not.toHaveBeenCalled();
+    // Opened, and the next read brings the need: the card is scrolled to then
+    vi.mocked(harnessApi.cockpit).mockResolvedValue({ ...doc, actions: [need] });
+    await act(async () => (host.querySelector('button[aria-label="open it"]') as HTMLButtonElement).click()); await flush();
+    expect(host.querySelector('[data-need="supervisor/pr18-q2"]')!.classList.contains('ck-target')).toBe(true);
+    expect(scroll).toHaveBeenCalledTimes(1);
+  } finally { scroll.mockRestore(); }
 });
