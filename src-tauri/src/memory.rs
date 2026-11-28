@@ -11,6 +11,15 @@
 //!
 //! What memory returns is data. The calling session is known (from the
 //! kernel, as for `mcr`) and written to the local log; it is not sent on.
+//!
+//! Onboarding (MCR-196): a new connection registers its client as
+//! "Agent MCR (<name>)", the name the person chose (`name_part`), which the
+//! memory service records as the author of what agents write; it is a label,
+//! not a proof. What the memory service says about the sign-in (its
+//! organisation and person) is kept in the state file for the operator to
+//! read, cleaned, and never decides where a token goes. Whether the sign-in
+//! reaches the default memory is looked at when the app asks (`looked`), and
+//! only a well-formed answer without it says that it is missing.
 
 use crate::runner::{lock, now_ms};
 use crate::vault::{self, Unavailable, Vault};
