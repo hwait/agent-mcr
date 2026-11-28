@@ -6462,7 +6462,8 @@ impl Harness {
             // The memory server's connection, as the app sees and steers it. Only the app
             // gets here (see `handle`), and it has asked the person before the last two
             "memory_status" => Ok(self.memory.status()),
-            "memory_connect" => self.memory.connect(),
+            // `name`: the person's part of the client name (MCR-196); the memory module cleans it
+            "memory_connect" => self.memory.connect(req["name"].as_str()),
             "memory_disconnect" => Ok(self.memory.disconnect()),
             // The Slack connector, as the app sees and steers it. Only the app gets here (see `handle`)
             "slack" if req["waitingOnly"] == true => Ok(json!(self.slack.waiting())),
