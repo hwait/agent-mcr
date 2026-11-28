@@ -6461,7 +6461,14 @@ impl Harness {
             }
             // The memory server's connection, as the app sees and steers it. Only the app
             // gets here (see `handle`), and it has asked the person before the last two
-            "memory_status" => Ok(self.memory.status()),
+            // `check`: look whether the sign-in reaches the default memory first (MCR-196), at
+            // most once a minute and within the control client's ten seconds
+            "memory_status" => {
+                if req["check"] == true {
+                    self.memory.looked();
+                }
+                Ok(self.memory.status())
+            }
             // `name`: the person's part of the client name (MCR-196); the memory module cleans it
             "memory_connect" => self.memory.connect(req["name"].as_str()),
             "memory_disconnect" => Ok(self.memory.disconnect()),
@@ -10600,6 +10607,21 @@ mod tests {
         assert_eq!(asked_profile(Path::new("/nonexistent-config-dir"), &home, &json!({"resume": "", "profile": "pi"})).as_deref(), Some("pi"));
         assert_eq!(asked_profile(Path::new("/nonexistent-config-dir"), &home, &json!({})).as_deref(), Some(""));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The app's look for the default memory (MCR-196) asks nothing while
+    /// memory is not connected, and the status names the suggested name
+    #[test]
+    fn a_memory_status_with_a_check_answers_at_once_while_not_connected() {
+        let dir = std::env::temp_dir().join(format!("mcr-harness-{}", runner::random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let harness = Harness::open(&dir);
+        let asked = Instant::now();
+        let status = harness.control(&json!({"op": "memory_status", "check": true})).unwrap();
+        assert!(asked.elapsed() < Duration::from_millis(500), "{:?}", asked.elapsed());
+        assert_eq!((status["state"].as_str(), status["defaultMemoryMissing"].as_bool()), (Some("disconnected"), Some(false)));
+        assert!(status["suggestedName"].is_string() && status["clientName"].is_null(), "{status}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

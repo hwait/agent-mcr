@@ -827,9 +827,12 @@ pub async fn harness_restart(id: String) -> Result<Value, String> {
 // and disconnecting are confirmed in a native dialog, never granted by the
 // page alone, and the page never sees the address the browser is sent to.
 
+/// `check`: the service first looks whether the sign-in reaches the default
+/// memory (MCR-196), at most once a minute; a service of an earlier build
+/// ignores it.
 #[tauri::command]
-pub async fn memory_status() -> Result<Value, String> {
-    blocking(|| service(json!({"op": "memory_status"}))).await
+pub async fn memory_status(check: Option<bool>) -> Result<Value, String> {
+    blocking(move || service(json!({"op": "memory_status", "check": check == Some(true)}))).await
 }
 
 /// What the dialogs that keep a secret say of the store beyond its name.

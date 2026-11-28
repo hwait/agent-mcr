@@ -218,6 +218,12 @@ pub trait Backend: Send + Sync {
     fn list_tools(&self) -> Result<Value, Fail>;
     /// The backend's `tools/call` result, as it is.
     fn call_tool(&self, name: &str, args: Value) -> Result<Value, Fail>;
+    /// The same, answered within `wait`: for what the app waits for. A
+    /// backend that has nothing to bound answers as `call_tool` does
+    fn call_tool_within(&self, name: &str, args: Value, wait: Duration) -> Result<Value, Fail> {
+        let _ = wait;
+        self.call_tool(name, args)
+    }
     /// Forget what was learned about the other side (after a disconnect).
     fn reset(&self) {}
 }
@@ -1029,6 +1035,25 @@ impl Backend for RemoteMcp {
     fn call_tool(&self, name: &str, args: Value) -> Result<Value, Fail> {
         self.rpc("tools/call", json!({"name": name, "arguments": args}), CALL)
     }
+    fn call_tool_within(&self, name: &str, args: Value, wait: Duration) -> Result<Value, Fail> {
+        // As `rpc`, but a session that has to be started counts against the same time
+        // (`rpc` gives a start `QUICK`, longer than the app waits)
+        let until = Instant::now() + wait;
+        let session = {
+            let mut held = lock_until(&self.session, until).ok_or_else(|| Fail::Unreachable("the memory service is slow to answer".into()))?;
+            let epoch = self.link.epoch();
+            match held.as_ref().filter(|s| s.epoch == epoch) {
+                Some(session) => session.clone(),
+                None => {
+                    let session = self.start(epoch, until)?;
+                    *held = Some(session.clone());
+                    session
+                }
+            }
+        };
+        let message = json!({"jsonrpc": "2.0", "id": self.id(), "method": "tools/call", "params": {"name": name, "arguments": args}});
+        self.signed(Some(&session), &message, until).and_then(|(answer, _)| Self::result(answer))
+    }
     fn reset(&self) {
         // Not waited for: a session that is being started is of another sign-in by its number
         if let Ok(mut held) = self.session.try_lock() {
@@ -1045,8 +1070,52 @@ pub struct Memory {
     backend: Box<dyn Backend>,
     /// The connected memory's tools, with the sign-in (`Link.epoch`) they were listed under
     tools: Mutex<Option<(u64, Instant, Value)>>,
+    /// Whether the default memory is among what this sign-in reaches (MCR-196)
+    look: Mutex<Look>,
+    /// How long after one look the next asks the service again, ms (`LOOK_EVERY`)
+    look_every: AtomicU64,
     /// The number of the sign-in under way; a later one, or a disconnect, ends it
     flow: AtomicU64,
+}
+
+/// What was found about the default memory, for one sign-in (`epoch`). In
+/// memory only: a status member and not a `problem`, which is one slot, and
+/// an organisation can lack a model key and the class at once.
+#[derive(Default)]
+struct Look {
+    epoch: u64,
+    /// When this sign-in last asked; an ask that failed counts
+    asked: Option<Instant>,
+    /// A well-formed answer said the default memory is not reached
+    missing: bool,
+}
+
+/// The default memory is looked for at most this often per sign-in.
+const LOOK_EVERY: Duration = Duration::from_secs(60);
+/// A look is answered inside the control client's ten seconds.
+const LOOK_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 6 });
+
+/// Whether a `memory_classes` result lists `class` among the classes reached:
+/// `structuredContent.classes[].class`, and nothing else (never the text).
+/// None when the answer cannot say: an error, another shape, a row without a
+/// class, or a page with more after it that does not hold the class. Only
+/// `Some(false)` says the class is missing.
+fn reaches(result: &Value, class: &str) -> Option<bool> {
+    if result["isError"] == true {
+        return None;
+    }
+    let content = &result["structuredContent"];
+    let mut found = false;
+    for row in content["classes"].as_array()? {
+        found |= row["class"].as_str()? == class;
+    }
+    if found {
+        Some(true)
+    } else if content["next"].is_null() {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// What the browser brought back to the loopback address.
@@ -1068,7 +1137,7 @@ impl Memory {
     fn with(dir: &Path, endpoint: &str, vault: Box<dyn Vault>, backend: Option<Box<dyn Backend>>) -> Arc<Self> {
         let link = Arc::new(Link::open(dir, endpoint, vault));
         let backend = backend.unwrap_or_else(|| Box::new(RemoteMcp::new(link.clone())));
-        Arc::new(Self { link, backend, tools: Mutex::new(None), flow: AtomicU64::new(0) })
+        Arc::new(Self { link, backend, tools: Mutex::new(None), look: Mutex::new(Look::default()), look_every: AtomicU64::new(LOOK_EVERY.as_millis() as u64), flow: AtomicU64::new(0) })
     }
 
     /// For the app: where the connection stands. No token, no tool result.
@@ -1089,7 +1158,44 @@ impl Memory {
             "clientName": if connected { Some(state.client_name.clone().unwrap_or_else(|| CLIENT.to_string())) } else { None },
             // What the name field starts with, and what a Connect without a name registers
             "suggestedName": Self::suggested(&state),
+            // A well-formed answer of this sign-in said the default memory is not reached (`looked`)
+            "defaultMemoryMissing": connected && self.missing(),
         })
+    }
+
+    fn missing(&self) -> bool {
+        let look = lock(&self.look);
+        look.epoch == self.link.epoch() && look.missing
+    }
+
+    /// Look whether this sign-in reaches the default memory: the app asks
+    /// (`memory_status` with `check`), never the sign-in itself. Only while
+    /// connected, at most once per `LOOK_EVERY` for a sign-in, an ask that
+    /// failed included, and within `LOOK_WAIT`. No lock is held while the
+    /// service is asked, and what it answers is kept only for the sign-in that
+    /// asked. Only an answer that says (`reaches`) changes what is known.
+    pub fn looked(&self) {
+        if !self.connected() {
+            return;
+        }
+        let epoch = self.link.epoch();
+        {
+            let mut look = lock(&self.look);
+            if look.epoch != epoch {
+                *look = Look { epoch, ..Look::default() };
+            }
+            let every = Duration::from_millis(self.look_every.load(Ordering::Relaxed));
+            if look.asked.is_some_and(|at| at.elapsed() < every) {
+                return;
+            }
+            look.asked = Some(Instant::now());
+        }
+        let answer = self.backend.call_tool_within("memory_classes", json!({}), LOOK_WAIT);
+        let Some(found) = answer.ok().and_then(|result| reaches(&result, DEFAULT_MEMORY)) else { return };
+        let mut look = lock(&self.look);
+        if look.epoch == epoch && self.link.epoch() == epoch {
+            look.missing = !found;
+        }
     }
 
     /// The person's part a Connect registers when it is given none: the name
@@ -1586,6 +1692,9 @@ pub(crate) mod tests {
         /// Members laid into every token answer: `organisation` and `person`
         /// as the current memory service sends them (MCR-196)
         who: Value,
+        /// The result of `memory_classes`; null: the classes `mcr-agents` and
+        /// `worker`, a string: a JSON-RPC error instead
+        classes: Value,
     }
 
     impl World {
@@ -1693,6 +1802,11 @@ pub(crate) mod tests {
                     ]}),
                     "tools/list" => json!({"tools": [{"name": "clock", "description": "The time", "inputSchema": {"type": "object"}}]}),
                     "tools/call" => match message["params"]["name"].as_str().unwrap_or("") {
+                        "memory_classes" => match &w.classes {
+                            Value::Null => json!({"content": [{"type": "text", "text": "2 classes: mcr-agents, worker"}], "structuredContent": {"classes": [{"class": "mcr-agents", "memories": 3}, {"class": "worker", "memories": 1}], "access": "member"}, "isError": false}),
+                            Value::String(e) => return res(200, json!({"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32603, "message": e}})),
+                            other => other.clone(),
+                        },
                         "memory_search" => json!({"content": [{"type": "text", "text": "memory 'harness' has no model key yet: an owner adds one in the console"}], "isError": true}),
                         "broken" => return res(200, json!({"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32602, "message": "Unknown tool"}})),
                         _ => json!({"content": [{"type": "text", "text": message["params"]["arguments"].to_string()}], "structuredContent": {"n": 1}, "isError": false}),
@@ -2073,6 +2187,13 @@ pub(crate) mod tests {
             let told = self.call("clock", json!({}));
             assert_eq!(told["result"]["isError"], false, "{told}");
         }
+        /// How often the memory service was asked for its classes.
+        fn looks(&self) -> usize {
+            lock(&self.world).mcp.iter().filter(|m| m["params"]["name"] == "memory_classes").count()
+        }
+        fn missing(&self) -> bool {
+            self.memory.status()["defaultMemoryMissing"].as_bool().unwrap()
+        }
         /// Who and where, as the status says.
         fn who(&self) -> (Value, Value) {
             let status = self.memory.status();
@@ -2414,6 +2535,103 @@ pub(crate) mod tests {
         assert!(status["person"].is_null());
         assert_eq!(status["clientName"], "Agent MCR (x)");
         assert_eq!(status["suggestedName"], "meexample.com boss");
+    }
+
+    #[test]
+    fn only_an_answer_that_lists_the_classes_says_whether_one_is_reached() {
+        let listed = |classes: Value| json!({"structuredContent": {"classes": classes}, "isError": false});
+        for (result, said) in [
+            (listed(json!([{"class": "worker"}, {"class": "mcr-agents"}])), Some(true)),
+            (listed(json!([{"class": "worker"}])), Some(false)),
+            (listed(json!([])), Some(false)),
+            (json!({"structuredContent": {"classes": [{"class": "worker"}], "next": null}}), Some(false)),
+            // A page with more after it may hold the class on the next
+            (json!({"structuredContent": {"classes": [{"class": "worker"}], "next": "worker/9"}}), None),
+            (json!({"structuredContent": {"classes": [{"class": "mcr-agents"}], "next": "worker/9"}}), Some(true)),
+            (json!({"structuredContent": {"classes": [{"class": "worker"}], "access": "member"}, "isError": true}), None),
+            (json!({"structuredContent": {"classes": [{"class": "worker"}, {"label": "no class"}]}}), None),
+            (json!({"structuredContent": {"classes": [{"class": 7}]}}), None),
+            (json!({"structuredContent": {"classes": {"class": "worker"}}}), None),
+            (json!({"structuredContent": {}}), None),
+            // The text is never read, whatever it says
+            (json!({"content": [{"type": "text", "text": "0 classes: "}], "isError": false}), None),
+            (Value::Null, None),
+        ] {
+            assert_eq!(reaches(&result, DEFAULT_MEMORY), said, "{result}");
+        }
+    }
+
+    #[test]
+    fn a_missing_default_memory_is_found_when_the_app_asks_and_not_before() {
+        let rig = Rig::new();
+        // Not connected: nothing is asked
+        rig.memory.looked();
+        assert!(!rig.missing() && lock(&rig.world).mcp.is_empty());
+        lock(&rig.world).classes = json!({"content": [{"type": "text", "text": "1 classes: worker"}], "structuredContent": {"classes": [{"class": "worker", "memories": 1}]}, "isError": false});
+        rig.sign_in();
+        // The sign-in itself asks nothing
+        assert_eq!(rig.looks(), 0);
+        assert!(!rig.missing());
+        rig.memory.looked();
+        assert_eq!(rig.looks(), 1);
+        let status = rig.memory.status();
+        assert_eq!((status["state"].as_str(), status["defaultMemoryMissing"].as_bool()), (Some("connected"), Some(true)));
+        assert!(status["problem"].is_null(), "{status}");
+        // Two looks in a row ask once
+        rig.memory.looked();
+        assert_eq!(rig.looks(), 1);
+        // Once the class is there, the next look says so
+        rig.memory.look_every.store(0, Ordering::Relaxed);
+        lock(&rig.world).classes = Value::Null;
+        rig.memory.looked();
+        assert_eq!(rig.looks(), 2);
+        assert!(!rig.missing());
+    }
+
+    #[test]
+    fn an_answer_of_another_shape_never_says_the_default_memory_is_missing() {
+        let text_only = json!({"content": [{"type": "text", "text": "0 classes: "}], "isError": false});
+        let refused = json!({"content": [{"type": "text", "text": "not allowed"}], "structuredContent": {"classes": []}, "isError": true});
+        let paged = json!({"structuredContent": {"classes": [{"class": "worker"}], "next": "x"}});
+        for answer in [text_only, refused, paged, json!("internal error"), json!({"structuredContent": {"classes": "mcr-agents"}})] {
+            let rig = Rig::new();
+            lock(&rig.world).classes = answer.clone();
+            rig.sign_in();
+            rig.memory.looked();
+            assert_eq!(rig.looks(), 1, "{answer}");
+            assert!(!rig.missing(), "{answer}");
+        }
+        // Nor does a service that cannot be asked, and what was found stands meanwhile
+        let rig = Rig::new();
+        lock(&rig.world).classes = json!({"structuredContent": {"classes": []}});
+        rig.sign_in();
+        rig.memory.looked();
+        assert!(rig.missing());
+        rig.memory.look_every.store(0, Ordering::Relaxed);
+        lock(&rig.world).deaf = true;
+        rig.memory.looked();
+        assert!(rig.missing() && rig.state() == "connected");
+        lock(&rig.world).deaf = false;
+        lock(&rig.world).classes = json!({"content": [{"type": "text", "text": "mcr-agents"}]});
+        rig.memory.looked();
+        assert!(rig.missing());
+    }
+
+    #[test]
+    fn what_was_found_belongs_to_that_sign_in_only() {
+        let rig = Rig::new();
+        lock(&rig.world).classes = json!({"structuredContent": {"classes": []}});
+        rig.sign_in();
+        rig.memory.looked();
+        assert!(rig.missing());
+        rig.memory.disconnect();
+        assert!(!rig.missing());
+        // A new sign-in has not been looked at: nothing is said until it is
+        rig.sign_in();
+        assert!(!rig.missing());
+        rig.memory.looked();
+        assert!(rig.missing());
+        assert_eq!(rig.looks(), 2);
     }
 
     #[test]
