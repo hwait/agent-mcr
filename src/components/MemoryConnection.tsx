@@ -3,6 +3,7 @@ import { Notice, SettingRow } from '@lambda-house/ui';
 import { canUnlockStore, memoryStateLine, secretStoreName, vaultApi, type MemoryStatus } from '../utils/harness';
 import { PLATFORM } from '../utils/platform';
 import { connectMemory, disconnectMemory, useMemoryStatus } from '../memoryConnection';
+import '../styles/harness.css';
 
 /** What the name field says of the name: the memory service cleans it, so it is not repeated here. */
 export const NAME_HINT = 'Registered as “Agent MCR (your name)”. The memory service records it as the author of what your agents write and the holder of the work they claim. It is a label you choose, not a proof of who you are.';

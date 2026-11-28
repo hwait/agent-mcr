@@ -36,7 +36,8 @@ export function resetMemoryConnection() {
   useMemoryConnection.setState({ status: null, error: '', busy: false });
 }
 
-function show(status: MemoryStatus) {
+function show(status: MemoryStatus | null | undefined) {
+  if (!status) return;
   useMemoryConnection.setState(held => ({ status: keepSame(held.status, status), error: '' }));
   // Connected: the card was answered. It comes back after a sign-out
   if (status.state === 'connected' && useStore.getState().liveList.memoryCardDismissed) {
