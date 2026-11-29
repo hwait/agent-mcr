@@ -1045,8 +1045,14 @@ describe('Live workspace', () => {
       expect(keyboard('sup1')).not.toBeNull();
       await frame();
       expect(document.activeElement).toBe(card);
-      // The card gives it up (a click elsewhere): from then on the Supervisor's terminal takes the keyboard as any other
+      // The card gives it up (a click elsewhere) while the Supervisor stays selected: the panel's word reaches Live,
+      // so the Supervisor's terminal, shown again with Live, takes the keyboard (review 17643)
       await act(async () => { card.blur(); }); await flush();
+      await act(async () => root.render(<LiveWorkspace active={false} recentDirectories={[]}/>)); await flush();
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+      await frame();
+      expect(document.activeElement).toBe(keyboard('sup1'));
+      // And from then on as any other
       await act(async () => rows().find(row => row.textContent?.includes('Fixing tests'))?.querySelector('button')?.click()); await flush();
       await frame();
       expect(document.activeElement).toBe(keyboard('r1'));
