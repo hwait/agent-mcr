@@ -36,13 +36,17 @@ const renders: string[] = [];
 // The keep of hidden terminals (MCR-139): what the view tells it to retain
 const kept = vi.hoisted(() => ({ retained: [] as string[][], retain(ids: Set<string>) { this.retained.push([...ids].sort()); }, protect: vi.fn(), forget: vi.fn() }));
 vi.mock('./TerminalPane', async () => {
-  const { useEffect } = await import('react');
-  return { keep: kept, default: ({ id, onQuit, isSession, onSession, needs, onNeed, focusAt, onFocused }: { id: string; onQuit?: () => void; isSession?: (id: string) => boolean; onSession?: (id: string) => void; needs?: { open: (part: string, id: string) => boolean; own?: string }; onNeed?: (part: string, id: string) => void; focusAt?: number; onFocused?: () => void }) => {
+  const { useEffect, useRef } = await import('react');
+  return { keep: kept, default: ({ id, focusOnMount, onQuit, isSession, onSession, needs, onNeed, focusAt, onFocused }: { id: string; focusOnMount?: boolean; onQuit?: () => void; isSession?: (id: string) => boolean; onSession?: (id: string) => void; needs?: { open: (part: string, id: string) => boolean; own?: string }; onNeed?: (part: string, id: string) => void; focusAt?: number; onFocused?: () => void }) => {
     renders.push(id);
     useEffect(() => { mounts.push(id); return () => { unmounts.push(id); }; }, [id]);
     useEffect(() => { givenIsSession.push(isSession); }, [isSession]);
     useEffect(() => { if (focusAt) { focused.push(id); onFocused?.(); } }, [focusAt]); // eslint-disable-line react-hooks/exhaustive-deps
-    return <div data-terminal={id} data-focus-at={focusAt ?? ''} data-links={['r1', 'e1', 's1', 'nobody'].filter(x => isSession?.(x)).join(' ')} data-needs={needs ? `${needs.own}: ${['supervisor/pr18-q2', 'r1/fix-2', 'supervisor/gone-1'].filter(k => needs.open(k.split('/')[0], k.split('/')[1])).join(' ')}` : ''}><button aria-label={`quit ${id}`} onClick={onQuit}/><button aria-label={`link in ${id}`} onClick={() => onSession?.(linkTo)}/><button aria-label={`need link in ${id}`} onClick={() => onNeed?.('supervisor', 'pr18-q2')}/></div>;
+    // As the pane does: a frame after it is shown it takes the keyboard, if it may then (`focusOnMount` as it is at that frame)
+    const take = useRef(focusOnMount); take.current = focusOnMount;
+    const keys = useRef<HTMLTextAreaElement>(null);
+    useEffect(() => { const frame = requestAnimationFrame(() => { if (take.current) keys.current?.focus(); }); return () => cancelAnimationFrame(frame); }, [id]);
+    return <div data-terminal={id} data-focus-at={focusAt ?? ''} data-links={['r1', 'e1', 's1', 'nobody'].filter(x => isSession?.(x)).join(' ')} data-needs={needs ? `${needs.own}: ${['supervisor/pr18-q2', 'r1/fix-2', 'supervisor/gone-1'].filter(k => needs.open(k.split('/')[0], k.split('/')[1])).join(' ')}` : ''}><button aria-label={`quit ${id}`} onClick={onQuit}/><button aria-label={`link in ${id}`} onClick={() => onSession?.(linkTo)}/><button aria-label={`need link in ${id}`} onClick={() => onNeed?.('supervisor', 'pr18-q2')}/><textarea ref={keys} aria-label={`keyboard of ${id}`}/></div>;
   } };
 });
 
@@ -1013,6 +1017,63 @@ describe('Live workspace', () => {
       expect(vi.mocked(harnessApi.cockpit).mock.calls.length).toBe(reads + 1);
       expect(harnessApi.cockpitAct).not.toHaveBeenCalled();
     } finally { scroll.mockRestore(); localStorage.removeItem('hs-cockpit-closed'); }
+  });
+
+  // Review 17589: the Supervisor's terminal mounts for the link and would take the keyboard a frame later
+  it('leaves the keyboard with the card a need link opened, also after the Supervisor\'s terminal has had its frame', async () => {
+    const boss: Hosted = { ...running, id: 'sup1', started: 1, meta: { profile: 'claude', name: 'Supervisor', role: 'supervisor' } };
+    vi.mocked(harnessApi.list).mockResolvedValue([running, boss]);
+    vi.mocked(harnessApi.cockpit).mockResolvedValue({ schema: 2, version: 1, updated: 1, sessions: {}, tracks: [], actions: [
+      { id: 'pr18-q2', title: 'Which way?', kind: 'decision', by: 'supervisor', where: { session: 'r1' }, options: ['A', 'B'], risk: 'reversible', need: true, updated: 3 },
+    ] });
+    const scroll = vi.spyOn(HTMLElement.prototype, 'scrollIntoView').mockImplementation(() => {});
+    const frame = async () => { await act(async () => { await new Promise(resolve => requestAnimationFrame(() => resolve(null))); }); await flush(); };
+    const keyboard = (id: string) => host.querySelector(`textarea[aria-label="keyboard of ${id}"]`);
+    try {
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+      // A row click: that session's terminal takes the keyboard a frame after it is shown
+      await act(async () => rows().find(row => row.textContent?.includes('Fixing tests'))?.querySelector('button')?.click()); await flush();
+      await frame();
+      expect(document.activeElement).toBe(keyboard('r1'));
+      // A need link: the Supervisor's terminal is shown, and the card has the keyboard after that terminal's frame too
+      await act(async () => button('need link in r1').click()); await flush();
+      const card = host.querySelector<HTMLElement>('[data-need="supervisor/pr18-q2"]')!;
+      expect(keyboard('sup1')).not.toBeNull();
+      await frame();
+      expect(document.activeElement).toBe(card);
+      // The card gives it up (a click elsewhere): from then on the Supervisor's terminal takes the keyboard as any other
+      await act(async () => { card.blur(); }); await flush();
+      await act(async () => rows().find(row => row.textContent?.includes('Fixing tests'))?.querySelector('button')?.click()); await flush();
+      await frame();
+      expect(document.activeElement).toBe(keyboard('r1'));
+      await act(async () => (host.querySelector('.hs-supervisor-open') as HTMLButtonElement).click()); await flush();
+      await frame();
+      expect(document.activeElement).toBe(keyboard('sup1'));
+    } finally { scroll.mockRestore(); }
+  });
+
+  // Review 17589: the last good read may name a need that closed while the service could not be read
+  it('has no need links after a cockpit read that failed, and has them again after the next good one', async () => {
+    const boss: Hosted = { ...running, id: 'sup1', started: 1, meta: { profile: 'claude', name: 'Supervisor', role: 'supervisor' } };
+    const cockpit = { schema: 2, version: 1, updated: 1, sessions: {}, tracks: [], actions: [
+      { id: 'pr18-q2', title: 'Which way?', kind: 'decision' as const, by: 'supervisor', where: { session: 'r1' }, options: ['A', 'B'], risk: 'reversible' as const, need: true, updated: 3 },
+    ] };
+    vi.mocked(harnessApi.list).mockResolvedValue([running, boss]);
+    vi.mocked(harnessApi.cockpit).mockResolvedValue(cockpit);
+    const needs = () => host.querySelector('[data-terminal="r1"]')!.getAttribute('data-needs');
+    const readAgain = async () => { await act(async () => { document.dispatchEvent(new Event('visibilitychange')); }); await flush(); };
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    await act(async () => rows().find(row => row.textContent?.includes('Fixing tests'))?.querySelector('button')?.click()); await flush();
+    expect(needs()).toBe('r1: supervisor/pr18-q2');
+    vi.mocked(harnessApi.cockpit).mockRejectedValue(new Error('Harness service unavailable'));
+    await readAgain();
+    expect(needs()).toBe('');
+    // A click on what was a link a moment ago opens nothing
+    await act(async () => button('need link in r1').click()); await flush();
+    expect(host.querySelector('[data-terminal="sup1"]')).toBeNull();
+    vi.mocked(harnessApi.cockpit).mockResolvedValue(cockpit);
+    await readAgain();
+    expect(needs()).toBe('r1: supervisor/pr18-q2');
   });
 
   it('resumes an earlier session from inside its folder', async () => {

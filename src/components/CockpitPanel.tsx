@@ -356,9 +356,11 @@ export function useCockpit(active: boolean, shown = true): CockpitRead {
  * `focus` asks for a need's card (`<part>/<id>`, from a link in a terminal):
  * its publisher's rows unfold, and the card is scrolled to, focused and
  * marked for a moment; `onFocused` says that the request was served. Nothing
- * is answered or placed for it.
+ * is answered or placed for it. `onCardLeft` says that the request no longer
+ * keeps the keyboard: the card lost it or is gone, the wait for the card
+ * lapsed, or the panel went. Until then the caller lets no terminal take it.
  */
-export default function CockpitPanel({ read, hosted, label, onSession, focus, onFocused }: { read: CockpitRead; hosted: Hosted[]; label: (h: Hosted) => string; onSession: (id: string) => void; focus?: { key: string; at: number } | null; onFocused?: () => void }) {
+export default function CockpitPanel({ read, hosted, label, onSession, focus, onFocused, onCardLeft }: { read: CockpitRead; hosted: Hosted[]; label: (h: Hosted) => string; onSession: (id: string) => void; focus?: { key: string; at: number } | null; onFocused?: () => void; onCardLeft?: () => void }) {
   const { cockpit, error, closed, toggle } = read;
   const [height, setHeight] = useState(() => { const n = Number(stored(HEIGHT_KEY)); return Number.isFinite(n) && n >= MIN_HEIGHT ? n : DEFAULT_HEIGHT; });
   const box = useRef<HTMLElement>(null);
@@ -381,6 +383,11 @@ export default function CockpitPanel({ read, hosted, label, onSession, focus, on
   const [target, setTarget] = useState<{ key: string; at: number } | null>(null);
   const served = useRef(onFocused);
   served.current = onFocused;
+  // The card that has the keyboard for a link (review 17589): while it does, no terminal takes it
+  const left = useRef(onCardLeft);
+  left.current = onCardLeft;
+  const keeping = useRef<string | null>(null);
+  const release = useCallback(() => { keeping.current = null; left.current?.(); }, []);
   useEffect(() => {
     if (!focus) return;
     const by = focus.key.slice(0, focus.key.indexOf('/'));
@@ -390,9 +397,9 @@ export default function CockpitPanel({ read, hosted, label, onSession, focus, on
   }, [focus]);
   useEffect(() => {
     if (!pending) return;
-    const lapse = setTimeout(() => setPending(p => (p === pending ? null : p)), TARGET_WAIT_MS);
+    const lapse = setTimeout(() => { setPending(p => (p === pending ? null : p)); release(); }, TARGET_WAIT_MS);
     return () => clearTimeout(lapse);
-  }, [pending]);
+  }, [pending, release]);
   useEffect(() => {
     if (!pending || closed) return;
     const card = [...(box.current?.querySelectorAll<HTMLElement>('[data-need]') ?? [])].find(el => el.dataset.need === pending.key);
@@ -401,7 +408,14 @@ export default function CockpitPanel({ read, hosted, label, onSession, focus, on
     setTarget(pending);
     card.scrollIntoView?.({ block: 'nearest' });
     card.focus({ preventScroll: true });
+    keeping.current = pending.key;
   });
+  // A card that went with its need gives no blur everywhere: looked at after every render
+  useEffect(() => {
+    if (keeping.current && (document.activeElement as HTMLElement | null)?.dataset?.need !== keeping.current) release();
+  });
+  // Only a card that had the keyboard: strict mode runs this cleanup once at mount, while a request still waits
+  useEffect(() => () => { if (keeping.current) release(); }, [release]);
   useEffect(() => {
     if (!target) return;
     const clear = setTimeout(() => setTarget(null), TARGET_MARK_MS);
@@ -417,7 +431,8 @@ export default function CockpitPanel({ read, hosted, label, onSession, focus, on
   const count = error ? 'could not be read' : !cockpit ? 'reading…' : open ? `${open} need${open === 1 ? 's' : ''} you` : actions.length ? 'nothing new needs you' : 'nothing needs you';
   return (
     <>
-      <section ref={box} className={`ck-panel${closed ? ' closed' : ''}`} aria-label="Cockpit" style={closed ? undefined : { height }}>
+      <section ref={box} className={`ck-panel${closed ? ' closed' : ''}`} aria-label="Cockpit" style={closed ? undefined : { height }}
+        onBlur={e => { if (keeping.current && (e.target as HTMLElement).dataset?.need === keeping.current) release(); }}>
         <header className="ck-head">
           <button type="button" className="ck-expand" aria-expanded={!closed} aria-label={closed ? 'Show the cockpit' : 'Hide the cockpit'} onClick={toggle}>
             {closed ? <ChevronRight size={12}/> : <ChevronDown size={12}/>}

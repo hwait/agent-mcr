@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import CockpitPanel, { CLOSED_POLL_MS, READ_TIMEOUT_MS, TARGET_MARK_MS, useCockpit } from './CockpitPanel';
+import CockpitPanel, { CLOSED_POLL_MS, OPEN_POLL_MS, READ_TIMEOUT_MS, TARGET_MARK_MS, useCockpit } from './CockpitPanel';
 import { harnessApi, type Cockpit, type Hosted } from '../utils/harness';
 import { readFileSync } from 'node:fs';
 
@@ -286,6 +286,64 @@ it('reads a collapsed cockpit less often and refreshes immediately on opening', 
     await act(async () => vi.advanceTimersByTimeAsync(CLOSED_POLL_MS));
     expect(harnessApi.cockpit).toHaveBeenCalledTimes(4);
   } finally { vi.useRealTimers(); }
+});
+
+// Review 17589: Live stays shown while the window is hidden, so only the window's own state stops the reads
+it('reads nothing while the window is hidden though Live is shown, and reads at once when it is back', async () => {
+  let hidden = false;
+  Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+  vi.useFakeTimers();
+  try {
+    await act(async () => root.render(<Panel active hosted={hosted} label={label} onSession={() => {}}/>));
+    expect(harnessApi.cockpit).toHaveBeenCalledTimes(1);
+    await act(async () => vi.advanceTimersByTimeAsync(OPEN_POLL_MS));
+    expect(harnessApi.cockpit).toHaveBeenCalledTimes(2);
+    // Hidden: neither the timer nor the visibility event reads
+    hidden = true;
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); await vi.advanceTimersByTimeAsync(CLOSED_POLL_MS * 2); });
+    expect(harnessApi.cockpit).toHaveBeenCalledTimes(2);
+    // Back: at once, then at the open pace
+    hidden = false;
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); await vi.advanceTimersByTimeAsync(0); });
+    expect(harnessApi.cockpit).toHaveBeenCalledTimes(3);
+    await act(async () => vi.advanceTimersByTimeAsync(OPEN_POLL_MS));
+    expect(harnessApi.cockpit).toHaveBeenCalledTimes(4);
+  } finally { vi.useRealTimers(); delete (document as unknown as { hidden?: boolean }).hidden; }
+});
+
+// Review 17589: the caller holds the terminals back while a link's card has the keyboard
+it('says when the card of a link no longer keeps the keyboard: it lost it, it went with its need, or it never came', async () => {
+  const need = { id: 'pr18-q2', title: 'Which way?', kind: 'decision' as const, by: 'supervisor', where: { session: 'b1' }, options: ['A', 'B'], risk: 'reversible' as const, need: true, updated: 3 };
+  vi.mocked(harnessApi.cockpit).mockResolvedValue({ ...doc, actions: [need] });
+  const scroll = vi.spyOn(HTMLElement.prototype, 'scrollIntoView').mockImplementation(() => {});
+  let left = 0;
+  const ask = async (at: number, key = 'supervisor/pr18-q2') => { await act(async () => root.render(<Panel active hosted={hosted} label={label} onSession={() => {}} focus={{ key, at }} onCardLeft={() => { left++; }}/>)); await flush(); };
+  try {
+    await show();
+    await ask(1);
+    const card = host.querySelector<HTMLElement>('[data-need="supervisor/pr18-q2"]')!;
+    expect(document.activeElement).toBe(card);
+    expect(left).toBe(0);
+    // It lost the keyboard
+    await act(async () => { card.blur(); });
+    expect(left).toBe(1);
+    // It went with its need while it had the keyboard
+    await ask(2);
+    expect(document.activeElement).toBe(host.querySelector('[data-need="supervisor/pr18-q2"]'));
+    expect(left).toBe(1);
+    vi.mocked(harnessApi.cockpit).mockResolvedValue({ ...doc, actions: [] });
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); }); await flush();
+    expect(host.querySelector('[data-need="supervisor/pr18-q2"]')).toBeNull();
+    expect(left).toBe(2);
+    // It never came: the wait lapses
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      await act(async () => root.render(<Panel active hosted={hosted} label={label} onSession={() => {}} focus={{ key: 'supervisor/gone-1', at: 3 }} onCardLeft={() => { left++; }}/>));
+      expect(left).toBe(2);
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+      expect(left).toBe(3);
+    } finally { vi.useRealTimers(); }
+  } finally { scroll.mockRestore(); }
 });
 
 it('names a session the service says runs, and the list has not shown yet, without calling it ended', async () => {
