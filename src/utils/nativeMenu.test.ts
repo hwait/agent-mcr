@@ -84,8 +84,8 @@ describe('the document commands in the main window', () => {
       expect(command.enabled?.(commandContext()), command.id).toBe(false);
       command.run();
     }
-    // Back and Forward without Live's history, and the zoom without a focused pane
-    for (const id of ['tabs.back', 'tabs.forward', 'view.zoomIn', 'view.zoomOut', 'view.resetZoom']) commands.find((c) => c.id === id)?.run();
+    // Back and Forward without Live's history, and the zoom without a focused pane (in alone: out would undo it)
+    for (const id of ['tabs.back', 'tabs.forward', 'view.zoomIn']) commands.find((c) => c.id === id)!.run();
     expect(snapshot()).toBe(before);
     expect(JSON.stringify(useStore.getState().documentsLayout)).toBe(layout);
     expect(saveAs).not.toHaveBeenCalled();

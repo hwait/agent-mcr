@@ -4,6 +4,7 @@ import { SettingsSection, type Plugin, type SettingsTab } from '@lambda-house/wo
 import { disableAgents, enableAgents, refreshAgents, useAgents } from '@lambda-house/agents';
 import { agents } from '../agents';
 import { reader } from '../readerHost';
+import { documentWindowPath } from '../utils/documentWindow';
 
 // Reading the agents' documents (the agent workspace grant, src-tauri's
 // `enable_agent_workspace`) in Settings, beside session access: the one place
@@ -34,7 +35,7 @@ export default function AgentDocumentsAccess() {
           label={enabled ? 'Reading is on' : 'Reading is off'}
           description={error || (enabled
             ? 'Agent MCR reads the agents’ own folders (Claude Code, Codex, Gemini CLI) and the agent files of the folders your sessions work in. It never changes them.'
-            : available ? 'Nothing is read until you turn it on.' : 'Open the desktop app to read agent documents.')}
+            : available ? 'Nothing is read until you turn it on.' : documentWindowPath ? 'Turned on and off in the main window.' : 'Open the desktop app to read agent documents.')}
           control={enabled
             ? <Button variant="secondary" size="sm" onClick={() => act(disableAgents(agents))}>Stop reading agent documents</Button>
             : <Button variant="primary" size="sm" disabled={!available || enabled === null} onClick={() => act(enableAgents(agents, reader))}>Read agent documents</Button>}
