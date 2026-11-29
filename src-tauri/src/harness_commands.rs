@@ -1407,7 +1407,10 @@ mod tests {
     /// - No item sends a runner `write` or `input` op: the view is the only way
     ///   the app types into a session.
     fn exits_outside_the_gate(source: &str) -> Vec<String> {
-        let source = source.replace("\r\n", "\n");
+        // Every carriage return goes: a checkout may end lines with CR LF, and
+        // a source that already did so, converted again, with CR CR LF. A CR
+        // inside a literal is written `\r`, so no code is lost
+        let source = source.replace('\r', "");
         let source = source.split("\n#[cfg(test)]\nmod tests").next().unwrap_or_default();
         let item_name = |line: &str| -> Option<String> {
             let mut rest = line.trim_start();
@@ -1474,27 +1477,38 @@ mod tests {
             ("session_analysis_commands.rs", include_str!("session_analysis_commands.rs")),
             ("banner.rs", include_str!("banner.rs")),
         ];
+        // The source as this checkout has it (CR LF on a Windows runner), with LF, with CR LF, and
+        // converted twice (CR CR LF): each reads the same. The forms are made from the LF text,
+        // because the compiled text may already end its lines with CR LF
+        let forms = |lf: &str| [lf.to_owned(), lf.replace('\n', "\r\n"), lf.replace('\n', "\r\r\n")];
         for (file, source) in files {
-            assert_eq!(exits_outside_the_gate(source), Vec::<String>::new(), "{file}");
-            // A checkout with Windows line endings reads the same
-            assert_eq!(exits_outside_the_gate(&source.replace('\n', "\r\n")), Vec::<String>::new(), "{file} with CRLF");
+            assert_eq!(exits_outside_the_gate(source), Vec::<String>::new(), "{file} as checked out");
+            for (form, text) in ["LF", "CR LF", "CR CR LF"].iter().zip(forms(&source.replace('\r', ""))) {
+                assert_eq!(exits_outside_the_gate(&text), Vec::<String>::new(), "{file} with {form}");
+            }
         }
-        // Each way out found in review 17665, and the gate taken out of either exit, is found
-        let source = include_str!("harness_commands.rs").replace("\r\n", "\n");
+        // Each way out found in review 17665, and the gate taken out of either exit, is found,
+        // in every form of line ending
+        let source = include_str!("harness_commands.rs").replace('\r', "");
+        let found = |text: String| -> Vec<String> {
+            let all = forms(&text).map(|form| exits_outside_the_gate(&form));
+            assert!(all.iter().all(|f| *f == all[0]), "the same in every line ending: {all:?}");
+            all[0].clone()
+        };
         let with = |item: &str| source.replacen("\n#[cfg(test)]\nmod tests", &format!("\n{item}\n#[cfg(test)]\nmod tests"), 1);
         let sneaky_ack = "pub async fn sneaky(id: String) -> Result<(), String> {\n    service(json!({\"op\":\"ack\",   \"id\": id})).map(drop)\n}";
         let focus_report = "fn report_focus(state: &HarnessState, view: u64) {\n    if let Ok(mut views) = state.views.lock() {\n        if let Some((stream, _)) = views.get_mut(&view) {\n            let _ = stream.write_all(b\"\\x1b[I\");\n        }\n    }\n}";
         let runner_write = "fn type_by_runner(id: &str) {\n    let _ = call(json!({ \"op\" : \"write\", \"id\": id, \"data\": \"\\x1b[I\" }));\n}";
-        assert_eq!(exits_outside_the_gate(&with(sneaky_ack)), ["fn sneaky names the ack op"]);
-        assert_eq!(exits_outside_the_gate(&with(focus_report)), ["fn report_focus reaches the views"]);
-        assert_eq!(exits_outside_the_gate(&with(runner_write)), ["fn type_by_runner asks the runner to type"]);
+        assert_eq!(found(with(sneaky_ack)), ["fn sneaky names the ack op"]);
+        assert_eq!(found(with(focus_report)), ["fn report_focus reaches the views"]);
+        assert_eq!(found(with(runner_write)), ["fn type_by_runner asks the runner to type"]);
         let ungated_ack = source.replacen("    crate::banner::gate(crate::banner::Exit::Ack)?;\n", "", 1);
-        assert_eq!(exits_outside_the_gate(&ungated_ack), ["fn acknowledge names the ack op"]);
+        assert_eq!(found(ungated_ack), ["fn acknowledge names the ack op"]);
         let ungated_write = source.replacen("    crate::banner::gate(crate::banner::Exit::Write(data))?;\n", "", 1);
-        assert_eq!(exits_outside_the_gate(&ungated_write), ["fn type_into writes to a view"]);
+        assert_eq!(found(ungated_write), ["fn type_into writes to a view"]);
         let late_gate = source.replacen("        return Err(format!(\"The terminal is detached: {e}\"));\n    }\n", "        return Err(format!(\"The terminal is detached: {e}\"));\n    }\n    crate::banner::gate(crate::banner::Exit::Write(data))?;\n", 1)
             .replacen("    crate::banner::gate(crate::banner::Exit::Write(data))?;\n    let mut views", "    let mut views", 1);
-        assert_eq!(exits_outside_the_gate(&late_gate), ["fn type_into writes to a view"]);
+        assert_eq!(found(late_gate), ["fn type_into writes to a view"]);
     }
 
     #[test]
