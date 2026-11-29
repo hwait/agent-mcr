@@ -1,3 +1,5 @@
+import { useEffect } from 'react';
+import { create } from 'zustand';
 import { createAgents, type AgentHost } from '@lambda-house/agents';
 import { disableAgentWorkspace, enableAgentWorkspace, getAgentWorkspace, isTauri, markRead, onAgentFilesChanged, readSnapshot } from './utils/tauri';
 import { documentWindowPath } from './utils/documentWindow';
@@ -5,7 +7,7 @@ import { documentWindowPath } from './utils/documentWindow';
 // Agent MCR's agent documents (@lambda-house/agents): the backend's agent
 // workspace (src-tauri/src/agent.rs): the agents' own folders under ~/.claude,
 // ~/.codex and ~/.gemini, and the folders sessions work in, by session folder.
-// The list is the `agent-docs` pane of Documents (documents.tsx: AgentPane).
+// A session's Changes pane lists those of its folder (SessionDocuments.tsx).
 
 // The Tauri functions are looked up when called, not when this module loads
 // (tests replace that module with only what they use).
@@ -21,3 +23,15 @@ export const agentHost: AgentHost = {
 };
 
 export const agents = createAgents(agentHost);
+
+/** How many lists of agent documents are on screen: App's agents plugin watches the documents while one is. */
+export const useAgentsShown = create<{ shown: number }>()(() => ({ shown: 0 }));
+
+/** Count this list as on screen while `on`: the documents are scanned now, on every change and when the window gets the focus. */
+export function useWatchAgents(on: boolean): void {
+  useEffect(() => {
+    if (!on) return;
+    useAgentsShown.setState(s => ({ shown: s.shown + 1 }));
+    return () => useAgentsShown.setState(s => ({ shown: s.shown - 1 }));
+  }, [on]);
+}

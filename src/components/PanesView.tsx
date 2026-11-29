@@ -5,11 +5,11 @@ import { pluginRegistry } from '../plugins';
 import { EMPTY_PANE, useSessionsLayout, type PanesView as View } from '../sessionsLayout';
 import { PANEL_MIN } from './BoardView';
 
-// Board and Slack as layouts of panels (shared UI spec §5.3–5.4): each panel
+// Integrations as a layout of panels (shared UI spec §5.3–5.4): each panel
 // splits, joins, swaps and closes through its menu (⋯), and its title is a
 // menu of the panels it can turn into. A split adds an empty pane, which asks
-// which panel to show. Every view of Sessions with panes (Live too) can show
-// any of them; the layouts are kept per viewer (sessionsLayout.ts).
+// which panel to show. Integrations shows Slack's panels; Live shows any
+// panel, Board's too. The layouts are kept per viewer (sessionsLayout.ts).
 
 /** What each panel shows, under its name in an empty pane. */
 export const PANEL_ABOUT: Record<string, string> = {
@@ -36,7 +36,7 @@ export function PanelChoices({ heading }: { heading?: string }) {
   return heading ? <div className="hs-empty-panels"><h4>{heading}</h4>{choices}</div> : choices;
 }
 
-/** An empty pane of Board or Slack: which panel to show here. */
+/** An empty pane of Integrations: which panel to show here. */
 function EmptyPanel() {
   const choices = (usePane()?.actions.types.length ?? 0) > 0;
   return <Pane className="hs-board hs-empty-pane" title="Empty pane">
@@ -55,13 +55,13 @@ function EmptyPanel() {
   </Pane>;
 }
 
-/** The empty pane of Board and Slack; Live has its own, which also opens sessions. */
+/** The empty pane of Integrations; Live has its own, which also opens sessions. */
 export const emptyPane: PaneType = {
   type: EMPTY_PANE, label: 'empty pane', title: 'Empty pane', icon: <SquareDashed size={14}/>, placeholder: true, min: PANEL_MIN,
   render: () => <EmptyPanel/>,
 };
 
-/** Board or Slack: the view's layout, its panes from the plugins (the app's panels and the empty pane). */
+/** Integrations: the view's layout, its panes from the plugins (the app's panels and the empty pane). */
 export default function PanesView({ view }: { view: Exclude<View, 'live'> }) {
   const root = useSessionsLayout(s => s.layouts[view]);
   const focused = useSessionsLayout(s => s.focused[view]);

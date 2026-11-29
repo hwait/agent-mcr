@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useMemo } from 'react';
-import { ClipboardList, History, MessageSquare, Terminal } from 'lucide-react';
+import { History, Plug, Terminal } from 'lucide-react';
 import { useStore as useZustand } from 'zustand';
 import { JournalProvider, JournalView, errorText, formatSessionTitle, refreshJournal, type Journal } from '@lambda-house/journal';
 import { isTauri } from '../utils/tauri';
@@ -57,27 +57,30 @@ function JournalViewBody() {
   </HostedByConversation.Provider>;
 }
 
-/** Slack posts that wait for the person's approval, on the Slack tab from every view. */
-function SlackLabel() {
+/** Slack posts that wait for the person's approval, on the Integrations tab from every view (Slack is its only integration for now). */
+function IntegrationsLabel() {
   const slackWaiting = useSlack(s => s.waiting);
-  return <>Slack <small className="hs-preview">Preview</small>{slackWaiting > 0 && <span className="hs-slack-badge" aria-label={`${slackWaiting} waiting for your approval`}>{slackWaiting}</span>}</>;
+  return <>Integrations <small className="hs-preview">Preview</small>{slackWaiting > 0 && <span className="hs-slack-badge" aria-label={`${slackWaiting} Slack posts waiting for your approval`}>{slackWaiting}</span>}</>;
 }
 
-/** Agent MCR's views of Sessions (documents.tsx contributes them); the plugins' come between Live and the Journal. */
+/**
+ * Agent MCR's views of Sessions (documents.tsx contributes them): Live, Past
+ * (the journal, id `history`) and Integrations (Slack's panels for now, id
+ * `slack`); the plugins' come between Live and Past. There is no Board view:
+ * its panels open in Live's panes.
+ */
 export const sessionViews: WorkbenchView[] = [
   { surface: 'sessions', id: 'live', order: SESSIONS_VIEWS.live, label: 'Live', icon: <Terminal size={13}/>, keepMounted: 'always', render: () => <LiveViewBody/> },
   // Always mounted: its snapshot names Live's sessions and feeds the palette
-  { surface: 'sessions', id: 'history', order: SESSIONS_VIEWS.history, label: 'Journal', icon: <History size={13}/>, title: 'Find an earlier session: by text, folder, agent or time', keepMounted: 'always',
+  { surface: 'sessions', id: 'history', order: SESSIONS_VIEWS.history, label: 'Past', icon: <History size={13}/>, title: 'Past sessions: find one by text, folder, agent or time', keepMounted: 'always',
     render: () => <JournalViewBody/> },
-  { surface: 'sessions', id: 'board', order: SESSIONS_VIEWS.board, label: 'Board', icon: <ClipboardList size={13}/>, title: 'What sessions reported to you, and the notes they left for each other',
-    render: () => <PanesView view="board"/> },
-  { surface: 'sessions', id: 'slack', order: SESSIONS_VIEWS.slack, label: <SlackLabel/>, icon: <MessageSquare size={13}/>, title: 'Slack: what is listened to, what sessions may post, and posts that wait for your approval',
+  { surface: 'sessions', id: 'slack', order: SESSIONS_VIEWS.slack, label: <IntegrationsLabel/>, icon: <Plug size={13}/>, title: 'Integrations. Slack: what is listened to, what sessions may post, and posts that wait for your approval',
     render: () => <PanesView view="slack"/> },
 ];
 
 /**
- * The Sessions surface: its views, from the plugin registry (Live, the
- * Journal of @lambda-house/journal, Board, Slack and the plugins' views).
+ * The Sessions surface: its views, from the plugin registry (Live, Past: the
+ * Journal of @lambda-house/journal, Integrations and the plugins' views).
  * The journal stays mounted while another view is shown: its snapshot names
  * Live's sessions and feeds the palette.
  */
@@ -87,7 +90,7 @@ export default function SessionWorkspace({ active = true }: { active?: boolean }
   const globalOverlays = pluginRegistry.getGlobalOverlays();
   const view = useSessionsView(s => s.view);
   const { show, openLive } = useSessionsView.getState();
-  // Posts that wait for the person's approval: shown on the Slack tab from every view; Slack's panes read them while shown
+  // Posts that wait for the person's approval: shown on the Integrations tab from every view; Slack's panes read them while shown
   const showingSlack = view === 'slack';
   useEffect(() => {
     if (!active || showingSlack || !isTauri()) return;

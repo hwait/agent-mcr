@@ -156,7 +156,7 @@ export function buildMenu(): MenuItem[] {
       ],
     },
     {
-      label: 'Journal',
+      label: 'Past',
       items: [{ ...journalCmd.refresh, surface: 'sessions' }, { ...journalCmd.newList, surface: 'sessions' }],
     },
     'separator',

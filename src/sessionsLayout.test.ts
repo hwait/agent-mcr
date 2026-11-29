@@ -8,15 +8,14 @@ const KEY = 'agent-mcr-sessions-layout';
 
 beforeEach(() => {
   localStorage.clear();
-  for (const view of ['live', 'board', 'slack'] as const) useSessionsLayout.getState().reset(view);
+  for (const view of ['live', 'slack'] as const) useSessionsLayout.getState().reset(view);
 });
 
 describe('Sessions layouts', () => {
-  it('starts Live with its list and an empty pane, Board and Slack with their panels', () => {
+  it('starts Live with its list and an empty pane, Integrations with Slack\'s panels', () => {
     expect(types(defaultLayout('live'))).toEqual(['live-sessions', 'empty']);
-    expect(types(defaultLayout('board'))).toEqual(['board-reports', 'board-notes']);
     expect(types(defaultLayout('slack'))).toEqual(['slack-waiting', 'slack-posts', 'slack-received', 'slack-connection']);
-    for (const view of ['live', 'board', 'slack'] as const) expect(isPanesLayout(defaultLayout(view))).toBe(true);
+    for (const view of ['live', 'slack'] as const) expect(isPanesLayout(defaultLayout(view))).toBe(true);
   });
 
   it('gives the list the width the person gave it before its layout was kept', () => {
@@ -29,21 +28,21 @@ describe('Sessions layouts', () => {
   });
 
   it('takes no layout it could not draw', () => {
-    const board = useSessionsLayout.getState().layouts.board;
-    const twice: LayoutNode = { kind: 'split', id: 's', dir: 'row', children: [{ kind: 'leaf', id: 'a', pane: { type: 'board-notes', key: 'k' } }, { kind: 'leaf', id: 'b', pane: { type: 'board-reports', key: 'k' } }], sizes: [{ fr: 1 }, { fr: 1 }] };
-    useSessionsLayout.getState().setLayout('board', twice);
-    expect(useSessionsLayout.getState().layouts.board).toBe(board);
-    const swapped: LayoutNode = { ...board, kind: 'split', children: [...(board as Extract<LayoutNode, { kind: 'split' }>).children].reverse() } as LayoutNode;
-    useSessionsLayout.getState().setLayout('board', swapped);
-    expect(types(useSessionsLayout.getState().layouts.board)).toEqual(['board-notes', 'board-reports']);
+    const slack = useSessionsLayout.getState().layouts.slack;
+    const twice: LayoutNode = { kind: 'split', id: 's', dir: 'row', children: [{ kind: 'leaf', id: 'a', pane: { type: 'slack-posts', key: 'k' } }, { kind: 'leaf', id: 'b', pane: { type: 'slack-waiting', key: 'k' } }], sizes: [{ fr: 1 }, { fr: 1 }] };
+    useSessionsLayout.getState().setLayout('slack', twice);
+    expect(useSessionsLayout.getState().layouts.slack).toBe(slack);
+    const swapped: LayoutNode = { ...slack, kind: 'split', children: [...(slack as Extract<LayoutNode, { kind: 'split' }>).children].reverse() } as LayoutNode;
+    useSessionsLayout.getState().setLayout('slack', swapped);
+    expect(types(useSessionsLayout.getState().layouts.slack)).toEqual(['slack-connection', 'slack-waiting', 'slack-posts', 'slack-received']);
   });
 
-  it('keeps each view’s layout and leaf for the next start, and puts back one it could not draw', async () => {
+  it('keeps each view’s layout and leaf for the next start, puts back one it could not draw and reads none of the Board view', async () => {
     const live = defaultLayout('live');
     localStorage.setItem(KEY, JSON.stringify({
       version: 1,
       state: {
-        layouts: { live: { ...live, sizes: [{ px: 333 }, { fr: 1 }] }, board: { kind: 'leaf', id: 'x', pane: { type: 'board-notes' } }, slack: 'nonsense' },
+        layouts: { live: { ...live, sizes: [{ px: 333 }, { fr: 1 }] }, board: { kind: 'leaf', id: 'x', pane: { type: 'board-notes', key: 'board-notes' } }, slack: { kind: 'leaf', id: 'x', pane: { type: 'slack-posts' } } },
         focused: { live: 'list', board: 'x', slack: 'x' },
       },
     }));
@@ -51,9 +50,11 @@ describe('Sessions layouts', () => {
     const { layouts, focused } = useSessionsLayout.getState();
     expect(layouts.live).toMatchObject({ sizes: [{ px: 333 }, { fr: 1 }] });
     expect(focused.live).toBe('list');
-    // A pane without a key, and no layout at all: the defaults
-    expect(types(layouts.board)).toEqual(['board-reports', 'board-notes']);
-    expect(focused.board).toBe('reports');
+    // A pane without a key: the default
     expect(types(layouts.slack)).toEqual(['slack-waiting', 'slack-posts', 'slack-received', 'slack-connection']);
+    expect(focused.slack).toBe('waiting');
+    // The Board view is gone: what was kept for it is not read
+    expect(Object.keys(layouts)).toEqual(['live', 'slack']);
+    expect(Object.keys(focused)).toEqual(['live', 'slack']);
   });
 });

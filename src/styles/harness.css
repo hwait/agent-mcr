@@ -229,6 +229,20 @@
 .hs-diff-hidden { color: var(--warn); font-style: italic; }
 .hs-diff-note { color: var(--text-muted); font-style: italic; }
 
+/* The Changes pane's two tabs, Git and Documents; the Documents tab lists the agent documents of the
+   session's folder and shows one at a time, scrolling in its own column (SessionDocuments.tsx) */
+.hs-changes-tabs { flex: 0 0 auto; margin: 0 0 6px; }
+.hs-docs-list button.unread .hs-stats-name { font-weight: 600; }
+.hs-docs-dot { width: 6px; height: 6px; margin: 0 4px; border-radius: 50%; align-self: center; }
+.hs-docs-list button.unread .hs-docs-dot { background: var(--accent); }
+.hs-docs-status { margin-right: 6px; padding: 0 4px; border-radius: 3px; background: var(--accent-bg); color: var(--accent); font-size: 10px; }
+.hs-docs-description { margin: 0 0 4px 24px; color: var(--text-muted); font-size: 11px; line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.hs-docs-intro { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 12px 2px; color: var(--text-muted); line-height: 1.45; }
+.hs-docs-intro p { margin: 0; }
+.hs-docs-view { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.hs-docs-place { margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
+.hs-docs-content.document-content { flex: 1 1 auto; min-height: 0; padding: 10px 4px 16px; }
+
 /* Shell commands an agent has running: rows under it, like subagents */
 .hs-list ul.hs-shells li { align-items: center; color: var(--accent); }
 .hs-list ul.hs-shells li > svg { flex: 0 0 auto; }

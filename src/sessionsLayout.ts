@@ -3,13 +3,14 @@ import { persist } from 'zustand/middleware';
 import { leaves, normalize, type LayoutNode } from '@lambda-house/workbench';
 
 // The layouts of Sessions' views that hold panes (shared UI spec §5.3): Live
-// (its session list, the sessions' panes, any panel), Board and Slack (their
-// panels, which every one of the three can show). Kept per viewer, with the
-// leaf each view acts on. A saved layout that is not a tree of leaves with
-// their own ids and keys is replaced by its view's default.
+// (its session list, the sessions' panes, any panel: Board's and Slack's) and
+// Integrations (`slack`: Slack's panels). Kept per viewer, with the leaf each
+// view acts on. A saved layout that is not a tree of leaves with their own
+// ids and keys is replaced by its view's default. The Board view is gone; a
+// layout saved for it is left unread.
 
-export type PanesView = 'live' | 'board' | 'slack';
-export const PANES_VIEWS: readonly PanesView[] = ['live', 'board', 'slack'];
+export type PanesView = 'live' | 'slack';
+export const PANES_VIEWS: readonly PanesView[] = ['live', 'slack'];
 
 /** The pane type that asks what to show (`placeholder`): what a split adds. */
 export const EMPTY_PANE = 'empty';
@@ -35,9 +36,6 @@ const leaf = (id: string, type: string) => ({ kind: 'leaf' as const, id, pane: {
 export function defaultLayout(view: PanesView): LayoutNode {
   if (view === 'live') {
     return { kind: 'split', id: 'live', dir: 'row', children: [leaf(LIVE_LIST_LEAF, LIVE_LIST), leaf(LIVE_FIRST_LEAF, EMPTY_PANE)], sizes: [{ px: savedListWidth() }, { fr: 1 }] };
-  }
-  if (view === 'board') {
-    return { kind: 'split', id: 'board', dir: 'row', children: [leaf('reports', 'board-reports'), leaf('notes', 'board-notes')], sizes: [{ fr: 3 }, { fr: 2 }] };
   }
   return {
     kind: 'split', id: 'slack', dir: 'row',
@@ -74,8 +72,8 @@ interface SessionsLayouts {
 }
 
 const defaults = () => ({
-  layouts: { live: defaultLayout('live'), board: defaultLayout('board'), slack: defaultLayout('slack') },
-  focused: { live: LIVE_FIRST_LEAF, board: 'reports', slack: 'waiting' },
+  layouts: { live: defaultLayout('live'), slack: defaultLayout('slack') },
+  focused: { live: LIVE_FIRST_LEAF, slack: 'waiting' },
 });
 
 export const useSessionsLayout = create<SessionsLayouts>()(persist((set) => ({

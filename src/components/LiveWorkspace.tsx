@@ -1247,7 +1247,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                     <span title={h.cwd}>{h.cwd}</span>
                     <ProgramLine hosted={h} compact/>
                     <div className="hs-pane-tools">
-                      <Button variant="ghost" size="xs" icon={<GitCompare size={13}/>} aria-pressed={side === 'changes'} title="Branch, commits, uncommitted work and diffs of this session's git work tree (read only)" onClick={toggleChanges}>Changes</Button>
+                      <Button variant="ghost" size="xs" icon={<GitCompare size={13}/>} aria-pressed={side === 'changes'} title="This session's git work tree (branch, commits, uncommitted work, diffs; read only) and the agent documents of its folder" onClick={toggleChanges}>Changes</Button>
                       <Button variant="ghost" size="xs" icon={<BarChart3 size={13}/>} aria-pressed={stats} title="Tokens, context size, tools and skills of this session" onClick={toggleStats}>Usage</Button>
                       {paneTools?.({ leafId: node.id, multiPane, controller })}
                       <PaneMenu/>

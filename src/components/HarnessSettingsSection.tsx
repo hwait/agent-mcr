@@ -108,7 +108,7 @@ export default function HarnessSettingsSection() {
           <span className="settings-toggle-slider"/>
         </label>
       }/>
-      {status && ended.length > 0 && <SettingRow label="Ended sessions" description="Release terminal output from ended sessions. Saved conversations stay in Earlier and Journal. Mark open reports as seen before forgetting their sessions." control={
+      {status && ended.length > 0 && <SettingRow label="Ended sessions" description="Release terminal output from ended sessions. Saved conversations stay in Earlier and Past. Mark open reports as seen before forgetting their sessions." control={
         <button type="button" disabled={forgetting} onClick={() => void forgetEnded()}>Forget ended sessions · {ended.length}</button>
       }/>}
       <SettingRow label="Background processes" description="Runner and harness service keep sessions alive when the app closes." control={

@@ -1,12 +1,40 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { GitBranch, RotateCw, ShieldAlert } from 'lucide-react';
 import { aheadBehind, changesApi, counts, diffLines, fileKey, findFile, pickFile, sideTotals, stagedLabel, type ChangedFile, type Changes, type ChangeSide, type Which } from '../utils/changes';
-import { keepSame } from '@lambda-house/ui';
+import { keepSame, Segmented } from '@lambda-house/ui';
 import type { Hosted } from '../utils/harness';
+import SessionDocuments from './SessionDocuments';
 
 const NONE: string[] = [];
 const err = (e: unknown) => e instanceof Error ? e.message : String(e);
 const time = (ms: number) => new Date(ms).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
+/** What the Changes pane shows: the git work tree, or the agent documents of the session's folder. */
+export type ChangesTab = 'git' | 'documents';
+const TAB_KEY = 'hs-changes-tab';
+function savedTab(): ChangesTab {
+  try { return localStorage.getItem(TAB_KEY) === 'documents' ? 'documents' : 'git'; } catch { return 'git'; }
+}
+
+/**
+ * Beside the selected session's terminal: what it changed in its git work
+ * tree, or the agent documents of its folder (what the Documents surface
+ * was, limited to that folder). Which of the two is this viewer's choice.
+ */
+export default function ChangesPane({ session, active }: { session: Hosted; active: boolean }) {
+  const [tab, setTab] = useState<ChangesTab>(savedTab);
+  const choose = (next: ChangesTab) => {
+    setTab(next);
+    try { localStorage.setItem(TAB_KEY, next); } catch { /* not kept */ }
+  };
+  return <aside className="hs-stats hs-changes" aria-label="Session changes">
+    <Segmented<ChangesTab> label="Changes pane" fill className="hs-changes-tabs" value={tab} onChange={choose} options={[
+      { value: 'git', label: 'Git', title: "Branch, commits, uncommitted work and diffs of this session's git work tree (read only)" },
+      { value: 'documents', label: 'Documents', title: "CLAUDE.md, AGENTS.md, rules, memory, plans and skills of this session's folder" },
+    ]}/>
+    {tab === 'git' ? <GitChanges session={session} active={active}/> : <SessionDocuments folder={session.cwd} active={active}/>}
+  </aside>;
+}
 
 /**
  * What the selected session changed in its git work tree (MCR-176): branch
@@ -19,7 +47,7 @@ const time = (ms: number) => new Date(ms).toLocaleTimeString(undefined, { hour: 
  * that says the same renders nothing. It is mounted only for the focused
  * pane while its side pane is open.
  */
-export default function ChangesPane({ session, active }: { session: Hosted; active: boolean }) {
+function GitChanges({ session, active }: { session: Hosted; active: boolean }) {
   const [data, setData] = useState<Changes | null>(null);
   const [error, setError] = useState('');
   // Only a press of Refresh shows that a read is under way: a read on focus
@@ -102,7 +130,7 @@ export default function ChangesPane({ session, active }: { session: Hosted; acti
     </>;
   };
 
-  return <aside className="hs-stats hs-changes" aria-label="Session changes">{head}{body()}</aside>;
+  return <>{head}{body()}</>;
 }
 
 const FileList = memo(function FileList({ title, which, side, shown, choose, untracked = NONE, untrackedMore = false }: {

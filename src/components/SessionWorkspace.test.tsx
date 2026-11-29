@@ -41,7 +41,7 @@ describe('Sessions workspace', () => {
       await act(async () => { vi.advanceTimersByTime(5_000); }); await flush();
       expect(reads()).toBe(first + 1);
       // Journal: read at once, then every five seconds
-      await act(async () => button('journal').click()); await flush();
+      await act(async () => button('past').click()); await flush();
       const journal = reads();
       expect(journal).toBe(first + 2);
       await act(async () => { vi.advanceTimersByTime(5_000); }); await flush();
@@ -98,7 +98,7 @@ describe('Sessions workspace', () => {
     // The journal stays mounted under Live (its snapshot names Live's sessions), hidden
     const journalView = () => host.querySelector('[data-view="history"]') as HTMLElement;
     expect(journalView().hidden).toBe(true);
-    await act(async () => button('journal').click()); await flush();
+    await act(async () => button('past').click()); await flush();
     expect(journalView().hidden).toBe(false);
     expect(journalView().textContent).toContain('Fix CORE-123');
     expect(localStorage.getItem('agent-mcr.sessions.view')).toBe('history');
@@ -180,7 +180,7 @@ describe('Sessions workspace', () => {
     try {
       await act(async () => root.render(<SessionWorkspace />)); await flush();
       const options = [...document.querySelectorAll('[aria-label="Sessions view"] [class*="segmented__option"]')].map(o => o.textContent?.trim());
-      expect(options).toEqual(['Live', 'Notes', 'Journal', 'Board', 'Slack Preview']);
+      expect(options).toEqual(['Live', 'Notes', 'Past', 'Integrations Preview']);
       expect(host.querySelector('[data-notes]')).toBeNull();
       await act(async () => button('notes').click()); await flush();
       expect(host.querySelector('[data-notes]')).not.toBeNull();
