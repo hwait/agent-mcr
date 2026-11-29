@@ -4,6 +4,7 @@ import { Button } from '@lambda-house/ui';
 import { enableAgents, refreshAgents, useAgents, type AgentEntry, type AgentKind } from '@lambda-house/agents';
 import { ErrorBoundary, MarkdownViewer, resolveLinkPath, useReaderContext } from '@lambda-house/reader';
 import { agents, useWatchAgents } from '../agents';
+import { homeFolder } from '../utils/tauri';
 import { formatAge } from '../utils/agent';
 import { byKind, documentsOf, placeOf } from '../utils/sessionDocs';
 import { AGENT_DOCUMENTS_SETTING } from './AgentDocumentsAccess';
@@ -27,13 +28,27 @@ export const SESSION_DOCS_GROUP = 'session-docs';
 
 const err = (e: unknown) => e instanceof Error ? e.message : String(e);
 
+/** The home folder, asked once per window; null until it is known (sessionDocs.ts then guesses it from the scan). */
+let knownHome: string | null = null;
+function useHomeFolder(): string | null {
+  const [home, setHome] = useState(knownHome);
+  useEffect(() => {
+    if (home !== null) return;
+    let live = true;
+    homeFolder().then(h => { if (h) { knownHome = h; if (live) setHome(h); } }).catch(() => {});
+    return () => { live = false; };
+  }, [home]);
+  return home;
+}
+
 export default function SessionDocuments({ folder, active }: { folder: string; active: boolean }) {
   const reader = useReaderContext();
   // Scanned while this list is on screen: now, on every change and when the window gets the focus
   useWatchAgents(active);
   const enabled = useAgents(agents, s => s.enabled);
   const all = useAgents(agents, s => s.entries);
-  const docs = useMemo(() => documentsOf(all, folder), [all, folder]);
+  const home = useHomeFolder();
+  const docs = useMemo(() => documentsOf(all, folder, home), [all, folder, home]);
   const listed = useMemo(() => [...docs.folder, ...docs.own], [docs]);
   const groups = useMemo(() => ({ folder: byKind(docs.folder), own: byKind(docs.own) }), [docs]);
   const [chosen, setChosen] = useState<string | null>(null);
@@ -70,14 +85,14 @@ export default function SessionDocuments({ folder, active }: { folder: string; a
     </header>
     <div className="hs-docs-group" role="group" aria-label="This folder">
       <h3>This folder</h3>
-      {docs.home && <p className="hs-stats-note">This is your home folder: the folders below it are other projects, and their documents are not listed here.</p>}
+      {docs.home && <p className="hs-stats-note">This folder holds your home folder: the folders below it are other projects, and their documents are not listed here.</p>}
       {groups.folder.length === 0
         ? <p className="hs-stats-note">No agent documents in this folder: no <code>CLAUDE.md</code>, <code>AGENTS.md</code>, rules, memory, plans or skills.</p>
         : groups.folder.map(section => <DocumentList key={section.kind} label={section.label} kind={section.kind} entries={section.entries} folder={folder} open={setChosen}/>)}
     </div>
     {groups.own.length > 0 && <div className="hs-docs-group" role="group" aria-label="The agents’ own">
       <h3>The agents’ own</h3>
-      <p className="hs-stats-note">Read by every session: what Claude Code, Codex and Gemini CLI keep in your home folder.</p>
+      <p className="hs-stats-note">Kept in the agents’ own folders: what Claude Code, Codex and Gemini CLI keep in your home folder.</p>
       {groups.own.map(section => <DocumentList key={section.kind} label={section.label} kind={section.kind} entries={section.entries} folder={folder} open={setChosen}/>)}
     </div>}
     <p className="hs-stats-note hs-docs-off">Agent MCR reads these while you allow it: stop in {AGENT_DOCUMENTS_SETTING}.</p>

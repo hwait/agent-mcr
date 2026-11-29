@@ -15,6 +15,7 @@ vi.mock('../utils/tauri', () => ({
   isTauri: () => true,
   getAgentWorkspace: vi.fn(), enableAgentWorkspace: vi.fn(), disableAgentWorkspace: vi.fn(),
   markRead: vi.fn(async () => {}), readSnapshot: vi.fn(async () => null), onAgentFilesChanged: vi.fn(async () => () => {}),
+  homeFolder: vi.fn(async () => '/home/me'),
 }));
 vi.mock('../utils/agent', () => ({ formatAge: () => 'just now' }));
 vi.mock('../utils/changes', async importOriginal => ({ ...await importOriginal<object>(), changesApi: { read: vi.fn() } }));
@@ -78,6 +79,8 @@ describe('A session’s agent documents', () => {
     expect(host.querySelector<HTMLButtonElement>('.hs-docs-list button')!.title).toBe('CLAUDE.md');
     // Where reading them is turned off
     expect(host.textContent).toContain('stop in Settings → Session access');
+    expect(host.textContent).toContain('Kept in the agents’ own folders');
+    expect(host.textContent).not.toContain('Read by every session');
   });
 
   it('in the home folder lists the agents’ own as theirs, and no project below it as the folder’s', async () => {
@@ -85,7 +88,7 @@ describe('A session’s agent documents', () => {
     await render(<SessionDocuments folder="/home/me" active/>); await flush();
     expect(titles('This folder')).toEqual(['Home memory']);
     expect(titles('The agents’ own')).toEqual(['My CLAUDE.md']);
-    expect(host.textContent).toContain('This is your home folder');
+    expect(host.textContent).toContain('This folder holds your home folder');
   });
 
   it('has them watched while it is on screen, and only then', async () => {

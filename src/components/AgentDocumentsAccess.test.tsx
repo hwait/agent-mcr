@@ -54,6 +54,28 @@ describe('Settings → Session access', () => {
     expect(host.textContent).toContain('Reading is off');
   });
 
+  it('stays off when a scan begun before Stop answers after it', async () => {
+    await sessionAccessTab();
+    const { agents } = await import('../agents');
+    const { refreshAgents } = await import('@lambda-house/agents');
+    const { reader } = await import('../readerHost');
+    // A scan under way (an agent writes files while the Documents tab is open), its answer held
+    let release!: (answer: Awaited<ReturnType<typeof getAgentWorkspace>>) => void;
+    vi.mocked(getAgentWorkspace).mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    const late = refreshAgents(agents, reader);
+    await act(async () => button('Stop reading agent documents')!.click()); await flush();
+    expect(disableAgentWorkspace).toHaveBeenCalledTimes(1);
+    // The backend's answer as it was when the scan began: on, with what it found
+    await act(async () => { release({ enabled: true, entries: [{ path: '/work/repo/CLAUDE.md', kind: 'instructions', title: 'CLAUDE.md', description: null, group: 'Claude Code', scope: 'project', modified: 1, unread: false, isNew: false, folder: '/work/repo' }], folders: ['/work/repo'], watching: true }); await late; });
+    await flush();
+    expect(agents.store.getState()).toMatchObject({ enabled: false, entries: [], watching: false });
+    expect(host.textContent).toContain('Reading is off');
+    // Turned on again, a scan counts
+    vi.mocked(getAgentWorkspace).mockResolvedValue({ enabled: true, entries: [], folders: [], watching: true });
+    await act(async () => button('Read agent documents')!.click()); await flush();
+    expect(host.textContent).toContain('Reading is on');
+  });
+
   it('turns it on only through the backend’s own question', async () => {
     vi.mocked(getAgentWorkspace).mockResolvedValue({ enabled: false, entries: [], folders: [], watching: false });
     await sessionAccessTab();

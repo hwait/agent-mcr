@@ -901,17 +901,21 @@ async fn agent_workspace(
     static PRUNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let prune = !PRUNED.swap(true, std::sync::atomic::Ordering::Relaxed);
     let agent_watch = Arc::clone(&state.agent_watch);
+    let checker = app.clone();
     let (entries, watching) = tauri::async_runtime::spawn_blocking(move || {
-        // Every scan: watch folders opened or created since the last one
+        // Every scan: watch folders opened or created since the last one. Not
+        // when the workspace went off since this scan began: the off switch
+        // turns it off, then empties this slot, so a watch armed here before
+        // that is dropped by it and none is armed after it
+        let on = || checker.state::<AccessState>().agent_workspace_on();
         let watching = agent_watch.lock().map(|mut slot| {
-            if slot.is_none() {
-                *slot = agent::Watch::new(move || {
+            arm_watch(&mut slot, on(), || {
+                agent::Watch::new(move || {
                     let _ = app.emit("agent-files-changed", ());
                 })
                 .map_err(|e| eprintln!("Failed to watch agent files: {}", e))
-                .ok();
-            }
-            slot.as_mut().map(|watch| watch.update(&directories)).is_some()
+                .ok()
+            }, |watch| watch.update(&directories))
         }).unwrap_or(false);
         let entries = agent::scan(&directories);
         // Once per run: drop read state of files that are gone
@@ -922,7 +926,23 @@ async fn agent_workspace(
     })
         .await
         .map_err(|e| AppError::with_details("SCAN_ERROR", "Failed to list agent files", &e.to_string()))?;
+    // Turned off while it ran: answer as the switch says now
+    if !access.agent_workspace_on() {
+        return Ok(agent::AgentWorkspace { enabled: false, entries: Vec::new(), folders: Vec::new(), watching: false });
+    }
     Ok(agent::AgentWorkspace { enabled, entries, folders, watching })
+}
+
+/// Arm the agent files' watch in `slot` (once) and point it at the folders,
+/// only while the agent workspace is `on`; whether a watch runs.
+fn arm_watch<W>(slot: &mut Option<W>, on: bool, make: impl FnOnce() -> Option<W>, update: impl FnOnce(&mut W)) -> bool {
+    if !on {
+        return false;
+    }
+    if slot.is_none() {
+        *slot = make();
+    }
+    slot.as_mut().map(update).is_some()
 }
 
 /// Turn the agent workspace on after the user confirms it in a native dialog
@@ -1426,6 +1446,24 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A scan that began before the off switch arms no watch once the
+    /// workspace is off, and leaves an empty slot empty (PR #30, P3-2).
+    #[test]
+    fn a_scan_after_the_off_switch_arms_no_watch() {
+        let mut slot: Option<u32> = None;
+        let mut made = 0;
+        assert!(!arm_watch(&mut slot, false, || { made += 1; Some(1) }, |_| {}));
+        assert_eq!((slot, made), (None, 0));
+        // While on: armed once, then pointed at the folders on every scan
+        let mut updates = 0;
+        assert!(arm_watch(&mut slot, true, || { made += 1; Some(7) }, |_| updates += 1));
+        assert!(arm_watch(&mut slot, true, || { made += 1; Some(8) }, |_| updates += 1));
+        assert_eq!((slot, made, updates), (Some(7), 1, 2));
+        // A watcher that could not start: no watch
+        let mut failed: Option<u32> = None;
+        assert!(!arm_watch(&mut failed, true, || None, |_| {}));
+    }
 
     /// Fresh empty folder under the system temp dir.
     fn temp_dir(name: &str) -> PathBuf {

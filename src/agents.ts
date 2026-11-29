@@ -9,15 +9,29 @@ import { documentWindowPath } from './utils/documentWindow';
 // ~/.codex and ~/.gemini, and the folders sessions work in, by session folder.
 // A session's Changes pane lists those of its folder (SessionDocuments.tsx).
 
+/** What a scan begun before a Stop answers: off, nothing listed. */
+const STOPPED = { enabled: false, entries: [], folders: [], watching: false };
+/** Counts Stops, once as one begins and once as it ends: a scan begun before either is dropped. */
+let stops = 0;
+
 // The Tauri functions are looked up when called, not when this module loads
 // (tests replace that module with only what they use).
 export const agentHost: AgentHost = {
   // A memory reader window shows its one document: no list, no scans
   get available() { return isTauri() && !documentWindowPath; },
-  workspace: () => getAgentWorkspace(),
+  // A scan under way when the person pressed Stop answers as the backend was
+  // when it began: its answer must not turn the list back on (P3-2 of PR #30)
+  workspace: async () => {
+    const begun = stops;
+    const answer = await getAgentWorkspace();
+    return begun === stops ? answer : STOPPED;
+  },
   onChange: (handler) => onAgentFilesChanged(handler),
   enable: () => enableAgentWorkspace(),
-  disable: () => disableAgentWorkspace(),
+  disable: async () => {
+    stops += 1;
+    try { await disableAgentWorkspace(); } finally { stops += 1; }
+  },
   markRead: (paths) => markRead(paths),
   readSnapshot: (path) => readSnapshot(path),
 };

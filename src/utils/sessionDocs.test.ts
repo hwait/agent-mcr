@@ -50,6 +50,38 @@ describe('a session’s agent documents', () => {
     expect(documentsOf(all, '/home/me/work').home).toBe(false);
   });
 
+  it('never take in a memory whose project the backend could not tell, as the folder’s or as the agents’ own', () => {
+    const unknown = entry('/home/me/.claude/projects/-home-me-Documents-gone/memory/MEMORY.md', { kind: 'memory', scope: 'user', folder: null });
+    for (const at of [folder, '/home/me', '/home/me/.claude']) {
+      const docs = documentsOf([...others, ...mine, unknown], at, '/home/me');
+      expect(docs.folder).not.toContain(unknown);
+      expect(docs.own).not.toContain(unknown);
+    }
+  });
+
+  it('inside ~/.claude list no project’s memory as the folder’s: the agents’ files count only by the folder the backend names', () => {
+    const other = entry('/home/me/.claude/projects/-work-other/memory/MEMORY.md', { kind: 'memory', scope: 'user', folder: '/work/other' });
+    const skill = entry('/home/me/.claude/skills/ship/SKILL.md', { kind: 'skill', scope: 'user' });
+    for (const at of ['/home/me/.claude', '/home/me/.claude/projects']) {
+      const docs = documentsOf([...others, ...mine, other, skill], at, '/home/me');
+      expect(docs.home).toBe(false);
+      expect(docs.folder).toEqual([]);
+      expect(docs.own).toEqual([others[0], skill]);
+    }
+  });
+
+  it('tell the home folder by itself when it is known, also with no agents’ file found in it', () => {
+    const below = entry('/home/me/work/x/CLAUDE.md', { folder: '/home/me/work/x' });
+    const belowMemory = entry('/home/me/.claude/projects/-home-me-work-x/memory/MEMORY.md', { kind: 'memory', scope: 'user', folder: '/home/me/work/x' });
+    // Codex only, with nothing in ~/.codex: no file tells it apart, the home folder does
+    expect(documentsOf([below], '/home/me').home).toBe(false);
+    for (const at of ['/home/me', '/home']) {
+      expect(documentsOf([below], at, '/home/me')).toEqual({ folder: [], own: [], home: true });
+      expect(documentsOf([below, belowMemory], at, '/home/me')).toEqual({ folder: [], own: [], home: true });
+    }
+    expect(documentsOf([below, belowMemory], '/home/me/work', '/home/me')).toEqual({ folder: [below, belowMemory], own: [], home: false });
+  });
+
   it('are told by whole folder names, with either separator', () => {
     expect(inFolder('C:\\work\\repo\\CLAUDE.md', 'C:\\work\\repo')).toBe(true);
     expect(inFolder('C:\\work\\repo', 'C:/work/repo/')).toBe(true);

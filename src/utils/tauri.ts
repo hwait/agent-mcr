@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { homeDir } from '@tauri-apps/api/path';
 import type { CloseRequest } from '@lambda-house/reader';
 import type { AgentWorkspace, ReadSnapshot } from '@lambda-house/agents';
 
@@ -238,6 +239,12 @@ export async function enableAgentWorkspace(): Promise<boolean> {
 
 export async function disableAgentWorkspace(): Promise<void> {
   return invoke('disable_agent_workspace');
+}
+
+/** The home folder, where the agents keep their own folders (Tauri's path API); null outside Tauri. */
+export async function homeFolder(): Promise<string | null> {
+  if (!isTauri()) return null;
+  return homeDir();
 }
 
 export async function readSnapshot(path: string): Promise<ReadSnapshot | null> {
