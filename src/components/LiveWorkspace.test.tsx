@@ -1135,7 +1135,7 @@ describe('Live workspace', () => {
     expect(host.querySelector('.hs-dir')).not.toBeNull();
   });
 
-  it('offers team memory only once the background runs (MCR-196)', async () => {
+  it('offers team memory only once the background runs (MCR-196), and on a fresh install not at all (MCR-251)', async () => {
     const status = await harnessApi.status();
     vi.mocked(memoryApi.status).mockResolvedValue({ state: 'disconnected', endpoint: 'https://mcp.memory.teob.cc/mcp', since: 0, defaultMemory: 'mcr-agents', suggestedName: 'me' });
     vi.mocked(harnessApi.status).mockRejectedValueOnce(new Error('Background processes are not allowed'));
@@ -1147,9 +1147,13 @@ describe('Live workspace', () => {
     vi.mocked(harnessApi.status).mockResolvedValue(status);
     await act(async () => (host.querySelector('.hs-gate button') as HTMLButtonElement).click()); await flush();
     expect(host.querySelector('[aria-label="Background processes"]')).toBeNull();
+    // Memory is a preview: a fresh install is offered no sign-in
+    expect(host.querySelector('[aria-label="Team memory"]')).toBeNull();
+    // A sign-in that lapsed is still said, right after the gate's place, above the folders
+    vi.mocked(memoryApi.status).mockResolvedValue({ state: 'signed_out', endpoint: 'https://mcp.memory.teob.cc/mcp', since: 0, defaultMemory: 'mcr-agents', suggestedName: 'me' });
+    await act(async () => { window.dispatchEvent(new Event('focus')); }); await flush();
     const card = host.querySelector('[aria-label="Team memory"]') as HTMLElement;
-    expect(card.textContent).toContain('Connect team memory');
-    // Right after the gate's place, above the folders
+    expect(card.textContent).toContain('Sign in to team memory again');
     expect(card.compareDocumentPosition(host.querySelector('.hs-dirs')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 });
