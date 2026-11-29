@@ -5,13 +5,12 @@
 //! (docs/AGENT_HARNESS_DESIGN.md, 05 · Trust).
 
 use crate::harness;
-use crate::ipc::Stream;
 use crate::runner::{self, Client};
 use crate::session_commands::SessionState;
 use crate::AccessState;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -24,7 +23,7 @@ const MAX_PASTED_IMAGE: usize = 30 * 1024 * 1024;
 
 #[derive(Default)]
 pub struct HarnessState {
-    views: Mutex<BTreeMap<u64, (Stream, String)>>,
+    views: views::Views,
     next_view: AtomicU64,
     told: Told,
     /// Sessions whose input box may hold a line the person has not sent (MCR-85)
@@ -65,14 +64,10 @@ impl Draft {
     }
 
     /// What xterm sends by itself and nobody typed: focus and mouse reports,
-    /// and its answers to the agent's questions (cursor position `CSI … R`,
-    /// device attributes `CSI … c`, mode and status reports `CSI … y` and
-    /// `CSI … n`, window reports `CSI … t`, colours `OSC`, `DCS`).
+    /// and its answers to the agent's questions (`banner::report_kind`, the
+    /// one place that tells them from keys).
     fn report(data: &str) -> bool {
-        data == "\x1b[I"
-            || data == "\x1b[O"
-            || ["\x1b[<", "\x1b[M", "\x1b]", "\x1bP"].iter().any(|start| data.starts_with(start))
-            || (data.starts_with("\x1b[") && data.len() > 3 && data.ends_with(['R', 'c', 'y', 'n', 't']))
+        crate::banner::report_kind(data).is_some()
     }
 
     /// One chunk as xterm sends it: a key, a key's escape sequence or a paste.
@@ -525,7 +520,32 @@ fn read_list(drafts: &Mutex<BTreeMap<String, Draft>>) -> Result<Value, String> {
 #[tauri::command]
 pub async fn harness_list_since(stamp: Option<String>, state: State<'_, HarnessState>) -> Result<Value, String> {
     let drafts = state.drafts.clone();
-    blocking(move || list_since(read_list(&drafts)?, stamp.as_deref())).await
+    blocking(move || stamped_list(|| read_list(&drafts), stamp.as_deref(), crate::banner::current)).await
+}
+
+/// The list answer with the banner hold read before and after its rows
+/// (MCR-180): the page opens a clicked session only from rows read after that
+/// click and before any newer one, so a click during the read is never
+/// decided on older rows.
+fn stamped_list(read: impl FnOnce() -> Result<Value, String>, stamp: Option<&str>, hold: impl Fn() -> crate::banner::Snapshot) -> Result<Value, String> {
+    let before = hold();
+    let answer = list_since(read()?, stamp)?;
+    Ok(with_banner(answer, before.at, &hold()))
+}
+
+/// The banner hold as it stood after the list was read, and the stamp of the
+/// hold before it was (`rowsAfter`): the rows are at least as new as that (MCR-180).
+fn with_banner(mut answer: Value, rows_after: u64, banner: &crate::banner::Snapshot) -> Value {
+    answer["banner"] = json!(banner);
+    answer["banner"]["rowsAfter"] = json!(rows_after);
+    answer
+}
+
+/// The banner hold as it is now (MCR-180): the page reads it once when it
+/// starts listening, because a click that launched the app came before that.
+#[tauri::command]
+pub fn harness_banner() -> crate::banner::Snapshot {
+    crate::banner::current()
 }
 
 fn list_since(mut list: Value, held: Option<&str>) -> Result<Value, String> {
@@ -736,7 +756,14 @@ pub async fn harness_note_remove(note: String) -> Result<(), String> {
 #[tauri::command]
 pub async fn harness_ack(id: String, since: Option<u64>) -> Result<(), String> {
     valid_id(&id)?;
-    blocking(move || service(json!({"op": "ack", "id": id, "since": since})).map(drop)).await
+    blocking(move || acknowledge(&id, since)).await
+}
+
+/// The one acknowledgement the app sends: refused while a banner's hold
+/// stands (MCR-180), because the page acknowledges on its own at a focus.
+fn acknowledge(id: &str, since: Option<u64>) -> Result<(), String> {
+    crate::banner::gate(crate::banner::Exit::Ack)?;
+    service(json!({"op": "ack", "id": id, "since": since})).map(drop)
 }
 
 // One argument per field the page sends: Tauri passes them by name
@@ -1112,7 +1139,7 @@ pub async fn terminal_attach(id: String, since: Option<u64>, output: Channel<Inv
     // Where the bytes start in all the session's output; a runner before MCR-139 does not say
     let from = reply["from"].as_u64();
     let handle = state.next_view.fetch_add(1, Ordering::SeqCst) + 1;
-    state.views.lock().map_err(|_| "View state unavailable")?.insert(handle, (writer, view_id));
+    state.views.add_view(handle, writer, view_id)?;
     // One thread reads the runner, the other gathers what it read into frames for the web view
     let (chunks, gathered) = std::sync::mpsc::channel::<Vec<u8>>();
     std::thread::spawn(move || {
@@ -1204,16 +1231,58 @@ pub fn gather(chunks: &std::sync::mpsc::Receiver<Vec<u8>>, window: std::time::Du
     }
 }
 
+/// The attached terminal views (MCR-180). Their streams are private to this
+/// module, so the compiler keeps every other piece of the app from them: a
+/// view is added, closed, or typed into through `type_into`, which asks the
+/// banner hold first, and nothing else here writes to one.
+/// `every_exit_asks_the_gate` reads the source as a second line.
+mod views {
+    use crate::ipc::Stream;
+    use std::collections::BTreeMap;
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    pub struct Views {
+        views: Mutex<BTreeMap<u64, (Stream, String)>>,
+    }
+
+    impl Views {
+        /// A view's stream to the runner, under its handle, for `id`'s session
+        pub fn add_view(&self, handle: u64, stream: Stream, id: String) -> Result<(), String> {
+            self.views.lock().map_err(|_| "View state unavailable")?.insert(handle, (stream, id));
+            Ok(())
+        }
+
+        /// The one write to a view, and the session it belongs to. The banner
+        /// hold first (MCR-180), before the write and before the draft: while
+        /// it stands no focus or mouse report leaves, after a scroll no key
+        /// either, and after it ended by a key, no key until the operator clicks.
+        pub fn type_into(&self, view: u64, data: &str) -> Result<String, String> {
+            crate::banner::gate(crate::banner::Exit::Write(data))?;
+            let mut views = self.views.lock().map_err(|_| "View state unavailable")?;
+            let (stream, id) = views.get_mut(&view).ok_or("The terminal is detached")?;
+            if let Err(e) = stream.write_all(data.as_bytes()) {
+                views.remove(&view);
+                return Err(format!("The terminal is detached: {e}"));
+            }
+            Ok(id.clone())
+        }
+
+        /// The view goes, and its stream is shut
+        pub fn close_view(&self, view: u64) {
+            if let Ok(mut views) = self.views.lock() {
+                if let Some((stream, _)) = views.remove(&view) {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                }
+            }
+        }
+    }
+}
+
 #[tauri::command]
 pub fn terminal_input(view: u64, data: String, state: State<'_, HarnessState>) -> Result<(), String> {
-    let mut views = state.views.lock().map_err(|_| "View state unavailable")?;
-    let (stream, id) = views.get_mut(&view).ok_or("The terminal is detached")?;
-    if let Err(e) = stream.write_all(data.as_bytes()) {
-        views.remove(&view);
-        return Err(format!("The terminal is detached: {e}"));
-    }
-    let id = id.clone();
-    drop(views);
+    let id = state.views.type_into(view, &data)?;
     // Only the attached human view types here; harness injections use runner write
     let enter = data == "\r";
     let tell = state.drafts.lock().is_ok_and(|mut drafts| {
@@ -1255,11 +1324,7 @@ pub fn terminal_input(view: u64, data: String, state: State<'_, HarnessState>) -
 
 #[tauri::command]
 pub fn terminal_detach(view: u64, state: State<'_, HarnessState>) {
-    if let Ok(mut views) = state.views.lock() {
-        if let Some((stream, _)) = views.remove(&view) {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
-        }
-    }
+    state.views.close_view(view);
 }
 
 fn image_extension(bytes: &[u8]) -> Option<&'static str> {
@@ -1324,6 +1389,220 @@ mod tests {
         assert_eq!(session_folder(&list, "a1").unwrap(), PathBuf::from(one));
         assert!(session_folder(&list, "zz").unwrap_err().contains("No such session"));
         assert!(session_folder(&list, "b2").is_err() && session_folder(&list, "c3").is_err());
+    }
+
+    #[test]
+    fn a_list_answer_names_the_banner_hold_also_when_its_rows_are_unchanged() {
+        let list = || json!({"sessions": [{"id": "r2", "exit": null}]});
+        let first = list_since(list(), None).unwrap();
+        let stamp = first["stamp"].as_str().unwrap().to_owned();
+        let banner = crate::banner::Snapshot { at: 7, held: true, session: Some("r2".into()) };
+        let answer = with_banner(list_since(list(), Some(&stamp)).unwrap(), 7, &banner);
+        assert!(answer["sessions"].is_null(), "the rows are the same");
+        assert_eq!(answer["banner"], json!({"at": 7, "held": true, "session": "r2", "rowsAfter": 7}));
+    }
+
+    /// The order the page's decision rests on (17349 #3, review 17665 P3.2):
+    /// the hold is read before the rows and again after them
+    #[test]
+    fn a_click_while_the_rows_are_read_is_named_as_newer_than_them() {
+        let hold = std::cell::RefCell::new(crate::banner::Hold::new());
+        hold.borrow_mut().arm();
+        hold.borrow_mut().click(Some("r1".into()), 10);
+        let now = || hold.borrow().snapshot();
+        let rows = || Ok(json!({"sessions": [{"id": "r1", "exit": null}]}));
+        // No click during the read: the rows are as new as the click the answer names
+        let quiet = stamped_list(rows, None, now).unwrap();
+        assert_eq!((quiet["banner"]["at"].as_u64(), quiet["banner"]["rowsAfter"].as_u64()), (Some(10), Some(10)));
+        // A click lands while the rows are read: the answer names it, and says the rows are older
+        let read = || {
+            hold.borrow_mut().click(Some("r3".into()), 20);
+            rows()
+        };
+        let answer = stamped_list(read, None, now).unwrap();
+        assert_eq!((answer["banner"]["at"].as_u64(), answer["banner"]["session"].as_str(), answer["banner"]["rowsAfter"].as_u64()), (Some(20), Some("r3"), Some(10)));
+    }
+
+    /// Where a command file may acknowledge or write to a terminal view
+    /// (MCR-180). The first line is the compiler's: the views' streams are
+    /// private to `mod views`, whose only write is `type_into`. This is the
+    /// second, read by structure, not by spelling. The source is cut into
+    /// items (a `fn`, `struct`, `impl` and the like, to the next one), with
+    /// line comments and the test module left out and whitespace ignored.
+    /// - The only item that names the `ack` op is `fn acknowledge`, which asks
+    ///   the gate first.
+    /// - The only items that reach the views (the identifier `views` or
+    ///   `Views` outside a string literal, or the map's type) are the state
+    ///   that holds them, the commands that attach, detach and type, and the
+    ///   module's own: and only `fn type_into` writes, after asking the gate.
+    ///   The identifier, not only the field: `let HarnessState { views, .. }`
+    ///   reaches them too (17684 P3.2).
+    /// - No item sends a runner `write` or `input` op: the view is the only way
+    ///   the app types into a session.
+    ///
+    /// Out of its reach, and left to review: text built to hide from it, such
+    /// as an op name made with `concat!("ac", "k")` or a stream reached
+    /// through a macro of one's own. That is deliberate obfuscation; the
+    /// check is for the plain Rust a change would bring.
+    fn exits_outside_the_gate(source: &str) -> Vec<String> {
+        // Every carriage return goes: a checkout may end lines with CR LF, and
+        // a source that already did so, converted again, with CR CR LF. A CR
+        // inside a literal is written `\r`, so no code is lost
+        let source = source.replace('\r', "");
+        let source = source.split("\n#[cfg(test)]\nmod tests").next().unwrap_or_default();
+        let item_name = |line: &str| -> Option<String> {
+            let mut rest = line.trim_start();
+            for prefix in ["pub(crate) ", "pub ", "async ", "unsafe ", "extern \"C\" "] {
+                rest = rest.strip_prefix(prefix).unwrap_or(rest);
+            }
+            ["fn ", "struct ", "enum ", "impl", "mod ", "static ", "const ", "trait ", "type "].iter().find(|kind| rest.starts_with(**kind)).map(|_| {
+                rest.split(['(', '<', '{', ':', ';']).next().unwrap_or(rest).trim().to_owned()
+            })
+        };
+        let mut items: Vec<(String, String)> = vec![(String::new(), String::new())];
+        for line in source.lines() {
+            // A line comment: at the start, or after whitespace (an address's `https://` is no comment)
+            let code = match line.find(" //").or(line.trim_start().starts_with("//").then_some(0)) {
+                Some(at) => &line[..at],
+                None => line,
+            };
+            if let Some(name) = item_name(code) {
+                items.push((name, String::new()));
+            }
+            let body = &mut items.last_mut().unwrap().1;
+            body.push_str(code);
+            body.push('\n');
+        }
+        // The code without what string and char literals hold: a dialog may say "views"
+        let code_only = |body: &str| -> String {
+            let chars: Vec<char> = body.chars().collect();
+            let (mut out, mut i) = (String::new(), 0);
+            while i < chars.len() {
+                match chars[i] {
+                    '"' => {
+                        i += 1;
+                        while i < chars.len() && chars[i] != '"' {
+                            i += if chars[i] == '\\' { 2 } else { 1 };
+                        }
+                        out.push_str("\"\"");
+                    }
+                    // A char literal ('"', '\\'), not a lifetime
+                    '\'' if chars.get(i + 2) == Some(&'\'') || chars.get(i + 1) == Some(&'\\') => {
+                        i += 1;
+                        while i < chars.len() && chars[i] != '\'' {
+                            i += if chars[i] == '\\' { 2 } else { 1 };
+                        }
+                        out.push_str("' '");
+                    }
+                    c => out.push(c),
+                }
+                i += 1;
+            }
+            out
+        };
+        let names_views = |code: &str| {
+            let ident = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+            ["views", "Views"].iter().any(|word| code.match_indices(word).any(|(at, _)| !ident(code[..at].chars().next_back()) && !ident(code[at + word.len()..].chars().next())))
+        };
+        let writes = ["write_all(", ".write(", "write!(", "writeln!(", ".flush(", "write_vectored("];
+        let mut found = Vec::new();
+        for (name, body) in &items {
+            let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+            let first = |needles: &[&str]| needles.iter().filter_map(|n| compact.find(n)).min();
+            if compact.contains("\"ack\"") {
+                let gate = compact.find("crate::banner::gate(crate::banner::Exit::Ack)?");
+                if name != "fn acknowledge" || gate.is_none() || gate > compact.find("\"ack\"") {
+                    found.push(format!("{name} names the ack op"));
+                }
+            }
+            if compact.contains("\"op\":\"write\"") || compact.contains("\"op\":\"input\"") {
+                found.push(format!("{name} asks the runner to type"));
+            }
+            // The views are reached by their name or by the map's type
+            if names_views(&code_only(body)) || compact.contains("(Stream,String)") {
+                let allowed = [
+                    "struct HarnessState",
+                    "fn terminal_attach",
+                    "fn terminal_detach",
+                    "fn terminal_input",
+                    "mod views",
+                    "struct Views",
+                    "impl Views",
+                    "fn add_view",
+                    "fn type_into",
+                    "fn close_view",
+                ];
+                if !allowed.contains(&name.as_str()) {
+                    found.push(format!("{name} reaches the views"));
+                } else if let Some(write) = first(&writes) {
+                    let gate = compact.find("crate::banner::gate(crate::banner::Exit::Write(data))?");
+                    if name != "fn type_into" || gate.is_none_or(|gate| gate > write) {
+                        found.push(format!("{name} writes to a view"));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// The two exits the page sends without the operator doing anything ask
+    /// the banner hold before anything leaves (MCR-180), and nothing else in
+    /// the app's command files acknowledges or writes to a view.
+    #[test]
+    fn every_exit_asks_the_gate() {
+        let files = [
+            ("harness_commands.rs", include_str!("harness_commands.rs")),
+            ("main.rs", include_str!("main.rs")),
+            ("session_commands.rs", include_str!("session_commands.rs")),
+            ("session_analysis_commands.rs", include_str!("session_analysis_commands.rs")),
+            ("banner.rs", include_str!("banner.rs")),
+        ];
+        // The source as this checkout has it (CR LF on a Windows runner), with LF, with CR LF, and
+        // converted twice (CR CR LF): each reads the same. The forms are made from the LF text,
+        // because the compiled text may already end its lines with CR LF
+        let forms = |lf: &str| [lf.to_owned(), lf.replace('\n', "\r\n"), lf.replace('\n', "\r\r\n")];
+        for (file, source) in files {
+            assert_eq!(exits_outside_the_gate(source), Vec::<String>::new(), "{file} as checked out");
+            for (form, text) in ["LF", "CR LF", "CR CR LF"].iter().zip(forms(&source.replace('\r', ""))) {
+                assert_eq!(exits_outside_the_gate(&text), Vec::<String>::new(), "{file} with {form}");
+            }
+        }
+        // Each way out found in reviews 17665 and 17684, and the gate taken out of either exit, is
+        // found, in every form of line ending
+        let source = include_str!("harness_commands.rs").replace('\r', "");
+        let found = |text: String| -> Vec<String> {
+            let all = forms(&text).map(|form| exits_outside_the_gate(&form));
+            assert!(all.iter().all(|f| *f == all[0]), "the same in every line ending: {all:?}");
+            all[0].clone()
+        };
+        let with = |item: &str| source.replacen("\n#[cfg(test)]\nmod tests", &format!("\n{item}\n#[cfg(test)]\nmod tests"), 1);
+        let sneaky_ack = "pub async fn sneaky(id: String) -> Result<(), String> {\n    service(json!({\"op\":\"ack\",   \"id\": id})).map(drop)\n}";
+        let focus_report = "fn report_focus(state: &HarnessState, view: u64) {\n    if let Ok(mut views) = state.views.lock() {\n        if let Some((stream, _)) = views.get_mut(&view) {\n            let _ = stream.write_all(b\"\\x1b[I\");\n        }\n    }\n}";
+        let destructured = "fn report_focus(state: &HarnessState, view: u64) {\n    let HarnessState { views, .. } = state;\n    let _ = views;\n}";
+        let runner_write = "fn type_by_runner(id: &str) {\n    let _ = call(json!({ \"op\" : \"write\", \"id\": id, \"data\": \"\\x1b[I\" }));\n}";
+        assert_eq!(found(with(sneaky_ack)), ["fn sneaky names the ack op"]);
+        assert_eq!(found(with(focus_report)), ["fn report_focus reaches the views"]);
+        assert_eq!(found(with(destructured)), ["fn report_focus reaches the views"]);
+        assert_eq!(found(with(runner_write)), ["fn type_by_runner asks the runner to type"]);
+        // A string that says "views" is no way to them
+        assert_eq!(found(with("fn told() -> &'static str {\n    \"memory views\"\n}")), Vec::<String>::new());
+        // A second write inside the module, and one in a method added there
+        let close = "                    let _ = stream.shutdown(std::net::Shutdown::Both);\n";
+        let writes_at_close = source.replacen(close, &format!("{close}                    let _ = stream.write_all(b\"\\x1b[O\");\n"), 1);
+        assert_eq!(found(writes_at_close), ["fn close_view writes to a view"]);
+        let added = "        /// A view's stream to the runner";
+        let method = source.replacen(added, &format!("        pub fn report_focus(&self, view: u64) {{\n            if let Some((stream, _)) = self.views.lock().unwrap().get_mut(&view) {{\n                let _ = stream.write_all(b\"\\x1b[I\");\n            }}\n        }}\n\n{added}"), 1);
+        assert_eq!(found(method), ["fn report_focus reaches the views"]);
+        let ungated_ack = source.replacen("    crate::banner::gate(crate::banner::Exit::Ack)?;\n", "", 1);
+        assert_eq!(found(ungated_ack), ["fn acknowledge names the ack op"]);
+        let gate = "            crate::banner::gate(crate::banner::Exit::Write(data))?;\n";
+        let ungated_write = source.replacen(gate, "", 1);
+        assert_eq!(found(ungated_write), ["fn type_into writes to a view"]);
+        let late_gate = source
+            .replacen(gate, "", 1)
+            .replacen("                return Err(format!(\"The terminal is detached: {e}\"));\n            }\n", &format!("                return Err(format!(\"The terminal is detached: {{e}}\"));\n            }}\n{gate}"), 1);
+        assert_eq!(late_gate.matches(gate).count(), 1, "the gate is moved, not taken out");
+        assert_eq!(found(late_gate), ["fn type_into writes to a view"]);
     }
 
     #[test]

@@ -37,6 +37,8 @@ tungstenite = { version = "0.30.0", default-features = false, features = ["hands
 objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-user-notifications = "0.3"
+# The banner hold (MCR-180): the operator's own keys, clicks and scrolls, seen before AppKit hands them on
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSEvent"] }
 block2 = "0.6"
 security-framework = "3.7.0"
 

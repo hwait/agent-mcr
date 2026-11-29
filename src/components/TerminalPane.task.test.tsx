@@ -14,7 +14,7 @@ vi.mock('@xterm/xterm', () => ({
     buffer = { active: { type: 'normal', viewportY: 0, baseY: 0, cursorY: 0, getLine: () => undefined }, onBufferChange: () => ({ dispose() {} }) };
     loadAddon() {}
     open(el: HTMLElement) { this.textarea = document.createElement('textarea'); el.appendChild(this.textarea); }
-    attachCustomKeyEventHandler() {}
+    attachCustomKeyEventHandler() {} attachCustomWheelEventHandler() {}
     registerLinkProvider() { return { dispose() {} }; }
     onRender() { return { dispose() {} }; }
     onResize() { return { dispose() {} }; }

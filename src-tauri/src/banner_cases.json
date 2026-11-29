@@ -1,0 +1,259 @@
+{
+  "events": [
+    [10, "key"],
+    [1, "click"],
+    [3, "click"],
+    [25, "click"],
+    [22, "scroll"],
+    [2, null],
+    [4, null],
+    [5, null],
+    [6, null],
+    [7, null],
+    [11, null],
+    [12, null],
+    [13, null],
+    [14, null],
+    [15, null],
+    [26, null],
+    [27, null],
+    [28, null],
+    [29, null],
+    [30, null],
+    [31, null],
+    [32, null]
+  ],
+  "writes": [
+    ["\u001b[I", "presence"],
+    ["\u001b[O", "presence"],
+    ["\u001b[<0;10;5M", "presence"],
+    ["\u001b[<64;1;1m", "presence"],
+    ["\u001b[M !!", "presence"],
+    ["\u001b[12;40R", "answer"],
+    ["\u001b[1;1R", "answer"],
+    ["\u001b[1;17R", "answer"],
+    ["\u001b[2;2R", "answer"],
+    ["\u001b[?62;22c", "answer"],
+    ["\u001b[>0;276;0c", "answer"],
+    ["\u001b[?2004;1$y", "answer"],
+    ["\u001b[0n", "answer"],
+    ["\u001b[8;24;80t", "answer"],
+    ["\u001b]11;rgb:1e1e/1e1e/1e1e\u001b\\", "answer"],
+    ["\u001b]10;rgb:cccc/cccc/cccc\u0007", "answer"],
+    ["\u001bP1$r0m\u001b\\", "answer"],
+    ["\u001b[1;2R", "key-shaped"],
+    ["\u001b[1;5R", "key-shaped"],
+    ["\u001b[1;16R", "key-shaped"],
+    ["\u001b]", "key"],
+    ["\u001bP", "key"],
+    ["\u001b]11;rgb:1e1e", "key"],
+    ["2", "key"],
+    ["\r", "key"],
+    ["a", "key"],
+    ["\u001b[A", "key"],
+    ["\u001bOA", "key"],
+    ["\u001bOR", "key"],
+    ["\u001b[Z", "key"],
+    ["\u001b[15~", "key"],
+    ["\u001b", "key"],
+    ["\u007f", "key"],
+    ["\u0003", "key"],
+    ["\u001b[200~text\u001b[201~", "key"]
+  ],
+  "cases": [
+    {
+      "name": "no click: everything goes",
+      "steps": [
+        { "ack": true, "expect": "allow" },
+        { "write": "\u001b[I", "expect": "allow" },
+        { "write": "2", "expect": "allow", "snapshot": { "at": 0, "held": false, "session": null } }
+      ]
+    },
+    {
+      "name": "a click holds the automatic ack and the presence reports, and lets keys typed before it and the terminal's answers go",
+      "steps": [
+        { "click": "r2", "snapshot": { "at": 10, "held": true, "session": "r2" } },
+        { "ack": true, "expect": "held" },
+        { "write": "\u001b[I", "expect": "held" },
+        { "write": "\u001b[O", "expect": "held" },
+        { "write": "\u001b[<35;10;5M", "expect": "held" },
+        { "write": "b", "expect": "allow" },
+        { "write": "\u001b[12;40R", "expect": "allow" },
+        { "write": "\u001b[1;2R", "expect": "allow" }
+      ]
+    },
+    {
+      "name": "17378 #1: a sessionless click after a session click keeps the hold and opens nothing",
+      "steps": [
+        { "click": "r2" },
+        { "click": null, "snapshot": { "at": 20, "held": true, "session": null } },
+        { "ack": true, "expect": "held" },
+        { "write": "\u001b[I", "expect": "held" }
+      ]
+    },
+    {
+      "name": "an older click than the token, or one at the same time, issues nothing",
+      "steps": [
+        { "click": "r2", "at": 50 },
+        { "click": "r1", "at": 40, "issued": false },
+        { "click": "r3", "at": 50, "issued": false, "snapshot": { "at": 50, "held": true, "session": "r2" } }
+      ]
+    },
+    {
+      "name": "a mouse-down ends the hold whole: the operator's ack and keys go",
+      "steps": [
+        { "click": "r2" },
+        { "event": 1, "snapshot": { "at": 20, "held": false, "session": null } },
+        { "ack": true, "expect": "allow" },
+        { "write": "\u001b[I", "expect": "allow" },
+        { "write": "2", "expect": "allow" },
+        { "write": "\r", "expect": "allow" }
+      ]
+    },
+    {
+      "name": "the right and the other mouse buttons end it too",
+      "steps": [
+        { "click": "r2" },
+        { "event": 3, "snapshot": { "at": 20, "held": false, "session": null } },
+        { "click": "r2" },
+        { "event": 25, "snapshot": { "at": 40, "held": false, "session": null } },
+        { "write": "2", "expect": "allow" }
+      ]
+    },
+    {
+      "name": "addition A: a key ends the hold on acks, and keys reach no session until a click",
+      "steps": [
+        { "click": "r2" },
+        { "event": 10, "snapshot": { "at": 20, "held": false, "session": null } },
+        { "ack": true, "expect": "allow" },
+        { "write": "2", "expect": "click" },
+        { "event": 10 },
+        { "write": "\r", "expect": "click" },
+        { "write": "\u001b[I", "expect": "held" },
+        { "write": "\u001b[12;40R", "expect": "allow" },
+        { "event": 1, "snapshot": { "at": 20, "held": false, "session": null } },
+        { "write": "2", "expect": "allow" },
+        { "write": "\r", "expect": "allow" }
+      ]
+    },
+    {
+      "name": "17665 P3.4: keys that look like the terminal's answers reach no session before a click either",
+      "steps": [
+        { "click": "r2" },
+        { "event": 10 },
+        { "write": "\u001b]", "expect": "click" },
+        { "write": "\u001bP", "expect": "click" },
+        { "write": "\u001b[1;2R", "expect": "click" },
+        { "write": "\u001b[1;5R", "expect": "click" },
+        { "write": "\u001b]11;rgb:1e1e/1e1e/1e1e\u001b\\", "expect": "allow" },
+        { "write": "\u001b[12;40R", "expect": "allow" }
+      ]
+    },
+    {
+      "name": "17665 P2: a scroll, a move or a button going up ends nothing",
+      "steps": [
+        { "click": "r2" },
+        { "event": 22 },
+        { "event": 5 },
+        { "event": 2, "snapshot": { "at": 10, "held": true, "session": "r2" } },
+        { "ack": true, "expect": "held" },
+        { "write": "\u001b[<64;10;5M", "expect": "held" }
+      ]
+    },
+    {
+      "name": "17684 P2: a scroll after the click closes keys too, quietly, until the hold ends; the terminal's answers still go",
+      "steps": [
+        { "click": "r2" },
+        { "event": 22, "snapshot": { "at": 10, "held": true, "session": "r2" } },
+        { "write": "\u001b[A", "expect": "held" },
+        { "write": "\u001b[B", "expect": "held" },
+        { "write": "\u001bOA", "expect": "held" },
+        { "write": "2", "expect": "held" },
+        { "write": "\r", "expect": "held" },
+        { "write": "\u001b[<64;10;5M", "expect": "held" },
+        { "ack": true, "expect": "held" },
+        { "write": "\u001b[12;40R", "expect": "allow" },
+        { "write": "\u001b[1;2R", "expect": "allow" },
+        { "write": "\u001b]11;rgb:1e1e/1e1e/1e1e\u001b\\", "expect": "allow" }
+      ]
+    },
+    {
+      "name": "17684 P2: a key in flight after the click, with no scroll since, passes",
+      "steps": [
+        { "click": "r2" },
+        { "event": 5 },
+        { "write": "\u001b[A", "expect": "allow" },
+        { "write": "2", "expect": "allow" }
+      ]
+    },
+    {
+      "name": "17684 P2: after a scroll, a mouse-down ends the hold and keys go",
+      "steps": [
+        { "click": "r2" },
+        { "event": 22 },
+        { "write": "\u001b[A", "expect": "held" },
+        { "event": 1, "snapshot": { "at": 40, "held": false, "session": null } },
+        { "write": "\u001b[A", "expect": "allow" },
+        { "write": "2", "expect": "allow" },
+        { "ack": true, "expect": "allow" }
+      ]
+    },
+    {
+      "name": "17684 P2: after a scroll, a key-down ends the hold on acks, and keys wait for a click",
+      "steps": [
+        { "click": "r2" },
+        { "event": 22 },
+        { "event": 10, "snapshot": { "at": 30, "held": false, "session": null } },
+        { "ack": true, "expect": "allow" },
+        { "write": "\u001b[A", "expect": "click" },
+        { "event": 22 },
+        { "write": "\u001b[A", "expect": "click" },
+        { "event": 3 },
+        { "write": "\u001b[A", "expect": "allow" }
+      ]
+    },
+    {
+      "name": "17684 P2: a newer click keeps the scroll's closing of keys; a scroll with no hold closes nothing",
+      "steps": [
+        { "event": 22 },
+        { "write": "\u001b[A", "expect": "allow" },
+        { "click": "r2" },
+        { "event": 22 },
+        { "click": "r3", "snapshot": { "at": 50, "held": true, "session": "r3" } },
+        { "write": "\u001b[A", "expect": "held" },
+        { "event": 1 },
+        { "event": 22 },
+        { "write": "\u001b[A", "expect": "allow" }
+      ]
+    },
+    {
+      "name": "the end of the hold is stamped later than the click, even from a clock that read earlier",
+      "steps": [
+        { "click": "r2", "at": 100 },
+        { "event": 10, "at": 90, "snapshot": { "at": 101, "held": false, "session": null } },
+        { "event": 10, "at": 200, "snapshot": { "at": 101, "held": false, "session": null } },
+        { "event": 1, "at": 210, "snapshot": { "at": 101, "held": false, "session": null } },
+        { "click": "r3", "at": 101, "issued": false },
+        { "click": "r3", "at": 102, "snapshot": { "at": 102, "held": true, "session": "r3" } }
+      ]
+    },
+    {
+      "name": "a new click after the operator acted holds again",
+      "steps": [
+        { "click": "r2" },
+        { "event": 1 },
+        { "click": "r3", "snapshot": { "at": 30, "held": true, "session": "r3" } },
+        { "ack": true, "expect": "held" }
+      ]
+    },
+    {
+      "name": "addition B: without the input monitor a click issues no token",
+      "armed": false,
+      "steps": [
+        { "click": "r2", "issued": false, "snapshot": { "at": 0, "held": false, "session": null } },
+        { "ack": true, "expect": "allow" },
+        { "write": "\u001b[I", "expect": "allow" }
+      ]
+    }
+  ]
+}

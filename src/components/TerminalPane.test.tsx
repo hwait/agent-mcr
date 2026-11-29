@@ -51,7 +51,7 @@ vi.mock('@xterm/xterm', () => ({
     write(data: Uint8Array | string, parsed?: () => void) { const text = typeof data === 'string' ? data : new TextDecoder().decode(data); if (text) screen.written[this.made].push(text); parsed?.(); }
     reset() { screen.resets[this.made]++; screen.written[this.made] = []; }
     resize(cols: number, rows: number) { this.cols = cols; this.rows = rows; }
-    attachCustomKeyEventHandler() {}
+    attachCustomKeyEventHandler() {} attachCustomWheelEventHandler() {}
     focus() { screen.focused++; }
     hasSelection() { return screen.selected; }
     onKey() { return { dispose() {} }; } onData() { return { dispose() {} }; } onResize(f: (size: { cols: number; rows: number }) => void) { screen.resized.push(f); return { dispose() {} }; }
