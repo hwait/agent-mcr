@@ -448,8 +448,13 @@ describe('the Live list choices as stored (MCR-107)', () => {
     expect(normalizeLiveList(undefined)).toEqual(DEFAULT_LIVE_LIST);
     expect(normalizeLiveList('rubbish')).toEqual(DEFAULT_LIVE_LIST);
     expect(normalizeLiveList({ hiddenFolders: ['/a', 7, null, { x: 1 }], shownFolders: 'not a list', hiddenSessions: [['nested']], hideNoise: 'yes' }))
-      .toEqual({ hiddenFolders: ['/a'], shownFolders: [], hiddenSessions: [], hideNoise: true });
+      .toEqual({ hiddenFolders: ['/a'], shownFolders: [], hiddenSessions: [], hideNoise: true, memoryCardDismissed: false });
     expect(normalizeLiveList({ hideNoise: false }).hideNoise).toBe(false);
+  });
+  it('keeps the memory card\'s dismissal (MCR-196), and only as a switch', () => {
+    expect(normalizeLiveList({ memoryCardDismissed: true }).memoryCardDismissed).toBe(true);
+    expect(normalizeLiveList({ memoryCardDismissed: 'yes' }).memoryCardDismissed).toBe(false);
+    expect(normalizeLiveList({ hiddenFolders: ['/a'] }).memoryCardDismissed).toBe(false);
   });
 });
 

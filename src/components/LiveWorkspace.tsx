@@ -10,6 +10,7 @@ import ChangesPane from './ChangesPane';
 import CockpitPanel, { useCockpit } from './CockpitPanel';
 import { ROOT_PART } from '../utils/cockpit';
 import { BackgroundGate } from './Background';
+import { MemoryCard } from './MemoryCard';
 import { cacheClass, indexedSession, useSessionMetrics } from './SessionMetrics';
 import { EarlierRow, HostedRow, hostedDetail, needsYou, ProgramLine } from './SessionRow';
 import { agentProfileTitle, canRestart, directorySections, ENDED_ROW_GRACE_MS, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, harnessApi, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type HarnessStatus, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
@@ -967,6 +968,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
         {supervisor && <RowMenu label="Actions for the supervisor" actions={actions(supervisor)}/>}
       </div>
       {gate && <BackgroundGate stopped={gate === 'stopped'} onAllowed={connect}/>}
+      {/* Memory is a service's: no card while the background is not allowed or the service cannot be asked */}
+      {!gate && status && <MemoryCard/>}
       <ul className="hs-dirs">
         {shown.map(d => {
           const name = tildePath(d.path, home);

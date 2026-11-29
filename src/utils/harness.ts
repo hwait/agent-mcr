@@ -429,6 +429,15 @@ export interface MemoryStatus {
   defaultMemory: string;
   /** The last thing that went wrong, in the service's words */
   problem?: { kind: string; text: string; at: number } | null;
+  /** MCR-196, absent from a service of an earlier build. Who and where the memory service says this sign-in is, while connected */
+  organisation?: string | null;
+  person?: string | null;
+  /** The name the client of this connection registered under, while connected ("Agent MCR" for one made before names) */
+  clientName?: string | null;
+  /** What the name field starts with; a service that sends none takes no name */
+  suggestedName?: string;
+  /** A well-formed answer of the memory service said this sign-in does not reach `defaultMemory` */
+  defaultMemoryMissing?: boolean;
 }
 
 /** Problems that leave memory unusable while connected: the bridge's tool list fails (`noted` in memory.rs clears them at the next call that gets through).
@@ -442,10 +451,19 @@ const MEMORY_DOWN: Record<string, string> = {
 /** What a session started without the memory tools does to get them: the bridge says `listChanged: false`, so a later fix is not told to it. */
 const MEMORY_RESTART = 'restarted or reconnected (in Claude Code, /mcp and then reconnect mcr-memory)';
 
+/** "Connected to …" with what the memory service says of the sign-in, as far as it says it (MCR-196). */
+function connectedTo(status: MemoryStatus): string {
+  const { organisation, person, endpoint } = status;
+  if (organisation && person) return `Connected to ${organisation} as ${person} at ${endpoint}.`;
+  if (organisation) return `Connected to ${organisation} at ${endpoint}.`;
+  if (person) return `Connected to ${endpoint} as ${person}.`;
+  return `Connected to ${endpoint}.`;
+}
+
 /** One line on where the memory connection stands, for Settings. `unlocked`: the person unlocked the keyring for the current problem. */
 export function memoryStateLine(status: MemoryStatus, unlocked = false): string {
   if (status.state === 'connected' && status.problem?.kind === 'vault_unsaved') {
-    return `Connected to ${status.endpoint}. Memory works and new and restarted sessions have the memory tools, but the secret store could not save a renewed token: the last problem says what that means until a save succeeds.`;
+    return `${connectedTo(status)} Memory works and new and restarted sessions have the memory tools, but the secret store could not save a renewed token: the last problem says what that means until a save succeeds.`;
   }
   if (status.state === 'connected' && status.problem?.kind === 'sign_in_unusable') {
     return `Signed in to ${status.endpoint}, but the description kept with the sign-in in the secret store cannot be read or used, so the sign-in cannot be renewed. Nothing was removed. Disconnect and connect again.`;
@@ -458,7 +476,7 @@ export function memoryStateLine(status: MemoryStatus, unlocked = false): string 
     return `Signed in to ${status.endpoint}; no new sign-in is needed. Memory cannot be used now: ${down}. Sessions started meanwhile have no memory tools until they are ${MEMORY_RESTART}.`;
   }
   switch (status.state) {
-    case 'connected': return `Connected to ${status.endpoint}. New and restarted sessions have the memory tools; a call that names no memory goes to ${status.defaultMemory}.`;
+    case 'connected': return `${connectedTo(status)} New and restarted sessions have the memory tools${status.defaultMemoryMissing ? '.' : `; a call that names no memory goes to ${status.defaultMemory}.`}`;
     case 'connecting': return 'Waiting for the sign-in in your browser. It is given up after five minutes.';
     case 'signed_out': return 'The sign-in is no longer valid. Sign in again; until then sessions are told that memory is not available.';
     default: return 'Not connected. Agent sessions have a memory server that tells them so.';
@@ -466,9 +484,10 @@ export function memoryStateLine(status: MemoryStatus, unlocked = false): string 
 }
 
 export const memoryApi = {
-  status: () => invoke<MemoryStatus>('memory_status'),
-  /** Asks in a native dialog, then opens the browser; resolves to the status either way */
-  connect: () => invoke<MemoryStatus>('memory_connect'),
+  /** `check`: the service first looks whether the sign-in reaches the default memory (at most once a minute) */
+  status: (check = false) => invoke<MemoryStatus>('memory_status', { check }),
+  /** Asks in a native dialog, then opens the browser; resolves to the status either way. `name`: the person's part of the client name */
+  connect: (name?: string) => invoke<MemoryStatus>('memory_connect', { name: name ?? null }),
   /** Asks in a native dialog unless a sign-in is only under way */
   disconnect: () => invoke<MemoryStatus>('memory_disconnect'),
 };
@@ -957,8 +976,10 @@ export interface LiveListPrefs {
   hiddenSessions: string[];
   /** Leave out folders that are gone and agents' temporary folders */
   hideNoise: boolean;
+  /** The person said "Not now" to the memory card; a read that shows memory connected resets it (MCR-196) */
+  memoryCardDismissed: boolean;
 }
-export const DEFAULT_LIVE_LIST: LiveListPrefs = { hiddenFolders: [], shownFolders: [], hiddenSessions: [], hideNoise: true };
+export const DEFAULT_LIVE_LIST: LiveListPrefs = { hiddenFolders: [], shownFolders: [], hiddenSessions: [], hideNoise: true, memoryCardDismissed: false };
 
 /**
  * An agent's temporary folder: under the system's temp folder (scratchpads,

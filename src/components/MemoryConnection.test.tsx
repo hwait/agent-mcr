@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import MemoryConnection from './MemoryConnection';
 import { memoryApi, memoryStateLine, vaultApi, type MemoryStatus } from '../utils/harness';
+import { resetMemoryConnection } from '../memoryConnection';
 
 vi.mock('../utils/harness', async importOriginal => ({
   ...await importOriginal<object>(),
@@ -15,9 +16,12 @@ vi.mock('../utils/platform', async importOriginal => ({ ...await importOriginal<
 const base: MemoryStatus = { state: 'disconnected', endpoint: 'https://mcp.memory.teob.cc/mcp', since: 0, defaultMemory: 'mcr-agents', problem: null };
 let root: Root; let host: HTMLDivElement;
 const flush = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); }); };
+/** A Connect that the service answers with `status`, and says from then on */
+const connectsTo = (status: MemoryStatus) => vi.mocked(memoryApi.connect).mockImplementation(async () => { vi.mocked(memoryApi.status).mockResolvedValue(status); return status; });
 const button = () => host.querySelector('button') as HTMLButtonElement;
 beforeEach(() => {
   vi.resetAllMocks();
+  resetMemoryConnection();
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   host = document.createElement('div'); document.body.append(host); root = createRoot(host);
 });
@@ -25,7 +29,7 @@ afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi
 
 it('offers to connect, then follows the sign-in until it is over', async () => {
   vi.mocked(memoryApi.status).mockResolvedValue(base);
-  vi.mocked(memoryApi.connect).mockResolvedValue({ ...base, state: 'connecting' });
+  connectsTo({ ...base, state: 'connecting' });
   await act(async () => root.render(<MemoryConnection/>)); await flush();
   expect(host.textContent).toContain('Not connected');
   expect(button().textContent).toBe('Connect…');
@@ -132,4 +136,73 @@ it('does not claim the memory tools while a problem leaves memory unusable', () 
   expect(unusable).not.toContain('no new sign-in is needed');
   // A problem left over from before a sign-out or disconnect does not change those lines
   expect(memoryStateLine({ ...base, state: 'signed_out', problem: { kind: 'unreachable', text: '', at: 3 } })).toContain('Sign in again');
+});
+
+it('says who and where the sign-in is, as far as the service says it', () => {
+  const connected = { ...base, state: 'connected' as const, since: 5 };
+  const rest = ' New and restarted sessions have the memory tools; a call that names no memory goes to mcr-agents.';
+  expect(memoryStateLine({ ...connected, organisation: 'Acme', person: 'Ada' })).toBe(`Connected to Acme as Ada at https://mcp.memory.teob.cc/mcp.${rest}`);
+  expect(memoryStateLine({ ...connected, organisation: 'Acme', person: null })).toBe(`Connected to Acme at https://mcp.memory.teob.cc/mcp.${rest}`);
+  expect(memoryStateLine({ ...connected, person: 'Ada' })).toBe(`Connected to https://mcp.memory.teob.cc/mcp as Ada.${rest}`);
+  expect(memoryStateLine({ ...connected, organisation: '', person: null })).toBe(`Connected to https://mcp.memory.teob.cc/mcp.${rest}`);
+  // Without the default memory, a call that names none goes nowhere
+  expect(memoryStateLine({ ...connected, organisation: 'Acme', defaultMemoryMissing: true })).toBe('Connected to Acme at https://mcp.memory.teob.cc/mcp. New and restarted sessions have the memory tools.');
+  expect(memoryStateLine({ ...connected, organisation: 'Acme', problem: { kind: 'vault_unsaved', text: '', at: 3 } })).toContain('Connected to Acme at https://mcp.memory.teob.cc/mcp. Memory works');
+});
+
+it('asks for the name to register under, and sends the one typed', async () => {
+  vi.mocked(memoryApi.status).mockResolvedValue({ ...base, suggestedName: 'tim' });
+  connectsTo({ ...base, state: 'connecting', suggestedName: 'tim' });
+  await act(async () => root.render(<MemoryConnection/>)); await flush();
+  const field = host.querySelector('input[aria-label="Your name on the memory service"]') as HTMLInputElement;
+  expect(field.value).toBe('tim');
+  expect(host.textContent).toContain('a label you choose, not a proof of who you are');
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+  await act(async () => { setter.call(field, 'Tim E'); field.dispatchEvent(new Event('input', { bubbles: true })); });
+  await act(async () => button().click()); await flush();
+  expect(memoryApi.connect).toHaveBeenCalledWith('Tim E');
+  // While the sign-in is under way the name is not asked
+  expect(host.querySelector('input[aria-label="Your name on the memory service"]')).toBeNull();
+});
+
+it('takes no name from a service that suggests none', async () => {
+  vi.mocked(memoryApi.status).mockResolvedValue(base);
+  vi.mocked(memoryApi.connect).mockResolvedValue({ ...base, state: 'connecting' });
+  await act(async () => root.render(<MemoryConnection/>)); await flush();
+  expect(host.querySelector('input')).toBeNull();
+  await act(async () => button().click()); await flush();
+  expect(memoryApi.connect).toHaveBeenCalledWith(undefined);
+});
+
+it('names the registered client, and how a connection made before names gets one', async () => {
+  vi.mocked(memoryApi.status).mockResolvedValue({ ...base, state: 'connected', since: 5, clientName: 'Agent MCR (tim)', organisation: 'Acme', person: 'Ada' });
+  await act(async () => root.render(<MemoryConnection/>)); await flush();
+  expect(host.textContent).toContain('Connected to Acme as Ada at');
+  expect(host.textContent).toContain('Name on the memory service');
+  expect(host.textContent).toContain('Agent MCR (tim): the author of what your agents write there');
+  await act(async () => root.unmount());
+  resetMemoryConnection();
+  root = createRoot(host);
+  vi.mocked(memoryApi.status).mockResolvedValue({ ...base, state: 'connected', since: 5, clientName: 'Agent MCR' });
+  await act(async () => root.render(<MemoryConnection/>)); await flush();
+  expect(host.textContent).toContain('Disconnect and connect again to register under a name of your own.');
+});
+
+it('looks for the default memory when a connection is first seen, and says what its absence means', async () => {
+  vi.mocked(memoryApi.status).mockImplementation(async check => ({ ...base, state: 'connected', since: 5, defaultMemoryMissing: !!check }));
+  await act(async () => root.render(<MemoryConnection/>)); await flush();
+  expect(vi.mocked(memoryApi.status).mock.calls.map(c => c[0])).toEqual([false, true]);
+  const notice = host.querySelector('.ui-notice');
+  expect(notice?.textContent).toContain('No default memory');
+  expect(notice?.textContent).toContain('An owner of the organisation creates the class mcr-agents in the memory console');
+  expect(host.textContent).not.toContain('a call that names no memory goes to mcr-agents');
+  // Focus looks again; the service keeps it to once a minute
+  await act(async () => { window.dispatchEvent(new Event('focus')); }); await flush();
+  expect(vi.mocked(memoryApi.status).mock.lastCall?.[0]).toBe(true);
+});
+
+it('says nothing of the default memory while the service has not said it is missing', async () => {
+  vi.mocked(memoryApi.status).mockResolvedValue({ ...base, state: 'connected', since: 5 });
+  await act(async () => root.render(<MemoryConnection/>)); await flush();
+  expect(host.querySelector('.ui-notice')).toBeNull();
 });
