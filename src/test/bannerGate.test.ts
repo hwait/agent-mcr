@@ -12,7 +12,7 @@ describe('the fake banner hold, against the table the Rust hold runs', () => {
     expect(inputOf(raw)).toBe(expected);
   });
 
-  it.each(table.writes.map(([data, kind]) => [JSON.stringify(data), data, kind] as const))('%s is a %s', (_, data, kind) => {
+  it.each(table.writes.map(([data, kind]) => [JSON.stringify(data), kind, data] as const))('%s is a %s', (_, kind, data) => {
     expect(reportKind(data)).toBe(kind);
   });
 
