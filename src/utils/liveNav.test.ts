@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildMenu, commandContext, menuCommands } from './commands';
 import { liveNav } from './liveNav';
 import { useReader } from '../reader';
+import { useStore } from '../store';
 
 describe('Back and Forward commands (MCR-108)', () => {
   afterEach(() => { liveNav.current = null; });
@@ -20,10 +21,17 @@ describe('Back and Forward commands (MCR-108)', () => {
     expect(navigateBack).not.toHaveBeenCalled();
   });
 
-  it('go through the document tabs otherwise', () => {
+  it('go through the document tabs on the Documents surface (a memory window), and do nothing elsewhere', () => {
     const navigateBack = vi.fn();
     useReader.setState({ navigateBack });
+    // The main window: Sessions, with Past or Integrations shown (no Live history)
+    useStore.setState({ surface: 'sessions' });
+    expect(command('tabs.back').enabled!(commandContext())).toBe(false);
+    command('tabs.back').run();
+    expect(navigateBack).not.toHaveBeenCalled();
+    useStore.setState({ surface: 'documents' });
     command('tabs.back').run();
     expect(navigateBack).toHaveBeenCalledTimes(1);
+    useStore.setState({ surface: 'sessions' });
   });
 });

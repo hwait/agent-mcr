@@ -1,18 +1,24 @@
 import { create } from 'zustand';
 
 // Which view of Sessions is shown, and the hosted session Live should bring
-// forward. A store of its own, so whatever navigates (the palette, Board,
-// Slack, a found session) does it the same way from anywhere. The view is
+// forward. A store of its own, so whatever navigates (the palette, a panel,
+// a found session) does it the same way from anywhere. The view is
 // remembered per viewer; the focus is not.
 
 const VIEW_KEY = 'agent-mcr.sessions.view';
 
-/** Agent MCR's own views of Sessions; a plugin's come between Live and the Journal by default (order 100). */
-export const SESSIONS_VIEWS = { live: 10, history: 200, board: 210, slack: 220 } as const;
+/** Agent MCR's own views of Sessions: Live, Past (`history`) and Integrations (`slack`); a plugin's come between Live and Past by default (order 100). */
+export const SESSIONS_VIEWS = { live: 10, history: 200, slack: 220 } as const;
+
+/** Views that are gone: one saved before is Live. */
+const RETIRED_VIEWS = ['board'];
 
 /** The view chosen last, Live the first time. */
 export function savedView(): string {
-  try { return localStorage.getItem(VIEW_KEY) || 'live'; } catch { return 'live'; }
+  try {
+    const view = localStorage.getItem(VIEW_KEY);
+    return view && !RETIRED_VIEWS.includes(view) ? view : 'live';
+  } catch { return 'live'; }
 }
 
 interface SessionsView {

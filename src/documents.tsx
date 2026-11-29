@@ -17,12 +17,12 @@ import { emptyPane } from './components/PanesView';
 import { PANES_VIEWS } from './sessionsLayout';
 import { appSettingsTabs } from './components/SettingsTabs';
 
-// Agent MCR's own part of the window, as a plugin: the Documents surface (the
-// agents' Markdown: the agent documents beside the reader's document groups
-// and contents), the Sessions surface and its views (Live, the journal, the
-// board, Slack), the panels of Board and Slack in every view of Sessions with
-// panes, and its Settings tabs. A memory reader window has Documents only, with its
-// one document and no list.
+// Agent MCR's own part of the window, as a plugin: the Sessions surface and
+// its views (Live, Past: the journal, Integrations), the panels of Board and
+// Slack in Live and Slack's in Integrations, and its Settings tabs. The main
+// window has no Documents surface: a session's agent documents are in its
+// Changes pane (SessionDocuments.tsx). A memory reader window is the Documents
+// surface, with its one document and no list.
 
 /** An empty document group: how to open a document here. */
 export const NO_DOCUMENT = (
@@ -74,17 +74,21 @@ function Sessions() {
 export const documentsPlugin: Plugin = {
   id: 'agent-mcr',
   name: 'Agent MCR',
-  description: 'The Documents and Sessions surfaces, the agent documents.',
+  description: 'The Sessions surface and its views; the Documents surface of a memory window.',
   required: true,
   setup(api) {
-    // Documents is mounted only while shown; Sessions stays once opened
-    api.contribute('workbench:surface', { id: 'documents', label: 'Documents', icon: <FileText size={13} />, keepMounted: false, order: 10, render: () => <Documents /> });
-    if (!documentWindowPath) {
+    // One surface a window: the top bar shows no switch. A memory window is
+    // Documents with its one document; the main window is Sessions, whose
+    // sessions show their folder's agent documents beside the terminal
+    if (documentWindowPath) {
+      api.contribute('workbench:surface', { id: 'documents', label: 'Documents', icon: <FileText size={13} />, keepMounted: false, order: 10, render: () => <Documents /> });
+    } else {
       api.contribute('workbench:surface', { id: 'sessions', label: 'Sessions', icon: <Activity size={13} />, order: 20, render: () => <Sessions /> });
       for (const view of sessionViews) api.contribute('workbench:view', view);
-      // Board's and Slack's panels, and the empty pane that asks for one, in Live, Board and Slack
+      // Live shows any panel, Board's too; Integrations Slack's. Both have the empty pane that asks for one
       for (const view of PANES_VIEWS) {
-        for (const type of [...boardPanes, ...slackPanes, emptyPane]) api.contribute('workbench:pane-type', { view, type });
+        const panels = view === 'live' ? [...boardPanes, ...slackPanes] : slackPanes;
+        for (const type of [...panels, emptyPane]) api.contribute('workbench:pane-type', { view, type });
       }
     }
     api.contribute('workbench:pane-type', {

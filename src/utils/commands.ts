@@ -45,8 +45,19 @@ export function useCommandContext(): CommandContext {
 export function buildMenu(): MenuItem[] {
   const state = useStore.getState;
   const documents = useReader.getState;
-  /** Commands that act on what the Documents surface shows: they wait while Sessions is shown. */
-  const onDocuments = (command: Command): Command => ({ ...command, surface: 'documents' });
+  /**
+   * Commands that act on what the Documents surface shows (a memory window's
+   * document). They wait while another surface is shown, by key, in the menu
+   * and from the native menu, whose events look at `enabled` but not at the
+   * surface: in the main window, which has no Documents surface, they never run.
+   */
+  const inDocuments = () => state().surface === 'documents';
+  const onDocuments = (command: Command): Command => ({
+    ...command,
+    surface: 'documents',
+    enabled: (s) => s.surface === 'documents' && (command.enabled?.(s) ?? true),
+    run: () => { if (inDocuments()) command.run(); },
+  });
   const doc = readerCommands(reader);
   const journalCmd = journalCommands(journal);
   const win = windowCommands({
@@ -60,7 +71,8 @@ export function buildMenu(): MenuItem[] {
   // Zoom acts on the focused pane; before any pane had the focus, on the document
   const [zoomIn, zoomOut, resetZoom] = zoomCommands({
     get: () => focusedGroupOf(documents()).zoom,
-    step: (direction) => (direction === 0 ? documents().resetZoom() : direction > 0 ? documents().zoomIn() : documents().zoomOut()),
+    // Not a document group nobody sees (the main window)
+    step: (direction) => { if (inDocuments()) (direction === 0 ? documents().resetZoom() : direction > 0 ? documents().zoomIn() : documents().zoomOut()); },
   });
 
   return [
@@ -69,7 +81,7 @@ export function buildMenu(): MenuItem[] {
       label: 'Export As',
       items: [onDocuments(doc.exportMarkdown), onDocuments(doc.exportHtml)],
     },
-    doc.saveAll,
+    onDocuments(doc.saveAll),
     'separator',
     {
       label: 'View',
@@ -135,19 +147,20 @@ export function buildMenu(): MenuItem[] {
       items: [
         onDocuments(doc.nextTab),
         onDocuments(doc.previousTab),
-        // Through the Live view's history while it is shown, the document tabs' otherwise (MCR-108).
-        // One command per key: the first command that matches a key is the one that runs
+        // Through the Live view's history while it is shown, the document tabs' on the Documents
+        // surface (a memory window), nothing elsewhere (MCR-108). One command per key: the first
+        // command that matches a key is the one that runs
         {
           ...doc.back,
           aliases: PLATFORM === 'macos' ? [{ mod: true, key: '[' }] : [],
-          enabled: (s) => liveNav.current ? liveNav.current.canBack() : doc.back.enabled?.(s) !== false,
-          run: () => { if (liveNav.current) liveNav.current.back(); else doc.back.run(); },
+          enabled: (s) => liveNav.current ? liveNav.current.canBack() : s.surface === 'documents' && doc.back.enabled?.(s) !== false,
+          run: () => { if (liveNav.current) liveNav.current.back(); else if (inDocuments()) doc.back.run(); },
         },
         {
           ...doc.forward,
           aliases: PLATFORM === 'macos' ? [{ mod: true, key: ']' }] : [],
-          enabled: (s) => liveNav.current ? liveNav.current.canForward() : doc.forward.enabled?.(s) !== false,
-          run: () => { if (liveNav.current) liveNav.current.forward(); else doc.forward.run(); },
+          enabled: (s) => liveNav.current ? liveNav.current.canForward() : s.surface === 'documents' && doc.forward.enabled?.(s) !== false,
+          run: () => { if (liveNav.current) liveNav.current.forward(); else if (inDocuments()) doc.forward.run(); },
         },
         'separator',
         onDocuments(doc.closeTab),
@@ -156,7 +169,7 @@ export function buildMenu(): MenuItem[] {
       ],
     },
     {
-      label: 'Journal',
+      label: 'Past',
       items: [{ ...journalCmd.refresh, surface: 'sessions' }, { ...journalCmd.newList, surface: 'sessions' }],
     },
     'separator',

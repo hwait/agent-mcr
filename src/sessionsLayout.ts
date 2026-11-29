@@ -3,13 +3,15 @@ import { persist } from 'zustand/middleware';
 import { leaves, normalize, type LayoutNode } from '@lambda-house/workbench';
 
 // The layouts of Sessions' views that hold panes (shared UI spec §5.3): Live
-// (its session list, the sessions' panes, any panel), Board and Slack (their
-// panels, which every one of the three can show). Kept per viewer, with the
-// leaf each view acts on. A saved layout that is not a tree of leaves with
-// their own ids and keys is replaced by its view's default.
+// (its session list, the sessions' panes, any panel: Board's and Slack's) and
+// Integrations (`slack`: Slack's panels). Kept per viewer, with the leaf each
+// view acts on. A saved layout that is not a tree of leaves with their own
+// ids and keys, or that holds a pane its view does not draw, is replaced by
+// its view's default. The Board view is gone; a layout saved for it is left
+// unread.
 
-export type PanesView = 'live' | 'board' | 'slack';
-export const PANES_VIEWS: readonly PanesView[] = ['live', 'board', 'slack'];
+export type PanesView = 'live' | 'slack';
+export const PANES_VIEWS: readonly PanesView[] = ['live', 'slack'];
 
 /** The pane type that asks what to show (`placeholder`): what a split adds. */
 export const EMPTY_PANE = 'empty';
@@ -36,9 +38,6 @@ export function defaultLayout(view: PanesView): LayoutNode {
   if (view === 'live') {
     return { kind: 'split', id: 'live', dir: 'row', children: [leaf(LIVE_LIST_LEAF, LIVE_LIST), leaf(LIVE_FIRST_LEAF, EMPTY_PANE)], sizes: [{ px: savedListWidth() }, { fr: 1 }] };
   }
-  if (view === 'board') {
-    return { kind: 'split', id: 'board', dir: 'row', children: [leaf('reports', 'board-reports'), leaf('notes', 'board-notes')], sizes: [{ fr: 3 }, { fr: 2 }] };
-  }
   return {
     kind: 'split', id: 'slack', dir: 'row',
     children: [
@@ -47,6 +46,21 @@ export function defaultLayout(view: PanesView): LayoutNode {
     ],
     sizes: [{ fr: 3 }, { fr: 2 }],
   };
+}
+
+/**
+ * The pane types Integrations draws: Slack's panels and the empty pane
+ * (documents.tsx registers them; a test holds the two lists together). A
+ * layout saved when every view offered every panel can hold Board's, which
+ * Integrations no longer draws: such a layout is the view's default.
+ */
+export const SLACK_PANELS = ['slack-waiting', 'slack-posts', 'slack-received', 'slack-connection'] as const;
+const VIEW_TYPES: Partial<Record<PanesView, readonly string[]>> = { slack: [...SLACK_PANELS, EMPTY_PANE] };
+
+/** A layout `view` can draw: one it can draw at all, whose panes are all of the view's types (Live takes any). */
+export function fitsView(view: PanesView, value: unknown): value is LayoutNode {
+  const types = VIEW_TYPES[view];
+  return isPanesLayout(value) && (!types || leaves(normalize(value)).every(l => !l.pane || types.includes(l.pane.type)));
 }
 
 /** A layout that can be drawn: leaves with their own ids, panes with a type and their own keys. */
@@ -74,13 +88,13 @@ interface SessionsLayouts {
 }
 
 const defaults = () => ({
-  layouts: { live: defaultLayout('live'), board: defaultLayout('board'), slack: defaultLayout('slack') },
-  focused: { live: LIVE_FIRST_LEAF, board: 'reports', slack: 'waiting' },
+  layouts: { live: defaultLayout('live'), slack: defaultLayout('slack') },
+  focused: { live: LIVE_FIRST_LEAF, slack: 'waiting' },
 });
 
 export const useSessionsLayout = create<SessionsLayouts>()(persist((set) => ({
   ...defaults(),
-  setLayout: (view, root) => set(s => s.layouts[view] === root || !isPanesLayout(root) ? s : { layouts: { ...s.layouts, [view]: root } }),
+  setLayout: (view, root) => set(s => s.layouts[view] === root || !fitsView(view, root) ? s : { layouts: { ...s.layouts, [view]: root } }),
   focus: (view, leafId) => set(s => s.focused[view] === leafId ? s : { focused: { ...s.focused, [view]: leafId } }),
   reset: (view) => set(s => ({ layouts: { ...s.layouts, [view]: defaultLayout(view) }, focused: { ...s.focused, [view]: defaults().focused[view] } })),
 }), {
@@ -94,7 +108,7 @@ export const useSessionsLayout = create<SessionsLayouts>()(persist((set) => ({
     const focused = { ...current.focused };
     for (const view of PANES_VIEWS) {
       const layout = kept.layouts?.[view];
-      if (isPanesLayout(layout)) {
+      if (fitsView(view, layout)) {
         layouts[view] = layout;
         const leafId = kept.focused?.[view];
         if (typeof leafId === 'string') focused[view] = leafId;

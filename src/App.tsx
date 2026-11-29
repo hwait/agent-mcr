@@ -1,16 +1,17 @@
 import React, { useEffect } from 'react';
-import { useStore, panelShown } from './store';
+import { useStore } from './store';
 import { reader } from './readerHost';
 import { flushEditorChanges, readerPlugin } from '@lambda-house/reader';
 import { journalPlugin } from '@lambda-house/journal';
 import { agentsPlugin } from '@lambda-house/agents';
 import { Workbench } from '@lambda-house/workbench';
-import { isTauri, onMenuCommand, onWindowCloseRequested } from './utils/tauri';
+import { onMenuCommand, onWindowCloseRequested } from './utils/tauri';
 import { appMenu, buildMenu, commandContext, useCommandContext } from './utils/commands';
 import MemoryConnection from './components/MemoryConnection';
+import AgentDocumentsAccess, { AGENT_DOCUMENTS_TAB, withSettingsSection } from './components/AgentDocumentsAccess';
 import { journal } from './journal';
 import { pluginRegistry } from './plugins';
-import { agents } from './agents';
+import { agents, useAgentsShown } from './agents';
 import { documentWindowPath } from './utils/documentWindow';
 import { useTitleBar } from './utils/windowChrome';
 import { NO_DOCUMENT, documentsPlugin, zoomOf } from './documents';
@@ -19,30 +20,25 @@ import { installBannerHold } from './utils/bannerHold';
 // ============================================================
 // Agent MCR's window: the Workbench of its plugins (shared UI spec §3.3), the
 // reader's, the journal's, the agent documents', Agent MCR's own
-// (documents.tsx: Documents and Sessions) and the plugins in src/plugins. A
-// memory reader window (`documentWindowPath`) is the Documents surface with
-// one document.
+// (documents.tsx: Sessions) and the plugins in src/plugins. A memory reader
+// window (`documentWindowPath`) is the Documents surface with one document.
 // ============================================================
 
 const registry = pluginRegistry.workbench;
 registry.register(readerPlugin(reader, {
   empty: NO_DOCUMENT,
   contents: { zoom: zoomOf('toc'), onClose: () => useStore.getState().toggleTocVisible() },
-  // A memory window doesn't take the main window's tabs
-  restore: isTauri() && !documentWindowPath,
+  // No window reads saved tabs back: a memory window shows its one document, and the main
+  // window has no Documents surface (its saved tabs stay saved, unopened: readerTabs.ts)
+  restore: false,
   windowDocument: documentWindowPath,
   confirmClose: { name: 'Agent MCR', onCloseRequested: onWindowCloseRequested },
 }));
-// Its view is a view of Sessions (SessionWorkspace); here its tabs, with the TEOB connection above the memories
-registry.register(journalPlugin(journal, { memories: <MemoryConnection /> }));
-// Agent documents are watched while Documents shows their pane or one of them is open
-registry.register(agentsPlugin(agents, {
-  useWatched: (open) => {
-    const documentsShown = useStore((s) => s.surface !== 'sessions');
-    const paneShown = useStore((s) => panelShown(s, 'agent-docs'));
-    return documentsShown && (paneShown || open);
-  },
-}));
+// Its view is a view of Sessions (SessionWorkspace); here its tabs, with the TEOB connection above the memories,
+// and reading agent documents under session access: the grant's off switch (AgentDocumentsAccess.tsx)
+registry.register(withSettingsSection(journalPlugin(journal, { memories: <MemoryConnection /> }), AGENT_DOCUMENTS_TAB, () => <AgentDocumentsAccess />));
+// Agent documents are watched while a session's Changes pane lists them (a memory window has none)
+registry.register(agentsPlugin(agents, { useWatched: () => useAgentsShown((s) => s.shown > 0) }));
 registry.register(documentsPlugin);
 
 // The commands, with their shortcuts, are in utils/commands.ts; the main
