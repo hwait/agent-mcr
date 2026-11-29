@@ -224,6 +224,55 @@ describe('session pointers in a terminal', () => {
   });
 });
 
+describe('need pointers in a terminal (MCR-219)', () => {
+  // Open: the Supervisor's mcr205-design and pr18-q2, and t1's own fix-2 and merge
+  const openNeeds = new Set(['supervisor/mcr205-design', 'supervisor/pr18-q2', 't1/fix-2', 't1/merge']);
+  const open = (part: string, id: string) => openNeeds.has(`${part}/${id}`);
+  const underlined = () => screen.decorations.filter(d => !d.disposed).map(d => [d.marker.line, d.x, d.width]);
+
+  it('links need:<part>/<id> and this session\'s own bare ids, and the click names the need', async () => {
+    const opened: string[] = [];
+    const needs = { open, own: 't1' };
+    await act(async () => root.render(<TerminalPane id="t1" active={false} needs={needs} onNeed={(part, id) => opened.push(`${part}/${id}`)}/>));
+    screen.lines = [cells('- need:supervisor/mcr205-design: accept it'), cells('- fix-2'), cells('- merge, mcr205-design'), cells('- need:supervisor/closed-1')];
+    expect(linksAt(1)!.map(l => [l.text, l.range.start.x, l.range.end.x])).toEqual([['need:supervisor/mcr205-design', 3, 31]]);
+    // Its own bare id; a bare id of another part, and an id that is a plain word, stay text
+    expect(linksAt(2)!.map(l => l.text)).toEqual(['fix-2']);
+    expect(linksAt(3)).toBeUndefined();
+    // A need that is not open is no link
+    expect(linksAt(4)).toBeUndefined();
+    linksAt(1)![0].activate(new MouseEvent('click'), '');
+    linksAt(2)![0].activate(new MouseEvent('click'), '');
+    expect(opened).toEqual(['supervisor/mcr205-design', 't1/fix-2']);
+    screen.render(0, 3);
+    expect(underlined()).toEqual([[0, 2, 29], [1, 2, 5]]);
+  });
+
+  it('keeps a need pointer cut by the wrap one link, underlined on both rows', async () => {
+    const opened: string[] = [];
+    await act(async () => root.render(<TerminalPane id="t1" active={false} needs={{ open }} onNeed={(part, id) => opened.push(`${part}/${id}`)}/>));
+    screen.lines = [cells('see need:supervi'), cells('sor/pr18-q2 now')];
+    screen.wrapped = new Set([1]);
+    for (const y of [1, 2]) expect(linksAt(y)!.map(l => [l.text, l.range.start, l.range.end])).toEqual([['need:supervisor/pr18-q2', { x: 5, y: 1 }, { x: 11, y: 2 }]]);
+    linksAt(2)![0].activate(new MouseEvent('click'), '');
+    expect(opened).toEqual(['supervisor/pr18-q2']);
+    screen.render(0, 1);
+    expect(underlined()).toEqual([[0, 4, 12], [1, 0, 11]]);
+  });
+
+  it('drops the link and its underline when the need closes or no needs are known', async () => {
+    await act(async () => root.render(<TerminalPane id="t1" active={false} needs={{ open, own: 't1' }}/>));
+    screen.lines = [cells('fix-2 and need:supervisor/pr18-q2')];
+    screen.render(0, 0);
+    expect(underlined()).toHaveLength(2);
+    await act(async () => root.render(<TerminalPane id="t1" active={false} needs={{ open: (part, id) => part === 'supervisor' && id === 'pr18-q2', own: 't1' }}/>));
+    expect(underlined()).toEqual([[0, 10, 23]]);
+    await act(async () => root.render(<TerminalPane id="t1" active={false}/>));
+    expect(underlined()).toEqual([]);
+    expect(linksAt(1)).toBeUndefined();
+  });
+});
+
 describe('a terminal is the view of one shown session (MCR-139)', () => {
   type On = { start: (from: number | null) => void; data: (bytes: Uint8Array) => void };
   const bytes = (text: string) => new TextEncoder().encode(text);
