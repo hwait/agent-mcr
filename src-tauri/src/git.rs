@@ -33,7 +33,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fmt;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -130,7 +130,10 @@ pub fn run_from(
     #[cfg(unix)]
     may_run_alone()?;
     let start = Instant::now();
-    let mut command = local_command(cwd);
+    // One Git program for every process of this call: the guard's scans and
+    // the operation read the configuration with the same Git.
+    let git = git_program(timeout)?;
+    let mut command = local_command(&git, cwd);
     #[cfg(unix)]
     if alone {
         confine(&mut command);
@@ -140,7 +143,7 @@ pub fn run_from(
         // Inspect only their names, and disable them before running the operation.
         let mut filters = BTreeSet::new();
         for dir in config_from {
-            let mut config = local_command(dir);
+            let mut config = local_command(&git, dir);
             config.args([
                 "config",
                 "--name-only",
@@ -293,14 +296,77 @@ fn confine(command: &mut Command) {
     }
 }
 
-fn local_command(cwd: &Path) -> Command {
-    let executable = if cfg!(unix) && Path::new("/usr/bin/git").is_file() {
+/// The Git program the runner starts.
+#[cfg(not(target_os = "macos"))]
+fn git_program(_timeout: Duration) -> io::Result<PathBuf> {
+    Ok(if cfg!(unix) && Path::new("/usr/bin/git").is_file() {
         "/usr/bin/git"
     } else if cfg!(windows) {
         "git.exe"
     } else {
         "git"
+    }
+    .into())
+}
+
+/// Apple's `/usr/bin/git`, the stub of the developer tools.
+#[cfg(target_os = "macos")]
+const STUB: &str = "/usr/bin/git";
+
+/// The Git program the runner starts. On macOS `/usr/bin/git` is a stub that
+/// finds the real Git through xcrun, and with Xcode selected and git missing
+/// from xcrun's per-user cache it starts `xcodebuild` to look it up: a start
+/// the process limit refuses, so a confined stub exits 71 (MCR-194 c17662).
+/// The cache can go cold at any time (first use, an Xcode update,
+/// `xcode-select`, a cleared temporary folder, `xcrun_nocache`), so every
+/// call looks the real Git up again, unconfined, through `/usr/bin/xcrun
+/// --find git`, and starts it directly for every process of the call. That
+/// costs about 6 ms with a warm cache and, when cold, the stub's own lookup
+/// (about 1.6 s), which the stub would otherwise repeat for the scan and the
+/// operation. The lookup is a fixed system program run in `/`, with the
+/// runner's cleaned environment and the call's deadline; it reads no
+/// repository and no Git configuration. A Git that cannot be found refuses
+/// the call with a fixed message: nothing runs, alone or not.
+#[cfg(target_os = "macos")]
+fn git_program(timeout: Duration) -> io::Result<PathBuf> {
+    use std::os::unix::process::CommandExt;
+    if !Path::new(STUB).is_file() {
+        return Ok("git".into());
+    }
+    let cannot = || {
+        io::Error::other("cannot find the Git of the developer tools (xcrun --find git failed)")
     };
+    let mut find = Command::new("/usr/bin/xcrun");
+    strip_git_env(&mut find);
+    #[cfg(test)]
+    tests::TEST_ENV.with(|vars| {
+        for (name, value) in vars.borrow().iter() {
+            find.env(name, value);
+        }
+    });
+    find.args(["--find", "git"]).current_dir("/").process_group(0);
+    let found = match capture(find, timeout, 4096) {
+        Ok(found) => found,
+        Err(Error::Other(error)) if error.kind() == io::ErrorKind::TimedOut => {
+            return Err(timed_out())
+        }
+        Err(_) => return Err(cannot()),
+    };
+    let path = String::from_utf8(found.stdout).map_err(|_| cannot())?;
+    let path = Path::new(path.strip_suffix('\n').ok_or_else(cannot)?);
+    if !found.status.success()
+        || path.as_os_str().is_empty()
+        || path.to_string_lossy().contains('\n')
+        || !path.is_absolute()
+        || path == Path::new(STUB)
+        || !path.is_file()
+    {
+        return Err(cannot());
+    }
+    Ok(path.to_path_buf())
+}
+
+fn local_command(executable: &Path, cwd: &Path) -> Command {
     let no_hooks = if cfg!(windows) {
         "core.hooksPath=NUL"
     } else {
@@ -311,9 +377,9 @@ fn local_command(cwd: &Path) -> Command {
     // add configuration, or send traces to a file.
     strip_git_env(&mut command);
     #[cfg(test)]
-    tests::CONFIG_FILES.with(|files| {
-        for (name, path) in files.borrow().iter() {
-            command.env(name, path);
+    tests::TEST_ENV.with(|vars| {
+        for (name, value) in vars.borrow().iter() {
+            command.env(name, value);
         }
     });
     command
@@ -467,9 +533,10 @@ pub mod tests {
         /// Runs once, after the guards read the configuration and before Git
         /// runs the operation.
         pub static BEFORE_RUN: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
-        /// `GIT_CONFIG_SYSTEM` and `GIT_CONFIG_GLOBAL` for the runner's Git
-        /// on this thread, so a test does not read the person's own files.
-        pub static CONFIG_FILES: std::cell::RefCell<Vec<(&'static str, std::path::PathBuf)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// Variables for the runner's Git (and, on macOS, its lookup) on this
+        /// thread: `GIT_CONFIG_SYSTEM` and `GIT_CONFIG_GLOBAL`, so a test does
+        /// not read the person's own files, or xcrun's.
+        pub static TEST_ENV: std::cell::RefCell<Vec<(&'static str, std::path::PathBuf)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     const TIMEOUT: Duration = Duration::from_secs(5);
@@ -536,22 +603,78 @@ pub mod tests {
 
     /// The runner's Git on this thread reads `system` as its system
     /// configuration and `global` as its global one, until the guard drops.
-    fn config_files(system: &Path, global: &Path) -> ConfigFiles {
-        CONFIG_FILES.with(|files| {
-            *files.borrow_mut() = vec![
-                ("GIT_CONFIG_SYSTEM", system.to_path_buf()),
-                ("GIT_CONFIG_GLOBAL", global.to_path_buf()),
-            ]
-        });
-        ConfigFiles
+    fn config_files(system: &Path, global: &Path) -> TestEnv {
+        test_env(vec![
+            ("GIT_CONFIG_SYSTEM", system.to_path_buf()),
+            ("GIT_CONFIG_GLOBAL", global.to_path_buf()),
+        ])
     }
 
-    struct ConfigFiles;
+    /// These variables for the runner on this thread, until the guard drops.
+    fn test_env(vars: Vec<(&'static str, std::path::PathBuf)>) -> TestEnv {
+        TEST_ENV.with(|env| *env.borrow_mut() = vars);
+        TestEnv
+    }
 
-    impl Drop for ConfigFiles {
+    struct TestEnv;
+
+    impl Drop for TestEnv {
         fn drop(&mut self) {
-            CONFIG_FILES.with(|files| files.borrow_mut().clear());
+            TEST_ENV.with(|env| env.borrow_mut().clear());
         }
+    }
+
+    /// MCR-194 c17662: with Xcode selected and `git` missing from xcrun's
+    /// per-user cache, Apple's `/usr/bin/git` starts `xcodebuild` to find
+    /// the real Git, which the process limit refuses: a confined stub exits
+    /// 71 and every call failed at its filter scan. Each case starts from a
+    /// new, empty cache file, the second with the cache off as well; the
+    /// confined calls and an unconfined one must work. On a Mac with only the
+    /// Command Line Tools the stub needs no `xcodebuild`, and this passes
+    /// without the lookup too.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_cold_xcrun_cache_does_not_stop_the_runner() {
+        // A cold lookup runs xcodebuild, about 1.6 s.
+        const SLOW: Duration = Duration::from_secs(30);
+        for nocache in [false, true] {
+            let fixture = tempfile::tempdir().unwrap();
+            let db = fixture.path().join("xcrun_db");
+            std::fs::write(&db, "").unwrap();
+            let mut vars = vec![("xcrun_db", db)];
+            if nocache {
+                vars.push(("xcrun_nocache", "1".into()));
+            }
+            let _env = test_env(vars);
+            let repo = fixture.path().join("repo");
+            std::fs::create_dir(&repo).unwrap();
+            let git = |args: &[&str]| run(&repo, args, SLOW, 4096).unwrap();
+            ok(git(&["init", "-q"]));
+            assert_eq!(ok(git(&["rev-parse", "--git-dir"])), ".git\n", "{nocache}");
+            assert_eq!(ok(git(&["status", "--porcelain"])), "", "{nocache}");
+            assert!(
+                ok(git(&["worktree", "list", "--porcelain"])).starts_with("worktree "),
+                "{nocache}"
+            );
+        }
+    }
+
+    /// A real Git that cannot be found refuses the call with a fixed message,
+    /// the operation's included: nothing runs, neither alone nor unconfined.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_git_xcrun_cannot_find_refuses_the_call() {
+        let fixture = tempfile::tempdir().unwrap();
+        let _env = test_env(vec![("DEVELOPER_DIR", fixture.path().join("missing"))]);
+        for args in [&["init", "-q"][..], &["worktree", "list"][..]] {
+            let error = run(fixture.path(), args, TIMEOUT, 4096).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Git: cannot find the Git of the developer tools (xcrun --find git failed)",
+                "{args:?}"
+            );
+        }
+        assert!(!fixture.path().join(".git").exists());
     }
 
     /// A filter program that records its own start with shell builtins only,
