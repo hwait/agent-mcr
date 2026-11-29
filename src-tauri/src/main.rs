@@ -1160,24 +1160,23 @@ fn install_app_menu(app: &mut tauri::App) -> tauri::Result<()> {
 /// The banner hold (MCR-180, banner.rs): the operator's own input ends it
 /// and the page hears of it; a click on a banner issues a token, the page
 /// hears of it, and only then does the window come forward for its session.
-#[cfg(target_os = "macos")]
-fn listen_for_banners(app: &tauri::AppHandle) {
+/// Outside a macOS app bundle nothing is installed.
+fn listen_for_banners(app: &AppHandle) {
     let page = app.clone();
     let clicks = app.clone();
     banner::listen_in_app(
-        move |input| {
-            if let Some(snapshot) = banner::operator_input(input) {
-                let _ = page.emit_to("main", banner::EVENT, snapshot);
-            }
+        move |snapshot| {
+            let _ = page.emit_to("main", banner::EVENT, snapshot);
         },
-        move |session, at| {
-            // The token first, on the centre's queue: anything the page sends from now on meets it
-            let Some(snapshot) = banner::clicked(session, at) else { return };
+        // The token is issued already, on the centre's queue: anything the page sends from now on meets it
+        move |snapshot| {
             let main = clicks.clone();
             let _ = clicks.run_on_main_thread(move || {
                 banner::present(
                     &snapshot,
-                    |snapshot| { let _ = main.emit_to("main", banner::EVENT, snapshot); },
+                    |snapshot| {
+                        let _ = main.emit_to("main", banner::EVENT, snapshot);
+                    },
                     || {
                         if let Some(window) = main.get_webview_window("main") {
                             let _ = window.unminimize();
@@ -1314,7 +1313,6 @@ fn main() {
         .plugin(navigation_guard())
         .setup(|app| {
             // Before launching ends: a click on a banner that started the app is handed over then
-            #[cfg(target_os = "macos")]
             listen_for_banners(app.handle());
             install_app_menu(app)?;
             harness_commands::window_opened();

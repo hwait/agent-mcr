@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Terminal as Headless } from '@xterm/headless';
 import { clearMocks, mockIPC, mockWindows } from '@tauri-apps/api/mocks';
 import { emit } from '@tauri-apps/api/event';
-import { FakeHold, HELD, type Input, type Snapshot } from './test/bannerGate';
+import { CLICK_FIRST, FakeHold, HELD, inputOf, type Snapshot } from './test/bannerGate';
 import type { Hosted } from './utils/harness';
 
 const made = vi.hoisted(() => ({ terms: [] as unknown[] }));
@@ -20,7 +20,16 @@ vi.mock('@xterm/xterm', async () => {
   class Terminal extends Real {
     element?: HTMLElement;
     textarea?: HTMLTextAreaElement;
-    constructor(options: ConstructorParameters<typeof Real>[0]) { super({ ...options, allowProposedApi: true }); made.terms.push(this); }
+    constructor(options: ConstructorParameters<typeof Real>[0]) {
+      super({ ...options, allowProposedApi: true });
+      made.terms.push(this);
+      // xterm's browser terminal reports the focus the moment it parses DECSET 1004 (CoreBrowserTerminal._reportFocus),
+      // ESC [ I with the keyboard, else ESC [ O: the path of 17349 #1
+      this.parser.registerCsiHandler({ prefix: '?', final: 'h' }, params => {
+        if (params.includes(1004)) queueMicrotask(() => this.input(this.textarea && this.textarea === document.activeElement ? '\x1b[I' : '\x1b[O', false));
+        return false;
+      });
+    }
     // A textarea that takes the keyboard and, with DECSET 1004 on, reports focus as xterm's browser terminal does
     open(parent: HTMLElement) {
       this.element = document.createElement('div');
@@ -74,6 +83,8 @@ const app = {
   listHolds: [] as Promise<void>[],
   /** Writes wait on this while it is set */
   writeHold: null as null | Promise<void>,
+  /** The next write that passes the hold finds its view gone, as the runner's ends */
+  detachNext: false,
 };
 
 const startFrame = (from: number) => { const b = new ArrayBuffer(1024); const v = new DataView(b); v.setUint32(0, 0xffffffff, true); v.setBigUint64(4, BigInt(from), true); return b; };
@@ -110,6 +121,8 @@ function backend(cmd: string, args: Record<string, unknown>): unknown {
       const data = args.data as string;
       const decide = () => {
         const refused = app.hold.check({ write: data });
+        // The app asks the hold before it looks for the view
+        if (!refused && app.detachNext) { app.detachNext = false; throw 'The terminal is detached'; }
         app.writes.push({ id, data, refused });
         if (refused) throw refused;
         return null;
@@ -152,10 +165,15 @@ const bannerClick = async (session: string | null) => {
   await act(async () => { await tell(snapshot); if (snapshot?.session) comeForward(); });
   await flush();
 };
-/** The operator's own input: the app's monitor sees it before the page does */
-const native = async (input: Input) => { const snapshot = app.hold.input(input, ++app.clock); if (snapshot) await act(async () => { await tell(snapshot); }); };
+/** An NSEvent the app's monitor sees, by its type, before the page sees anything of it */
+const KEY_DOWN = 10, LEFT_MOUSE_DOWN = 1, SCROLL_WHEEL = 22;
+const native = async (eventType: number) => {
+  const input = inputOf(eventType);
+  const snapshot = input && app.hold.input(input, ++app.clock);
+  if (snapshot) await act(async () => { await tell(snapshot); });
+};
 const operatorClick = async (target: Element) => {
-  await native('click');
+  await native(LEFT_MOUSE_DOWN);
   await act(async () => {
     target.dispatchEvent(trusted(new PointerEvent('pointerdown', { bubbles: true })));
     const term = terms().find(t => t.element?.contains(target));
@@ -166,7 +184,7 @@ const operatorClick = async (target: Element) => {
 };
 /** A key: into the terminal that has the keyboard, if any, as xterm would send it */
 const operatorKey = async (key: string, data: string) => {
-  await native('key');
+  await native(KEY_DOWN);
   await act(async () => {
     (document.activeElement ?? document.body).dispatchEvent(trusted(new KeyboardEvent('keydown', { key, bubbles: true })));
     activeTerminal()?.input(data, true);
@@ -197,7 +215,7 @@ beforeEach(async () => {
   });
   vi.spyOn(document, 'hasFocus').mockReturnValue(true);
   made.terms = [];
-  Object.assign(app, { hold: new FakeHold(), clock: 1000, rows: [session('r1', 'one'), session('r2', 'two')], acks: [], writes: [], views: [], listHolds: [], writeHold: null });
+  Object.assign(app, { hold: new FakeHold(), clock: 1000, rows: [session('r1', 'one'), session('r2', 'two')], acks: [], writes: [], views: [], listHolds: [], writeHold: null, detachNext: false });
   const { useSessionsLayout } = await import('./sessionsLayout');
   useSessionsLayout.getState().reset('live');
   const { useSessionsView } = await import('./sessionsView');
@@ -248,8 +266,9 @@ describe('a click on a banner', () => {
     app.rows = [marked(session('r1', 'one'), 5), session('r2', 'two')];
     await surface('documents');
     vi.mocked(document.hasFocus).mockReturnValue(true);
-    // r1's agent asks for focus reports
+    // r1's agent asks for focus reports (its report at that moment goes: nothing is held yet)
     await output('r1', '\x1b[?1004h');
+    app.writes = [];
     // Two clicks, about r2 and then about none, both told in the same task, outside act()
     const first = nativeClick('r2');
     const second = nativeClick(null);
@@ -404,20 +423,93 @@ describe('a click on a banner', () => {
     expect(acked().map(a => [a.id, a.since])).toEqual([['r1', 5]]);
   });
 
-  it('17369 #2: a reconnect and a queued focus report send nothing and take no keyboard while the hold stands', async () => {
+  it('17369 #2: a terminal replaced after a refused write while the hold stands takes no keyboard and sends no focus report', async () => {
     await startOnR1();
+    await operatorClick(termOf('r1')!.textarea!);
     await output('r1', '\x1b[?1004h');
+    const before = termOf('r1')!;
+    expect(activeTerminal()).toBe(before);
+    // A key typed before the click is under way
     const write = later();
     app.writeHold = write.promise;
-    // A key in flight, then a focus report queued behind it
-    await act(async () => { termOf('r1')!.input('k', true); termOf('r1')!.focus(); });
-    await bannerClick(null);
+    await act(async () => { before.input('k', true); });
+    app.writes = [];
+    // The click: the token is issued, and the page has not heard of it yet
+    const snapshot = nativeClick(null);
+    // The key's write finds the view gone: the pane lets the terminal go and mounts a new one, which would take the keyboard
     app.writeHold = null;
+    app.detachNext = true;
     await act(async () => { write.release(); });
     await flush();
-    expect(leftWrites().map(w => w.data)).toEqual(['k']);
-    expect(app.writes.filter(w => w.data === '\x1b[I').every(w => w.refused === HELD)).toBe(true);
+    await act(async () => { await tell(snapshot); });
+    await frame(); await frame();
+    expect(app.views.filter(v => v.id === 'r1')).toHaveLength(2);
+    const replacement = termOf('r1')!;
+    expect(replacement).not.toBe(before);
+    expect(activeTerminal()).toBeUndefined();
+    // Its agent asks for focus reports again on the new view: the report is refused, quietly
+    await output('r1', '\x1b[?1004h');
+    expect(leftWrites()).toEqual([]);
+    expect(app.writes.filter(w => w.data === '\x1b[I' || w.data === '\x1b[O').every(w => w.refused === HELD)).toBe(true);
+    expect(app.writes.some(w => w.data === '\x1b[O')).toBe(true);
+  });
+
+  it('17349 #1: an agent that turns focus reporting on while the hold stands gets no report', async () => {
+    await startOnR1();
+    await surface('documents');
+    await bannerClick('r2');
+    await frame();
+    expect(paneTitles()).toContain('two');
+    app.writes = [];
+    await output('r2', '\x1b[?1004h');
+    expect(app.writes.map(w => [w.id, w.data, w.refused])).toEqual([['r2', '\x1b[O', HELD]]);
     expect(host.querySelector('.hs-terminal-notice')).toBeNull();
+  });
+
+  it('17665 P2: a scroll after the click, momentum or fingers resting on a trackpad, acknowledges nothing and gives no keyboard', async () => {
+    await startOnR1();
+    await surface('documents');
+    app.rows = [session('r1', 'one'), marked(session('r2', 'two'), 6)];
+    await bannerClick('r2');
+    await frame();
+    const { useBannerHold } = await import('./utils/bannerHold');
+    await native(SCROLL_WHEEL);
+    await act(async () => { host.querySelector('.hs-terminal')!.dispatchEvent(trusted(new WheelEvent('wheel', { bubbles: true, deltaY: 0 }))); comeForward(); });
+    await flush();
+    expect(acked()).toEqual([]);
+    expect(useBannerHold.getState().held).toBe(true);
+    await act(async () => { termOf('r2')!.focus(); });
+    expect(activeTerminal()).toBeUndefined();
+    // A wheel report to an agent with mouse tracking stays refused too
+    await act(async () => { termOf('r2')!.input('\x1b[<65;10;5M', false); });
+    await flush();
+    expect(leftWrites()).toEqual([]);
+    // The operator's click: the ack goes
+    await operatorClick(host.querySelector('.hs-terminal')!);
+    expect(acked().map(a => a.id)).toEqual(['r2']);
+  });
+
+  it('17665 P3.4: keys that look like the terminal\'s answers reach no session after a key and before a click, and the refusal is shown', async () => {
+    await startOnR1();
+    await operatorClick(termOf('r1')!.textarea!);
+    await bannerClick(null);
+    // The operator's key ends the hold; a dialog closing gives the keyboard back to r1
+    await operatorKey('Escape', '\x1b');
+    await act(async () => { termOf('r1')!.focus(); });
+    expect(activeTerminal()).toBe(termOf('r1'));
+    app.writes = [];
+    // Option+], Option+Shift+P, Shift+F3, Ctrl+F3, as xterm sends them
+    const keys = ['\x1b]', '\x1bP', '\x1b[1;2R', '\x1b[1;5R'];
+    for (const data of keys) await act(async () => { activeTerminal()!.input(data, true); });
+    await flush();
+    expect(leftWrites()).toEqual([]);
+    expect(app.writes.map(w => [w.data, w.refused])).toEqual(keys.map(k => [k, CLICK_FIRST]));
+    expect(host.querySelector('.hs-terminal-notice')?.textContent).toContain('Click into the terminal');
+    // After a click they are keys like any other
+    await operatorClick(termOf('r1')!.textarea!);
+    await act(async () => { activeTerminal()!.input('\x1b[1;2R', true); });
+    await flush();
+    expect(leftWrites().map(w => w.data)).toContain('\x1b[1;2R');
   });
 
   it('17369 #3 and 17359 #4: an answer stamped with a later click about no session opens nothing', async () => {

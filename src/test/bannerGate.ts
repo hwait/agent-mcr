@@ -1,19 +1,33 @@
 /**
  * The app's banner hold (src-tauri/src/banner.rs, MCR-180) for the page's
- * tests: the same states and refusals, behind a fake `invoke`. It runs the
- * same table of cases as the Rust test (banner_cases.json,
- * bannerGate.test.ts), so the fake cannot drift from the hold it stands for.
+ * tests: the same states, stamps and refusals, behind a fake `invoke`. It
+ * runs the same table as the Rust tests (banner_cases.json: which NSEvent
+ * types are input, which writes are reports, and the cases with their
+ * stamps; bannerGate.test.ts), so the fake cannot drift from the hold it
+ * stands for.
  */
-export const HELD = 'Held: a banner brought Agent MCR forward. Nothing is sent on your behalf until you click, type or scroll in the app.';
+export const HELD = 'Held: a banner brought Agent MCR forward. Nothing is sent on your behalf until you click or type in the app.';
 export const CLICK_FIRST = 'Click into the terminal to type there: a banner brought Agent MCR forward, and keys reach a session only after a click.';
 
-export type Input = 'key' | 'click' | 'scroll';
+export type Input = 'key' | 'click';
 export type Snapshot = { at: number; held: boolean; session: string | null };
+export type Kind = 'presence' | 'answer' | 'key-shaped' | 'key';
 
-export function reportKind(data: string): 'presence' | 'answer' | null {
-  if (data === '\x1b[I' || data === '\x1b[O' || data.startsWith('\x1b[<') || data.startsWith('\x1b[M')) return 'presence';
-  if (data.startsWith('\x1b]') || data.startsWith('\x1bP') || (data.startsWith('\x1b[') && data.length > 3 && /[Rcynt]$/.test(data))) return 'answer';
+/** `input_of`: a key-down or a mouse button down, by its NSEventType */
+export function inputOf(eventType: number): Input | null {
+  if (eventType === 10) return 'key';
+  if (eventType === 1 || eventType === 3 || eventType === 25) return 'click';
   return null;
+}
+
+/** `report_kind` */
+export function reportKind(data: string): Kind {
+  const wholeString = (data.startsWith('\x1b]') || data.startsWith('\x1bP')) && data.length > 2 && (data.endsWith('\x07') || data.endsWith('\x1b\\'));
+  if (data === '\x1b[I' || data === '\x1b[O' || data.startsWith('\x1b[<') || data.startsWith('\x1b[M')) return 'presence';
+  const modifier = /^\x1b\[1;(\d+)R$/.exec(data);
+  if (modifier && Number(modifier[1]) >= 2 && Number(modifier[1]) <= 16) return 'key-shaped';
+  if (wholeString || (data.startsWith('\x1b[') && data.length > 3 && /[Rcynt]$/.test(data))) return 'answer';
+  return 'key';
 }
 
 export class FakeHold {

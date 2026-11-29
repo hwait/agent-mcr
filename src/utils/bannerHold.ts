@@ -17,8 +17,9 @@ import { documentWindowPath } from './documentWindow';
  *   session from a list answer stamped with that click (LiveWorkspace);
  * - while the hold stands no terminal takes the keyboard: a focus into one is
  *   turned away, and one that had it when the page heard of the click loses it;
- * - the operator's own click, key or scroll ends that at once, the same
- *   physical event that ended the native hold;
+ * - the operator's own key or mouse button ends that at once, the same
+ *   physical event that ended the native hold (a scroll ends nothing: momentum
+ *   after an earlier scroll and fingers resting on a trackpad come as scrolls);
  * - a refusal that starts with "Held:" is taken quietly where the page sent on
  *   its own (`isHeldRefusal`), and shown where the operator asked.
  */
@@ -66,13 +67,13 @@ function refuseFocus(e: FocusEvent) {
   e.target.blur();
 }
 
-/** The operator's own click, key or scroll: the keyboard is theirs to place again. */
+/** The operator's own key or mouse button: the keyboard is theirs to place again. */
 function operatorActed(e: Event) {
   if (!e.isTrusted || !useBannerHold.getState().held) return;
   useBannerHold.setState({ held: false, session: null });
 }
 
-const ACTS = ['pointerdown', 'keydown', 'wheel'] as const;
+const ACTS = ['pointerdown', 'keydown'] as const;
 
 /** In the main window: hear the hold, read it once (a click that launched the app came first), keep terminals' keyboard. */
 export function installBannerHold(): () => void {

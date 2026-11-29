@@ -521,11 +521,17 @@ fn read_list(drafts: &Mutex<BTreeMap<String, Draft>>) -> Result<Value, String> {
 #[tauri::command]
 pub async fn harness_list_since(stamp: Option<String>, state: State<'_, HarnessState>) -> Result<Value, String> {
     let drafts = state.drafts.clone();
-    // The banner hold before and after the rows (MCR-180): the page opens a
-    // clicked session only from rows read after that click and before any
-    // newer one, so a click during the read is never decided on older rows
-    let before = crate::banner::current();
-    blocking(move || list_since(read_list(&drafts)?, stamp.as_deref()).map(|answer| with_banner(answer, before.at, &crate::banner::current()))).await
+    blocking(move || stamped_list(|| read_list(&drafts), stamp.as_deref(), crate::banner::current)).await
+}
+
+/// The list answer with the banner hold read before and after its rows
+/// (MCR-180): the page opens a clicked session only from rows read after that
+/// click and before any newer one, so a click during the read is never
+/// decided on older rows.
+fn stamped_list(read: impl FnOnce() -> Result<Value, String>, stamp: Option<&str>, hold: impl Fn() -> crate::banner::Snapshot) -> Result<Value, String> {
+    let before = hold();
+    let answer = list_since(read()?, stamp)?;
+    Ok(with_banner(answer, before.at, &hold()))
 }
 
 /// The banner hold as it stood after the list was read, and the stamp of the
@@ -750,10 +756,15 @@ pub async fn harness_note_remove(note: String) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn harness_ack(id: String, since: Option<u64>) -> Result<(), String> {
-    // Refused while a banner's hold stands (MCR-180): the page acknowledges on its own at a focus
-    crate::banner::gate(crate::banner::Exit::Ack)?;
     valid_id(&id)?;
-    blocking(move || service(json!({"op": "ack", "id": id, "since": since})).map(drop)).await
+    blocking(move || acknowledge(&id, since)).await
+}
+
+/// The one acknowledgement the app sends: refused while a banner's hold
+/// stands (MCR-180), because the page acknowledges on its own at a focus.
+fn acknowledge(id: &str, since: Option<u64>) -> Result<(), String> {
+    crate::banner::gate(crate::banner::Exit::Ack)?;
+    service(json!({"op": "ack", "id": id, "since": since})).map(drop)
 }
 
 // One argument per field the page sends: Tauri passes them by name
@@ -1221,19 +1232,24 @@ pub fn gather(chunks: &std::sync::mpsc::Receiver<Vec<u8>>, window: std::time::Du
     }
 }
 
-#[tauri::command]
-pub fn terminal_input(view: u64, data: String, state: State<'_, HarnessState>) -> Result<(), String> {
-    // Before the write and before the draft (MCR-180): while a banner's hold stands no focus or
-    // mouse report leaves, and after it ended by a key, no key until the operator clicks
-    crate::banner::gate(crate::banner::Exit::Write(&data))?;
-    let mut views = state.views.lock().map_err(|_| "View state unavailable")?;
+/// The one write to a view, and the session it belongs to. The banner hold
+/// first (MCR-180), before the write and before the draft: while it stands no
+/// focus or mouse report leaves, and after it ended by a key, no key until the
+/// operator clicks.
+fn type_into(views: &Mutex<BTreeMap<u64, (Stream, String)>>, view: u64, data: &str) -> Result<String, String> {
+    crate::banner::gate(crate::banner::Exit::Write(data))?;
+    let mut views = views.lock().map_err(|_| "View state unavailable")?;
     let (stream, id) = views.get_mut(&view).ok_or("The terminal is detached")?;
     if let Err(e) = stream.write_all(data.as_bytes()) {
         views.remove(&view);
         return Err(format!("The terminal is detached: {e}"));
     }
-    let id = id.clone();
-    drop(views);
+    Ok(id.clone())
+}
+
+#[tauri::command]
+pub fn terminal_input(view: u64, data: String, state: State<'_, HarnessState>) -> Result<(), String> {
+    let id = type_into(&state.views, view, &data)?;
     // Only the attached human view types here; harness injections use runner write
     let enter = data == "\r";
     let tell = state.drafts.lock().is_ok_and(|mut drafts| {
@@ -1355,32 +1371,130 @@ mod tests {
         let answer = with_banner(list_since(list(), Some(&stamp)).unwrap(), 7, &banner);
         assert!(answer["sessions"].is_null(), "the rows are the same");
         assert_eq!(answer["banner"], json!({"at": 7, "held": true, "session": "r2", "rowsAfter": 7}));
-        // A click while the rows were read: the answer says the rows are older than it
-        assert_eq!(with_banner(list_since(list(), None).unwrap(), 5, &banner)["banner"]["rowsAfter"], 5);
+    }
+
+    /// The order the page's decision rests on (17349 #3, review 17665 P3.2):
+    /// the hold is read before the rows and again after them
+    #[test]
+    fn a_click_while_the_rows_are_read_is_named_as_newer_than_them() {
+        let hold = std::cell::RefCell::new(crate::banner::Hold::new());
+        hold.borrow_mut().arm();
+        hold.borrow_mut().click(Some("r1".into()), 10);
+        let now = || hold.borrow().snapshot();
+        let rows = || Ok(json!({"sessions": [{"id": "r1", "exit": null}]}));
+        // No click during the read: the rows are as new as the click the answer names
+        let quiet = stamped_list(rows, None, now).unwrap();
+        assert_eq!((quiet["banner"]["at"].as_u64(), quiet["banner"]["rowsAfter"].as_u64()), (Some(10), Some(10)));
+        // A click lands while the rows are read: the answer names it, and says the rows are older
+        let read = || {
+            hold.borrow_mut().click(Some("r3".into()), 20);
+            rows()
+        };
+        let answer = stamped_list(read, None, now).unwrap();
+        assert_eq!((answer["banner"]["at"].as_u64(), answer["banner"]["session"].as_str(), answer["banner"]["rowsAfter"].as_u64()), (Some(20), Some("r3"), Some(10)));
+    }
+
+    /// Where a command file may acknowledge or write to a terminal view
+    /// (MCR-180): read by structure, not by spelling. The source is cut into
+    /// items (a `fn`, `struct`, `impl` and the like, to the next one), with
+    /// line comments and the test module left out and whitespace ignored.
+    /// - The only item that names the `ack` op is `fn acknowledge`, which asks
+    ///   the gate first.
+    /// - The only items that reach the views (the state's `views` field, or
+    ///   the map's type) are the state that holds them and the commands that
+    ///   attach, detach and type: and only `fn type_into` writes, after asking
+    ///   the gate.
+    /// - No item sends a runner `write` or `input` op: the view is the only way
+    ///   the app types into a session.
+    fn exits_outside_the_gate(source: &str) -> Vec<String> {
+        let source = source.replace("\r\n", "\n");
+        let source = source.split("\n#[cfg(test)]\nmod tests").next().unwrap_or_default();
+        let item_name = |line: &str| -> Option<String> {
+            let mut rest = line.trim_start();
+            for prefix in ["pub(crate) ", "pub ", "async ", "unsafe ", "extern \"C\" "] {
+                rest = rest.strip_prefix(prefix).unwrap_or(rest);
+            }
+            ["fn ", "struct ", "enum ", "impl", "mod ", "static ", "const ", "trait ", "type "].iter().find(|kind| rest.starts_with(**kind)).map(|_| {
+                rest.split(['(', '<', '{', ':', ';']).next().unwrap_or(rest).trim().to_owned()
+            })
+        };
+        let mut items: Vec<(String, String)> = vec![(String::new(), String::new())];
+        for line in source.lines() {
+            // A line comment: at the start, or after whitespace (an address's `https://` is no comment)
+            let code = match line.find(" //").or(line.trim_start().starts_with("//").then_some(0)) {
+                Some(at) => &line[..at],
+                None => line,
+            };
+            if let Some(name) = item_name(code) {
+                items.push((name, String::new()));
+            }
+            let body = &mut items.last_mut().unwrap().1;
+            body.push_str(code);
+            body.push('\n');
+        }
+        let writes = ["write_all(", ".write(", "write!(", "writeln!(", ".flush(", "write_vectored("];
+        let mut found = Vec::new();
+        for (name, body) in &items {
+            let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+            let first = |needles: &[&str]| needles.iter().filter_map(|n| compact.find(n)).min();
+            if compact.contains("\"ack\"") {
+                let gate = compact.find("crate::banner::gate(crate::banner::Exit::Ack)?");
+                if name != "fn acknowledge" || gate.is_none() || gate > compact.find("\"ack\"") {
+                    found.push(format!("{name} names the ack op"));
+                }
+            }
+            if compact.contains("\"op\":\"write\"") || compact.contains("\"op\":\"input\"") {
+                found.push(format!("{name} asks the runner to type"));
+            }
+            // The views are reached through the state's field or by the map's type
+            if compact.contains(".views") || compact.contains("(Stream,String)") {
+                let allowed = ["struct HarnessState", "fn terminal_attach", "fn terminal_detach", "fn terminal_input", "fn type_into"];
+                if !allowed.contains(&name.as_str()) {
+                    found.push(format!("{name} reaches the views"));
+                } else if let Some(write) = first(&writes) {
+                    let gate = compact.find("crate::banner::gate(crate::banner::Exit::Write(data))?");
+                    if name != "fn type_into" || gate.is_none_or(|gate| gate > write) {
+                        found.push(format!("{name} writes to a view"));
+                    }
+                }
+            }
+        }
+        found
     }
 
     /// The two exits the page sends without the operator doing anything ask
     /// the banner hold before anything leaves (MCR-180), and nothing else in
-    /// this file acknowledges or writes to a view.
+    /// the app's command files acknowledges or writes to a view.
     #[test]
     fn every_exit_asks_the_gate() {
-        let source = include_str!("harness_commands.rs");
-        let body = |head: &str| {
-            let start = source.find(head).unwrap_or_else(|| panic!("{head}"));
-            let end = source[start..].find("\n}\n").unwrap() + start;
-            &source[start..end]
-        };
-        let ack = body("pub async fn harness_ack(");
-        let gate = ack.find("crate::banner::gate(crate::banner::Exit::Ack)?").expect("the ack asks the gate");
-        assert!(gate < ack.find("service(").unwrap(), "before the service is asked");
-        let input = body("pub fn terminal_input(");
-        let gate = input.find("crate::banner::gate(crate::banner::Exit::Write(&data))?").expect("the input asks the gate");
-        let write = input.find(".write_all(").unwrap();
-        assert!(gate < write && write < input.find("state.drafts").unwrap(), "before the write and before the draft");
-        let ack_op = ["\"op\": \"", "ack\""].concat();
-        let view_write = [".write_all(", "data"].concat();
-        assert_eq!(source.matches(&ack_op).count(), 1, "one acknowledgement, in harness_ack");
-        assert_eq!(source.matches(&view_write).count(), 1, "one write to a view, in terminal_input");
+        let files = [
+            ("harness_commands.rs", include_str!("harness_commands.rs")),
+            ("main.rs", include_str!("main.rs")),
+            ("session_commands.rs", include_str!("session_commands.rs")),
+            ("session_analysis_commands.rs", include_str!("session_analysis_commands.rs")),
+            ("banner.rs", include_str!("banner.rs")),
+        ];
+        for (file, source) in files {
+            assert_eq!(exits_outside_the_gate(source), Vec::<String>::new(), "{file}");
+            // A checkout with Windows line endings reads the same
+            assert_eq!(exits_outside_the_gate(&source.replace('\n', "\r\n")), Vec::<String>::new(), "{file} with CRLF");
+        }
+        // Each way out found in review 17665, and the gate taken out of either exit, is found
+        let source = include_str!("harness_commands.rs").replace("\r\n", "\n");
+        let with = |item: &str| source.replacen("\n#[cfg(test)]\nmod tests", &format!("\n{item}\n#[cfg(test)]\nmod tests"), 1);
+        let sneaky_ack = "pub async fn sneaky(id: String) -> Result<(), String> {\n    service(json!({\"op\":\"ack\",   \"id\": id})).map(drop)\n}";
+        let focus_report = "fn report_focus(state: &HarnessState, view: u64) {\n    if let Ok(mut views) = state.views.lock() {\n        if let Some((stream, _)) = views.get_mut(&view) {\n            let _ = stream.write_all(b\"\\x1b[I\");\n        }\n    }\n}";
+        let runner_write = "fn type_by_runner(id: &str) {\n    let _ = call(json!({ \"op\" : \"write\", \"id\": id, \"data\": \"\\x1b[I\" }));\n}";
+        assert_eq!(exits_outside_the_gate(&with(sneaky_ack)), ["fn sneaky names the ack op"]);
+        assert_eq!(exits_outside_the_gate(&with(focus_report)), ["fn report_focus reaches the views"]);
+        assert_eq!(exits_outside_the_gate(&with(runner_write)), ["fn type_by_runner asks the runner to type"]);
+        let ungated_ack = source.replacen("    crate::banner::gate(crate::banner::Exit::Ack)?;\n", "", 1);
+        assert_eq!(exits_outside_the_gate(&ungated_ack), ["fn acknowledge names the ack op"]);
+        let ungated_write = source.replacen("    crate::banner::gate(crate::banner::Exit::Write(data))?;\n", "", 1);
+        assert_eq!(exits_outside_the_gate(&ungated_write), ["fn type_into writes to a view"]);
+        let late_gate = source.replacen("        return Err(format!(\"The terminal is detached: {e}\"));\n    }\n", "        return Err(format!(\"The terminal is detached: {e}\"));\n    }\n    crate::banner::gate(crate::banner::Exit::Write(data))?;\n", 1)
+            .replacen("    crate::banner::gate(crate::banner::Exit::Write(data))?;\n    let mut views", "    let mut views", 1);
+        assert_eq!(exits_outside_the_gate(&late_gate), ["fn type_into writes to a view"]);
     }
 
     #[test]

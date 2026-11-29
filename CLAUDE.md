@@ -170,29 +170,34 @@ A click on a macOS banner opens the session that raised it, and nothing leaves f
 
 **The token.** `banner::Hold`, in the app process only. Only the app's `UNUserNotificationCenterDelegate` issues it (`listen_in_app`, set in `setup` before launching ends), with a `CLOCK_UPTIME_RAW` stamp. The click handler runs in this order (`present`): issue the token, emit `harness-banner` to the page, then bring `main` forward for a click about a session. A newer click replaces the token and keeps the hold. A click about no session only changes what is opened. Opening the session does not end the hold, and the hold has no deadline. Nothing of it is written to a store, and the runner and service protocols do not carry it.
 
-**The gate.** `banner::gate` is the only check. `harness_ack` and `terminal_input` call it first, before the service call, the write and the `Draft` (test `every_exit_asks_the_gate`). While held, it refuses:
+**The gate.** `banner::gate` is the only check. The `ack` op is sent only from `acknowledge`, and a view is written only from `type_into`; each asks the gate first, before the service call, the write and the `Draft`. The test `every_exit_asks_the_gate` checks this by structure, not spelling, in every command file, with line endings and whitespace ignored:
+* no other item names the `ack` op;
+* only the state and the attach, detach and input commands reach the views (the `.views` field or the map's type), and only `type_into` writes;
+* nothing sends the runner a `write` or `input` op.
+
+While held, the gate refuses:
 * every acknowledgement (`HELD`);
 * the presence reports xterm makes: focus `CSI I`/`CSI O` and mouse reports (`report_kind`, which `Draft::report` uses too).
 
-Keys and the terminal's answers to queries pass. A key after the click comes with a key-down that ended the hold first, so a key that meets the hold was typed before the click. Not gated:
+Keys and the terminal's answers to queries pass. A key after the click comes with a key-down that ended the hold first, so a key that meets the hold was typed before the click. An OSC or DCS answer counts as one only whole, to its `BEL` or `ST`: Option+] sends a bare `ESC ]` and Option+Shift+P `ESC P`. A cursor report at row 1, column 2 to 16 (`CSI 1;m R`) is also F3 with a modifier, so it is `KeyShaped`: it passes while held, and is refused with the keys after a key and before a click. Not gated:
 * `terminal_resize`: a size is no word of the operator's, and the opened session must draw for the screen;
 * reads (attach, list, status);
 * commands that only follow a click or key: signal, restart, cockpit, clear draft.
 
 **What ends it.** An `NSEvent` local monitor in every window of the app, which runs before AppKit dispatches the event:
-* a key-down or a scroll ends the hold on acks and focus, but keys still reach no session until a click (`State::Unclicked`, refusal `CLICK_FIRST`, lead's addition A: a key that ended the hold, and the Enter after it, never answer a menu in a terminal nobody clicked into);
-* a mouse-down ends it whole.
+* a key-down ends the hold on acks and focus, but keys, and key-shaped answers, still reach no session until a mouse button goes down (`State::Unclicked`, refusal `CLICK_FIRST`, lead's addition A: a key that ended the hold, and the Enter after it, never answer a menu in a terminal nobody clicked into);
+* a left, right or other mouse-down ends it whole.
 
-Activation, focus, moves, a modifier alone and anything a script makes are no input. If the monitor cannot be installed, the hold is never armed: a click issues no token and opens nothing, as before MCR-180, and one log line says why (addition B). Linux and Windows post no banners.
+A scroll is no input (review 17665, lead's decision): momentum after a scroll made before the click, and two fingers resting on a trackpad, come as scroll events too. Scrolling the scrollback still works, because it sends nothing; a wheel report to an agent with mouse tracking stays refused until the first click or key. Activation, focus, moves, a button going up, a modifier alone and anything a script makes are no input either. If the monitor cannot be installed, the hold is never armed: a click issues no token and opens nothing, as before MCR-180, and one log line says why (addition B). Only the AppKit and notification calls are macOS code (`banner::platform`); the hold, the gate and their table compile and run their tests on every platform, where the hold is never armed and the gate lets everything through.
 
 **The page** (`src/utils/bannerHold.ts`, installed by `App` in the main window only) never holds anything back for safety.
 * It mirrors the hold from the events and one `harness_banner` read at start, for a click that launched the app. The newest `at` wins.
 * A held click about a session shows Sessions → Live.
 * Live opens the session only from a `harness_list_since` answer whose rows were read after that very click and before any newer one (`banner.at` and `rowsAfter` equal the click's stamp), and only if they list it running. Otherwise it says the session no longer runs. An answer that names a later click or the hold's end opens nothing.
-* While the mirror holds, a capture `focus` listener turns away focus into `.hs-terminal`, and a terminal that had the keyboard when the event came gives it up. A trusted `pointerdown`, `keydown` or `wheel` ends that at once.
+* While the mirror holds, a capture `focus` listener turns away focus into `.hs-terminal`, and a terminal that had the keyboard when the event came gives it up. A trusted `pointerdown` or `keydown` ends that at once; a `wheel` does not, as natively.
 * A refusal starting with `Held:` is quiet where the page sent on its own: the automatic ack, a report in `flushInput`. It is shown where the operator asked (Mark report as seen through an accessibility action, addition C). The ack effect runs again when the mirror ends.
 
-**Tests.** `banner_cases.json` is one table of event sequences, run by the Rust test and by the page's fake hold (`src/test/bannerGate.ts`). `src/App.banner.test.tsx` drives the real window (App → Workbench → SessionWorkspace → LiveWorkspace → TerminalPane on headless xterm) against that fake behind `mockIPC`, with one test per reproduction of reviews 17338 to 17378.
+**Tests.** `banner_cases.json` is one table, run by the Rust tests and by the page's fake hold (`src/test/bannerGate.ts`): which `NSEventType`s are input, which writes are which kind of report, and cases of event sequences with their refusals and stamped snapshots. `a_click_while_the_rows_are_read_is_named_as_newer_than_them` holds the order of `stamped_list` (the hold before the rows, then after). `src/App.banner.test.tsx` drives the real window (App → Workbench → SessionWorkspace → LiveWorkspace → TerminalPane on headless xterm) against that fake behind `mockIPC`, with one test per reproduction of reviews 17338 to 17378.
 
 **Left out** (17639 §9):
 * the service's delegate and fallback: they wait for MCR-185, which records which process macOS hands a click to;
