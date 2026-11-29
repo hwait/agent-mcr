@@ -30,9 +30,18 @@ vi.mock('@xterm/xterm', async () => {
         return false;
       });
     }
+    keyHeard: ((e: { key: string }) => void)[] = [];
+    wheelHandler?: (e: WheelEvent) => boolean;
     // A textarea that takes the keyboard and, with DECSET 1004 on, reports focus as xterm's browser terminal does
     open(parent: HTMLElement) {
       this.element = document.createElement('div');
+      // A wheel as CoreBrowserTerminal takes it: past the pane's handler, a mouse report while the
+      // program tracks the mouse, Up or Down on the alternate screen, else a scroll that sends nothing
+      this.element.addEventListener('wheel', e => {
+        if (this.wheelHandler?.(e) === false || e.deltaY === 0) return;
+        if (this.modes.mouseTrackingMode !== 'none') this.input(`\x1b[<${e.deltaY < 0 ? 64 : 65};1;1M`, false);
+        else if (this.buffer.active.type === 'alternate') this.input(`\x1b${this.modes.applicationCursorKeysMode ? 'O' : '['}${e.deltaY < 0 ? 'A' : 'B'}`, true);
+      });
       const textarea = document.createElement('textarea');
       this.textarea = textarea;
       textarea.addEventListener('focus', () => { if (this.modes.sendFocusMode) this.input('\x1b[I', false); });
@@ -40,11 +49,14 @@ vi.mock('@xterm/xterm', async () => {
       this.element.appendChild(textarea);
       parent.appendChild(this.element);
     }
-    onKey() { return { dispose() {} }; }
+    // A key press: xterm tells onKey, then hands the key on as data
+    onKey(heard: (e: { key: string }) => void) { this.keyHeard.push(heard); return { dispose: () => { this.keyHeard = this.keyHeard.filter(h => h !== heard); } }; }
+    key(data: string) { for (const heard of this.keyHeard) heard({ key: data }); this.input(data, true); }
     registerLinkProvider() { return { dispose() {} }; }
     registerDecoration() { return undefined; }
     onRender() { return { dispose() {} }; }
     attachCustomKeyEventHandler() {}
+    attachCustomWheelEventHandler(handler: (e: WheelEvent) => boolean) { this.wheelHandler = handler; }
     focus() { this.textarea?.focus(); }
     refresh() {}
     hasSelection() { return false; }
@@ -55,7 +67,7 @@ vi.mock('@xterm/xterm', async () => {
 vi.mock('@xterm/addon-fit', () => ({ FitAddon: class { activate() {} fit() {} dispose() {} } }));
 vi.mock('@xterm/xterm/css/xterm.css', () => ({}));
 
-type Term = Headless & { textarea?: HTMLTextAreaElement; element?: HTMLElement; focus(): void };
+type Term = Headless & { textarea?: HTMLTextAreaElement; element?: HTMLElement; focus(): void; key(data: string): void };
 type Channel = { onmessage: (data: ArrayBuffer) => void };
 
 const STATUS = { runner: { protocol: 1, pid: 7, version: '0.1.0', exe: '/x' }, profiles: [{ id: 'claude', label: 'Claude Code', command: 'claude', optional: false, canSupervise: true, taskTracking: true }], supervisorProfile: 'claude', home: '/Users/me' };
@@ -187,7 +199,7 @@ const operatorKey = async (key: string, data: string) => {
   await native(KEY_DOWN);
   await act(async () => {
     (document.activeElement ?? document.body).dispatchEvent(trusted(new KeyboardEvent('keydown', { key, bubbles: true })));
-    activeTerminal()?.input(data, true);
+    activeTerminal()?.key(data);
   });
   await flush();
 };
@@ -500,16 +512,95 @@ describe('a click on a banner', () => {
     app.writes = [];
     // Option+], Option+Shift+P, Shift+F3, Ctrl+F3, as xterm sends them
     const keys = ['\x1b]', '\x1bP', '\x1b[1;2R', '\x1b[1;5R'];
-    for (const data of keys) await act(async () => { activeTerminal()!.input(data, true); });
+    for (const data of keys) await act(async () => { activeTerminal()!.key(data); });
     await flush();
     expect(leftWrites()).toEqual([]);
     expect(app.writes.map(w => [w.data, w.refused])).toEqual(keys.map(k => [k, CLICK_FIRST]));
     expect(host.querySelector('.hs-terminal-notice')?.textContent).toContain('Click into the terminal');
     // After a click they are keys like any other
     await operatorClick(termOf('r1')!.textarea!);
-    await act(async () => { activeTerminal()!.input('\x1b[1;2R', true); });
+    await act(async () => { activeTerminal()!.key('\x1b[1;2R'); });
     await flush();
     expect(leftWrites().map(w => w.data)).toContain('\x1b[1;2R');
+  });
+
+  /** A wheel over r2's terminal, as the operator's trackpad gives it: the app's monitor sees it first */
+  const wheel = async (deltaY: number) => {
+    await native(SCROLL_WHEEL);
+    await act(async () => { termOf('r2')!.element!.dispatchEvent(trusted(new WheelEvent('wheel', { bubbles: true, deltaY }))); });
+    await flush();
+  };
+
+  it('17684 P2: a scroll over a full-screen program after the click sends it no key, and the app refuses them quietly even if one were made', async () => {
+    await startOnR1();
+    await operatorClick(row('two'));
+    await frame();
+    // less, man: the alternate screen, no mouse tracking
+    await output('r2', '\x1b[?1049h');
+    expect(termOf('r2')!.buffer.active.type).toBe('alternate');
+    await bannerClick('r2');
+    await frame();
+    expect(termOf('r2')!.buffer.active.type).toBe('alternate');
+    app.writes = [];
+    for (let i = 0; i < 3; i++) await wheel(1);
+    expect(app.writes).toEqual([]);
+    // Without the pane's handler xterm would make Down of it: the app refuses that key, and quietly
+    await act(async () => { termOf('r2')!.input('\x1b[B', true); termOf('r2')!.input('\x1bOB', true); });
+    await flush();
+    expect(app.writes.map(w => [w.data, w.refused])).toEqual([['\x1b[B', HELD], ['\x1bOB', HELD]]);
+    // And a key typed before the click that arrives after the scroll goes nowhere either, quietly
+    await act(async () => { termOf('r2')!.key('2'); });
+    await flush();
+    expect(leftWrites()).toEqual([]);
+    expect(host.querySelector('.hs-terminal-notice')).toBeNull();
+    // The operator's click: the wheel moves the program again, and the first Enter is not dropped
+    await operatorClick(termOf('r2')!.textarea!);
+    app.writes = [];
+    await wheel(1);
+    await operatorKey('Enter', '\r');
+    expect(leftWrites().map(w => w.data)).toEqual(['\x1b[B', '\r']);
+  });
+
+  it('17684 P2: scrolling the scrollback after the click still works and sends nothing; a program that tracks the mouse gets no wheel report', async () => {
+    await startOnR1();
+    await operatorClick(row('two'));
+    await frame();
+    await bannerClick('r2');
+    await frame();
+    app.writes = [];
+    // The normal screen: the pane lets xterm scroll its scrollback
+    const handler = (termOf('r2') as unknown as { wheelHandler: (e: WheelEvent) => boolean }).wheelHandler;
+    expect(handler(new WheelEvent('wheel', { deltaY: 1 }))).toBe(true);
+    await wheel(1);
+    expect(app.writes).toEqual([]);
+    // Mouse tracking on: no report is made
+    await output('r2', '\x1b[?1000h\x1b[?1006h');
+    expect(handler(new WheelEvent('wheel', { deltaY: 1 }))).toBe(false);
+    await wheel(-1);
+    expect(app.writes).toEqual([]);
+  });
+
+  it('17684 P3.3: a cursor reply refused after a key and before a click is no lost input: no notice, and the first Enter after the click goes', async () => {
+    await startOnR1();
+    await operatorClick(termOf('r1')!.textarea!);
+    await bannerClick(null);
+    await operatorKey('Escape', '\x1b');
+    await act(async () => { termOf('r1')!.focus(); });
+    app.writes = [];
+    // The agent asks where the cursor is, at row 1, column 2: the reply has the shape of Shift+F3
+    await output('r1', '\x1b[2J\x1b[1;2H\x1b[6n');
+    expect(app.writes.map(w => [w.data, w.refused])).toEqual([['\x1b[1;2R', CLICK_FIRST]]);
+    expect(host.querySelector('.hs-terminal-notice')).toBeNull();
+    await operatorClick(termOf('r1')!.textarea!);
+    await operatorKey('Enter', '\r');
+    expect(leftWrites().map(w => w.data)).toEqual(['\r']);
+    // The same bytes from a key, Shift+F3, are the operator's: refused before a click, and said so
+    await bannerClick(null);
+    await operatorKey('Escape', '\x1b');
+    await act(async () => { termOf('r1')!.focus(); termOf('r1')!.key('\x1b[1;2R'); });
+    await flush();
+    expect(app.writes[app.writes.length - 1]).toEqual({ id: 'r1', data: '\x1b[1;2R', refused: CLICK_FIRST });
+    expect(host.querySelector('.hs-terminal-notice')?.textContent).toContain('Click into the terminal');
   });
 
   it('17369 #3 and 17359 #4: an answer stamped with a later click about no session opens nothing', async () => {

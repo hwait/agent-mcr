@@ -13,7 +13,7 @@ import { isCopyKey, isTaskKey, terminalTask, type TerminalTask } from '../utils/
 import TaskCopyDialog from './TaskCopyDialog';
 import { MAX_KEPT, TerminalKeep } from '../utils/terminalKeep';
 import { disableOutputScrollbarReveal, tryWebgl } from '../utils/terminalRenderer';
-import { isHeldRefusal } from '../utils/bannerHold';
+import { isBannerRefusal, isHeldRefusal, madeByTerminal, useBannerHold } from '../utils/bannerHold';
 
 /** How long the pane's size must stay the same before the terminal is fitted to it. */
 export const RESIZE_SETTLE_MS = 200;
@@ -237,6 +237,11 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
       }
       return true;
     });
+    // While a banner's hold stands (MCR-180), a wheel that xterm would turn into keys (a full-screen
+    // program on the alternate screen: less, man) or into a mouse report goes nowhere; scrolling the
+    // scrollback sends nothing and goes on. The app refuses such keys anyway (banner.rs): this is so
+    // the wheel does not seem to type. Set at every mount, because a kept terminal outlives its pane
+    t.attachCustomWheelEventHandler(() => !(useBannerHold.getState().held && (t.buffer.active.type === 'alternate' || t.modes.mouseTrackingMode !== 'none')));
     // The terminal that last had the keyboard answers the app's Copy as task command, while it is shown
     const mine: TerminalTask = { hasSelection: () => shown.current && t.hasSelection() && !!t.getSelection().trim(), open: () => opener.current(t.getSelection()) };
     const claim = () => { terminalTask.current = mine; };
@@ -383,14 +388,16 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
     resend.current = () => { void sendSize(t.cols, t.rows); };
     // Key presses only: xterm's own replies to the agent's queries are not the person
     let lastKey = 0;
-    const keyed = t.onKey(() => { lastKey = Date.now(); });
+    // What the last key press sent: xterm hands it on as data at once, after this
+    let keyData: string | null = null;
+    const keyed = t.onKey(({ key }) => { lastKey = Date.now(); keyData = key; });
     // Where the terminal is in the session's output: the offset of the next byte it has not seen
     let offset: number | null = kept?.offset ?? null;
     // This terminal is not to be kept or used again: the runner could not go on where it left off
     let discard = false;
     let reconnecting = false;
     let writingInput = false;
-    const inputQueue: { handle: number; data: string; retry: boolean }[] = [];
+    const inputQueue: { handle: number; data: string; retry: boolean; made: boolean }[] = [];
     const loseInput = () => {
       inputLost.current = true;
       pendingEnter.current = null;
@@ -410,7 +417,7 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
       try {
         // Process even dropped input in order so its Enter ends the sequence.
         for (let next = inputQueue.shift(); next && !disposed; next = inputQueue.shift()) {
-          const { handle, data, retry } = next;
+          const { handle, data, retry, made } = next;
           const enter = data === '\r';
           if (discard || reconnecting || (enter && inputLost.current)) {
             dropInput(data);
@@ -421,8 +428,9 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
             if (enter && !disposed) setNotice(n => n === INPUT_DROPPED_NOTICE ? '' : n);
           } catch (error) {
             if (disposed) return;
-            // A focus or mouse report the app held back for a banner (MCR-180): nobody typed it
-            if (isHeldRefusal(error)) continue;
+            // A focus or mouse report the app held back for a banner (MCR-180), or a reply or report the
+            // terminal made that met the hold: nobody typed it, so no notice and no Enter dropped for it
+            if (isHeldRefusal(error) || (made && isBannerRefusal(error))) continue;
             const message = err(error);
             if (!enter) loseInput();
             if (!discard && retry && message.startsWith('The terminal is detached') && shown.current) {
@@ -441,8 +449,8 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
         if (!disposed && (discard || reconnecting)) setFresh(n => n + 1);
       }
     };
-    const sendInput = (handle: number, data: string, retry: boolean) => {
-      inputQueue.push({ handle, data, retry });
+    const sendInput = (handle: number, data: string, retry: boolean, made = false) => {
+      inputQueue.push({ handle, data, retry, made });
       void flushInput();
     };
     view.listen({
@@ -491,8 +499,10 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
 
     const typed = t.onData(data => {
       if (disposed) return;
+      const made = madeByTerminal(data, keyData === data);
+      keyData = null;
       if (view.handle !== null && ((!discard && !reconnecting) || (shown.current && writingInput))) {
-        sendInput(view.handle, data, true);
+        sendInput(view.handle, data, true, made);
       } else if (shown.current) {
         if (data === '\r' && !discard && !reconnecting && !inputLost.current) {
           pendingEnter.current = { id, retry: true };

@@ -4,7 +4,7 @@
     [1, "click"],
     [3, "click"],
     [25, "click"],
-    [22, null],
+    [22, "scroll"],
     [2, null],
     [4, null],
     [5, null],
@@ -158,6 +158,72 @@
         { "event": 2, "snapshot": { "at": 10, "held": true, "session": "r2" } },
         { "ack": true, "expect": "held" },
         { "write": "\u001b[<64;10;5M", "expect": "held" }
+      ]
+    },
+    {
+      "name": "17684 P2: a scroll after the click closes keys too, quietly, until the hold ends; the terminal's answers still go",
+      "steps": [
+        { "click": "r2" },
+        { "event": 22, "snapshot": { "at": 10, "held": true, "session": "r2" } },
+        { "write": "\u001b[A", "expect": "held" },
+        { "write": "\u001b[B", "expect": "held" },
+        { "write": "\u001bOA", "expect": "held" },
+        { "write": "2", "expect": "held" },
+        { "write": "\r", "expect": "held" },
+        { "write": "\u001b[<64;10;5M", "expect": "held" },
+        { "ack": true, "expect": "held" },
+        { "write": "\u001b[12;40R", "expect": "allow" },
+        { "write": "\u001b[1;2R", "expect": "allow" },
+        { "write": "\u001b]11;rgb:1e1e/1e1e/1e1e\u001b\\", "expect": "allow" }
+      ]
+    },
+    {
+      "name": "17684 P2: a key in flight after the click, with no scroll since, passes",
+      "steps": [
+        { "click": "r2" },
+        { "event": 5 },
+        { "write": "\u001b[A", "expect": "allow" },
+        { "write": "2", "expect": "allow" }
+      ]
+    },
+    {
+      "name": "17684 P2: after a scroll, a mouse-down ends the hold and keys go",
+      "steps": [
+        { "click": "r2" },
+        { "event": 22 },
+        { "write": "\u001b[A", "expect": "held" },
+        { "event": 1, "snapshot": { "at": 40, "held": false, "session": null } },
+        { "write": "\u001b[A", "expect": "allow" },
+        { "write": "2", "expect": "allow" },
+        { "ack": true, "expect": "allow" }
+      ]
+    },
+    {
+      "name": "17684 P2: after a scroll, a key-down ends the hold on acks, and keys wait for a click",
+      "steps": [
+        { "click": "r2" },
+        { "event": 22 },
+        { "event": 10, "snapshot": { "at": 30, "held": false, "session": null } },
+        { "ack": true, "expect": "allow" },
+        { "write": "\u001b[A", "expect": "click" },
+        { "event": 22 },
+        { "write": "\u001b[A", "expect": "click" },
+        { "event": 3 },
+        { "write": "\u001b[A", "expect": "allow" }
+      ]
+    },
+    {
+      "name": "17684 P2: a newer click keeps the scroll's closing of keys; a scroll with no hold closes nothing",
+      "steps": [
+        { "event": 22 },
+        { "write": "\u001b[A", "expect": "allow" },
+        { "click": "r2" },
+        { "event": 22 },
+        { "click": "r3", "snapshot": { "at": 50, "held": true, "session": "r3" } },
+        { "write": "\u001b[A", "expect": "held" },
+        { "event": 1 },
+        { "event": 22 },
+        { "write": "\u001b[A", "expect": "allow" }
       ]
     },
     {

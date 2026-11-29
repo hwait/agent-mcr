@@ -21,7 +21,11 @@ import { documentWindowPath } from './documentWindow';
  *   physical event that ended the native hold (a scroll ends nothing: momentum
  *   after an earlier scroll and fingers resting on a trackpad come as scrolls);
  * - a refusal that starts with "Held:" is taken quietly where the page sent on
- *   its own (`isHeldRefusal`), and shown where the operator asked.
+ *   its own (`isHeldRefusal`), and shown where the operator asked; so is a
+ *   refused reply or report the terminal made (`madeByTerminal`): nobody typed
+ *   it, so it is no lost input;
+ * - while it stands, xterm gets no wheel that it would turn into keys or a
+ *   report (TerminalPane): after a scroll the app refuses keys too.
  */
 export type BannerSnapshot = { at: number; held: boolean; session: string | null };
 
@@ -55,9 +59,27 @@ export function applyBanner(next: unknown): boolean {
   return true;
 }
 
+const said = (error: unknown) => String(error instanceof Error ? error.message : error);
+
 /** Whether an error is the app's refusal while a banner's hold stands. */
 export function isHeldRefusal(error: unknown): boolean {
-  return String(error instanceof Error ? error.message : error).startsWith('Held:');
+  return said(error).startsWith('Held:');
+}
+
+/** Whether an error is either of the hold's refusals: the one above, or keys before a click (banner.rs `CLICK_FIRST`). */
+export function isBannerRefusal(error: unknown): boolean {
+  return isHeldRefusal(error) || said(error).startsWith('Click into the terminal to type there:');
+}
+
+/**
+ * Whether terminal input is something the terminal made, not the operator's
+ * typing: one escape sequence (CSI or SS3: a reply to the agent's question, a
+ * report, the arrows xterm makes of a wheel) that no key press sent. A key
+ * press is told by xterm's `onKey` just before its data (`keyed`); a paste or
+ * a composed text is never one bare sequence.
+ */
+export function madeByTerminal(data: string, keyed: boolean): boolean {
+  return !keyed && /^\x1b(\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|O[\x40-\x7e])$/.test(data);
 }
 
 /** A focus into a terminal while the hold stands: turned away before xterm hears of it. */

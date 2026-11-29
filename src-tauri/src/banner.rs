@@ -11,11 +11,15 @@
 //! `terminal_input` refuses the reports that speak for the operator's
 //! presence (focus and mouse reports). Keys pass: a key after the click comes
 //! with a key-down that ended the hold first, so a key that meets the hold was
-//! typed before the click. A newer click replaces the token and keeps the
-//! hold. Only the operator's own input ends it, as an `NSEvent` local monitor
-//! sees it (`input_of`): a key-down ends it for acknowledgements, and keys
-//! still reach no session until a mouse button goes down (`Unclicked`), so a
-//! key that ended the hold, and the Enter after it, cannot answer a menu in a
+//! typed before the click. That holds only until the first scroll after the
+//! click: xterm turns a wheel over a full-screen program that does not track
+//! the mouse (less, man) into Up and Down keys, so from that scroll until the
+//! hold ends keys are refused too, quietly (`Scrolled`); the terminal's
+//! answers still go. A newer click replaces the token and keeps the hold.
+//! Only the operator's own input ends it, as an `NSEvent` local monitor sees
+//! it (`input_of`): a key-down ends it for acknowledgements, and keys still
+//! reach no session until a mouse button goes down (`Unclicked`), so a key
+//! that ended the hold, and the Enter after it, cannot answer a menu in a
 //! terminal nobody clicked into. A mouse-down ends it whole. A scroll ends
 //! nothing: momentum after a scroll made before the click, and fingers resting
 //! on a trackpad, come as scroll events too. Without the monitor the app
@@ -109,21 +113,26 @@ pub fn report_kind(data: &str) -> Option<Report> {
     }
 }
 
-/// The operator's own input, as the app's `NSEvent` monitor sees it.
+/// What the app's `NSEvent` monitor sees: the operator's own input, and
+/// scrolls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Input {
     Key,
     Click,
+    /// Not the operator's word (momentum and resting fingers come as scrolls
+    /// too), so it ends nothing; but xterm may turn it into keys
+    Scroll,
 }
 
 /// The input an `NSEvent` type is, by its raw value (`NSEventType`): a
-/// key-down or a mouse button down. None for anything else: a scroll, a
+/// key-down, a mouse button down or a scroll. None for anything else: a
 /// move, a drag, a button going up, a modifier alone, app-defined events.
 pub fn input_of(event_type: usize) -> Option<Input> {
     match event_type {
         10 => Some(Input::Key),
         // left, right and other mouse down
         1 | 3 | 25 => Some(Input::Click),
+        22 => Some(Input::Scroll),
         _ => None,
     }
 }
@@ -146,6 +155,9 @@ enum State {
     Open,
     /// A banner click stands, and the operator has not acted since
     Held,
+    /// As `Held`, and a scroll came since the click: xterm may have made keys
+    /// of it, so keys reach no session either until the hold ends
+    Scrolled,
     /// The operator typed since, and has not clicked: keys reach no session yet
     Unclicked,
 }
@@ -185,21 +197,28 @@ impl Hold {
         if !self.armed || at <= self.at {
             return None;
         }
-        self.state = State::Held;
+        // A scroll seen while the hold stands counts until the hold ends: keys it made may still be on their way
+        self.state = if self.state == State::Scrolled { State::Scrolled } else { State::Held };
         self.session = session;
         self.at = at;
         Some(self.snapshot())
     }
 
-    /// The operator's own input at `at`: the page's word when the hold on
-    /// acknowledgements and focus ended with it.
+    /// The operator's own input, or a scroll, at `at`: the page's word when
+    /// the hold on acknowledgements and focus ended with it.
     pub fn input(&mut self, input: Input, at: u64) -> Option<Snapshot> {
-        let held = self.state == State::Held;
+        let held = self.held();
         self.state = match (self.state, input) {
             (State::Open, _) => return None,
+            // A scroll ends nothing; while the hold stands, it closes keys too
+            (State::Held | State::Scrolled, Input::Scroll) => State::Scrolled,
+            (state, Input::Scroll) => state,
             (_, Input::Click) => State::Open,
             (_, Input::Key) => State::Unclicked,
         };
+        if self.held() {
+            return None;
+        }
         if !held {
             return None;
         }
@@ -208,8 +227,12 @@ impl Hold {
         Some(self.snapshot())
     }
 
+    fn held(&self) -> bool {
+        matches!(self.state, State::Held | State::Scrolled)
+    }
+
     pub fn snapshot(&self) -> Snapshot {
-        let held = self.state == State::Held;
+        let held = self.held();
         Snapshot { at: self.at, held, session: if held { self.session.clone() } else { None } }
     }
 
@@ -217,12 +240,16 @@ impl Hold {
     pub fn check(&self, exit: Exit) -> Result<(), &'static str> {
         match (self.state, exit) {
             (State::Open, _) => Ok(()),
-            (State::Held, Exit::Ack) => Err(HELD),
+            (State::Held | State::Scrolled, Exit::Ack) => Err(HELD),
             (State::Unclicked, Exit::Ack) => Ok(()),
             (state, Exit::Write(data)) => match (state, report_kind(data)) {
                 (_, Some(Report::Presence)) => Err(HELD),
                 // A key that meets the hold was typed before the click; the terminal's answers go as ever
                 (State::Held, _) | (_, Some(Report::Answer)) => Ok(()),
+                // After a scroll, a key may be one xterm made of the wheel: refused quietly. A key-shaped
+                // write is no wheel's (xterm makes only Up and Down of it): an answer, or a key typed before the click
+                (State::Scrolled, Some(Report::KeyShaped)) => Ok(()),
+                (State::Scrolled, _) => Err(HELD),
                 // After a key and before a click: keys, and what a key may have sent
                 _ => Err(CLICK_FIRST),
             },
@@ -259,6 +286,38 @@ pub fn present(snapshot: &Snapshot, tell: impl FnOnce(&Snapshot), bring_forward:
     }
 }
 
+/// What became of the input monitor. Three answers, not an `Option`: a
+/// monitor that could not be installed must not read as "no banners here"
+/// (17684 P3.1), and `?` on AppKit's answer cannot pass for either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Watch {
+    /// Outside a macOS app bundle: no banners, nothing is installed
+    NotHere,
+    Installed,
+    /// AppKit gave no monitor
+    Failed,
+}
+
+/// What installing the monitor came to, on every platform: nothing where
+/// there are no banners (`here` false), else whether `install` gave a monitor,
+/// which is kept for the life of the process.
+fn watched<T>(here: bool, install: impl FnOnce() -> Option<T>) -> Watch {
+    if !here {
+        return Watch::NotHere;
+    }
+    match install() {
+        Some(monitor) => {
+            std::mem::forget(monitor);
+            Watch::Installed
+        }
+        None => Watch::Failed,
+    }
+}
+
+/// The line the app writes when the monitor could not be installed (addition
+/// B; the live check looks for it).
+pub const NO_MONITOR: &str = "banner hold: the input monitor could not be installed; a banner click opens no session";
+
 /// In the app, on the main thread at setup: watch the operator's input,
 /// telling the page when it ends the hold, then hear clicks, handing each
 /// token to `clicked` (on the notification centre's queue). The hold is armed
@@ -266,19 +325,32 @@ pub fn present(snapshot: &Snapshot, tell: impl FnOnce(&Snapshot), bring_forward:
 /// opens nothing, as before MCR-180, and one line says why. Where there are
 /// no banners (outside a macOS app bundle) nothing is installed.
 pub fn listen_in_app(tell: impl Fn(&Snapshot) + 'static, clicked: impl Fn(Snapshot) + Send + Sync + 'static) {
+    listen_with(&HOLD, platform::watch, platform::listen, |line| eprintln!("{line}"), tell, clicked);
+}
+
+/// `listen_in_app` with its hold, the platform's two calls and the log as
+/// arguments, so the tests can take each way through it.
+fn listen_with(
+    hold: &'static Mutex<Hold>,
+    watch: impl FnOnce(Box<dyn Fn(usize)>) -> Watch,
+    listen: impl FnOnce(Clicked),
+    log: impl FnOnce(&str),
+    tell: impl Fn(&Snapshot) + 'static,
+    clicked: impl Fn(Snapshot) + Send + Sync + 'static,
+) {
     let monitor = move |event_type: usize| {
-        let ended = input_of(event_type).and_then(|input| lock(&HOLD).input(input, stamp()));
+        let ended = input_of(event_type).and_then(|input| lock(hold).input(input, stamp()));
         if let Some(snapshot) = ended {
             tell(&snapshot);
         }
     };
-    match platform::watch(Box::new(monitor)) {
-        None => return,
-        Some(true) => lock(&HOLD).arm(),
-        Some(false) => eprintln!("banner hold: the input monitor could not be installed; a banner click opens no session"),
+    match watch(Box::new(monitor)) {
+        Watch::NotHere => return,
+        Watch::Installed => lock(hold).arm(),
+        Watch::Failed => log(NO_MONITOR),
     }
-    platform::listen(Box::new(move |identifier: &str, at: u64| {
-        let issued = lock(&HOLD).click(session_of(identifier).map(str::to_owned), at);
+    listen(Box::new(move |identifier: &str, at: u64| {
+        let issued = lock(hold).click(session_of(identifier).map(str::to_owned), at);
         if let Some(snapshot) = issued {
             clicked(snapshot);
         }
@@ -355,23 +427,18 @@ mod platform {
         std::mem::forget(delegate);
     }
 
-    /// See the operator's key-downs and mouse-downs in every window of the
-    /// app, before AppKit hands them on; main thread only. None outside an app
-    /// bundle, else whether the monitor is in place.
-    pub fn watch(input: Box<dyn Fn(usize)>) -> Option<bool> {
-        if !bundled() {
-            return None;
-        }
-        let mask = NSEventMask::KeyDown | NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
-        let block = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
-            input(unsafe { event.as_ref() }.r#type().0);
-            // Every event goes on as it came
-            event.as_ptr()
-        });
-        let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) }?;
-        // Kept for the life of the process
-        std::mem::forget(monitor);
-        Some(true)
+    /// See the operator's key-downs and mouse-downs, and scrolls, in every
+    /// window of the app, before AppKit hands them on; main thread only.
+    pub fn watch(input: Box<dyn Fn(usize)>) -> super::Watch {
+        super::watched(bundled(), || {
+            let mask = NSEventMask::KeyDown | NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown | NSEventMask::ScrollWheel;
+            let block = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+                input(unsafe { event.as_ref() }.r#type().0);
+                // Every event goes on as it came
+                event.as_ptr()
+            });
+            unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) }
+        })
     }
 
     #[allow(unused_unsafe)]
@@ -409,8 +476,8 @@ mod platform {
 mod platform {
     pub fn listen(_clicked: super::Clicked) {}
 
-    pub fn watch(_input: Box<dyn Fn(usize)>) -> Option<bool> {
-        None
+    pub fn watch(_input: Box<dyn Fn(usize)>) -> super::Watch {
+        super::watched(false, || None::<()>)
     }
 
     pub fn post(_title: &str, _text: &str, _session: Option<&str>, _id: &str) {}
@@ -453,7 +520,7 @@ mod tests {
     fn the_operators_input_is_what_the_shared_table_says() {
         for pair in table()["events"].as_array().unwrap() {
             let (raw, expect) = (pair[0].as_u64().unwrap() as usize, pair[1].as_str());
-            let got = input_of(raw).map(|input| match input { Input::Key => "key", Input::Click => "click" });
+            let got = input_of(raw).map(|input| match input { Input::Key => "key", Input::Click => "click", Input::Scroll => "scroll" });
             assert_eq!(got, expect, "NSEventType {raw}");
         }
     }
@@ -496,6 +563,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// What `listen_with` did: the hold, the lines logged, whether it armed, the monitor and the delegate
+    type Listened = (&'static Mutex<Hold>, Vec<String>, bool, Option<Box<dyn Fn(usize)>>, Option<Clicked>);
+
+    /// Each answer of the platform's monitor, through `listen_with`, with a hold of the test's own
+    fn listen_as(watched: Watch) -> Listened {
+        let hold: &'static Mutex<Hold> = Box::leak(Box::new(Mutex::new(Hold::new())));
+        let logged = std::cell::RefCell::new(Vec::new());
+        let monitor = std::cell::RefCell::new(None);
+        let heard = std::cell::RefCell::new(None);
+        listen_with(
+            hold,
+            |input| {
+                *monitor.borrow_mut() = Some(input);
+                watched
+            },
+            |clicked| *heard.borrow_mut() = Some(clicked),
+            |line| logged.borrow_mut().push(line.to_owned()),
+            |_| {},
+            |_| {},
+        );
+        let armed = lock(hold).armed;
+        (hold, logged.into_inner(), armed, monitor.into_inner(), heard.into_inner())
+    }
+
+    /// 17684 P3.1: AppKit giving no monitor is not "no banners here"
+    #[test]
+    fn a_monitor_appkit_did_not_give_is_a_failure_of_its_own() {
+        assert_eq!(watched(true, || None::<()>), Watch::Failed);
+        assert_eq!(watched(true, || Some(())), Watch::Installed);
+        assert_eq!(watched(false, || -> Option<()> { panic!("nothing is installed where there are no banners") }), Watch::NotHere);
+    }
+
+    /// Addition B, and 17684 P3.1: a monitor AppKit did not give says so in the log, arms nothing,
+    /// and a click then issues no token
+    #[test]
+    fn a_monitor_that_could_not_be_installed_is_logged_and_a_click_then_opens_nothing() {
+        let (hold, logged, armed, _, heard) = listen_as(Watch::Failed);
+        assert_eq!(logged, [NO_MONITOR]);
+        assert!(!armed);
+        let heard = heard.expect("clicks are still heard, and issue nothing");
+        heard("session/r2/x", 10);
+        assert_eq!(lock(hold).snapshot(), Snapshot { at: 0, held: false, session: None });
+        // In place: armed, nothing logged, and a click holds
+        let (hold, logged, armed, monitor, heard) = listen_as(Watch::Installed);
+        assert!(logged.is_empty() && armed);
+        heard.unwrap()("session/r2/x", 10);
+        assert_eq!(lock(hold).snapshot(), Snapshot { at: 10, held: true, session: Some("r2".into()) });
+        // The monitor's mouse-down ends it
+        monitor.unwrap()(1);
+        assert!(!lock(hold).snapshot().held);
+        // Not here: nothing installed, nothing logged, no delegate
+        let (_, logged, armed, _, heard) = listen_as(Watch::NotHere);
+        assert!(logged.is_empty() && !armed && heard.is_none());
     }
 
     #[test]

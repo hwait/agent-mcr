@@ -25,7 +25,7 @@ vi.mock('@xterm/xterm', async () => {
     registerLinkProvider() { return { dispose() {} }; }
     registerDecoration() { return undefined; }
     onRender() { return { dispose() {} }; }
-    attachCustomKeyEventHandler() {}
+    attachCustomKeyEventHandler() {} attachCustomWheelEventHandler() {}
     focus() { this.textarea?.focus(); }
     refresh() {}
     hasSelection() { return false; }

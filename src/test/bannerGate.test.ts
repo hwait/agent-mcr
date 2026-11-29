@@ -34,6 +34,13 @@ describe('the fake banner hold, against the table the Rust hold runs', () => {
     });
   });
 
+  it('the page tells both refusals of the hold, and only them', async () => {
+    const { isBannerRefusal, isHeldRefusal } = await import('../utils/bannerHold');
+    expect([HELD, CLICK_FIRST].map(isBannerRefusal)).toEqual([true, true]);
+    expect([HELD, CLICK_FIRST].map(isHeldRefusal)).toEqual([true, false]);
+    expect(isBannerRefusal('The terminal is detached')).toBe(false);
+  });
+
   it('refuses in the words of the app', () => {
     expect(rust).toContain(`pub const HELD: &str = "${HELD}";`);
     expect(rust).toContain(`pub const CLICK_FIRST: &str = "${CLICK_FIRST}";`);
