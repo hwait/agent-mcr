@@ -1,0 +1,159 @@
+name: Release
+
+# A tag v<MAJOR.MINOR.PATCH> builds the macOS preview, publishes it as a
+# GitHub pre-release and updates the cask in lambda-house/homebrew-tap
+# (MCR-251; design in Jira MCR-251 comments 17701, 17705 and 17707).
+# Nothing here runs on a branch push or a pull request: the tag is the
+# owner's, and so is every release.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  macos:
+    # The standard runner only: free in a public repository, where larger
+    # runners are billed (MCR-251 comment 17707). Never a larger label here
+    runs-on: macos-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write      # the release
+      id-token: write      # the provenance attestation
+      attestations: write
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The tag is a version that every file says
+        run: |
+          if ! [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::The tag $TAG is not v<MAJOR.MINOR.PATCH>"
+            exit 1
+          fi
+          scripts/release-version.sh --check "${TAG#v}"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: aarch64-apple-darwin
+
+      - run: npm ci
+
+      # Ad-hoc signed by tauri.conf.json (bundle.macOS.signingIdentity "-"):
+      # no Apple secrets exist yet (MCR-8, MCR-9)
+      - name: Build the app and its disk image
+        run: npm run tauri -- build --bundles app,dmg --target aarch64-apple-darwin
+
+      - name: Check the signature, name the disk image, write SHA256SUMS
+        run: |
+          version=${TAG#v}
+          bundle=src-tauri/target/aarch64-apple-darwin/release/bundle
+          app="$bundle/macos/Agent MCR.app"
+          codesign --verify --deep --strict "$app"
+          if ! codesign -dv "$app" 2>&1 | grep -qx 'Signature=adhoc'; then
+            echo "::error::The app is not ad-hoc signed"
+            exit 1
+          fi
+          if [ "$(lipo -archs "$app/Contents/MacOS/agent-mcr")" != arm64 ]; then
+            echo "::error::The binary is not arm64 only"
+            exit 1
+          fi
+          shopt -s nullglob
+          dmgs=("$bundle"/dmg/*.dmg)
+          if [ ${#dmgs[@]} -ne 1 ]; then
+            echo "::error::Expected one disk image, found ${#dmgs[@]}"
+            exit 1
+          fi
+          mkdir out
+          cp "${dmgs[0]}" "out/Agent-MCR_${version}_aarch64.dmg"
+          (cd out && shasum -a 256 -- * > SHA256SUMS && cat SHA256SUMS)
+
+      # Lets people check a download that Apple did not notarize:
+      # `gh attestation verify <file> --repo lambda-house/agent-mcr`
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: out/Agent-MCR_*.dmg
+
+      - name: Publish the pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=${TAG#v}
+          cat > notes.md <<EOF
+          Agent MCR $version is a preview for Macs with Apple silicon and macOS 26 or later.
+
+          Install it with Homebrew:
+
+              brew install --cask lambda-house/tap/agent-mcr
+
+          or download \`Agent-MCR_${version}_aarch64.dmg\` below and drag Agent MCR to Applications.
+
+          The app is not signed with an Apple Developer ID and not notarized yet, so macOS refuses to open it at first, and may refuse again after an upgrade. Open it once, then allow it in System Settings → Privacy & Security → "Open Anyway" and enter your login password.
+
+          It does not update itself: \`brew upgrade --cask agent-mcr\` installs a newer preview. It runs Claude Code or Codex, which you install on their own.
+
+          \`SHA256SUMS\` lists the disk image's checksum, and \`gh attestation verify Agent-MCR_${version}_aarch64.dmg --repo lambda-house/agent-mcr\` checks that this repository's release workflow built it. What changed is in [CHANGELOG.md](https://github.com/lambda-house/agent-mcr/blob/v${version}/CHANGELOG.md).
+          EOF
+          gh release create "$TAG" out/* --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
+            --title "Agent MCR $version (preview)" --notes-file notes.md
+
+  tap:
+    needs: macos
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Update Casks/agent-mcr.rb in lambda-house/homebrew-tap
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+        run: |
+          if [ -z "$DEPLOY_KEY" ]; then
+            echo "::notice::No HOMEBREW_TAP_DEPLOY_KEY secret: the tap was not updated. The release is published; the cask stays as it was."
+            echo "The tap was not updated: the secret HOMEBREW_TAP_DEPLOY_KEY is not set." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          version=${TAG#v}
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS
+          sha=$(awk -v f="Agent-MCR_${version}_aarch64.dmg" '$2 == f { print $1 }' SHA256SUMS)
+          cask=$(packaging/homebrew/cask.sh "$version" "$sha")
+
+          install -m 600 /dev/null "$RUNNER_TEMP/key"
+          printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/key"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          git clone -q git@github.com:lambda-house/homebrew-tap.git tap
+          printf '%s\n' "$cask" > tap/Casks/agent-mcr.rb
+          cd tap || exit 1
+          git add Casks/agent-mcr.rb
+          if git diff --cached --quiet; then
+            echo "::notice::Casks/agent-mcr.rb already says $version"
+            exit 0
+          fi
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -q -m "agent-mcr $version"
+          git push -q origin HEAD
+          echo "Casks/agent-mcr.rb in lambda-house/homebrew-tap now installs $version." >> "$GITHUB_STEP_SUMMARY"

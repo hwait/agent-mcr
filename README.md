@@ -13,7 +13,20 @@ How it is built: [ARCHITECTURE.md](ARCHITECTURE.md). The design it grows towards
 
 ## Status
 
-Pre-release (0.1.1): macOS on Apple Silicon; Windows support still needs validation on a real Windows machine. Builds are on the [releases page](https://github.com/lambda-house/agent-mcr/releases); they are not signed with a Developer ID and not notarized, so macOS asks you to allow the first launch (System Settings → Privacy & Security → Open Anyway). The app does not update itself.
+Preview (0.x): macOS on Apple silicon. Windows support still needs validation on a real Windows machine. The macOS builds are on the [releases page](https://github.com/lambda-house/agent-mcr/releases) and in Homebrew (below). They are not signed with an Apple Developer ID and not notarized. The app does not update itself.
+
+## Install
+
+```bash
+brew install --cask lambda-house/tap/agent-mcr
+```
+
+- **What you need.** A Mac with Apple silicon and macOS 26 (Tahoe) or later. It also needs Claude Code or Codex, installed on their own. Install Claude Code with `curl -fsSL https://claude.ai/install.sh | bash` or `brew install --cask claude-code`, and Codex with `brew install --cask codex`. Claude Desktop does not add the `claude` command. Agent MCR starts the agents through your login shell, so `claude` or `codex` must run in a new Terminal window.
+- **The first launch.** Agent MCR is a preview and not notarized by Apple yet, so macOS refuses to open it at first. It may refuse again after an upgrade. Open it once, then go to System Settings → Privacy & Security and click **Open Anyway** next to Agent MCR, and enter your login password. Or, from a terminal: `xattr -dr com.apple.quarantine "/Applications/Agent MCR.app"`.
+- **Background processes.** Before it starts its two background processes, the app asks (see Background processes, below).
+- **Upgrades.** `brew upgrade --cask agent-mcr` installs a newer preview. macOS lets Homebrew replace an app only when your terminal has **App Management** permission (System Settings → Privacy & Security → App Management); Homebrew says so when it is missing.
+- **Uninstalling.** `brew uninstall --cask agent-mcr` removes the app and leaves your settings and session history. End your sessions first, then `brew uninstall --zap --cask agent-mcr` also removes the background processes' two LaunchAgent files, settings and session history (`~/Library/Application Support/agent-mcr`) and the app's caches. If you connected memory or Slack, disconnect them in Settings first: their sign-ins are in your Keychain, which Homebrew does not touch.
+- **Versions.** The 0.x versions are previews, published as GitHub pre-releases. Each lists the disk image's SHA-256 in `SHA256SUMS`, and `gh attestation verify <file> --repo lambda-house/agent-mcr` checks that this repository's release workflow built it.
 
 ## Build and run
 
@@ -49,7 +62,7 @@ The app opens on **Sessions**. Reading transcripts is switched on in the app, af
 Hosted agents keep running when the app quits, because they don't run inside it. Two processes of the same binary do that work: the **runner** holds the terminals, the **harness service** tracks sessions and gives agents their tools. macOS starts them through two files in `~/Library/LaunchAgents` (`cc.lambdahouse.agent-mcr.runner.plist` and `…harness.plist`). They listen on sockets private to your user, never on the network, and exit ten minutes after the last session ends.
 
 - The app asks before it installs or starts them. Nothing else can: an outside supervisor is refused until you have allowed them.
-- **Settings → Harnesses** has **Background**: what runs, since when, from which files.
+- **Settings → Harnesses** has **Background processes**: what runs, since when, from which files.
 - **Stop everything** there ends every session and both processes. They stay off until you allow them again.
 - Quit (menu or Cmd-Q) tells you how many sessions keep running and offers to stop them. Quitting from the Dock doesn't ask.
 
@@ -59,7 +72,7 @@ To uninstall: **Remove background items** in the same panel, or from a terminal
 '/Applications/Agent MCR.app/Contents/MacOS/agent-mcr' --stop-background --uninstall
 ```
 
-then move the app to the Trash. Session history and settings stay in `~/Library/Application Support/agent-mcr`; delete that folder to remove them too.
+then move the app to the Trash. Session history and settings stay in `~/Library/Application Support/agent-mcr`; delete that folder to remove them too. Installed with Homebrew, `brew uninstall --zap --cask agent-mcr` does all of this too, but it removes the background processes without asking and without letting the agents save first: end your sessions before you run it, here or with the command above.
 
 ## Supervising from an outside agent
 

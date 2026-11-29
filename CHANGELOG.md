@@ -6,6 +6,9 @@
 - **Background** in the Live view (the footer line) shows both processes, since when they run and their LaunchAgent files, with **Stop everything** (ends every session and both processes; nothing restarts them until you allow it) and **Remove background items** (also deletes the LaunchAgent files).
 - Quit from the menu or with Cmd-Q says how many sessions keep running, and offers **Quit and Stop Them**. Quitting from the Dock does not ask.
 - `agent-mcr --stop-background [--uninstall]` does the same from a terminal, without the app.
+- Homebrew: `brew install --cask lambda-house/tap/agent-mcr` (Apple silicon, macOS 26 or later). A tag builds the disk image, publishes it as a GitHub pre-release with `SHA256SUMS` and a provenance attestation, and updates the cask. `brew uninstall --zap` also removes the background items, settings and session history.
+- The window and its title say Agent MCR.
+- A fresh install no longer offers the team memory sign-in in the Live list, and its "+" menu offers Claude Code, Codex and Terminal without the agent profiles. Both are previews to be turned on later; an install that already has sessions or profiles keeps its profiles in the menu.
 
 ## Agent MCR 0.1.1 (2026-11-17)
 
