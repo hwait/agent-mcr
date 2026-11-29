@@ -13,7 +13,35 @@ How it is built: [ARCHITECTURE.md](ARCHITECTURE.md). The design it grows towards
 
 ## Status
 
-Pre-release (0.1.1): macOS on Apple Silicon; Windows support still needs validation on a real Windows machine. Builds are on the [releases page](https://github.com/lambda-house/agent-mcr/releases); they are not signed with a Developer ID and not notarized, so macOS asks you to allow the first launch (System Settings → Privacy & Security → Open Anyway). The app does not update itself.
+Preview (0.x): macOS on Apple silicon. Windows support still needs validation on a real Windows machine. The macOS builds are on the [releases page](https://github.com/lambda-house/agent-mcr/releases) and in Homebrew (below). They are not signed with an Apple Developer ID and not notarized. The app does not update itself.
+
+## Install
+
+From version 0.2.0 on:
+
+```bash
+brew install --cask lambda-house/tap/agent-mcr
+```
+
+- **What you need.** A Mac with Apple silicon and macOS 26 (Tahoe) or later. It also needs Claude Code or Codex, installed on their own. Install Claude Code with `curl -fsSL https://claude.ai/install.sh | bash` or `brew install --cask claude-code`, and Codex with `brew install --cask codex`. Claude Desktop does not add the `claude` command. Agent MCR starts the agents through your login shell, so `claude` or `codex` must be on the PATH it sets up. With fish as your login shell, Agent MCR uses `/bin/zsh` for them, so a PATH set only in fish's configuration is not seen: set it for zsh as well.
+- **The first launch.** Agent MCR is a preview and not notarized by Apple yet, so macOS refuses to open it at first. It may refuse again after an upgrade. Open it once, then go to System Settings → Privacy & Security and click **Open Anyway** next to Agent MCR, and enter your login password. Or, from a terminal: `xattr -dr com.apple.quarantine "/Applications/Agent MCR.app"`.
+- **Background processes.** Before it starts its two background processes, the app asks (see Background processes, below).
+- **Upgrades.** `brew upgrade --cask agent-mcr` installs a newer preview. macOS lets a terminal replace an app only with **App Management** permission: if an upgrade fails for want of it, allow your terminal under System Settings → Privacy & Security → App Management.
+- **Uninstalling.** First end your sessions and choose **Remove background items** in Settings → Harnesses → Background processes. `brew uninstall --cask agent-mcr` alone quits and removes the app, but leaves the background processes and their sessions running, and their two LaunchAgent files pointing at an app that is gone. `brew uninstall --zap --cask agent-mcr` also removes those files, your settings and session history (`~/Library/Application Support/agent-mcr`) and the app's caches; it stops the background processes without letting the agents save first. If you connected memory or Slack, disconnect them in Settings first: their sign-ins are in your Keychain, which Homebrew does not touch.
+- **Versions.** The 0.x versions are previews, published as GitHub pre-releases. From 0.2.0 on, each lists the disk image's SHA-256 in `SHA256SUMS`, and `gh attestation verify <file> --repo lambda-house/agent-mcr --signer-workflow lambda-house/agent-mcr/.github/workflows/release.yml` checks that this repository's release workflow built it.
+
+## Releases
+
+A release is the owner's. Pushing a tag `vX.Y.Z` on main starts `.github/workflows/release.yml`; it checks the tag, builds the arm64 disk image without any write access, and then waits for the owner's approval in the GitHub environment `release` before it publishes the pre-release and updates the cask in `lambda-house/homebrew-tap`. It refuses to build at all unless that environment exists, has a required reviewer and accepts tags `v*` only, because GitHub would otherwise create it unprotected, and the publish job checks that again before it does anything. The tap's deploy key is a secret of that environment.
+
+The approval stops a release from a pushed tag, and only that. It does not stop a change of the workflow itself from reaching main: main has no branch protection (MCR-195), so whoever can push to main or merge a pull request, which includes a delivering lead session without a prompt, can put a `release.yml` there that publishes without the environment, and a tag on such a commit runs it; so can a version tag moved to an older commit of main whose workflow had no such check (MCR-254). Nor does it stop a program that holds the owner's GitHub token, and agents run as the owner: it can approve the waiting deployment or change the environment.
+
+Once, before the first release (repository admin):
+
+1. Settings → Environments → New environment `release`. Under **Deployment protection rules**, tick **Required reviewers** and add yourself; leave **Prevent self-review** off (you push the tag and approve it); untick **Allow administrators to bypass configured protection rules**. Under **Deployment branches and tags**, choose **Selected branches and tags** and add a **tag** rule `v*`, nothing else.
+2. In the same environment, add the secret `HOMEBREW_TAP_DEPLOY_KEY`: the private half of a deploy key with write access to `lambda-house/homebrew-tap`.
+
+For each release: `scripts/release-version.sh X.Y.Z`, a CHANGELOG entry, a pull request to main; then tag main with `vX.Y.Z`, push the tag, and approve the waiting deployment in the workflow run. If the publish job fails, use **Re-run failed jobs**: it reuses the build, and finds a release that is already published with the same files. The build is kept for 7 days (`retention-days` in the workflow): an approval or a re-run later than that finds nothing to publish and fails, and then only **Re-run all jobs** builds it again.
 
 ## Build and run
 
@@ -49,7 +77,7 @@ The app opens on **Sessions**. Reading transcripts is switched on in the app, af
 Hosted agents keep running when the app quits, because they don't run inside it. Two processes of the same binary do that work: the **runner** holds the terminals, the **harness service** tracks sessions and gives agents their tools. macOS starts them through two files in `~/Library/LaunchAgents` (`cc.lambdahouse.agent-mcr.runner.plist` and `…harness.plist`). They listen on sockets private to your user, never on the network, and exit ten minutes after the last session ends.
 
 - The app asks before it installs or starts them. Nothing else can: an outside supervisor is refused until you have allowed them.
-- **Settings → Harnesses** has **Background**: what runs, since when, from which files.
+- **Settings → Harnesses** has **Background processes**: what runs, since when, from which files.
 - **Stop everything** there ends every session and both processes. They stay off until you allow them again.
 - Quit (menu or Cmd-Q) tells you how many sessions keep running and offers to stop them. Quitting from the Dock doesn't ask.
 
@@ -59,7 +87,7 @@ To uninstall: **Remove background items** in the same panel, or from a terminal
 '/Applications/Agent MCR.app/Contents/MacOS/agent-mcr' --stop-background --uninstall
 ```
 
-then move the app to the Trash. Session history and settings stay in `~/Library/Application Support/agent-mcr`; delete that folder to remove them too.
+then move the app to the Trash. Session history and settings stay in `~/Library/Application Support/agent-mcr`; delete that folder to remove them too. Installed with Homebrew, first remove the background items here, then `brew uninstall --cask agent-mcr`; `brew uninstall --zap --cask agent-mcr` also deletes the settings and session history.
 
 ## Supervising from an outside agent
 

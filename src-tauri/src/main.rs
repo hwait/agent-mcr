@@ -36,6 +36,7 @@ mod auto_mode;
 mod codex_sockets;
 mod harness_preferences;
 mod profiles;
+mod previews;
 mod harness_commands;
 mod session_analysis;
 mod session_analysis_commands;
@@ -1432,6 +1433,34 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         canonicalize(&dir).unwrap()
+    }
+
+    /// MCR-242: the window and the page carry the product's name, as the menu,
+    /// the Dock and the notifications do.
+    #[test]
+    fn the_window_and_the_page_are_titled_with_the_product_name() {
+        let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let mac: serde_json::Value = serde_json::from_str(include_str!("../tauri.macos.conf.json")).unwrap();
+        let name = config["productName"].as_str().unwrap();
+        assert_eq!(name, "Agent MCR");
+        assert_eq!(config["app"]["windows"][0]["title"], name);
+        assert_eq!(mac["app"]["windows"][0]["title"], name);
+        assert!(include_str!("../../index.html").contains(&format!("<title>{name}</title>")));
+    }
+
+    /// MCR-251: the bundle declares the macOS the cask requires and the
+    /// release workflow checks, so a download from the release page does not
+    /// claim an older macOS than Homebrew allows (review 17714 P3-9). The
+    /// scripts are read by whole lines, so a CRLF checkout (Git for Windows'
+    /// `core.autocrlf`) reads the same (review 17716 P2-A).
+    #[test]
+    fn the_bundle_the_cask_and_the_release_check_name_the_same_macos() {
+        let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(config["bundle"]["macOS"]["minimumSystemVersion"], "26.0");
+        let cask = include_str!("../../packaging/homebrew/cask.sh");
+        assert!(cask.lines().any(|line| line.trim() == "depends_on macos: :tahoe"));
+        let check = include_str!("../../packaging/release/check-bundle.sh");
+        assert!(check.lines().any(|line| line.starts_with("[ \"$minimum\" = 26.0 ] ||")));
     }
 
     /// MCR-138: tauri.macos.conf.json replaces the window list of tauri.conf.json

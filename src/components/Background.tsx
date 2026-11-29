@@ -21,7 +21,7 @@ export function BackgroundGate({ stopped, onAllowed }: { stopped: boolean; onAll
     <strong>{stopped ? 'Sessions and background processes are stopped' : 'Agent MCR runs agents in the background'}</strong>
     <p>Two processes of its own keep your agents working when you close or update the app: the <b>runner</b> holds their terminals, the <b>harness service</b> tracks sessions and gives agents their tools.</p>
     <p>{PLATFORM === 'windows' ? <>They are ordinary processes of your user that Agent MCR starts itself; nothing is installed in Windows. They listen</> : <>macOS starts them through two files in <code>~/Library/LaunchAgents</code>. They listen</>} only on sockets private to your user, never on the network, and exit ten minutes after the last session ends.</p>
-    <p>{stopped ? 'Nothing runs now, and nothing starts until you allow it.' : 'Nothing is installed or started until you allow it. You can stop and remove them here at any time.'}</p>
+    <p>{stopped ? 'Nothing runs now, and nothing starts until you allow it.' : 'Nothing is installed or started until you allow it. You can stop and remove them at any time in Settings → Harnesses → Background processes.'}</p>
     <Button variant="primary" size="sm" className="hs-gate-go" disabled={asking} onClick={allow}>{stopped ? 'Start again…' : 'Allow and start…'}</Button>
     {error && <div className="hs-error" role="alert">{error}</div>}
   </div>;

@@ -2,6 +2,17 @@ import { Button } from '@lambda-house/ui';
 import { useStore } from '../store';
 import { connectMemory, disconnectMemory, useMemoryStatus } from '../memoryConnection';
 import { NAME_HINT, useNameField } from './MemoryConnection';
+import type { MemoryStatus } from '../utils/harness';
+
+/**
+ * Whether the card speaks: to a person who signed in before and whose sign-in
+ * lapsed (`signed_out`), or who is signing in now (`connecting`, started in
+ * Settings). A memory that is not connected is offered only while memory is
+ * turned on. The one condition MCR-246's memory switch takes over.
+ */
+export function memoryCardShown(state: MemoryStatus['state'], memoryOn: boolean): boolean {
+  return state === 'signed_out' || state === 'connecting' || (memoryOn && state === 'disconnected');
+}
 
 /**
  * "Connect team memory" at the top of the Live list (MCR-196), while memory
@@ -9,14 +20,18 @@ import { NAME_HINT, useNameField } from './MemoryConnection';
  * status and the poll with Settings, and asks for the name the client
  * registers under, as Settings does: only a service that suggests one takes
  * it. Signing in asks in a native dialog first, as in Settings.
+ *
+ * Memory is a preview (MCR-251, owner's answer in Jira 17707): `memoryOn` is
+ * MCR-246's switch, which nothing passes yet, so a fresh install is offered
+ * no sign-in here (`memoryCardShown`).
  */
-export function MemoryCard() {
+export function MemoryCard({ memoryOn = false }: { memoryOn?: boolean }) {
   const { status, busy, error } = useMemoryStatus();
   const dismissed = useStore(s => s.liveList.memoryCardDismissed);
   const setLiveList = useStore(s => s.setLiveList);
   const name = useNameField(status);
-  // Nothing while the service cannot be asked, once connected, or after "Not now"
-  if (!status || status.state === 'connected' || dismissed) return null;
+  // Nothing while the service cannot be asked, memory is not offered (connected, or a preview not turned on), or after "Not now"
+  if (!status || !memoryCardShown(status.state, memoryOn) || dismissed) return null;
   const connecting = status.state === 'connecting';
   const signedOut = status.state === 'signed_out';
   return <div className="hs-gate hs-memory-card" role="region" aria-label="Team memory">
