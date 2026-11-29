@@ -17,16 +17,29 @@ Preview (0.x): macOS on Apple silicon. Windows support still needs validation on
 
 ## Install
 
+From version 0.2.0 on:
+
 ```bash
 brew install --cask lambda-house/tap/agent-mcr
 ```
 
-- **What you need.** A Mac with Apple silicon and macOS 26 (Tahoe) or later. It also needs Claude Code or Codex, installed on their own. Install Claude Code with `curl -fsSL https://claude.ai/install.sh | bash` or `brew install --cask claude-code`, and Codex with `brew install --cask codex`. Claude Desktop does not add the `claude` command. Agent MCR starts the agents through your login shell, so `claude` or `codex` must run in a new Terminal window.
+- **What you need.** A Mac with Apple silicon and macOS 26 (Tahoe) or later. It also needs Claude Code or Codex, installed on their own. Install Claude Code with `curl -fsSL https://claude.ai/install.sh | bash` or `brew install --cask claude-code`, and Codex with `brew install --cask codex`. Claude Desktop does not add the `claude` command. Agent MCR starts the agents through your login shell, so `claude` or `codex` must be on the PATH it sets up. With fish as your login shell, Agent MCR uses `/bin/zsh` for them, so a PATH set only in fish's configuration is not seen: set it for zsh as well.
 - **The first launch.** Agent MCR is a preview and not notarized by Apple yet, so macOS refuses to open it at first. It may refuse again after an upgrade. Open it once, then go to System Settings → Privacy & Security and click **Open Anyway** next to Agent MCR, and enter your login password. Or, from a terminal: `xattr -dr com.apple.quarantine "/Applications/Agent MCR.app"`.
 - **Background processes.** Before it starts its two background processes, the app asks (see Background processes, below).
-- **Upgrades.** `brew upgrade --cask agent-mcr` installs a newer preview. macOS lets Homebrew replace an app only when your terminal has **App Management** permission (System Settings → Privacy & Security → App Management); Homebrew says so when it is missing.
-- **Uninstalling.** `brew uninstall --cask agent-mcr` removes the app and leaves your settings and session history. End your sessions first, then `brew uninstall --zap --cask agent-mcr` also removes the background processes' two LaunchAgent files, settings and session history (`~/Library/Application Support/agent-mcr`) and the app's caches. If you connected memory or Slack, disconnect them in Settings first: their sign-ins are in your Keychain, which Homebrew does not touch.
-- **Versions.** The 0.x versions are previews, published as GitHub pre-releases. Each lists the disk image's SHA-256 in `SHA256SUMS`, and `gh attestation verify <file> --repo lambda-house/agent-mcr` checks that this repository's release workflow built it.
+- **Upgrades.** `brew upgrade --cask agent-mcr` installs a newer preview. macOS lets a terminal replace an app only with **App Management** permission: if an upgrade fails for want of it, allow your terminal under System Settings → Privacy & Security → App Management.
+- **Uninstalling.** First end your sessions and choose **Remove background items** in Settings → Harnesses → Background processes. `brew uninstall --cask agent-mcr` alone quits and removes the app, but leaves the background processes and their sessions running, and their two LaunchAgent files pointing at an app that is gone. `brew uninstall --zap --cask agent-mcr` also removes those files, your settings and session history (`~/Library/Application Support/agent-mcr`) and the app's caches; it stops the background processes without letting the agents save first. If you connected memory or Slack, disconnect them in Settings first: their sign-ins are in your Keychain, which Homebrew does not touch.
+- **Versions.** The 0.x versions are previews, published as GitHub pre-releases. From 0.2.0 on, each lists the disk image's SHA-256 in `SHA256SUMS`, and `gh attestation verify <file> --repo lambda-house/agent-mcr --signer-workflow lambda-house/agent-mcr/.github/workflows/release.yml` checks that this repository's release workflow built it.
+
+## Releases
+
+A release is the owner's. Pushing a tag `vX.Y.Z` on main starts `.github/workflows/release.yml`; it checks the tag, builds the arm64 disk image without any write access, and then waits for the owner's approval in the GitHub environment `release` before it publishes the pre-release and updates the cask in `lambda-house/homebrew-tap`. It refuses to build at all unless that environment exists, has a required reviewer and accepts tags `v*` only, because GitHub would otherwise create it unprotected. The tap's deploy key is a secret of that environment.
+
+Once, before the first release (repository admin):
+
+1. Settings → Environments → New environment `release`. Under **Deployment protection rules**, tick **Required reviewers** and add yourself; leave **Prevent self-review** off (you push the tag and approve it); untick **Allow administrators to bypass configured protection rules**. Under **Deployment branches and tags**, choose **Selected branches and tags** and add a **tag** rule `v*`, nothing else.
+2. In the same environment, add the secret `HOMEBREW_TAP_DEPLOY_KEY`: the private half of a deploy key with write access to `lambda-house/homebrew-tap`.
+
+For each release: `scripts/release-version.sh X.Y.Z`, a CHANGELOG entry, a pull request to main; then tag main with `vX.Y.Z`, push the tag, and approve the waiting deployment in the workflow run. If the publish job fails, use **Re-run failed jobs**: it reuses the build, and finds a release that is already published with the same files.
 
 ## Build and run
 
@@ -72,7 +85,7 @@ To uninstall: **Remove background items** in the same panel, or from a terminal
 '/Applications/Agent MCR.app/Contents/MacOS/agent-mcr' --stop-background --uninstall
 ```
 
-then move the app to the Trash. Session history and settings stay in `~/Library/Application Support/agent-mcr`; delete that folder to remove them too. Installed with Homebrew, `brew uninstall --zap --cask agent-mcr` does all of this too, but it removes the background processes without asking and without letting the agents save first: end your sessions before you run it, here or with the command above.
+then move the app to the Trash. Session history and settings stay in `~/Library/Application Support/agent-mcr`; delete that folder to remove them too. Installed with Homebrew, first remove the background items here, then `brew uninstall --cask agent-mcr`; `brew uninstall --zap --cask agent-mcr` also deletes the settings and session history.
 
 ## Supervising from an outside agent
 

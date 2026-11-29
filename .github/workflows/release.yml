@@ -1,16 +1,24 @@
 name: Release
 
-# A tag v<MAJOR.MINOR.PATCH> builds the macOS preview, publishes it as a
-# GitHub pre-release and updates the cask in lambda-house/homebrew-tap
-# (MCR-251; design in Jira MCR-251 comments 17701, 17705 and 17707).
-# Nothing here runs on a branch push or a pull request: the tag is the
-# owner's, and so is every release.
+# A tag v<MAJOR.MINOR.PATCH> builds the macOS preview and, once the owner
+# approves it in the GitHub environment `release`, publishes it as a GitHub
+# pre-release and updates the cask in lambda-house/homebrew-tap (MCR-251;
+# design in Jira MCR-251 comments 17701, 17705 and 17707, review 17714).
+# Nothing here runs on a branch push or a pull request.
+#
+# The tag alone decides nothing: `check` refuses to go on unless `release`
+# exists with a required reviewer and accepts tags v* only (GitHub would
+# otherwise create it, unprotected, at the publish job's first use), the
+# build holds no write token, and `publish`, which holds the write token, the
+# OIDC token and the tap's deploy key (a secret of that environment), waits
+# for the reviewer's approval.
+#
+# Every action is pinned by full commit SHA, its release in the comment.
 on:
   push:
     tags: ['v*']
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: release-${{ github.ref }}
@@ -21,41 +29,64 @@ defaults:
     shell: bash
 
 jobs:
-  macos:
-    # The standard runner only: free in a public repository, where larger
-    # runners are billed (MCR-251 comment 17707). Never a larger label here
-    runs-on: macos-latest
-    timeout-minutes: 90
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
-      contents: write      # the release
-      id-token: write      # the provenance attestation
-      attestations: write
+      contents: read   # the checkout
+      actions: read    # "Get an environment" and its deployment branch policies
     env:
       TAG: ${{ github.ref_name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
 
-      - name: The tag is a version that every file says
+      - name: The tag is a version that every file says, on main
         run: |
           if ! [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::The tag $TAG is not v<MAJOR.MINOR.PATCH>"
             exit 1
           fi
           scripts/release-version.sh --check "${TAG#v}"
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "::error::The tag $TAG points at a commit that is not on main"
+            exit 1
+          fi
 
-      - uses: actions/setup-node@v4
+      - name: The environment `release` is protected
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: packaging/release/check-environment.sh "$GITHUB_REPOSITORY" release
+
+  build:
+    needs: check
+    # The standard arm64 runner with the macOS 26 SDK: free in a public
+    # repository, where larger runners (-large, -xlarge) are billed (17707)
+    runs-on: macos-26
+    timeout-minutes: 90
+    # It compiles third-party code (npm, cargo): no write token, no OIDC
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # No caches: a tag run's cache is restored only by the same tag, and
+      # a release's would evict CI's (review 17714 P3-2)
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: lts/*
-          cache: npm
+          package-manager-cache: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master of 2026-11-15
         with:
+          toolchain: stable
           targets: aarch64-apple-darwin
-
-      - uses: swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri -> target
-          key: aarch64-apple-darwin
 
       - run: npm ci
 
@@ -64,41 +95,74 @@ jobs:
       - name: Build the app and its disk image
         run: npm run tauri -- build --bundles app,dmg --target aarch64-apple-darwin
 
-      - name: Check the signature, name the disk image, write SHA256SUMS
+      - name: Check the app, name the disk image, write SHA256SUMS
+        run: packaging/release/check-bundle.sh src-tauri/target/aarch64-apple-darwin/release/bundle "${TAG#v}" out
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Waits here for the owner's approval; the deploy key is this environment's secret
+    environment: release
+    # One tap update at a time, in tag order (review 17714 P3-3)
+    concurrency:
+      group: homebrew-tap
+      cancel-in-progress: false
+    permissions:
+      contents: write      # the release
+      id-token: write      # the provenance attestation
+      attestations: write
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: src
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: out
+
+      - name: The artifact is the disk image SHA256SUMS names, and nothing else
         run: |
           version=${TAG#v}
-          bundle=src-tauri/target/aarch64-apple-darwin/release/bundle
-          app="$bundle/macos/Agent MCR.app"
-          codesign --verify --deep --strict "$app"
-          if ! codesign -dv "$app" 2>&1 | grep -qx 'Signature=adhoc'; then
-            echo "::error::The app is not ad-hoc signed"
+          cd out || exit 1
+          files=$(find . -mindepth 1 -maxdepth 1 -printf '%P\n' | sort | tr '\n' ' ')
+          if [ "$files" != "Agent-MCR_${version}_aarch64.dmg SHA256SUMS " ]; then
+            echo "::error::The build's artifact holds '$files', not the disk image and SHA256SUMS"
             exit 1
           fi
-          if [ "$(lipo -archs "$app/Contents/MacOS/agent-mcr")" != arm64 ]; then
-            echo "::error::The binary is not arm64 only"
-            exit 1
-          fi
-          shopt -s nullglob
-          dmgs=("$bundle"/dmg/*.dmg)
-          if [ ${#dmgs[@]} -ne 1 ]; then
-            echo "::error::Expected one disk image, found ${#dmgs[@]}"
-            exit 1
-          fi
-          mkdir out
-          cp "${dmgs[0]}" "out/Agent-MCR_${version}_aarch64.dmg"
-          (cd out && shasum -a 256 -- * > SHA256SUMS && cat SHA256SUMS)
+          sha256sum --check --strict SHA256SUMS
 
-      # Lets people check a download that Apple did not notarize:
-      # `gh attestation verify <file> --repo lambda-house/agent-mcr`
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: out/Agent-MCR_*.dmg
 
+      # A re-run of this job finds the release already there: it goes on to
+      # the tap when the release holds these very files (review 17714 P3-4)
       - name: Publish the pre-release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           version=${TAG#v}
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --dir published
+            if ! cmp -s published/SHA256SUMS out/SHA256SUMS; then
+              echo "::error::The release $TAG exists with other files than this run built. Use \"Re-run failed jobs\", which keeps the build, or delete the release first."
+              exit 1
+            fi
+            echo "::notice::The release $TAG is already published with these files"
+            exit 0
+          fi
           cat > notes.md <<EOF
           Agent MCR $version is a preview for Macs with Apple silicon and macOS 26 or later.
 
@@ -112,41 +176,28 @@ jobs:
 
           It does not update itself: \`brew upgrade --cask agent-mcr\` installs a newer preview. It runs Claude Code or Codex, which you install on their own.
 
-          \`SHA256SUMS\` lists the disk image's checksum, and \`gh attestation verify Agent-MCR_${version}_aarch64.dmg --repo lambda-house/agent-mcr\` checks that this repository's release workflow built it. What changed is in [CHANGELOG.md](https://github.com/lambda-house/agent-mcr/blob/v${version}/CHANGELOG.md).
+          \`SHA256SUMS\` lists the disk image's checksum, and \`gh attestation verify Agent-MCR_${version}_aarch64.dmg --repo lambda-house/agent-mcr --signer-workflow lambda-house/agent-mcr/.github/workflows/release.yml\` checks that this repository's release workflow built it. What changed is in [CHANGELOG.md](https://github.com/lambda-house/agent-mcr/blob/v${version}/CHANGELOG.md).
           EOF
           gh release create "$TAG" out/* --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
             --title "Agent MCR $version (preview)" --notes-file notes.md
 
-  tap:
-    needs: macos
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    env:
-      TAG: ${{ github.ref_name }}
-    steps:
-      - uses: actions/checkout@v4
-
       - name: Update Casks/agent-mcr.rb in lambda-house/homebrew-tap
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
         run: |
           if [ -z "$DEPLOY_KEY" ]; then
-            echo "::notice::No HOMEBREW_TAP_DEPLOY_KEY secret: the tap was not updated. The release is published; the cask stays as it was."
-            echo "The tap was not updated: the secret HOMEBREW_TAP_DEPLOY_KEY is not set." >> "$GITHUB_STEP_SUMMARY"
+            echo "::notice::The environment release has no HOMEBREW_TAP_DEPLOY_KEY secret: the tap was not updated. The release is published; the cask stays as it was."
+            echo "The tap was not updated: the environment release has no secret HOMEBREW_TAP_DEPLOY_KEY." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           version=${TAG#v}
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS
-          sha=$(awk -v f="Agent-MCR_${version}_aarch64.dmg" '$2 == f { print $1 }' SHA256SUMS)
-          cask=$(packaging/homebrew/cask.sh "$version" "$sha")
+          sha=$(awk -v f="Agent-MCR_${version}_aarch64.dmg" '$2 == f { print $1 }' out/SHA256SUMS)
 
           install -m 600 /dev/null "$RUNNER_TEMP/key"
           printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/key"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
           git clone -q git@github.com:lambda-house/homebrew-tap.git tap
-          printf '%s\n' "$cask" > tap/Casks/agent-mcr.rb
+          src/packaging/homebrew/update-tap.sh "$version" "$sha" tap
           cd tap || exit 1
           git add Casks/agent-mcr.rb
           if git diff --cached --quiet; then

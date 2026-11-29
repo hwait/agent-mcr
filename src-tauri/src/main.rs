@@ -1448,6 +1448,17 @@ mod tests {
         assert!(include_str!("../../index.html").contains(&format!("<title>{name}</title>")));
     }
 
+    /// MCR-251: the bundle declares the macOS the cask requires and the
+    /// release workflow checks, so a download from the release page does not
+    /// claim an older macOS than Homebrew allows (review 17714 P3-9).
+    #[test]
+    fn the_bundle_the_cask_and_the_release_check_name_the_same_macos() {
+        let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(config["bundle"]["macOS"]["minimumSystemVersion"], "26.0");
+        assert!(include_str!("../../packaging/homebrew/cask.sh").contains("depends_on macos: :tahoe\n"));
+        assert!(include_str!("../../packaging/release/check-bundle.sh").contains("[ \"$minimum\" = 26.0 ]"));
+    }
+
     /// MCR-138: tauri.macos.conf.json replaces the window list of tauri.conf.json
     /// (a JSON merge patch replaces arrays whole), so its window must be the same
     /// one plus the overlay title bar, and nothing else may differ.

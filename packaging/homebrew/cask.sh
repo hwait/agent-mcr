@@ -77,8 +77,10 @@ cask "agent-mcr" do
     "Open Anyway" and enter your login password. Or, from a terminal:
       xattr -dr com.apple.quarantine "#{appdir}/Agent MCR.app"
 
-    Agent MCR asks before it starts its background processes. To remove
-    them and the session history as well:
+    Agent MCR asks before it starts its background processes. Uninstalling
+    leaves them and their sessions running: first end your sessions and
+    choose Remove background items in Settings > Harnesses > Background
+    processes. To remove the settings and session history as well:
       brew uninstall --zap agent-mcr
   EOS
 end

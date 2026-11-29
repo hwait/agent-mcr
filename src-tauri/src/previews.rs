@@ -14,15 +14,22 @@ const FILE: &str = "previews.json";
 /// Whether supervision's preview is on: agent profiles in the folder's "+"
 /// menu. Decided once and kept, so the answer does not change when a fresh
 /// install later gets sessions of its own: an install that already has hosted
-/// sessions in its store, or agent profiles of its own (operator files or pins),
-/// starts with it on; a fresh install starts with it off. Ask this before
-/// anything starts the harness service, which writes the store.
+/// sessions in its store, agent profiles of its own (operator files or pins),
+/// or whose person decided about the background processes before (a store kept aside, MCR-99,
+/// or emptied by Forget still counts: review 17714 P3-10) starts with it on; a
+/// fresh install starts with it off. Ask this before anything starts the
+/// harness service, which writes the store, and before the person can allow
+/// the background processes.
+///
+/// Any process of the person can write the file, agents included. That is
+/// fine while it only shapes a menu; when MCR-246 makes it a switch for what
+/// the service does, it needs a native dialog like the other consents.
 pub fn supervision(dir: &Path) -> bool {
     let file = dir.join(FILE);
     if let Some(on) = std::fs::read(&file).ok().and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok()).and_then(|v| v["supervision"].as_bool()) {
         return on;
     }
-    let on = has_sessions(dir) || has_profiles(dir);
+    let on = has_sessions(dir) || has_profiles(dir) || background_decided(dir);
     // Not kept (a folder that cannot be written): asked again next time, same answer while nothing changed
     let _ = std::fs::create_dir_all(dir).and_then(|()| crate::atomic_write(&file, format!("{{\"supervision\": {on}}}\n").as_bytes()));
     on
@@ -35,6 +42,14 @@ fn has_sessions(dir: &Path) -> bool {
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
         .and_then(|store| store["sessions"].as_object().map(|s| !s.is_empty()))
         .unwrap_or(false)
+}
+
+/// The person answered the background question before: `runner::consent`'s
+/// file says allowed, or stopped, which only follows an allow. A fresh install
+/// has none when this is first asked (the question comes after). The
+/// LaunchAgent files that count as allowed there are not read here.
+fn background_decided(dir: &Path) -> bool {
+    dir.join("background.state").is_file()
 }
 
 /// The profiles folder holds anything: an operator's profile file, an
@@ -69,6 +84,19 @@ mod tests {
         let profiles = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(profiles.path().join("profiles/.versions")).unwrap();
         assert!(supervision(profiles.path()));
+
+        // A store kept aside or emptied by Forget, no profiles: the person allowed the background before
+        let allowed = tempfile::tempdir().unwrap();
+        std::fs::write(allowed.path().join("harness-state.json"), r#"{"sessions": {}}"#).unwrap();
+        std::fs::write(allowed.path().join("background.state"), "allowed\n").unwrap();
+        assert!(supervision(allowed.path()));
+    }
+
+    #[test]
+    fn stopped_background_processes_are_a_sign_of_an_earlier_install_too() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("background.state"), "stopped\n").unwrap();
+        assert!(supervision(dir.path()));
     }
 
     #[test]

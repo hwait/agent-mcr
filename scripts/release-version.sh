@@ -22,7 +22,10 @@ if [ $# -ne 1 ] || ! [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   exit 2
 fi
 version=$1
-cd "$(dirname "$0")/.."
+# Itself by its full path, before the cd: run as ../scripts/release-version.sh
+# from another folder, "$0" would name nothing afterwards (review 17714 P3-5)
+self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+cd "$(dirname "$self")/.."
 
 # The version each file says now, read the way the build reads it
 found() {
@@ -47,24 +50,29 @@ fi
 node - "$version" <<'EOF'
 const fs = require('fs');
 const version = process.argv[2];
-// Rewrites only the version fields, keeping each file's layout
-const set = (file, edit) => fs.writeFileSync(file, edit(fs.readFileSync(file, 'utf8')));
+// Every file's new text first, and only then any write: a version this script
+// cannot find in one file leaves all five as they were (review 17714 P3-5)
 const once = (text, pattern, replacement, file) => {
-  if (!pattern.test(text)) throw new Error(`no version found in ${file}`);
+  if (!pattern.test(text)) throw new Error(`no version found in ${file}; nothing was changed`);
   return text.replace(pattern, replacement);
 };
-set('src-tauri/tauri.conf.json', t => once(t, /^(  "version": )"[^"]*"/m, `$1"${version}"`, 'tauri.conf.json'));
-set('package.json', t => once(t, /^(  "version": )"[^"]*"/m, `$1"${version}"`, 'package.json'));
-set('package-lock.json', t => once(
-  once(t, /^(  "version": )"[^"]*"/m, `$1"${version}"`, 'package-lock.json'),
-  /^(    "": \{\n      "name": "agent-mcr",\n      "version": )"[^"]*"/m, `$1"${version}"`, 'package-lock.json (root package)'));
-set('src-tauri/Cargo.toml', t => once(t, /^(\[package\]\nname = "agent-mcr"\nversion = )"[^"]*"/m, `$1"${version}"`, 'Cargo.toml'));
-set('src-tauri/Cargo.lock', t => once(t, /^(name = "agent-mcr"\nversion = )"[^"]*"/m, `$1"${version}"`, 'Cargo.lock'));
+const edits = {
+  'src-tauri/tauri.conf.json': t => once(t, /^(  "version": )"[^"]*"/m, `$1"${version}"`, 'tauri.conf.json'),
+  'package.json': t => once(t, /^(  "version": )"[^"]*"/m, `$1"${version}"`, 'package.json'),
+  'package-lock.json': t => once(
+    once(t, /^(  "version": )"[^"]*"/m, `$1"${version}"`, 'package-lock.json'),
+    /^(    "": \{\n      "name": "agent-mcr",\n      "version": )"[^"]*"/m, `$1"${version}"`, 'package-lock.json (root package)'),
+  'src-tauri/Cargo.toml': t => once(t, /^(\[package\]\nname = "agent-mcr"\nversion = )"[^"]*"/m, `$1"${version}"`, 'Cargo.toml'),
+  'src-tauri/Cargo.lock': t => once(t, /^(name = "agent-mcr"\nversion = )"[^"]*"/m, `$1"${version}"`, 'Cargo.lock'),
+};
+const texts = Object.entries(edits).map(([file, edit]) => [file, edit(fs.readFileSync(file, 'utf8'))]);
+for (const [file, text] of texts) fs.writeFileSync(file, text);
 EOF
-
-"$0" --check "$version"
+"$self" --check "$version"
 cat <<EOF
-Next, for the owner: add a CHANGELOG entry for $version, commit, then
-  git tag v$version && git push origin v$version
-The tag starts .github/workflows/release.yml.
+Next, for the owner: add a CHANGELOG entry for $version and commit it to main
+through a pull request. The owner then tags main with v$version and pushes the
+tag. The tag starts .github/workflows/release.yml, which builds and then waits
+for the owner's approval in the GitHub environment "release" before it
+publishes anything (README, "Releases").
 EOF

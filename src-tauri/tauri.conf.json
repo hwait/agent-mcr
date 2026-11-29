@@ -63,7 +63,8 @@
     "copyright": "© 2026 Lambda House",
     "fileAssociations": [],
     "macOS": {
-      "signingIdentity": "-"
+      "signingIdentity": "-",
+      "minimumSystemVersion": "26.0"
     },
     "windows": {
       "webviewInstallMode": { "type": "downloadBootstrapper" },
