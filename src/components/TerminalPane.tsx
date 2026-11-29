@@ -4,7 +4,7 @@ import { Terminal, type IDecoration, type IMarker } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { Unicode11Addon } from '@xterm/addon-unicode11';
 import '@xterm/xterm/css/xterm.css';
-import { harnessApi, pastedImage, pointerSpans, SESSION_DRAG_TYPE, shellQuote, type TerminalCell } from '../utils/harness';
+import { harnessApi, pastedImage, pointerMatcher, pointerSpans, SESSION_DRAG_TYPE, shellQuote, type NeedLinks, type PointerMatcher, type TerminalCell } from '../utils/harness';
 import { isPaletteKey } from '../utils/platform';
 import { excerptFromSelection } from '../utils/taskCopy';
 import { isCopyKey, isTaskKey, terminalTask, type TerminalTask } from '../utils/terminalTask';
@@ -104,7 +104,7 @@ class TerminalView {
  * with no text is saved and its path typed. Ctrl-V reaches the agent as ^V
  * (Claude Code reads the clipboard image itself).
  */
-export default function TerminalPane({ id, name, active, focusOnMount = false, onQuit, isSession, onSession, focusAt, onFocused }: {
+export default function TerminalPane({ id, name, active, focusOnMount = false, onQuit, isSession, onSession, needs, onNeed, focusAt, onFocused }: {
   id: string; active: boolean;
   /** The selected pane may take the keyboard when it mounts. */
   focusOnMount?: boolean;
@@ -116,6 +116,10 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
   isSession?: (id: string) => boolean;
   /** A click on such a link */
   onSession?: (id: string) => void;
+  /** The open needs: `need:<part>/<id>`, and a bare id of this session's own, are then links (MCR-219) */
+  needs?: NeedLinks;
+  /** A click on a need link, with its part and id. It opens the need's card and answers nothing */
+  onNeed?: (part: string, id: string) => void;
   /** Changes when this terminal is to take the keyboard, as after a click on a link to its session */
   focusAt?: number;
   /** It took the keyboard for `focusAt`: the request is served and must not be handed to a later mount */
@@ -123,8 +127,13 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
 }) {
   const quit = useRef(onQuit);
   quit.current = onQuit;
-  const sessions = useRef({ isSession, onSession, onFocused });
-  sessions.current = { isSession, onSession, onFocused };
+  const sessions = useRef({ isSession, onSession, needs, onNeed, onFocused });
+  sessions.current = { isSession, onSession, needs, onNeed, onFocused };
+  // What is a link now: sessions that run, needs that are open
+  const matcher = (): PointerMatcher | null => {
+    const { isSession: known, needs: open } = sessions.current;
+    return known || open ? pointerMatcher(known, open) : null;
+  };
   // Looks at the pointers on screen again (MCR-106)
   const pointers = useRef<() => void>(() => {});
   const host = useRef<HTMLDivElement>(null);
@@ -219,8 +228,9 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
     const claim = () => { terminalTask.current = mine; };
     t.textarea?.addEventListener('focus', claim);
     term.current = t; fit.current = f;
-    // A session pointer in the output is a link to that session (MCR-82).
-    // A line the terminal wrapped is read whole, so a pointer cut by the wrap is one link
+    // A session pointer in the output is a link to that session (MCR-82), a
+    // need pointer to that need's card in the cockpit (MCR-219). A line the
+    // terminal wrapped is read whole, so a pointer cut by the wrap is one link
     const buffer = () => t.buffer.active;
     const cellsOf = (y: number): TerminalCell[] => {
       const line = buffer().getLine(y);
@@ -232,7 +242,7 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
       return cells;
     };
     // The rows of the line that row `y` (0-based, in the buffer) belongs to
-    const lineAt = (y: number) => {
+    const lineAt = (y: number, match: PointerMatcher) => {
       let first = y;
       while (first > 0 && buffer().getLine(first)?.isWrapped) first--;
       let last = y;
@@ -242,14 +252,14 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
       let text = '';
       for (let row = first; row <= last; row++) text += buffer().getLine(row)?.translateToString(false) ?? '';
       const rows: TerminalCell[][] = [];
-      if (text.includes('mcr:')) for (let row = first; row <= last; row++) rows.push(cellsOf(row));
+      if (match(text).length) for (let row = first; row <= last; row++) rows.push(cellsOf(row));
       return { first, last, rows };
     };
     const links = t.registerLinkProvider({
       provideLinks(y, done) {
-        const known = sessions.current.isSession;
+        const known = matcher();
         if (!known || !buffer().getLine(y - 1)) return done(undefined);
-        const { first, rows } = lineAt(y - 1);
+        const { first, rows } = lineAt(y - 1, known);
         const found = pointerSpans(rows, known)
           .filter(p => p.cells.some(c => first + c.row === y - 1))
           .map(p => {
@@ -258,7 +268,11 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
               // Columns and rows are 1-based; the end is the pointer's last cell
               range: { start: { x: start.x + 1, y: first + start.row + 1 }, end: { x: end.x + end.width, y: first + end.row + 1 } },
               text: p.text,
-              activate: () => sessions.current.onSession?.(p.id),
+              activate: () => {
+                if (p.kind === 'session') return sessions.current.onSession?.(p.id);
+                const at = p.id.indexOf('/');
+                sessions.current.onNeed?.(p.id.slice(0, at), p.id.slice(at + 1));
+              },
             };
           });
         done(found.length ? found : undefined);
@@ -289,12 +303,12 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
       // full-screen program): marks made there would not be seen. The link and
       // its underline under the mouse work there all the same
       if (buffer().type === 'alternate') return;
-      const known = sessions.current.isSession;
+      const known = matcher();
       const looked = new Set<number>();
       for (let row = start; row <= end; row++) {
         const y = buffer().viewportY + row;
         if (looked.has(y) || !buffer().getLine(y)) continue;
-        const { first, last, rows } = lineAt(y);
+        const { first, last, rows } = lineAt(y, known ?? (() => []));
         for (let r = first; r <= last; r++) looked.add(r);
         const want = known ? pointerSpans(rows, known).flatMap(p => p.cells.map(c => ({ row: first + c.row, x: c.x, width: c.width, id: p.id }))) : [];
         const same = (m: Mark, w: (typeof want)[number]) => m.marker.line === w.row && m.x === w.x && m.width === w.width && m.id === w.id;
@@ -535,8 +549,8 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
     if (active && term.current && import.meta.env.VITE_TERMINAL_WEBGL === '1') return tryWebgl(term.current);
   }, [active, id, fresh]);
 
-  // A session that started or ended changes which pointers are links
-  useEffect(() => { pointers.current(); }, [isSession]);
+  // A session that started or ended, or a need opened or closed, changes which pointers are links
+  useEffect(() => { pointers.current(); }, [isSession, needs]);
 
   useEffect(() => {
     if (!active) return;

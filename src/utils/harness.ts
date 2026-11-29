@@ -674,23 +674,72 @@ export function sessionLinks(text: string, known: (id: string) => boolean): { st
   return found;
 }
 
+/** The open needs a terminal may link to (MCR-219). */
+export interface NeedLinks {
+  /** Whether the cockpit has this need open now: `part` is its publisher's part key (`supervisor` for the root Supervisor) */
+  open: (part: string, id: string) => boolean;
+  /** The part of the session whose terminal this is: its bare need ids are links there, and nowhere else */
+  own?: string;
+}
+
+// Beside a need id stands no letter, digit, `-`, `_` or `/`, nor a `:` before
+// it. A `:` after it ends the word only when what follows is a space or the
+// end of the line ("- mcr205-design: accepting it"); `mcr:<id>` and `a:b` stay plain
+const NEED_ID = '[a-z0-9][a-z0-9_-]{0,39}';
+const NEED_AFTER = '(?![\\p{L}\\p{N}_/-]|:[^\\s])';
+const NEED_FORM = new RegExp(`(?<![\\p{L}\\p{N}_:/-])need:(${NEED_ID})/(${NEED_ID})${NEED_AFTER}`, 'gu');
+const BARE_NEED = new RegExp(`(?<![\\p{L}\\p{N}_:/-])${NEED_ID}${NEED_AFTER}`, 'gu');
+
+/**
+ * The need pointers in a line of terminal text (MCR-219), for open needs only:
+ * `need:<part>/<id>` in any terminal, and a bare `<id>` of the terminal's own
+ * session (`own`) when it stands alone and holds a `-` or a digit, so that a
+ * need called `merge` does not make the word a link in prose. `id` is
+ * `<part>/<id>`.
+ */
+export function needLinks(text: string, needs: NeedLinks): { start: number; end: number; id: string }[] {
+  const found: { start: number; end: number; id: string }[] = [];
+  for (const m of text.matchAll(NEED_FORM)) {
+    if (needs.open(m[1], m[2])) found.push({ start: m.index, end: m.index + m[0].length, id: `${m[1]}/${m[2]}` });
+  }
+  const own = needs.own;
+  if (own) for (const m of text.matchAll(BARE_NEED)) {
+    if (/[-0-9]/.test(m[0]) && needs.open(own, m[0])) found.push({ start: m.index, end: m.index + m[0].length, id: `${own}/${m[0]}` });
+  }
+  return found.sort((a, b) => a.start - b.start);
+}
+
+/** What a pointer names: a session (`mcr:<id>`) or an open need (`<part>/<id>`). */
+export type PointerKind = 'session' | 'need';
+/** The pointers in a line of text, in order: where each stands and what it names. */
+export type PointerMatcher = (text: string) => { start: number; end: number; id: string; kind: PointerKind }[];
+
+/** Session pointers for the ids `isSession` knows, and need pointers for the open `needs` (MCR-219). */
+export function pointerMatcher(isSession?: (id: string) => boolean, needs?: NeedLinks): PointerMatcher {
+  return text => [
+    ...(isSession ? sessionLinks(text, isSession).map(l => ({ ...l, kind: 'session' as const })) : []),
+    ...(needs ? needLinks(text, needs).map(l => ({ ...l, kind: 'need' as const })) : []),
+  ].sort((a, b) => a.start - b.start);
+}
+
 /** One terminal cell as xterm has it: its characters, and how many columns it takes (0: the second half of a wide character). */
 export interface TerminalCell { chars: string; width: number }
 
-/** Where a session pointer stands on screen: per row of the line it is on, the first column and how many columns it covers. */
+/** Where a pointer stands on screen: per row of the line it is on, the first column and how many columns it covers. */
 export interface PointerSpan {
-  id: string; text: string;
+  id: string; kind: PointerKind; text: string;
   /** Rows counted from the line's first row; columns from 0 */
   cells: { row: number; x: number; width: number }[];
 }
 
 /**
- * The session pointers in one line of terminal output, which may run over
- * several rows when the terminal wrapped it (MCR-106: a pointer cut by the
- * wrap is still one pointer). `rows` are the line's rows in order, each as
- * its cells. An empty cell counts as a space.
+ * The pointers in one line of terminal output, which may run over several
+ * rows when the terminal wrapped it (MCR-106: a pointer cut by the wrap is
+ * still one pointer). `rows` are the line's rows in order, each as its
+ * cells. An empty cell counts as a space. `match` finds the pointers in the
+ * line's text (`pointerMatcher`).
  */
-export function pointerSpans(rows: TerminalCell[][], known: (id: string) => boolean): PointerSpan[] {
+export function pointerSpans(rows: TerminalCell[][], match: PointerMatcher): PointerSpan[] {
   let text = '';
   // Where each character of `text` stands
   const at: { row: number; x: number; width: number }[] = [];
@@ -700,7 +749,7 @@ export function pointerSpans(rows: TerminalCell[][], known: (id: string) => bool
     for (let i = 0; i < chars.length; i++) at.push({ row, x, width: cell.width });
     text += chars;
   }));
-  return sessionLinks(text, known).map(link => {
+  return match(text).map(link => {
     const cells: PointerSpan['cells'] = [];
     for (const c of at.slice(link.start, link.end)) {
       const last = cells[cells.length - 1];
@@ -708,7 +757,7 @@ export function pointerSpans(rows: TerminalCell[][], known: (id: string) => bool
         if (c.x >= last.x + last.width) last.width = c.x + c.width - last.x;
       } else cells.push({ row: c.row, x: c.x, width: c.width });
     }
-    return { id: link.id, text: text.slice(link.start, link.end), cells };
+    return { id: link.id, kind: link.kind, text: text.slice(link.start, link.end), cells };
   });
 }
 
