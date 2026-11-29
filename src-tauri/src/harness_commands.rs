@@ -260,6 +260,8 @@ fn service(req: Value) -> Result<Value, String> {
 #[tauri::command]
 pub async fn harness_status() -> Result<Value, String> {
     blocking(|| {
+        // Before the service starts and writes its store, which the first decision reads
+        let supervision = crate::previews::supervision(&config_dir()?);
         let hello = runner::ensure(&socket()?)?;
         let service_info = harness::ensure(&config_dir()?)?;
         let home = dirs::home_dir().map(|h| h.display().to_string()).unwrap_or_default();
@@ -269,8 +271,9 @@ pub async fn harness_status() -> Result<Value, String> {
         let settings = service(json!({"op": "settings"}))?;
         // The service can outlive an app update and return an older settings shape.
         let preferences = crate::harness_preferences::HarnessPreferences::load(&config_dir()?)?;
-        // Agent profiles for the start menu (MCR-126 P2): ids only reach the service, which loads and checks them itself
-        let agent_profiles = crate::profiles::picker(&config_dir()?, &preferences);
+        // Agent profiles for the start menu (MCR-126 P2): ids only reach the service, which loads and checks them itself.
+        // A preview of supervision, offered only while it is on (MCR-251; MCR-246 brings the switch)
+        let agent_profiles = if supervision { crate::profiles::picker(&config_dir()?, &preferences) } else { Vec::new() };
         Ok(json!({ "runner": hello, "service": service_info, "profiles": preferences.profiles(), "agentProfiles": agent_profiles, "supervisorProfile": preferences.supervisor_profile, "home": home, "supervisorCommand": supervisor, "outsideSupervisors": settings["outsideSupervisors"], "codexHooks": settings["codexHooks"], "codexHooksReporting": settings["codexHooksReporting"], "programQuery": settings["programQuery"], "storeNotice": settings["storeNotice"] }))
     })
     .await
@@ -323,6 +326,12 @@ fn confirmed(app: &tauri::AppHandle, title: &str, message: String, ok: &str, war
     dialog.blocking_show()
 }
 
+/// What the background question says. It names where the person stops and
+/// removes the units: Settings → Harnesses → Background processes.
+fn background_question() -> String {
+    format!("Agent MCR runs your agents in two background processes of its own, so they keep working when you close or update the app:\n\n\u{2022} the runner holds the terminals\n\u{2022} the harness service tracks sessions and gives agents their tools\n\n{start} They listen only on sockets private to your user, never on the network, and exit on their own ten minutes after the last session ends.\n\nYou can see, stop and remove them at any time in Settings \u{2192} Harnesses \u{2192} Background processes.", start = if cfg!(windows) { "They are ordinary processes of your user that Agent MCR starts itself; nothing is installed in Windows." } else { "macOS starts them through two files in ~/Library/LaunchAgents and may show a \"Background Items Added\" notice." })
+}
+
 /// Allow the runner and the harness service to be installed and started.
 /// Asked in a native dialog, never granted by the page alone.
 #[tauri::command]
@@ -330,7 +339,7 @@ pub async fn harness_background_allow(app: tauri::AppHandle) -> Result<bool, Str
     blocking(move || {
         let dir = config_dir()?;
         if runner::consent(&dir) != Some(true) {
-            let message = format!("Agent MCR runs your agents in two background processes of its own, so they keep working when you close or update the app:\n\n\u{2022} the runner holds the terminals\n\u{2022} the harness service tracks sessions and gives agents their tools\n\n{start} They listen only on sockets private to your user, never on the network, and exit on their own ten minutes after the last session ends.\n\nYou can see, stop and remove them at any time under Background in the Live view.", start = if cfg!(windows) { "They are ordinary processes of your user that Agent MCR starts itself; nothing is installed in Windows." } else { "macOS starts them through two files in ~/Library/LaunchAgents and may show a \"Background Items Added\" notice." });
+            let message = background_question();
             if !confirmed(&app, "Let Agent MCR run in the background?", message, "Allow", false) {
                 return Ok(false);
             }
@@ -1381,6 +1390,13 @@ pub fn terminal_save_image(request: Request<'_>) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_background_question_names_where_the_units_are_stopped() {
+        let text = background_question();
+        assert!(text.ends_with("You can see, stop and remove them at any time in Settings \u{2192} Harnesses \u{2192} Background processes."), "{text}");
+        assert!(!text.contains("Live view"));
+    }
 
     #[test]
     fn the_changes_folder_is_the_runners_record_of_the_session() {

@@ -36,6 +36,7 @@ mod auto_mode;
 mod codex_sockets;
 mod harness_preferences;
 mod profiles;
+mod previews;
 mod harness_commands;
 mod session_analysis;
 mod session_analysis_commands;
@@ -1432,6 +1433,19 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         canonicalize(&dir).unwrap()
+    }
+
+    /// MCR-242: the window and the page carry the product's name, as the menu,
+    /// the Dock and the notifications do.
+    #[test]
+    fn the_window_and_the_page_are_titled_with_the_product_name() {
+        let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let mac: serde_json::Value = serde_json::from_str(include_str!("../tauri.macos.conf.json")).unwrap();
+        let name = config["productName"].as_str().unwrap();
+        assert_eq!(name, "Agent MCR");
+        assert_eq!(config["app"]["windows"][0]["title"], name);
+        assert_eq!(mac["app"]["windows"][0]["title"], name);
+        assert!(include_str!("../../index.html").contains(&format!("<title>{name}</title>")));
     }
 
     /// MCR-138: tauri.macos.conf.json replaces the window list of tauri.conf.json
