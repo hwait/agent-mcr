@@ -50,7 +50,8 @@ const hosted = (): Hosted => ({ id: 'h1', pid: 1, argv: [], cwd: '/work/repo', s
 let root: Root; let host: HTMLDivElement; let reader: Reader;
 const flush = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); }); };
 const render = (node: React.ReactNode) => act(async () => root.render(<ReaderProvider reader={reader}>{node}</ReaderProvider>));
-const titles = () => [...host.querySelectorAll('.hs-docs-list .hs-stats-name')].map(n => n.textContent);
+/** The titles listed, in `group` ('This folder', 'The agents’ own') or in the whole tab */
+const titles = (group?: string) => [...(group ? host.querySelector(`[role="group"][aria-label="${group}"]`)?.querySelectorAll('.hs-docs-list .hs-stats-name') ?? [] : host.querySelectorAll('.hs-docs-list .hs-stats-name'))].map(n => n.textContent);
 const open = async (title: string) => { await act(async () => [...host.querySelectorAll<HTMLButtonElement>('.hs-docs-list button')].find(b => b.textContent?.includes(title))!.click()); await flush(); };
 const click = async (text: string) => { await act(async () => [...host.querySelectorAll<HTMLAnchorElement>('.markdown-body a')].find(a => a.textContent === text)!.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))); await flush(); };
 
@@ -65,13 +66,26 @@ beforeEach(() => {
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
 
 describe('A session’s agent documents', () => {
-  it('lists only its folder’s documents, by kind, with what changed since they were read', async () => {
+  it('lists its folder’s documents, by kind, with what changed since they were read, then the agents’ own, and no other folder’s', async () => {
     await render(<SessionDocuments folder="/work/repo" active/>); await flush();
-    expect([...host.querySelectorAll('section h4')].map(h => h.textContent)).toEqual(['Instructions · 1', 'Plans · 1 new · 1', 'Skills · 1 new · 1']);
-    expect(titles()).toEqual(['CLAUDE.md', 'Plan', 'ship']);
+    const folder = host.querySelector('[role="group"][aria-label="This folder"]')!;
+    expect([...folder.querySelectorAll('section h4')].map(h => h.textContent)).toEqual(['Instructions · 1', 'Plans · 1 new · 1', 'Skills · 1 new · 1']);
+    expect(titles('This folder')).toEqual(['CLAUDE.md', 'Plan', 'ship']);
+    expect(titles('The agents’ own')).toEqual(['My CLAUDE.md']);
+    expect(titles()).not.toContain('Other CLAUDE.md');
     expect(host.textContent).toContain('Ship a change');
     expect([...host.querySelectorAll('.hs-docs-status')].map(s => s.textContent)).toEqual(['Changed', 'New']);
     expect(host.querySelector<HTMLButtonElement>('.hs-docs-list button')!.title).toBe('CLAUDE.md');
+    // Where reading them is turned off
+    expect(host.textContent).toContain('stop in Settings → Session access');
+  });
+
+  it('in the home folder lists the agents’ own as theirs, and no project below it as the folder’s', async () => {
+    agents.store.setState({ entries: [...ENTRIES, entry('/home/me/.claude/projects/-home-me/memory/MEMORY.md', { kind: 'memory', title: 'Home memory', scope: 'user', folder: '/home/me' })] });
+    await render(<SessionDocuments folder="/home/me" active/>); await flush();
+    expect(titles('This folder')).toEqual(['Home memory']);
+    expect(titles('The agents’ own')).toEqual(['My CLAUDE.md']);
+    expect(host.textContent).toContain('This is your home folder');
   });
 
   it('has them watched while it is on screen, and only then', async () => {
@@ -85,15 +99,16 @@ describe('A session’s agent documents', () => {
 
   it('says so when the folder has none', async () => {
     await render(<SessionDocuments folder="/work/empty" active/>); await flush();
-    expect(titles()).toEqual([]);
+    expect(titles('This folder')).toEqual([]);
     expect(host.textContent).toContain('No agent documents in this folder');
   });
 
-  it('asks before reading them, through the backend’s own question', async () => {
+  it('asks before reading them, through the backend’s own question, and says where it is turned off', async () => {
     agents.store.setState({ enabled: false, entries: [] });
     vi.mocked(enableAgentWorkspace).mockResolvedValue(false);
     await render(<SessionDocuments folder="/work/repo" active/>); await flush();
     expect(titles()).toEqual([]);
+    expect(host.textContent).toContain('turn it off again in Settings → Session access');
     await act(async () => [...host.querySelectorAll('button')].find(b => b.textContent === 'Show agent documents')!.click()); await flush();
     expect(enableAgentWorkspace).toHaveBeenCalledTimes(1);
   });
@@ -105,7 +120,7 @@ describe('A session’s agent documents', () => {
     expect(host.querySelector('.markdown-body h1')?.textContent).toContain('Repo rules');
     // Another folder's document is not opened here
     await click('elsewhere');
-    expect(host.textContent).toContain('is not an agent document of this folder');
+    expect(host.textContent).toContain('is not one of these agent documents');
     expect(host.querySelector('.markdown-body h1')?.textContent).toContain('Repo rules');
     // The browser opens web links; the window never navigates
     await click('the site');
@@ -115,7 +130,28 @@ describe('A session’s agent documents', () => {
     expect(host.querySelector('.markdown-body h1')?.textContent).toContain('The plan');
     expect(host.querySelector('.hs-docs-place')?.textContent).toBe('docs/PLAN.md');
     await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Back to the agent documents"]')!.click()); await flush();
-    expect(titles()).toEqual(['CLAUDE.md', 'Plan', 'ship']);
+    expect(titles('This folder')).toEqual(['CLAUDE.md', 'Plan', 'ship']);
+  });
+
+  it('goes back to the list when the shown document leaves the scan, and stays there when it comes back', async () => {
+    await render(<SessionDocuments folder="/work/repo" active/>); await flush();
+    await open('Plan');
+    expect(host.querySelector('.markdown-body h1')?.textContent).toContain('The plan');
+    await act(async () => agents.store.setState({ entries: ENTRIES.filter(e => e.title !== 'Plan') })); await flush();
+    expect(host.querySelector('.markdown-body')).toBeNull();
+    await act(async () => agents.store.setState({ entries: ENTRIES })); await flush();
+    expect(host.querySelector('.markdown-body')).toBeNull();
+    expect(titles('This folder')).toEqual(['CLAUDE.md', 'Plan', 'ship']);
+  });
+
+  it('opens an agents’ own document and follows a link from the folder’s to it', async () => {
+    FILES['/work/repo/docs/PLAN.md'] = '# The plan\n\nAs [my rules](/home/me/.claude/CLAUDE.md) say.\n';
+    await render(<SessionDocuments folder="/work/repo" active/>); await flush();
+    await open('Plan');
+    await click('my rules');
+    expect(reader.host.readFile).toHaveBeenCalledWith('/home/me/.claude/CLAUDE.md');
+    expect(host.querySelector('.hs-docs-view strong')?.textContent).toBe('My CLAUDE.md');
+    FILES['/work/repo/docs/PLAN.md'] = '# The plan\n\nStep one.\n';
   });
 
   it('is the Changes pane’s second tab, which reads no git while shown and is kept for the next time', async () => {
@@ -124,14 +160,14 @@ describe('A session’s agent documents', () => {
     expect(changesApi.read).toHaveBeenCalledTimes(1);
     expect(host.textContent).toContain('This folder is not in a git work tree.');
     await act(async () => [...host.querySelectorAll('button')].find(b => b.textContent === 'Documents')!.click()); await flush();
-    expect(titles()).toEqual(['CLAUDE.md', 'Plan', 'ship']);
+    expect(titles('This folder')).toEqual(['CLAUDE.md', 'Plan', 'ship']);
     await act(async () => { window.dispatchEvent(new Event('focus')); }); await flush();
     expect(changesApi.read).toHaveBeenCalledTimes(1);
     expect(localStorage.getItem('hs-changes-tab')).toBe('documents');
     // Opened again, the pane shows the documents
     await act(async () => root.render(<ReaderProvider reader={reader}>{null}</ReaderProvider>));
     await render(<ChangesPane session={hosted()} active/>); await flush();
-    expect(titles()).toEqual(['CLAUDE.md', 'Plan', 'ship']);
+    expect(titles('This folder')).toEqual(['CLAUDE.md', 'Plan', 'ship']);
     expect(changesApi.read).toHaveBeenCalledTimes(1);
   });
 });

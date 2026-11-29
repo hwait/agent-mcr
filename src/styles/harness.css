@@ -592,3 +592,8 @@ input.hs-memory-name { min-width: 0; max-width: 100%; height: 24px; padding: 0 6
 .tc-dialog .tc-note { font-size: 12px; }
 .tc-dialog .modal-actions { align-items: center; }
 .tc-keys { margin-right: auto; font-size: 11px; color: var(--text-muted); }
+/* The Documents tab's two groups: the session folder's documents, then the agents' own */
+.hs-docs-group { padding: 8px 0 4px; }
+.hs-docs-group + .hs-docs-group { border-top: 1px solid var(--line); margin-top: 4px; }
+.hs-docs-group > h3 { margin: 0 0 6px; font-size: 11px; font-weight: 600; color: var(--text); }
+.hs-docs-off { margin-top: 8px; }

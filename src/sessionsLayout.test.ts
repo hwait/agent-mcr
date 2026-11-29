@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { beforeEach, describe, expect, it } from 'vitest';
 import { leaves, type LayoutNode } from '@lambda-house/workbench';
-import { defaultLayout, isPanesLayout, LIST_WIDTH, LIST_WIDTH_KEY, useSessionsLayout } from './sessionsLayout';
+import { defaultLayout, fitsView, isPanesLayout, LIST_WIDTH, LIST_WIDTH_KEY, useSessionsLayout } from './sessionsLayout';
 
 const types = (root: LayoutNode) => leaves(root).map(l => l.pane?.type);
 const KEY = 'agent-mcr-sessions-layout';
@@ -56,5 +56,28 @@ describe('Sessions layouts', () => {
     // The Board view is gone: what was kept for it is not read
     expect(Object.keys(layouts)).toEqual(['live', 'slack']);
     expect(Object.keys(focused)).toEqual(['live', 'slack']);
+  });
+});
+
+describe('a saved Integrations layout with a panel it no longer draws', () => {
+  const withBoard: LayoutNode = {
+    kind: 'split', id: 's', dir: 'row', sizes: [{ fr: 1 }, { fr: 1 }],
+    children: [{ kind: 'leaf', id: 'a', pane: { type: 'slack-posts', key: 'slack-posts' } }, { kind: 'leaf', id: 'b', pane: { type: 'board-reports', key: 'board-reports' } }],
+  };
+
+  it('is the view’s default, so no pane is drawn blank', async () => {
+    localStorage.setItem(KEY, JSON.stringify({ version: 1, state: { layouts: { slack: withBoard }, focused: { slack: 'b' } } }));
+    await useSessionsLayout.persist.rehydrate();
+    const { layouts, focused } = useSessionsLayout.getState();
+    expect(types(layouts.slack)).toEqual(['slack-waiting', 'slack-posts', 'slack-received', 'slack-connection']);
+    expect(focused.slack).toBe('waiting');
+  });
+
+  it('is not taken from a change either, while Live takes any panel', () => {
+    const slack = useSessionsLayout.getState().layouts.slack;
+    useSessionsLayout.getState().setLayout('slack', withBoard);
+    expect(useSessionsLayout.getState().layouts.slack).toBe(slack);
+    expect(fitsView('live', withBoard)).toBe(true);
+    expect(fitsView('slack', { ...withBoard, children: [withBoard.kind === 'split' ? withBoard.children[0] : withBoard, { kind: 'leaf', id: 'e', pane: { type: 'empty', key: 'empty-e' } }] } as LayoutNode)).toBe(true);
   });
 });

@@ -5,12 +5,15 @@ import { enableAgents, refreshAgents, useAgents, type AgentEntry, type AgentKind
 import { ErrorBoundary, MarkdownViewer, resolveLinkPath, useReaderContext } from '@lambda-house/reader';
 import { agents, useWatchAgents } from '../agents';
 import { formatAge } from '../utils/agent';
-import { byKind, placeOf, sessionDocuments } from '../utils/sessionDocs';
+import { byKind, documentsOf, placeOf } from '../utils/sessionDocs';
+import { AGENT_DOCUMENTS_SETTING } from './AgentDocumentsAccess';
 
 // The agent documents of a session's folder, in its Changes pane: what was
-// the Documents surface, limited to the folder the session works in. A list
-// by kind, and one document at a time in the reader's rendering (Shiki,
-// Mermaid, "changed since you read it"). Read only: nothing here edits.
+// the Documents surface, limited to the folder the session works in, then the
+// agents' own (utils/sessionDocs.ts). A list by kind, and one document at a
+// time in the reader's rendering (Shiki, Mermaid, "changed since you read
+// it"). Read only: nothing here edits. Reading them is turned off in Settings
+// (AgentDocumentsAccess.tsx).
 
 /** Kinds whose entries show their description (a skill is what it says it does), as in the agents' own list. */
 const DESCRIBED: AgentKind[] = ['rule', 'memory', 'skill', 'agent', 'command'];
@@ -30,11 +33,15 @@ export default function SessionDocuments({ folder, active }: { folder: string; a
   useWatchAgents(active);
   const enabled = useAgents(agents, s => s.enabled);
   const all = useAgents(agents, s => s.entries);
-  const entries = useMemo(() => sessionDocuments(all, folder), [all, folder]);
+  const docs = useMemo(() => documentsOf(all, folder), [all, folder]);
+  const listed = useMemo(() => [...docs.folder, ...docs.own], [docs]);
+  const groups = useMemo(() => ({ folder: byKind(docs.folder), own: byKind(docs.own) }), [docs]);
   const [chosen, setChosen] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   useEffect(() => setChosen(null), [folder]);
-  const shown = chosen ? entries.find(e => e.path === chosen) ?? null : null;
+  const shown = chosen ? listed.find(e => e.path === chosen) ?? null : null;
+  // A document that left the scan goes back to the list, and stays there if it comes back
+  useEffect(() => { if (chosen && enabled && !shown) setChosen(null); }, [chosen, enabled, shown]);
 
   const refresh = useCallback(() => {
     setBusy(true);
@@ -46,12 +53,12 @@ export default function SessionDocuments({ folder, active }: { folder: string; a
     return <div className="hs-docs-intro">
       <Bot size={28} aria-hidden/>
       <p>See what the agents in this folder read and write: <code>CLAUDE.md</code> and <code>AGENTS.md</code>, rules, memory, plans, skills and commands, with what changed since you last looked.</p>
-      <p className="hs-stats-note">Covers the agents' own folders and the folders your sessions work in. Settings, keys and transcripts are never read.</p>
+      <p className="hs-stats-note">Covers the agents' own folders and the folders your sessions work in. Settings, keys and transcripts are never read. You can turn it off again in {AGENT_DOCUMENTS_SETTING}.</p>
       <Button variant="primary" size="sm" onClick={() => enableAgents(agents, reader).catch(e => console.error('Failed to turn on the agent workspace:', e))}>Show agent documents</Button>
     </div>;
   }
   if (enabled === null) return <p className="hs-stats-note">Reading agent documents…</p>;
-  if (shown) return <DocumentView key={shown.path} entry={shown} folder={folder} listed={entries} open={setChosen} back={() => setChosen(null)}/>;
+  if (shown) return <DocumentView key={shown.path} entry={shown} folder={folder} listed={listed} open={setChosen} back={() => setChosen(null)}/>;
 
   return <>
     <header className="hs-changes-head">
@@ -61,9 +68,19 @@ export default function SessionDocuments({ folder, active }: { folder: string; a
         <RotateCw size={12}/>
       </button>
     </header>
-    {entries.length === 0
-      ? <p className="hs-stats-note">No agent documents in this folder: no <code>CLAUDE.md</code>, <code>AGENTS.md</code>, rules, memory, plans or skills.</p>
-      : byKind(entries).map(section => <DocumentList key={section.kind} label={section.label} kind={section.kind} entries={section.entries} folder={folder} open={setChosen}/>)}
+    <div className="hs-docs-group" role="group" aria-label="This folder">
+      <h3>This folder</h3>
+      {docs.home && <p className="hs-stats-note">This is your home folder: the folders below it are other projects, and their documents are not listed here.</p>}
+      {groups.folder.length === 0
+        ? <p className="hs-stats-note">No agent documents in this folder: no <code>CLAUDE.md</code>, <code>AGENTS.md</code>, rules, memory, plans or skills.</p>
+        : groups.folder.map(section => <DocumentList key={section.kind} label={section.label} kind={section.kind} entries={section.entries} folder={folder} open={setChosen}/>)}
+    </div>
+    {groups.own.length > 0 && <div className="hs-docs-group" role="group" aria-label="The agents’ own">
+      <h3>The agents’ own</h3>
+      <p className="hs-stats-note">Read by every session: what Claude Code, Codex and Gemini CLI keep in your home folder.</p>
+      {groups.own.map(section => <DocumentList key={section.kind} label={section.label} kind={section.kind} entries={section.entries} folder={folder} open={setChosen}/>)}
+    </div>}
+    <p className="hs-stats-note hs-docs-off">Agent MCR reads these while you allow it: stop in {AGENT_DOCUMENTS_SETTING}.</p>
   </>;
 }
 
@@ -129,12 +146,12 @@ function DocumentView({ entry, folder, listed, open, back }: {
     if (/^[a-z][a-z0-9+.-]*:/i.test(href) && !/^file:/i.test(href) && !/^[A-Za-z]:[\\/]/.test(href)) return;
     const path = resolveLinkPath(href, entry.path);
     if (listed.some(x => x.path === path)) open(path);
-    else setNote(`${href} is not an agent document of this folder: open it in your editor.`);
+    else setNote(`${href} is not one of these agent documents: open it in your editor.`);
   }, [reader, entry.path, listed, open]);
 
   return <div className="hs-docs-view">
     <header className="hs-changes-head">
-      <Button variant="ghost" size="xs" icon={<ArrowLeft size={13}/>} onClick={back} title="Back to this folder's agent documents" aria-label="Back to the agent documents"/>
+      <Button variant="ghost" size="xs" icon={<ArrowLeft size={13}/>} onClick={back} title="Back to the agent documents" aria-label="Back to the agent documents"/>
       <strong title={entry.path}>{entry.title}</strong>
       <span className="hs-docs-place" title={entry.path}>{placeOf(entry.path, folder)}</span>
     </header>

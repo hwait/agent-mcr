@@ -1,11 +1,13 @@
 import { createReaderStore, type LegacyReaderState, type ReaderSettings } from '@lambda-house/reader';
 import { documentWindowPath, documentWindowReaderStorage } from './utils/documentWindow';
+import { keepTabs } from './readerTabs';
 
 // Agent MCR's reader store (@lambda-house/reader), kept in localStorage under
 // `mdviewer-reader`; its host is in readerHost.ts. The app store imports this
 // module, and this module imports nothing of the app's that does, so the
 // reader always takes its first state from the app's old saved state before
-// the app store rewrites it.
+// the app store rewrites it. The main window keeps the saved tabs but opens
+// none of them: it has no Documents surface (readerTabs.ts).
 
 /** The app store's key: tabs, zoom and the reader settings were kept there before. */
 const APP_STORAGE = 'mdviewer-storage';
@@ -39,8 +41,12 @@ export const READER_STORAGE = 'mdviewer-reader';
 /** Not in tests that run without a DOM. */
 const browserStorage = typeof localStorage === 'undefined' ? null : localStorage;
 
+/** The main window keeps the saved tabs but opens none of them (readerTabs.ts). */
+const mainWindow = browserStorage && !documentWindowPath ? keepTabs(browserStorage) : null;
+
 export const useReader = createReaderStore({
-  storage: browserStorage && (documentWindowPath ? documentWindowReaderStorage(browserStorage) : browserStorage),
+  storage: browserStorage && (documentWindowPath ? documentWindowReaderStorage(browserStorage) : mainWindow!.storage),
   name: READER_STORAGE,
   legacy: documentWindowPath || !browserStorage ? undefined : () => legacyReaderState(browserStorage),
 });
+mainWindow?.hide(useReader);

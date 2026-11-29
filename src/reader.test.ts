@@ -29,10 +29,14 @@ describe('the reader takes over the old saved tabs', () => {
     const { useReader } = await import('./reader');
     const reader = useReader.getState();
     const group = focusedGroupOf(reader);
-    expect(group.tabs.map((t) => t.path)).toEqual(['/a.md', '/b.md']);
-    expect(activeTabOf(group)?.path).toBe('/b.md');
-    expect(group.zoom).toBe(130);
-    expect(reader.scroll[scrollKey(group.id, '/b.md')]).toBe(12);
+    // The main window opens none of them (readerTabs.ts): they are kept as saved
+    expect(group.tabs).toEqual([]);
+    expect(activeTabOf(group)).toBeNull();
+    const saved = JSON.parse(localStorage.getItem('mdviewer-reader') as string).state;
+    expect(saved.groups.main.tabs.map((t: { path: string }) => t.path)).toEqual(['/a.md', '/b.md']);
+    expect(saved.groups.main.activeTabId).toBe('t2');
+    expect(saved.groups.main.zoom).toBe(130);
+    expect(saved.scroll[scrollKey('main', '/b.md')]).toBe(12);
     expect(reader.settings.smoothScroll).toBe(false);
     expect(reader.settings.languageAliases).toEqual({ sc: 'scala' });
     expect(reader.theme).toBe('light');
@@ -50,5 +54,51 @@ describe('the reader takes over the old saved tabs', () => {
   it('when the reader loads first', async () => {
     await import('./reader');
     await check();
+  });
+});
+
+describe('the main window keeps the saved tabs but opens none', () => {
+  const SAVED = {
+    version: 1,
+    state: {
+      groups: {
+        main: { id: 'main', zoom: 120, activeTabId: 'a', tabs: [{ id: 'a', path: '/notes/a.md', title: 'a.md', isDirty: false, isPreview: false }] },
+        g2: { id: 'g2', zoom: 100, activeTabId: 'b', tabs: [{ id: 'b', path: '/notes/b.md', title: 'b.md', isDirty: false, isPreview: false }] },
+      },
+      layout: { kind: 'split', id: 'groups', dir: 'row', children: [{ kind: 'leaf', id: 'main' }, { kind: 'leaf', id: 'g2' }], sizes: [{ fr: 1 }, { fr: 1 }] },
+      focusedGroup: 'g2',
+      scroll: { [scrollKey('main', '/notes/a.md')]: 40 },
+      editMode: false,
+      settings: { smoothScroll: true },
+    },
+  };
+
+  beforeEach(() => {
+    localStorage.clear();
+    localStorage.setItem('mdviewer-reader', JSON.stringify(SAVED));
+    vi.resetModules();
+  });
+
+  it('holds no tab, so nothing can act on a document nobody sees', async () => {
+    const { useReader } = await import('./reader');
+    const reader = useReader.getState();
+    expect(Object.values(reader.groups).flatMap((g) => g.tabs)).toEqual([]);
+    expect(reader.documents).toEqual({});
+    // What the tab commands and the native menu's Export act on: nothing
+    reader.activateTabByIndex(0);
+    reader.navigateBack();
+    expect(activeTabOf(focusedGroupOf(useReader.getState()))).toBeNull();
+  });
+
+  it('writes the reader settings and keeps the tabs, their groups and offsets as saved', async () => {
+    const { useReader } = await import('./reader');
+    useReader.getState().setSettings({ smoothScroll: false });
+    useReader.getState().restoreSession([]);
+    const saved = JSON.parse(localStorage.getItem('mdviewer-reader') as string).state;
+    expect(saved.settings.smoothScroll).toBe(false);
+    expect(saved.groups).toEqual(SAVED.state.groups);
+    expect(saved.layout).toEqual(SAVED.state.layout);
+    expect(saved.focusedGroup).toBe('g2');
+    expect(saved.scroll).toEqual(SAVED.state.scroll);
   });
 });

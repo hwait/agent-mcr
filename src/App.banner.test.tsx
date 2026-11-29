@@ -160,8 +160,12 @@ const termOf = (id: string) => {
   return terms().find(t => t.element?.isConnected && !!pane?.contains(t.element));
 };
 const output = async (id: string, text: string) => { await act(async () => { for (const v of app.views.filter(v => v.id === id)) v.output.onmessage(dataFrame(text)); }); await flush(); };
-const surface = async (name: 'documents' | 'sessions') => { const { useStore } = await import('./store'); await act(async () => useStore.getState().setSurface(name)); await flush(); };
+/** Show a view of Sessions, the main window's one surface: Live, Past (`history`) or Integrations (`slack`) */
+const showView = async (name: 'live' | 'history' | 'slack') => { const { useSessionsView } = await import('./sessionsView'); await act(async () => useSessionsView.getState().show(name)); await flush(); };
+const shownView = async () => (await import('./sessionsView')).useSessionsView.getState().view;
 const shownSurface = async () => (await import('./store')).useStore.getState().surface;
+/** The views a banner's click can come in while Live is not shown; every test that leaves Live runs in both */
+const AWAY = [['Past', 'history'], ['Integrations', 'slack']] as const;
 const row = (name: string) => [...host.querySelectorAll<HTMLButtonElement>('button.hs-item')].find(b => b.textContent?.includes(name))!;
 /** The sessions the panes show, by the name each pane's title starts with */
 const paneTitles = () => [...host.querySelectorAll('.hs-pane-title')].map(t => ['one', 'two', 'three', 'gone'].find(n => t.textContent?.trim().startsWith(n)) ?? t.textContent?.trim());
@@ -211,7 +215,7 @@ const mount = async () => {
 };
 /** r1 is selected in Live, with its terminal, and nothing is marked yet */
 const startOnR1 = async () => {
-  await surface('sessions');
+  await showView('live');
   await mount();
   await operatorClick(row('one'));
   await frame();
@@ -251,13 +255,17 @@ afterEach(async () => {
 const leftWrites = () => app.writes.filter(w => !w.refused);
 const acked = () => app.acks.filter(a => !a.refused);
 
-describe('a click on a banner', () => {
-  it('opens its session in Live from Documents, and sends nothing for the operator until they act', async () => {
+for (const [awayName, awayView] of AWAY) describe(`a click on a banner, Live left for ${awayName}`, () => {
+  /** Leave Live for the other view: the main window has no other surface */
+  const away = () => showView(awayView);
+
+  it(`opens its session in Live from ${awayName}, and sends nothing for the operator until they act`, async () => {
     await startOnR1();
-    await surface('documents');
+    await away();
     app.rows = [session('r1', 'one'), marked(session('r2', 'two'), 6)];
     await bannerClick('r2');
     await frame();
+    expect(await shownView()).toBe('live');
     expect(await shownSurface()).toBe('sessions');
     expect(paneTitles()).toContain('two');
     // r2 is selected and marked: its ack is refused, and nothing else left either
@@ -276,7 +284,7 @@ describe('a click on a banner', () => {
     // r1 has an unread mark and the window lost the focus, so it was not acknowledged
     vi.mocked(document.hasFocus).mockReturnValue(false);
     app.rows = [marked(session('r1', 'one'), 5), session('r2', 'two')];
-    await surface('documents');
+    await away();
     vi.mocked(document.hasFocus).mockReturnValue(true);
     // r1's agent asks for focus reports (its report at that moment goes: nothing is held yet)
     await output('r1', '\x1b[?1004h');
@@ -320,7 +328,7 @@ describe('a click on a banner', () => {
 
   it('addition A: a key that ends the hold reaches no session, and neither does the Enter after it', async () => {
     await startOnR1();
-    await surface('documents');
+    await away();
     await bannerClick('r2');
     await frame();
     expect(paneTitles()).toContain('two');
@@ -364,11 +372,11 @@ describe('a click on a banner', () => {
   it('17375 #2: Escape that closes a dialog is the operator\'s key, and the terminal it gives the keyboard back to still sends no key until a click', async () => {
     await startOnR1();
     await act(async () => { termOf('r1')!.focus(); });
-    await surface('documents');
+    await away();
     await bannerClick(null);
     // The operator's Escape: the hold ends, a dialog may give the keyboard back to the terminal
     await operatorKey('Escape', '\x1b');
-    await surface('sessions');
+    await showView('live');
     await frame();
     await act(async () => { termOf('r1')!.focus(); });
     expect(activeTerminal()).toBe(termOf('r1'));
@@ -423,7 +431,7 @@ describe('a click on a banner', () => {
     await startOnR1();
     app.rows = [marked(session('r1', 'one'), 5), ended(session('r2', 'two'))];
     vi.mocked(document.hasFocus).mockReturnValue(false);
-    await surface('documents');
+    await away();
     vi.mocked(document.hasFocus).mockReturnValue(true);
     await bannerClick('r2');
     await frame();
@@ -468,7 +476,7 @@ describe('a click on a banner', () => {
 
   it('17349 #1: an agent that turns focus reporting on while the hold stands gets no report', async () => {
     await startOnR1();
-    await surface('documents');
+    await away();
     await bannerClick('r2');
     await frame();
     expect(paneTitles()).toContain('two');
@@ -480,7 +488,7 @@ describe('a click on a banner', () => {
 
   it('17665 P2: a scroll after the click, momentum or fingers resting on a trackpad, acknowledges nothing and gives no keyboard', async () => {
     await startOnR1();
-    await surface('documents');
+    await away();
     app.rows = [session('r1', 'one'), marked(session('r2', 'two'), 6)];
     await bannerClick('r2');
     await frame();
@@ -605,7 +613,7 @@ describe('a click on a banner', () => {
 
   it('17369 #3 and 17359 #4: an answer stamped with a later click about no session opens nothing', async () => {
     await startOnR1();
-    await surface('documents');
+    await away();
     const list = later();
     // Every read Live makes on its way back waits
     app.listHolds = Array(8).fill(list.promise);
@@ -623,7 +631,7 @@ describe('a click on a banner', () => {
 
   it('17349 #3: a session started while Live was hidden opens, read fresh after the click', async () => {
     await startOnR1();
-    await surface('documents');
+    await away();
     app.rows = [session('r1', 'one'), session('r2', 'two'), session('r3', 'three')];
     await bannerClick('r3');
     await frame();
@@ -651,7 +659,7 @@ describe('a click on a banner', () => {
 
   it('17349 #3: a session that ended while Live was hidden does not open from the rows Live held', async () => {
     await startOnR1();
-    await surface('documents');
+    await away();
     app.rows = [session('r1', 'one'), ended(session('r2', 'two'))];
     await bannerClick('r2');
     await frame();
@@ -670,9 +678,10 @@ describe('a click on a banner', () => {
 
   it('17338 #2: a click that launched the app opens its session once the page listens', async () => {
     nativeClick('r2');
-    await surface('documents');
+    await away();
     await mount();
     await frame(); await frame();
+    expect(await shownView()).toBe('live');
     expect(await shownSurface()).toBe('sessions');
     expect(paneTitles()).toContain('two');
     expect(acked()).toEqual([]);
@@ -681,9 +690,9 @@ describe('a click on a banner', () => {
   it('addition B: without the input monitor a click issues no token and opens nothing', async () => {
     app.hold.armed = false;
     await startOnR1();
-    await surface('documents');
+    await away();
     await bannerClick('r2');
     await frame();
-    expect(await shownSurface()).toBe('documents');
+    expect(await shownView()).toBe(awayView);
   });
 });
