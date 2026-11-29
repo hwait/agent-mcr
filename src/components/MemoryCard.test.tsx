@@ -1,0 +1,123 @@
+// @vitest-environment happy-dom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { MemoryCard } from './MemoryCard';
+import MemoryConnection from './MemoryConnection';
+import { DEFAULT_LIVE_LIST, memoryApi, type MemoryStatus } from '../utils/harness';
+import { MEMORY_POLL_MS, resetMemoryConnection } from '../memoryConnection';
+import { useStore } from '../store';
+
+vi.mock('../utils/harness', async importOriginal => ({
+  ...await importOriginal<object>(),
+  memoryApi: { status: vi.fn(), connect: vi.fn(), disconnect: vi.fn() },
+  vaultApi: { unlock: vi.fn() },
+}));
+const base: MemoryStatus = { state: 'disconnected', endpoint: 'https://mcp.memory.teob.cc/mcp', since: 0, defaultMemory: 'mcr-agents', problem: null, suggestedName: 'tim' };
+let root: Root; let host: HTMLDivElement;
+const flush = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); }); };
+const card = () => host.querySelector('[aria-label="Team memory"]') as HTMLElement | null;
+const button = (label: string) => [...host.querySelectorAll('button')].find(b => b.textContent === label) as HTMLButtonElement | undefined;
+const field = () => card()?.querySelector('input') as HTMLInputElement | null;
+const type = async (input: HTMLInputElement, text: string) => {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+  await act(async () => { setter.call(input, text); input.dispatchEvent(new Event('input', { bubbles: true })); });
+};
+/** A Connect that the service answers with `status`, and says from then on */
+const connectsTo = (status: MemoryStatus) => vi.mocked(memoryApi.connect).mockImplementation(async () => { vi.mocked(memoryApi.status).mockResolvedValue(status); return status; });
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  resetMemoryConnection();
+  useStore.setState({ liveList: DEFAULT_LIVE_LIST });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+});
+afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi.useRealTimers(); });
+
+it('offers to connect with the suggested name while memory is not connected', async () => {
+  vi.mocked(memoryApi.status).mockResolvedValue(base);
+  await act(async () => root.render(<MemoryCard/>)); await flush();
+  expect(card()!.querySelector('strong')?.textContent).toBe('Connect team memory');
+  expect(card()!.textContent).toContain('if your GitHub team is bound to an organisation there, signing in joins you to it');
+  expect(field()!.value).toBe('tim');
+  expect(field()!.maxLength).toBe(40);
+  expect(card()!.textContent).toContain('Registered as “Agent MCR (your name)”');
+  expect(card()!.textContent).toContain('not a proof of who you are');
+  expect(button('Sign in with GitHub…')).toBeDefined();
+  expect(button('Not now')).toBeDefined();
+});
+
+it('signs in with the name as edited, follows the sign-in and goes once connected', async () => {
+  vi.mocked(memoryApi.status).mockResolvedValue(base);
+  connectsTo({ ...base, state: 'connecting' });
+  await act(async () => root.render(<MemoryCard/>)); await flush();
+  await type(field()!, 'Tim E');
+  vi.useFakeTimers();
+  await act(async () => button('Sign in with GitHub…')!.click());
+  await act(async () => { await Promise.resolve(); });
+  expect(memoryApi.connect).toHaveBeenCalledWith('Tim E');
+  expect(card()!.textContent).toContain('Waiting for the sign-in in your browser');
+  expect(button('Cancel sign-in')).toBeDefined();
+  expect(field()).toBeNull();
+  vi.mocked(memoryApi.status).mockResolvedValue({ ...base, state: 'connected', since: 9, clientName: 'Agent MCR (Tim E)' });
+  await act(async () => { await vi.advanceTimersByTimeAsync(MEMORY_POLL_MS + 100); });
+  expect(card()).toBeNull();
+});
+
+it('stays away once dismissed, until memory has been connected', async () => {
+  vi.mocked(memoryApi.status).mockResolvedValue(base);
+  await act(async () => root.render(<MemoryCard/>)); await flush();
+  await act(async () => button('Not now')!.click());
+  expect(card()).toBeNull();
+  expect(useStore.getState().liveList.memoryCardDismissed).toBe(true);
+  await act(async () => root.unmount());
+  root = createRoot(host);
+  await act(async () => root.render(<MemoryCard/>)); await flush();
+  expect(card()).toBeNull();
+  // A read that shows memory connected answers the card: after a sign-out it comes back
+  vi.mocked(memoryApi.status).mockResolvedValue({ ...base, state: 'connected', since: 3 });
+  await act(async () => { window.dispatchEvent(new Event('focus')); }); await flush();
+  expect(useStore.getState().liveList.memoryCardDismissed).toBe(false);
+  vi.mocked(memoryApi.status).mockResolvedValue({ ...base, state: 'signed_out' });
+  await act(async () => { window.dispatchEvent(new Event('focus')); }); await flush();
+  expect(card()!.querySelector('strong')?.textContent).toBe('Sign in to team memory again');
+});
+
+it('shows nothing when the service cannot be asked', async () => {
+  vi.mocked(memoryApi.status).mockRejectedValue('The harness service is not running');
+  await act(async () => root.render(<MemoryCard/>)); await flush();
+  expect(host.innerHTML).toBe('');
+});
+
+it('offers to sign in again after a sign-out', async () => {
+  vi.mocked(memoryApi.status).mockResolvedValue({ ...base, state: 'signed_out' });
+  connectsTo({ ...base, state: 'connecting' });
+  await act(async () => root.render(<MemoryCard/>)); await flush();
+  expect(card()!.textContent).toContain('no longer valid');
+  await act(async () => button('Sign in again…')!.click()); await flush();
+  expect(memoryApi.connect).toHaveBeenCalledWith('tim');
+});
+
+it('asks for no name when the service suggests none', async () => {
+  const { suggestedName: _, ...older } = base;
+  vi.mocked(memoryApi.status).mockResolvedValue(older);
+  connectsTo({ ...older, state: 'connecting' });
+  await act(async () => root.render(<MemoryCard/>)); await flush();
+  expect(field()).toBeNull();
+  expect(card()!.textContent).not.toContain('Agent MCR (your name)');
+  await act(async () => button('Sign in with GitHub…')!.click()); await flush();
+  expect(memoryApi.connect).toHaveBeenCalledWith(undefined);
+});
+
+it('shares one status and one poll with Settings', async () => {
+  vi.mocked(memoryApi.status).mockResolvedValue({ ...base, state: 'connecting' });
+  vi.useFakeTimers();
+  await act(async () => root.render(<><MemoryCard/><MemoryConnection/></>));
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  expect(card()!.textContent).toContain('Waiting for the sign-in');
+  expect(host.textContent).toContain('Cancel sign-in');
+  const before = vi.mocked(memoryApi.status).mock.calls.length;
+  await act(async () => { await vi.advanceTimersByTimeAsync(MEMORY_POLL_MS * 3 + 100); });
+  expect(vi.mocked(memoryApi.status).mock.calls.length - before).toBe(3);
+});

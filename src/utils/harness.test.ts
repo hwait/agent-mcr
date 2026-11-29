@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { normalizeLiveList } from '../store';
-import { agentProfileTitle, canUnlockStore, DEFAULT_LIVE_LIST, folderVisibility, temporaryFolder, type DirSection, gist, heldNote, hostedLabel, hostedState, pastedImage, pointerSpans, programHint, runningFor, secretStoreName, sessionLinks, sessionReference, sessionSummary, shellQuote, showHostedRow, type Hosted, relationRows, executorsBelow, supervisorChoices, reportGroups, type Report, directorySections, pathBelow, subfolderTag, type Resumable, unframe } from './harness';
+import { agentProfileTitle, canUnlockStore, DEFAULT_LIVE_LIST, folderVisibility, temporaryFolder, type DirSection, gist, heldNote, hostedLabel, hostedState, pastedImage, needLinks, pointerMatcher, pointerSpans, programHint, runningFor, secretStoreName, sessionLinks, sessionReference, sessionSummary, shellQuote, showHostedRow, type Hosted, relationRows, executorsBelow, supervisorChoices, reportGroups, type Report, directorySections, pathBelow, subfolderTag, type Resumable, unframe } from './harness';
 
 const hosted = (over: Partial<Hosted> = {}): Hosted => ({ id: 'a', pid: 1, argv: ['/bin/zsh', '-l', '-i', '-c', 'exec codex'], cwd: '/w', started: 0, cols: 80, rows: 24, title: '', lastOutput: 0, exit: null, meta: {}, ...over });
 
@@ -332,9 +332,9 @@ describe('heldNote', () => {
 
 describe('pointerSpans (MCR-106)', () => {
   const row = (text: string) => [...text].flatMap(c => c.charCodeAt(0) > 0x2e80 ? [{ chars: c, width: 2 }, { chars: '', width: 0 }] : [{ chars: c, width: 1 }]);
-  const live = (id: string) => id === 'a27f56d8749b';
+  const live = pointerMatcher((id: string) => id === 'a27f56d8749b');
   it('gives a pointer its cells, also after wide characters and across a wrapped row', () => {
-    expect(pointerSpans([row('go mcr:a27f56d8749b')], live)).toEqual([{ id: 'a27f56d8749b', text: 'mcr:a27f56d8749b', cells: [{ row: 0, x: 3, width: 16 }] }]);
+    expect(pointerSpans([row('go mcr:a27f56d8749b')], live)).toEqual([{ id: 'a27f56d8749b', kind: 'session', text: 'mcr:a27f56d8749b', cells: [{ row: 0, x: 3, width: 16 }] }]);
     expect(pointerSpans([row('日本 mcr:a27f56d8749b')], live)[0].cells).toEqual([{ row: 0, x: 5, width: 16 }]);
     expect(pointerSpans([row('see: mcr:a27f'), row('56d8749b ok')], live)[0].cells).toEqual([{ row: 0, x: 5, width: 8 }, { row: 1, x: 0, width: 8 }]);
   });
@@ -343,6 +343,48 @@ describe('pointerSpans (MCR-106)', () => {
     const gap = row('mcr:a27f56d8749b');
     gap[6] = { chars: '', width: 1 };
     expect(pointerSpans([gap], live)).toEqual([]);
+  });
+});
+
+describe('need pointers (MCR-219)', () => {
+  const openNeeds = new Set(['supervisor/mcr205-design', 'supervisor/pr18-q2', 'supervisor/merge', '9fe3ce8c726f/mcr193-plan', '9fe3ce8c726f/rel']);
+  const open = (part: string, id: string) => openNeeds.has(`${part}/${id}`);
+  const found = (text: string, own?: string) => needLinks(text, { open, own }).map(l => [text.slice(l.start, l.end), l.id]);
+
+  it('links need:<part>/<id> of an open need in any terminal', () => {
+    expect(found('blocks need:supervisor/pr18-q2.')).toEqual([['need:supervisor/pr18-q2', 'supervisor/pr18-q2']]);
+    expect(found('(need:9fe3ce8c726f/mcr193-plan)', 'a27f56d8749b')).toEqual([['need:9fe3ce8c726f/mcr193-plan', '9fe3ce8c726f/mcr193-plan']]);
+    // Closed, or named by no need: plain text
+    expect(found('need:supervisor/pr18-q3 need:other/pr18-q2')).toEqual([]);
+    // Inside a longer word or path it is not a pointer
+    expect(found('xneed:supervisor/pr18-q2 need:supervisor/pr18-q2x need:supervisor/pr18-q2/more')).toEqual([]);
+  });
+
+  it('links a bare id in its own session\'s terminal only, standing alone and holding a - or a digit', () => {
+    const list = 'Still waiting on you:\n- mcr205-design: accepting it lets me merge #23\n- pr18-q2\n- merge';
+    expect(found(list, 'supervisor')).toEqual([['mcr205-design', 'supervisor/mcr205-design'], ['pr18-q2', 'supervisor/pr18-q2']]);
+    // Another session's terminal: the same ids are its own, or nothing
+    expect(found(list, '9fe3ce8c726f')).toEqual([]);
+    expect(found(list)).toEqual([]);
+    // An id that is a word links nowhere bare, but does in the need: form
+    expect(found('rel and need:9fe3ce8c726f/rel', '9fe3ce8c726f')).toEqual([['need:9fe3ce8c726f/rel', '9fe3ce8c726f/rel']]);
+    // Word edges: a letter, digit, -, _, / or a : before it, or a : that does not end the word after it
+    for (const text of ['xmcr205-design', 'mcr205-designs', '-mcr205-design', 'mcr205-design-', '_pr18-q2', 'pr18-q2_', 'a/pr18-q2', 'pr18-q2/b', 'x:pr18-q2', 'pr18-q2:b', 'Épr18-q2']) {
+      expect(found(text, 'supervisor')).toEqual([]);
+    }
+    expect(found('"pr18-q2", (mcr205-design). pr18-q2:', 'supervisor').map(f => f[0])).toEqual(['pr18-q2', 'mcr205-design', 'pr18-q2']);
+  });
+
+  it('gives a need pointer cut by the wrap the cells of both rows, beside a session pointer', () => {
+    const row = (text: string) => [...text].map(c => ({ chars: c, width: 1 }));
+    const match = pointerMatcher(id => id === 'a27f56d8749b', { open, own: 'supervisor' });
+    expect(pointerSpans([row('ask mcr:a27f56d8749b: need:superv'), row('isor/pr18-q2 or pr18-q2')], match)).toEqual([
+      { id: 'a27f56d8749b', kind: 'session', text: 'mcr:a27f56d8749b', cells: [{ row: 0, x: 4, width: 16 }] },
+      { id: 'supervisor/pr18-q2', kind: 'need', text: 'need:supervisor/pr18-q2', cells: [{ row: 0, x: 22, width: 11 }, { row: 1, x: 0, width: 12 }] },
+      { id: 'supervisor/pr18-q2', kind: 'need', text: 'pr18-q2', cells: [{ row: 1, x: 16, width: 7 }] },
+    ]);
+    // No needs known, or none open: only the session pointer
+    expect(pointerSpans([row('need:supervisor/pr18-q2 pr18-q2')], pointerMatcher(() => false))).toEqual([]);
   });
 });
 
@@ -406,8 +448,13 @@ describe('the Live list choices as stored (MCR-107)', () => {
     expect(normalizeLiveList(undefined)).toEqual(DEFAULT_LIVE_LIST);
     expect(normalizeLiveList('rubbish')).toEqual(DEFAULT_LIVE_LIST);
     expect(normalizeLiveList({ hiddenFolders: ['/a', 7, null, { x: 1 }], shownFolders: 'not a list', hiddenSessions: [['nested']], hideNoise: 'yes' }))
-      .toEqual({ hiddenFolders: ['/a'], shownFolders: [], hiddenSessions: [], hideNoise: true });
+      .toEqual({ hiddenFolders: ['/a'], shownFolders: [], hiddenSessions: [], hideNoise: true, memoryCardDismissed: false });
     expect(normalizeLiveList({ hideNoise: false }).hideNoise).toBe(false);
+  });
+  it('keeps the memory card\'s dismissal (MCR-196), and only as a switch', () => {
+    expect(normalizeLiveList({ memoryCardDismissed: true }).memoryCardDismissed).toBe(true);
+    expect(normalizeLiveList({ memoryCardDismissed: 'yes' }).memoryCardDismissed).toBe(false);
+    expect(normalizeLiveList({ hiddenFolders: ['/a'] }).memoryCardDismissed).toBe(false);
   });
 });
 
