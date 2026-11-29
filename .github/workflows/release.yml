@@ -11,7 +11,9 @@ name: Release
 # otherwise create it, unprotected, at the publish job's first use), the
 # build holds no write token, and `publish`, which holds the write token, the
 # OIDC token and the tap's deploy key (a secret of that environment), waits
-# for the reviewer's approval.
+# for the reviewer's approval and checks the environment again before it
+# does anything, because a re-run of `publish` alone skips `check` (review
+# 17716 P3-2).
 #
 # Every action is pinned by full commit SHA, its release in the comment.
 on:
@@ -98,6 +100,8 @@ jobs:
       - name: Check the app, name the disk image, write SHA256SUMS
         run: packaging/release/check-bundle.sh src-tauri/target/aarch64-apple-darwin/release/bundle "${TAG#v}" out
 
+      # Kept 7 days: an approval or a re-run of `publish` later than that
+      # finds no build and fails; then re-run all jobs (review 17716 P3-4)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release
@@ -119,6 +123,7 @@ jobs:
       contents: write      # the release
       id-token: write      # the provenance attestation
       attestations: write
+      actions: read        # the environment check, again
     env:
       TAG: ${{ github.ref_name }}
     steps:
@@ -126,6 +131,15 @@ jobs:
         with:
           persist-credentials: false
           path: src
+
+      # First, before the artifact, the attestation, the release or the tap:
+      # a re-run of this job alone keeps `check`'s result from the first
+      # attempt, and an environment deleted since would be recreated here
+      # unprotected and pass without an approval (review 17716 P3-2)
+      - name: The environment `release` is still protected
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: src/packaging/release/check-environment.sh "$GITHUB_REPOSITORY" release
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

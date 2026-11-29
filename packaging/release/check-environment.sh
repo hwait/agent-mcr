@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Refuses a release unless the GitHub environment that publishes it is
 # protected (MCR-251, review 17714 P1). The release workflow runs it before
-# anything is built. GitHub creates an environment a job names when it does
-# not exist, with no protection at all, so this check must pass first.
+# anything is built, and again as the publish job's first step, because a
+# re-run of that job alone skips the first check (review 17716 P3-2). GitHub
+# creates an environment a job names when it does not exist, with no
+# protection at all, so this check must pass first.
 #
 #   check-environment.sh <owner/repo> <environment>
 #
@@ -22,7 +24,7 @@ repo=$1 name=$2
 settings="https://github.com/$repo/settings/environments"
 
 refuse() {
-  echo "::error::Release refused: $1 Nothing was built or published. The owner sets this up under $settings (see the README's Releases section), then re-runs this workflow."
+  echo "::error::Release refused: $1 Nothing was published. The owner sets this up under $settings (see the README's Releases section), then re-runs this workflow."
   exit 1
 }
 

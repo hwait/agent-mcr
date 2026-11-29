@@ -32,14 +32,16 @@ brew install --cask lambda-house/tap/agent-mcr
 
 ## Releases
 
-A release is the owner's. Pushing a tag `vX.Y.Z` on main starts `.github/workflows/release.yml`; it checks the tag, builds the arm64 disk image without any write access, and then waits for the owner's approval in the GitHub environment `release` before it publishes the pre-release and updates the cask in `lambda-house/homebrew-tap`. It refuses to build at all unless that environment exists, has a required reviewer and accepts tags `v*` only, because GitHub would otherwise create it unprotected. The tap's deploy key is a secret of that environment.
+A release is the owner's. Pushing a tag `vX.Y.Z` on main starts `.github/workflows/release.yml`; it checks the tag, builds the arm64 disk image without any write access, and then waits for the owner's approval in the GitHub environment `release` before it publishes the pre-release and updates the cask in `lambda-house/homebrew-tap`. It refuses to build at all unless that environment exists, has a required reviewer and accepts tags `v*` only, because GitHub would otherwise create it unprotected, and the publish job checks that again before it does anything. The tap's deploy key is a secret of that environment.
+
+The approval stops a release from a pushed tag, and only that. It does not stop a change of the workflow itself from reaching main: main has no branch protection (MCR-195), so whoever can push to main or merge a pull request, which includes a delivering lead session without a prompt, can put a `release.yml` there that publishes without the environment, and a tag on such a commit runs it; so can a version tag moved to an older commit of main whose workflow had no such check (MCR-254). Nor does it stop a program that holds the owner's GitHub token, and agents run as the owner: it can approve the waiting deployment or change the environment.
 
 Once, before the first release (repository admin):
 
 1. Settings → Environments → New environment `release`. Under **Deployment protection rules**, tick **Required reviewers** and add yourself; leave **Prevent self-review** off (you push the tag and approve it); untick **Allow administrators to bypass configured protection rules**. Under **Deployment branches and tags**, choose **Selected branches and tags** and add a **tag** rule `v*`, nothing else.
 2. In the same environment, add the secret `HOMEBREW_TAP_DEPLOY_KEY`: the private half of a deploy key with write access to `lambda-house/homebrew-tap`.
 
-For each release: `scripts/release-version.sh X.Y.Z`, a CHANGELOG entry, a pull request to main; then tag main with `vX.Y.Z`, push the tag, and approve the waiting deployment in the workflow run. If the publish job fails, use **Re-run failed jobs**: it reuses the build, and finds a release that is already published with the same files.
+For each release: `scripts/release-version.sh X.Y.Z`, a CHANGELOG entry, a pull request to main; then tag main with `vX.Y.Z`, push the tag, and approve the waiting deployment in the workflow run. If the publish job fails, use **Re-run failed jobs**: it reuses the build, and finds a release that is already published with the same files. The build is kept for 7 days (`retention-days` in the workflow): an approval or a re-run later than that finds nothing to publish and fails, and then only **Re-run all jobs** builds it again.
 
 ## Build and run
 
