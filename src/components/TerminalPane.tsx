@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
-import { Menu } from '@lambda-house/ui';
+import { ConfirmDialog, Menu } from '@lambda-house/ui';
 import { Terminal, type IDecoration, type IMarker } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { Unicode11Addon } from '@xterm/addon-unicode11';
 import '@xterm/xterm/css/xterm.css';
-import { harnessApi, pastedImage, pointerMatcher, pointerSpans, SESSION_DRAG_TYPE, shellQuote, type NeedLinks, type PointerMatcher, type TerminalCell } from '../utils/harness';
+import { harnessApi, pastedImage, pointerMatcher, pointerSpans, SESSION_DRAG_TYPE, shellQuote, textSpans, type NeedLinks, type PointerMatcher, type TerminalCell } from '../utils/harness';
 import { isPaletteKey } from '../utils/platform';
 import { excerptFromSelection } from '../utils/taskCopy';
+import { openExternal } from '../utils/tauri';
+import { webLinks, webTarget, type WebTarget } from '../utils/terminalLinks';
 import { isCopyKey, isTaskKey, terminalTask, type TerminalTask } from '../utils/terminalTask';
 import TaskCopyDialog from './TaskCopyDialog';
 import { MAX_KEPT, TerminalKeep } from '../utils/terminalKeep';
@@ -162,6 +164,18 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
   };
   const opener = useRef(openTask);
   opener.current = openTask;
+  // An http(s) address in the output opens in the browser. One that may not go
+  // where it looks (utils/terminalLinks.ts) is asked about first
+  const [link, setLink] = useState<WebTarget | null>(null);
+  const browse = (href: string) => { openExternal(href).catch(e => say(err(e))); };
+  const openWeb = (url: string, shown?: string) => {
+    const target = webTarget(url, shown);
+    if (!target) return;
+    if (target.why) setLink(target);
+    else browse(target.href);
+  };
+  const web = useRef(openWeb);
+  web.current = openWeb;
   // Only a terminal that is shown answers the app's command: never one left behind in another pane
   const shown = useRef(active);
   shown.current = active;
@@ -242,37 +256,54 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
       return cells;
     };
     // The rows of the line that row `y` (0-based, in the buffer) belongs to
-    const lineAt = (y: number, match: PointerMatcher) => {
+    const lineAt = (y: number, holds: (text: string) => boolean) => {
       let first = y;
       while (first > 0 && buffer().getLine(first)?.isWrapped) first--;
       let last = y;
       while (buffer().getLine(last + 1)?.isWrapped) last++;
-      // Most lines hold no pointer: their text, asked of xterm as one string,
+      // Most lines hold no link: their text, asked of xterm as one string,
       // says so without reading them cell by cell (a cell is an object each time)
       let text = '';
       for (let row = first; row <= last; row++) text += buffer().getLine(row)?.translateToString(false) ?? '';
       const rows: TerminalCell[][] = [];
-      if (match(text).length) for (let row = first; row <= last; row++) rows.push(cellsOf(row));
+      if (holds(text)) for (let row = first; row <= last; row++) rows.push(cellsOf(row));
       return { first, last, rows };
+    };
+    // A click, not the end of a drag that selected text inside the address, and not the right button's menu
+    const clicked = (e: MouseEvent) => !e.button && !t.hasSelection();
+    // An OSC 8 hyperlink: the address is not on screen, so the text that is shown is compared with it.
+    // Set at every mount, because a kept terminal outlives the pane that made it
+    t.options.linkHandler = {
+      activate: (e, uri, range) => {
+        if (!clicked(e)) return;
+        web.current(uri, buffer().getLine(range.start.y - 1)?.translateToString(false, range.start.x - 1, range.end.x) ?? '');
+      },
     };
     const links = t.registerLinkProvider({
       provideLinks(y, done) {
+        if (!buffer().getLine(y - 1)) return done(undefined);
         const known = matcher();
-        if (!known || !buffer().getLine(y - 1)) return done(undefined);
-        const { first, rows } = lineAt(y - 1, known);
-        const found = pointerSpans(rows, known)
-          .filter(p => p.cells.some(c => first + c.row === y - 1))
-          .map(p => {
-            const start = p.cells[0], end = p.cells[p.cells.length - 1];
+        const { first, rows } = lineAt(y - 1, text => !!known?.(text).length || webLinks(text).length > 0);
+        const found = [
+          ...(known ? pointerSpans(rows, known) : []).map(p => ({
+            cells: p.cells, text: p.text,
+            activate: () => {
+              if (p.kind === 'session') return sessions.current.onSession?.(p.id);
+              const at = p.id.indexOf('/');
+              sessions.current.onNeed?.(p.id.slice(0, at), p.id.slice(at + 1));
+            },
+          })),
+          // A web address opens in the browser
+          ...textSpans(rows, webLinks).map(w => ({ cells: w.cells, text: w.url, activate: (e: MouseEvent) => { if (clicked(e)) web.current(w.url); } })),
+        ]
+          .filter(l => l.cells.some(c => first + c.row === y - 1))
+          .map(l => {
+            const start = l.cells[0], end = l.cells[l.cells.length - 1];
             return {
-              // Columns and rows are 1-based; the end is the pointer's last cell
+              // Columns and rows are 1-based; the end is the link's last cell
               range: { start: { x: start.x + 1, y: first + start.row + 1 }, end: { x: end.x + end.width, y: first + end.row + 1 } },
-              text: p.text,
-              activate: () => {
-                if (p.kind === 'session') return sessions.current.onSession?.(p.id);
-                const at = p.id.indexOf('/');
-                sessions.current.onNeed?.(p.id.slice(0, at), p.id.slice(at + 1));
-              },
+              text: l.text,
+              activate: l.activate,
             };
           });
         done(found.length ? found : undefined);
@@ -308,7 +339,7 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
       for (let row = start; row <= end; row++) {
         const y = buffer().viewportY + row;
         if (looked.has(y) || !buffer().getLine(y)) continue;
-        const { first, last, rows } = lineAt(y, known ?? (() => []));
+        const { first, last, rows } = lineAt(y, text => !!known?.(text).length);
         for (let r = first; r <= last; r++) looked.add(r);
         const want = known ? pointerSpans(rows, known).flatMap(p => p.cells.map(c => ({ row: first + c.row, x: c.x, width: c.width, id: p.id }))) : [];
         const same = (m: Mark, w: (typeof want)[number]) => m.marker.line === w.row && m.x === w.x && m.width === w.width && m.id === w.id;
@@ -583,6 +614,14 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
       { label: 'Copy', onSelect: () => copyText(menu.text) },
       { label: 'Copy as task…', onSelect: () => openTask(menu.text) },
     ]}/>}
+    {link && <ConfirmDialog title="Open this link in your browser?" confirmLabel="Open link" cancelIsDefault
+      onCancel={() => setLink(null)} onConfirm={() => { setLink(null); browse(link.href); }}>
+      <dl className="ck-link">
+        <dt>Host</dt><dd>{link.host}</dd>
+        <dt>Address</dt><dd>{link.href}</dd>
+      </dl>
+      <p>{link.why}</p>
+    </ConfirmDialog>}
     {task !== null && <TaskCopyDialog source={id} name={name} excerpt={task} onDone={copied} onCancel={() => setTask(null)}/>}
   </div>;
 }

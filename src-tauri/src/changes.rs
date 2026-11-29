@@ -709,10 +709,9 @@ mod tests {
     }
 
     /// The repository's own settings for the tests. `core.autocrlf=false`
-    /// keeps the bytes a test writes the bytes git stores and checks out:
-    /// Git for Windows sets `autocrlf=true` in its system config, which the
-    /// test's own git calls read and the runner (`GIT_CONFIG_NOSYSTEM`) does
-    /// not, so a checkout with CRLF would look changed to the pane.
+    /// keeps the bytes a test writes the bytes git stores and checks out,
+    /// also under Git for Windows' system `autocrlf=true`, which the test's
+    /// own git calls and the runner both read (MCR-194).
     const SETTINGS: [(&str, &str); 4] = [("user.email", "t@example.invalid"), ("user.name", "T"), ("commit.gpgsign", "false"), ("core.autocrlf", "false")];
 
     fn init(dir: &Path) {

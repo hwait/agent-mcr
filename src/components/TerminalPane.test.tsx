@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import TerminalPane, { keep } from './TerminalPane';
 import { harnessApi } from '../utils/harness';
+import { openExternal } from '../utils/tauri';
 
 type Link = { range: { start: { x: number; y: number }; end: { x: number; y: number } }; text: string; activate: (e: MouseEvent, text: string) => void };
 type Provider = { provideLinks: (y: number, done: (links: Link[] | undefined) => void) => void };
@@ -14,18 +15,20 @@ type Decoration = { marker: Marker; x: number; width: number; options: Record<st
 const screen = vi.hoisted(() => ({
   lines: [] as string[][], wrapped: new Set<number>(), provider: null as unknown, focused: 0, providers: 0,
   decorations: [] as Decoration[], render: (() => {}) as (start: number, end: number) => void, switchBuffer: () => {},
-  resized: [] as ((size: { cols: number; rows: number }) => void)[], cellReads: 0, alternate: false,
+  resized: [] as ((size: { cols: number; rows: number }) => void)[], cellReads: 0, alternate: false, selected: false,
+  // What the pane set on the terminal: the handler of OSC 8 hyperlinks
+  options: {} as { linkHandler?: { activate: (e: MouseEvent, uri: string, range: Link['range']) => void } },
   setRevealOnScroll: vi.fn(),
   // MCR-139: terminals made, what each was written and how often it started over; the size a laid-out pane fits to
   made: 0, written: [] as string[][], resets: [] as number[], fitted: null as { cols: number; rows: number } | null,
 }));
 vi.mock('@xterm/xterm', () => ({
   Terminal: class {
-    cols = 80; rows = 24; unicode = { activeVersion: '' };
+    cols = 80; rows = 24; unicode = { activeVersion: '' }; options = screen.options;
     _core = { _viewport: { _scrollableElement: { setRevealOnScroll: screen.setRevealOnScroll } } };
     buffer = { active: { viewportY: 0, baseY: 0, cursorY: 0, get type() { return screen.alternate ? 'alternate' : 'normal'; }, getLine: (y: number) => {
       const cells = screen.lines[y];
-      return cells && { length: cells.length, isWrapped: screen.wrapped.has(y), translateToString: () => cells.map(c => c || ' ').join(''),
+      return cells && { length: cells.length, isWrapped: screen.wrapped.has(y), translateToString: (_trim?: boolean, start = 0, end = cells.length) => cells.slice(start, end).map(c => c || ' ').join(''),
         getCell: (x: number) => { screen.cellReads++; return { getChars: () => cells[x], getWidth: () => (cells[x] === '' && x > 0 && cells[x - 1].charCodeAt(0) > 0x2e80 ? 0 : 1) }; } };
     } }, onBufferChange: (f: () => void) => { screen.switchBuffer = f; return { dispose() {} }; } };
     onRender(f: (e: { start: number; end: number }) => void) { screen.render = (start, end) => f({ start, end }); return { dispose() {} }; }
@@ -50,6 +53,7 @@ vi.mock('@xterm/xterm', () => ({
     resize(cols: number, rows: number) { this.cols = cols; this.rows = rows; }
     attachCustomKeyEventHandler() {}
     focus() { screen.focused++; }
+    hasSelection() { return screen.selected; }
     onKey() { return { dispose() {} }; } onData() { return { dispose() {} }; } onResize(f: (size: { cols: number; rows: number }) => void) { screen.resized.push(f); return { dispose() {} }; }
     registerLinkProvider(provider: unknown) { screen.provider = provider; screen.providers++; return { dispose() { screen.providers--; } }; }
   },
@@ -62,6 +66,7 @@ vi.mock('@xterm/addon-fit', () => ({ FitAddon: class {
 } }));
 vi.mock('@xterm/addon-unicode11', () => ({ Unicode11Addon: class {} }));
 vi.mock('@xterm/xterm/css/xterm.css', () => ({}));
+vi.mock('../utils/tauri', async importOriginal => ({ ...await importOriginal<object>(), openExternal: vi.fn(() => Promise.resolve()) }));
 vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { attach: vi.fn(() => new Promise(() => {})), detach: vi.fn(), resize: vi.fn(() => Promise.resolve()), input: vi.fn(), saveImage: vi.fn() } }));
 
 /** A line as cells: a wide character takes two, the second one empty. */
@@ -74,7 +79,8 @@ beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   if (!('ResizeObserver' in globalThis)) Object.assign(globalThis, { ResizeObserver: class { observe() {} disconnect() {} } });
   keep.retain(new Set()); screen.fitted = null;
-  screen.lines = []; screen.wrapped = new Set(); screen.provider = null; screen.focused = 0; screen.providers = 0; screen.decorations = []; screen.resized = []; screen.cellReads = 0; screen.alternate = false;
+  screen.lines = []; screen.wrapped = new Set(); screen.provider = null; screen.focused = 0; screen.providers = 0; screen.decorations = []; screen.resized = []; screen.cellReads = 0; screen.alternate = false; screen.selected = false; screen.options = {};
+  vi.mocked(openExternal).mockClear();
   host = document.createElement('div'); document.body.appendChild(host); root = createRoot(host);
 });
 afterEach(() => { act(() => root.unmount()); host.remove(); });
@@ -83,6 +89,94 @@ it('disables output-driven scrollbar reveals on a fresh xterm', async () => {
   screen.setRevealOnScroll.mockClear();
   await act(async () => root.render(<TerminalPane id="scrollbar" active/>));
   expect(screen.setRevealOnScroll.mock.calls).toEqual([[false]]);
+});
+
+describe('web addresses in a terminal', () => {
+  const click = (button = 0) => new MouseEvent('mouseup', { button });
+  const opened = () => vi.mocked(openExternal).mock.calls.map(c => c[0]);
+  const question = () => document.querySelector('[role="alertdialog"], [role="dialog"]');
+  const press = (label: string) => act(async () => { [...document.querySelectorAll('button')].find(b => b.textContent === label)!.click(); });
+
+  it('links an http(s) address at its columns, with no session named, and a click opens it in the browser', async () => {
+    await act(async () => root.render(<TerminalPane id="t1" active={false}/>));
+    screen.lines = [cells('Local: http://localhost:1420/ ready'), cells('日本 (https://example.com/docs).'), cells('plain text')];
+    const first = linksAt(1)!;
+    expect(first.map(l => [l.text, l.range.start, l.range.end])).toEqual([['http://localhost:1420/', { x: 8, y: 1 }, { x: 29, y: 1 }]]);
+    // Two wide characters before it; the bracket and the full stop are not the address
+    expect(linksAt(2)!.map(l => [l.text, l.range.start.x, l.range.end.x])).toEqual([['https://example.com/docs', 7, 30]]);
+    expect(linksAt(3)).toBeUndefined();
+    first[0].activate(click(), first[0].text);
+    expect(opened()).toEqual(['http://localhost:1420/']);
+    expect(question()).toBeNull();
+  });
+
+  it('treats an address cut by the line wrap as one link over both rows', async () => {
+    await act(async () => root.render(<TerminalPane id="t1" active={false}/>));
+    screen.lines = [cells('go to https://exam'), cells('ple.com/a now'), cells('next line')];
+    screen.wrapped = new Set([1]);
+    for (const y of [1, 2]) expect(linksAt(y)!.map(l => [l.text, l.range.start, l.range.end])).toEqual([['https://example.com/a', { x: 7, y: 1 }, { x: 9, y: 2 }]]);
+    expect(linksAt(3)).toBeUndefined();
+  });
+
+  it('links an address and a session pointer on the same line, each to its own', async () => {
+    const followed: string[] = [];
+    await act(async () => root.render(<TerminalPane id="t1" active={false} isSession={id => id === 'a27f56d8749b'} onSession={id => followed.push(id)}/>));
+    screen.lines = [cells('mcr:a27f56d8749b opened https://example.com/pr/7')];
+    const links = linksAt(1)!;
+    expect(links.map(l => l.text)).toEqual(['mcr:a27f56d8749b', 'https://example.com/pr/7']);
+    links[0].activate(click(), '');
+    links[1].activate(click(), '');
+    expect(followed).toEqual(['a27f56d8749b']);
+    expect(opened()).toEqual(['https://example.com/pr/7']);
+  });
+
+  it('opens nothing at the end of a drag that selected text, nor for the right button', async () => {
+    await act(async () => root.render(<TerminalPane id="t1" active={false}/>));
+    screen.lines = [cells('https://example.com/a')];
+    const link = linksAt(1)![0];
+    screen.selected = true;
+    link.activate(click(), link.text);
+    screen.selected = false;
+    link.activate(click(2), link.text);
+    expect(opened()).toEqual([]);
+  });
+
+  it('asks before it opens an address that names a user before the host, with Cancel as the default', async () => {
+    await act(async () => root.render(<TerminalPane id="t1" active={false}/>));
+    screen.lines = [cells('https://github.com@evil.example/login')];
+    await act(async () => linksAt(1)![0].activate(click(), ''));
+    expect(opened()).toEqual([]);
+    expect(question()!.textContent).toContain('evil.example');
+    await press('Cancel');
+    expect(question()).toBeNull();
+    expect(opened()).toEqual([]);
+    await act(async () => linksAt(1)![0].activate(click(), ''));
+    await press('Open link');
+    expect(opened()).toEqual(['https://github.com@evil.example/login']);
+    expect(question()).toBeNull();
+  });
+
+  it('opens an OSC 8 hyperlink whose text is its address, and asks for one that shows other text', async () => {
+    await act(async () => root.render(<TerminalPane id="t1" active={false}/>));
+    screen.lines = [cells('see https://example.com/a'), cells('the docs at https://example.com')];
+    const osc = screen.options.linkHandler!;
+    await act(async () => osc.activate(click(), 'https://example.com/a', { start: { x: 5, y: 1 }, end: { x: 25, y: 1 } }));
+    expect(opened()).toEqual(['https://example.com/a']);
+    // The text on screen names another address than the one the link holds
+    await act(async () => osc.activate(click(), 'https://evil.example/', { start: { x: 13, y: 2 }, end: { x: 31, y: 2 } }));
+    expect(opened()).toEqual(['https://example.com/a']);
+    expect(question()!.textContent).toContain('https://evil.example/');
+    await press('Open link');
+    expect(opened()).toEqual(['https://example.com/a', 'https://evil.example/']);
+  });
+
+  it('says so in the pane when the browser could not be opened', async () => {
+    vi.mocked(openExternal).mockRejectedValueOnce(new Error('Failed to open link'));
+    await act(async () => root.render(<TerminalPane id="t1" active={false}/>));
+    screen.lines = [cells('https://example.com/a')];
+    await act(async () => linksAt(1)![0].activate(click(), ''));
+    expect(host.querySelector('.hs-terminal-notice')!.textContent).toBe('Failed to open link');
+  });
 });
 
 describe('session pointers in a terminal', () => {

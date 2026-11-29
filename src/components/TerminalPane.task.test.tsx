@@ -10,7 +10,7 @@ import { terminalTask } from '../utils/terminalTask';
 const fake = { selection: '' };
 vi.mock('@xterm/xterm', () => ({
   Terminal: class {
-    cols = 80; rows = 24; unicode = { activeVersion: '' }; textarea: HTMLTextAreaElement | undefined;
+    cols = 80; rows = 24; unicode = { activeVersion: '' }; options = {}; textarea: HTMLTextAreaElement | undefined;
     buffer = { active: { type: 'normal', viewportY: 0, baseY: 0, cursorY: 0, getLine: () => undefined }, onBufferChange: () => ({ dispose() {} }) };
     loadAddon() {}
     open(el: HTMLElement) { this.textarea = document.createElement('textarea'); el.appendChild(this.textarea); }

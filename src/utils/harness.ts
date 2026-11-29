@@ -740,6 +740,15 @@ export interface PointerSpan {
  * line's text (`pointerMatcher`).
  */
 export function pointerSpans(rows: TerminalCell[][], match: PointerMatcher): PointerSpan[] {
+  return textSpans(rows, match).map(({ id, kind, text, cells }) => ({ id, kind, text, cells }));
+}
+
+/**
+ * Where the stretches `find` names in a line's text stand on screen. `rows`
+ * are the line's rows in order, each as its cells; a stretch cut by the wrap
+ * has cells on both rows. An empty cell counts as a space.
+ */
+export function textSpans<T extends { start: number; end: number }>(rows: TerminalCell[][], find: (text: string) => T[]): (T & Pick<PointerSpan, 'text' | 'cells'>)[] {
   let text = '';
   // Where each character of `text` stands
   const at: { row: number; x: number; width: number }[] = [];
@@ -749,7 +758,7 @@ export function pointerSpans(rows: TerminalCell[][], match: PointerMatcher): Poi
     for (let i = 0; i < chars.length; i++) at.push({ row, x, width: cell.width });
     text += chars;
   }));
-  return match(text).map(link => {
+  return find(text).map(link => {
     const cells: PointerSpan['cells'] = [];
     for (const c of at.slice(link.start, link.end)) {
       const last = cells[cells.length - 1];
@@ -757,7 +766,7 @@ export function pointerSpans(rows: TerminalCell[][], match: PointerMatcher): Poi
         if (c.x >= last.x + last.width) last.width = c.x + c.width - last.x;
       } else cells.push({ row: c.row, x: c.x, width: c.width });
     }
-    return { id: link.id, kind: link.kind, text: text.slice(link.start, link.end), cells };
+    return { ...link, text: text.slice(link.start, link.end), cells };
   });
 }
 
