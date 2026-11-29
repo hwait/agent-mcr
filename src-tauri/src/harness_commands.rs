@@ -65,14 +65,10 @@ impl Draft {
     }
 
     /// What xterm sends by itself and nobody typed: focus and mouse reports,
-    /// and its answers to the agent's questions (cursor position `CSI … R`,
-    /// device attributes `CSI … c`, mode and status reports `CSI … y` and
-    /// `CSI … n`, window reports `CSI … t`, colours `OSC`, `DCS`).
+    /// and its answers to the agent's questions (`banner::report_kind`, the
+    /// one place that tells them from keys).
     fn report(data: &str) -> bool {
-        data == "\x1b[I"
-            || data == "\x1b[O"
-            || ["\x1b[<", "\x1b[M", "\x1b]", "\x1bP"].iter().any(|start| data.starts_with(start))
-            || (data.starts_with("\x1b[") && data.len() > 3 && data.ends_with(['R', 'c', 'y', 'n', 't']))
+        crate::banner::report_kind(data).is_some()
     }
 
     /// One chunk as xterm sends it: a key, a key's escape sequence or a paste.
@@ -525,7 +521,26 @@ fn read_list(drafts: &Mutex<BTreeMap<String, Draft>>) -> Result<Value, String> {
 #[tauri::command]
 pub async fn harness_list_since(stamp: Option<String>, state: State<'_, HarnessState>) -> Result<Value, String> {
     let drafts = state.drafts.clone();
-    blocking(move || list_since(read_list(&drafts)?, stamp.as_deref())).await
+    // The banner hold before and after the rows (MCR-180): the page opens a
+    // clicked session only from rows read after that click and before any
+    // newer one, so a click during the read is never decided on older rows
+    let before = crate::banner::current();
+    blocking(move || list_since(read_list(&drafts)?, stamp.as_deref()).map(|answer| with_banner(answer, before.at, &crate::banner::current()))).await
+}
+
+/// The banner hold as it stood after the list was read, and the stamp of the
+/// hold before it was (`rowsAfter`): the rows are at least as new as that (MCR-180).
+fn with_banner(mut answer: Value, rows_after: u64, banner: &crate::banner::Snapshot) -> Value {
+    answer["banner"] = json!(banner);
+    answer["banner"]["rowsAfter"] = json!(rows_after);
+    answer
+}
+
+/// The banner hold as it is now (MCR-180): the page reads it once when it
+/// starts listening, because a click that launched the app came before that.
+#[tauri::command]
+pub fn harness_banner() -> crate::banner::Snapshot {
+    crate::banner::current()
 }
 
 fn list_since(mut list: Value, held: Option<&str>) -> Result<Value, String> {
@@ -735,6 +750,8 @@ pub async fn harness_note_remove(note: String) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn harness_ack(id: String, since: Option<u64>) -> Result<(), String> {
+    // Refused while a banner's hold stands (MCR-180): the page acknowledges on its own at a focus
+    crate::banner::gate(crate::banner::Exit::Ack)?;
     valid_id(&id)?;
     blocking(move || service(json!({"op": "ack", "id": id, "since": since})).map(drop)).await
 }
@@ -1206,6 +1223,9 @@ pub fn gather(chunks: &std::sync::mpsc::Receiver<Vec<u8>>, window: std::time::Du
 
 #[tauri::command]
 pub fn terminal_input(view: u64, data: String, state: State<'_, HarnessState>) -> Result<(), String> {
+    // Before the write and before the draft (MCR-180): while a banner's hold stands no focus or
+    // mouse report leaves, and after it ended by a key, no key until the operator clicks
+    crate::banner::gate(crate::banner::Exit::Write(&data))?;
     let mut views = state.views.lock().map_err(|_| "View state unavailable")?;
     let (stream, id) = views.get_mut(&view).ok_or("The terminal is detached")?;
     if let Err(e) = stream.write_all(data.as_bytes()) {
@@ -1324,6 +1344,43 @@ mod tests {
         assert_eq!(session_folder(&list, "a1").unwrap(), PathBuf::from(one));
         assert!(session_folder(&list, "zz").unwrap_err().contains("No such session"));
         assert!(session_folder(&list, "b2").is_err() && session_folder(&list, "c3").is_err());
+    }
+
+    #[test]
+    fn a_list_answer_names_the_banner_hold_also_when_its_rows_are_unchanged() {
+        let list = || json!({"sessions": [{"id": "r2", "exit": null}]});
+        let first = list_since(list(), None).unwrap();
+        let stamp = first["stamp"].as_str().unwrap().to_owned();
+        let banner = crate::banner::Snapshot { at: 7, held: true, session: Some("r2".into()) };
+        let answer = with_banner(list_since(list(), Some(&stamp)).unwrap(), 7, &banner);
+        assert!(answer["sessions"].is_null(), "the rows are the same");
+        assert_eq!(answer["banner"], json!({"at": 7, "held": true, "session": "r2", "rowsAfter": 7}));
+        // A click while the rows were read: the answer says the rows are older than it
+        assert_eq!(with_banner(list_since(list(), None).unwrap(), 5, &banner)["banner"]["rowsAfter"], 5);
+    }
+
+    /// The two exits the page sends without the operator doing anything ask
+    /// the banner hold before anything leaves (MCR-180), and nothing else in
+    /// this file acknowledges or writes to a view.
+    #[test]
+    fn every_exit_asks_the_gate() {
+        let source = include_str!("harness_commands.rs");
+        let body = |head: &str| {
+            let start = source.find(head).unwrap_or_else(|| panic!("{head}"));
+            let end = source[start..].find("\n}\n").unwrap() + start;
+            &source[start..end]
+        };
+        let ack = body("pub async fn harness_ack(");
+        let gate = ack.find("crate::banner::gate(crate::banner::Exit::Ack)?").expect("the ack asks the gate");
+        assert!(gate < ack.find("service(").unwrap(), "before the service is asked");
+        let input = body("pub fn terminal_input(");
+        let gate = input.find("crate::banner::gate(crate::banner::Exit::Write(&data))?").expect("the input asks the gate");
+        let write = input.find(".write_all(").unwrap();
+        assert!(gate < write && write < input.find("state.drafts").unwrap(), "before the write and before the draft");
+        let ack_op = ["\"op\": \"", "ack\""].concat();
+        let view_write = [".write_all(", "data"].concat();
+        assert_eq!(source.matches(&ack_op).count(), 1, "one acknowledgement, in harness_ack");
+        assert_eq!(source.matches(&view_write).count(), 1, "one write to a view, in terminal_input");
     }
 
     #[test]

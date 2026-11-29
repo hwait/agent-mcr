@@ -11,6 +11,7 @@ import { isCopyKey, isTaskKey, terminalTask, type TerminalTask } from '../utils/
 import TaskCopyDialog from './TaskCopyDialog';
 import { MAX_KEPT, TerminalKeep } from '../utils/terminalKeep';
 import { disableOutputScrollbarReveal, tryWebgl } from '../utils/terminalRenderer';
+import { isHeldRefusal } from '../utils/bannerHold';
 
 /** How long the pane's size must stay the same before the terminal is fitted to it. */
 export const RESIZE_SETTLE_MS = 200;
@@ -375,6 +376,8 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
             if (enter && !disposed) setNotice(n => n === INPUT_DROPPED_NOTICE ? '' : n);
           } catch (error) {
             if (disposed) return;
+            // A focus or mouse report the app held back for a banner (MCR-180): nobody typed it
+            if (isHeldRefusal(error)) continue;
             const message = err(error);
             if (!enter) loseInput();
             if (!discard && retry && message.startsWith('The terminal is detached') && shown.current) {

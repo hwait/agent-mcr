@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { useStore, panelShown } from './store';
 import { reader } from './readerHost';
 import { flushEditorChanges, readerPlugin } from '@lambda-house/reader';
@@ -14,6 +14,7 @@ import { agents } from './agents';
 import { documentWindowPath } from './utils/documentWindow';
 import { useTitleBar } from './utils/windowChrome';
 import { NO_DOCUMENT, documentsPlugin, zoomOf } from './documents';
+import { installBannerHold } from './utils/bannerHold';
 
 // ============================================================
 // Agent MCR's window: the Workbench of its plugins (shared UI spec §3.3), the
@@ -63,6 +64,8 @@ const App: React.FC = () => {
   const paletteOpen = useStore((s) => s.paletteOpen);
   const setPaletteOpen = useStore((s) => s.setPaletteOpen);
   const titleBar = useTitleBar();
+  // A click on a macOS banner (MCR-180): Live opens its session; the app holds what would leave for the operator
+  useEffect(() => installBannerHold(), []);
 
   return (
     <Workbench

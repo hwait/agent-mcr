@@ -1,0 +1,94 @@
+[
+  {
+    "name": "no click: everything goes",
+    "steps": [
+      { "ack": true, "expect": "allow" },
+      { "write": "\u001b[I", "expect": "allow" },
+      { "write": "2", "expect": "allow", "held": false }
+    ]
+  },
+  {
+    "name": "a click holds the automatic ack and the presence reports, and lets keys typed before it and the terminal's answers go",
+    "steps": [
+      { "click": "r2", "held": true, "session": "r2" },
+      { "ack": true, "expect": "held" },
+      { "write": "\u001b[I", "expect": "held" },
+      { "write": "\u001b[O", "expect": "held" },
+      { "write": "\u001b[<35;10;5M", "expect": "held" },
+      { "write": "b", "expect": "allow" },
+      { "write": "\u001b[12;40R", "expect": "allow" }
+    ]
+  },
+  {
+    "name": "17378 #1: a sessionless click after a session click keeps the hold and opens nothing",
+    "steps": [
+      { "click": "r2" },
+      { "click": null, "held": true, "session": null },
+      { "ack": true, "expect": "held" },
+      { "write": "\u001b[I", "expect": "held" }
+    ]
+  },
+  {
+    "name": "an older click than the token issues nothing",
+    "steps": [
+      { "click": "r2", "at": 50 },
+      { "click": "r1", "at": 40, "issued": false, "session": "r2" }
+    ]
+  },
+  {
+    "name": "a click ends the hold whole: the operator's ack and keys go",
+    "steps": [
+      { "click": "r2" },
+      { "input": "click", "held": false },
+      { "ack": true, "expect": "allow" },
+      { "write": "\u001b[I", "expect": "allow" },
+      { "write": "2", "expect": "allow" },
+      { "write": "\r", "expect": "allow" }
+    ]
+  },
+  {
+    "name": "addition A: a key ends the hold on acks, and keys reach no session until a click",
+    "steps": [
+      { "click": "r2" },
+      { "input": "key", "held": false, "session": null },
+      { "ack": true, "expect": "allow" },
+      { "write": "2", "expect": "click" },
+      { "input": "key" },
+      { "write": "\r", "expect": "click" },
+      { "write": "\u001b[I", "expect": "held" },
+      { "write": "\u001b[12;40R", "expect": "allow" },
+      { "input": "click" },
+      { "write": "2", "expect": "allow" },
+      { "write": "\r", "expect": "allow" }
+    ]
+  },
+  {
+    "name": "a scroll ends the hold on acks as a key does",
+    "steps": [
+      { "click": "r2" },
+      { "input": "scroll", "held": false },
+      { "ack": true, "expect": "allow" },
+      { "write": "x", "expect": "click" },
+      { "input": "click" },
+      { "write": "x", "expect": "allow" }
+    ]
+  },
+  {
+    "name": "a new click after the operator acted holds again",
+    "steps": [
+      { "click": "r2" },
+      { "input": "click" },
+      { "click": "r3", "held": true, "session": "r3" },
+      { "ack": true, "expect": "held" }
+    ]
+  },
+  {
+    "name": "addition B: without the input monitor a click issues no token",
+    "armed": false,
+    "steps": [
+      { "click": "r2", "issued": false, "held": false, "session": null },
+      { "ack": true, "expect": "allow" },
+      { "write": "\u001b[I", "expect": "allow" }
+    ]
+  }
+]

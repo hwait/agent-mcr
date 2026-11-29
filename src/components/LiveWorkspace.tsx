@@ -21,6 +21,7 @@ import { CUSTOM_PANE, SESSION_PANE, addSlot, clearItems, findLeafByItem, isSlot,
 import { EMPTY_PANE, LIST_MIN_WIDTH, LIVE_LIST, useSessionsLayout } from '../sessionsLayout';
 import { PanelChoices } from './PanesView';
 import { pickDirectory, isTauri } from '../utils/tauri';
+import { isHeldRefusal, useBannerHold, type BannerSnapshot } from '../utils/bannerHold';
 import { formatAge } from '../utils/agent';
 import { pluginRegistry, usePluginVersion, type LiveControllerContext } from '../plugins';
 import '../styles/harness.css';
@@ -320,6 +321,11 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const listShown = useRef(0);
   const [listNow, setListNow] = useState(Date.now);
   const mounted = useRef(true);
+  // A clicked banner's session (MCR-180): decided on a list answer stamped with that click, below
+  const decideBanner = useRef<(banner: (BannerSnapshot & { rowsAfter: number }) | undefined, rows: Hosted[]) => void>(() => {});
+  const hostedNow = useRef<Hosted[]>([]);
+  hostedNow.current = hosted;
+  const [bannerNote, setBannerNote] = useState('');
 
   // Nothing runs and nothing may be started: the list gives way to the question
   const closed = useCallback(() => {
@@ -363,6 +369,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
         });
       }
       setError('');
+      decideBanner.current(answer.banner, answer.sessions ?? hostedNow.current);
     } catch (e) {
       if (!mounted.current || request <= listShown.current) return;
       listShown.current = request;
@@ -501,19 +508,39 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   useEffect(() => { if (listRead.current) keep.retain(new Set(listedIds.split(' ').filter(Boolean))); }, [listedIds]);
   const follow = (id: string) => { if (!isSession(id)) return; select(id); setLinked({ id, at: Date.now() }); };
   const acknowledging = useRef(new Map<string, number>());
+  const bannerHeld = useBannerHold(s => s.held);
+  // A clicked banner (MCR-180): the session it is about opens from the first list answer whose rows
+  // were read after this very click and before any newer one, and only if they list it running. An
+  // answer that names a later click, or the hold's end (the operator acted), opens nothing; one whose
+  // rows were read before the click decides nothing yet. Nothing else is done: what would leave for
+  // the operator meets the app's hold
+  const decidedBanner = useRef(0);
+  decideBanner.current = (banner, rows) => {
+    const ask = useBannerHold.getState();
+    if (!ask.held || !ask.session || ask.at <= decidedBanner.current || !banner) return;
+    if (banner.at < ask.at || (banner.at === ask.at && banner.rowsAfter < ask.at)) return;
+    decidedBanner.current = ask.at;
+    if (banner.at !== ask.at || !banner.held || banner.session !== ask.session) return;
+    if (rows.some(h => h.id === ask.session && !h.exit)) { setBannerNote(''); select(ask.session); }
+    else setBannerNote('The session that notification is about is no longer running.');
+  };
+  const bannerAsk = useBannerHold(s => (s.held && s.session ? s.at : 0));
+  useEffect(() => { if (bannerAsk && active && status) void refresh(); }, [bannerAsk]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { setBannerNote(''); }, [selected]);
   useEffect(() => {
     const acknowledge = () => {
       if (!active || document.hidden || !document.hasFocus()) return;
       const attention = hosted.find(h => h.id === selected && !h.exit)?.harness?.attention;
       if (attention?.kind !== 'notification' || acknowledging.current.get(selected) === attention.since) return;
       acknowledging.current.set(selected, attention.since);
-      void harnessApi.ack(selected, attention.since).then(refresh).catch(e => setError(err(e))).finally(() => acknowledging.current.delete(selected));
+      // The app refuses it while a banner's hold stands (MCR-180): asked again when the hold ends
+      void harnessApi.ack(selected, attention.since).then(refresh).catch(e => { if (!isHeldRefusal(e)) setError(err(e)); }).finally(() => acknowledging.current.delete(selected));
     };
     acknowledge();
     window.addEventListener('focus', acknowledge);
     document.addEventListener('visibilitychange', acknowledge);
     return () => { window.removeEventListener('focus', acknowledge); document.removeEventListener('visibilitychange', acknowledge); };
-  }, [active, hosted, selected, refresh]);
+  }, [active, hosted, selected, refresh, bannerHeld]);
   /** A pane was pointed at: one a session can open in becomes the chosen one, and its session the selected. */
   const focusPane = (leafId: string) => {
     const leaf = findLeaf(useSessionsLayout.getState().layouts.live, leafId);
@@ -906,6 +933,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     </>}>
       <div className="hs-list-body">
       {error && <div className="hs-error" role="alert">{error}</div>}
+      {bannerNote && <div className="hs-error" role="status">{bannerNote}</div>}
       {status?.storeNotice && (() => {
         const notice = status.storeNotice;
         const lines = storeNoticeLines(notice);

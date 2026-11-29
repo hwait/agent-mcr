@@ -1,0 +1,98 @@
+import { create } from 'zustand';
+import { useStore } from '../store';
+import { useSessionsView } from '../sessionsView';
+import { harnessApi } from './harness';
+import { isTauri } from './tauri';
+import { documentWindowPath } from './documentWindow';
+
+/**
+ * The banner hold as the page knows it (MCR-180; banner.rs is the hold).
+ *
+ * The app's native side issues a token at a click on a banner and keeps it
+ * until the operator's own input. What leaves on the operator's behalf is
+ * decided there, at the exits (`harness_ack`, `terminal_input`): the page
+ * holds nothing back for safety. It only chooses what to show and where the
+ * keyboard goes:
+ * - a held click about a session shows Sessions → Live, and Live opens the
+ *   session from a list answer stamped with that click (LiveWorkspace);
+ * - while the hold stands no terminal takes the keyboard: a focus into one is
+ *   turned away, and one that had it when the page heard of the click loses it;
+ * - the operator's own click, key or scroll ends that at once, the same
+ *   physical event that ended the native hold;
+ * - a refusal that starts with "Held:" is taken quietly where the page sent on
+ *   its own (`isHeldRefusal`), and shown where the operator asked.
+ */
+export type BannerSnapshot = { at: number; held: boolean; session: string | null };
+
+export const BANNER_EVENT = 'harness-banner';
+
+export const useBannerHold = create<BannerSnapshot>(() => ({ at: 0, held: false, session: null }));
+
+const isSnapshot = (value: unknown): value is BannerSnapshot => {
+  const s = value as BannerSnapshot | null;
+  return !!s && typeof s === 'object' && typeof s.at === 'number' && typeof s.held === 'boolean' && (s.session === null || typeof s.session === 'string');
+};
+
+const inTerminal = (node: EventTarget | null): node is HTMLElement => node instanceof HTMLElement && !!node.closest('.hs-terminal');
+
+/**
+ * Take the app's word on the hold when it is newer than the one held. The
+ * events come in the order they were sent, and the first read's reply may
+ * come after a newer event: an older word never undoes a newer one.
+ */
+export function applyBanner(next: unknown): boolean {
+  if (!isSnapshot(next) || next.at <= useBannerHold.getState().at) return false;
+  useBannerHold.setState({ at: next.at, held: next.held, session: next.held ? next.session : null });
+  if (next.held) {
+    // A terminal that had the keyboard when the click came gives it up
+    if (inTerminal(document.activeElement)) document.activeElement.blur();
+    if (next.session) {
+      useStore.getState().setSurface('sessions');
+      useSessionsView.getState().show('live');
+    }
+  }
+  return true;
+}
+
+/** Whether an error is the app's refusal while a banner's hold stands. */
+export function isHeldRefusal(error: unknown): boolean {
+  return String(error instanceof Error ? error.message : error).startsWith('Held:');
+}
+
+/** A focus into a terminal while the hold stands: turned away before xterm hears of it. */
+function refuseFocus(e: FocusEvent) {
+  if (!useBannerHold.getState().held || !inTerminal(e.target)) return;
+  e.stopImmediatePropagation();
+  e.target.blur();
+}
+
+/** The operator's own click, key or scroll: the keyboard is theirs to place again. */
+function operatorActed(e: Event) {
+  if (!e.isTrusted || !useBannerHold.getState().held) return;
+  useBannerHold.setState({ held: false, session: null });
+}
+
+const ACTS = ['pointerdown', 'keydown', 'wheel'] as const;
+
+/** In the main window: hear the hold, read it once (a click that launched the app came first), keep terminals' keyboard. */
+export function installBannerHold(): () => void {
+  if (!isTauri() || documentWindowPath) return () => {};
+  document.addEventListener('focus', refuseFocus, true);
+  for (const type of ACTS) window.addEventListener(type, operatorActed, true);
+  let gone = false;
+  let unlisten: (() => void) | undefined;
+  import('@tauri-apps/api/event')
+    .then(({ listen }) => listen(BANNER_EVENT, event => { applyBanner(event.payload); }))
+    .then(stop => {
+      if (gone) { stop(); return; }
+      unlisten = stop;
+      return harnessApi.banner().then(applyBanner);
+    })
+    .catch(error => console.error('Failed to listen for banner clicks:', error));
+  return () => {
+    gone = true;
+    unlisten?.();
+    document.removeEventListener('focus', refuseFocus, true);
+    for (const type of ACTS) window.removeEventListener(type, operatorActed, true);
+  };
+}

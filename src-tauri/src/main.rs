@@ -28,6 +28,7 @@ mod secret_shape;
 mod changes;
 mod task_copy;
 mod harness;
+mod banner;
 mod git;
 mod worktrees;
 mod auto_mode;
@@ -1156,6 +1157,40 @@ fn install_app_menu(app: &mut tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+/// The banner hold (MCR-180, banner.rs): the operator's own input ends it
+/// and the page hears of it; a click on a banner issues a token, the page
+/// hears of it, and only then does the window come forward for its session.
+#[cfg(target_os = "macos")]
+fn listen_for_banners(app: &tauri::AppHandle) {
+    let page = app.clone();
+    let clicks = app.clone();
+    banner::listen_in_app(
+        move |input| {
+            if let Some(snapshot) = banner::operator_input(input) {
+                let _ = page.emit_to("main", banner::EVENT, snapshot);
+            }
+        },
+        move |session, at| {
+            // The token first, on the centre's queue: anything the page sends from now on meets it
+            let Some(snapshot) = banner::clicked(session, at) else { return };
+            let main = clicks.clone();
+            let _ = clicks.run_on_main_thread(move || {
+                banner::present(
+                    &snapshot,
+                    |snapshot| { let _ = main.emit_to("main", banner::EVENT, snapshot); },
+                    || {
+                        if let Some(window) = main.get_webview_window("main") {
+                            let _ = window.unminimize();
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        }
+                    },
+                );
+            });
+        },
+    );
+}
+
 /// Workaround for the torn / corrupted rendering seen on Raspberry Pi and other
 /// ARM GL drivers: https://github.com/tauri-apps/tauri/issues/9289
 ///
@@ -1278,6 +1313,9 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .plugin(navigation_guard())
         .setup(|app| {
+            // Before launching ends: a click on a banner that started the app is handed over then
+            #[cfg(target_os = "macos")]
+            listen_for_banners(app.handle());
             install_app_menu(app)?;
             harness_commands::window_opened();
             session_analysis_commands::start_scanner(app.handle().clone());
@@ -1295,6 +1333,7 @@ fn main() {
             harness_commands::harness_list,
             harness_commands::harness_clear_draft,
             harness_commands::harness_list_since,
+            harness_commands::harness_banner,
             harness_commands::harness_spawn,
             harness_commands::harness_bind,
             harness_commands::harness_supervisor,
