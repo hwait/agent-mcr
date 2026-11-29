@@ -18,7 +18,10 @@ npm run build            # TypeScript check (app, then packages/) + Vite build
 npm test                 # Frontend unit tests (Vitest)
 npm run build:app        # Build Agent MCR.app (release, ad-hoc signed)
 npm run build:win        # Build a per-user Windows NSIS installer
+scripts/rebuild.sh       # macOS: pull main, build the app, restart the harness service, relaunch the window
 ```
+
+`scripts/rebuild.sh` (MCR-252) is for a checkout whose build tree the app runs from (the LaunchAgents point into its bundle; another checkout is named with `MCR_CLONE`). It refuses off main, with local changes, or when the installed units run another copy of the app. Hosted sessions live in the runner, which it leaves alone, so they survive; it says when the runner's own code (`runner.rs`, `program.rs`, `ipc.rs`, `peer.rs`) changed since the last build, and only `--runner` restarts the runner, which ends every session, after a typed confirmation and never from a terminal the app hosts. `--dry-run` fetches and says what it would do. The build and every restart are the owner's to start.
 
 Windows requires the MSVC Rust toolchain, C++ build tools and WebView2. From macOS, the Windows compile gate is `PATH="/opt/homebrew/opt/llvm/bin:$PATH" cargo xwin clippy --target x86_64-pc-windows-msvc --all-targets -- -D warnings` in `src-tauri`. The full local gate also runs `npm run build`, `npm test`, `cargo clippy --all-targets -- -D warnings` and `cargo test`; frontend-only and Rust-only changes run their respective checks, while merges run the full gate. CI runs Linux and Windows jobs. Cross-compilation does not run Windows tests.
 
