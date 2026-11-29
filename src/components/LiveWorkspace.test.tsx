@@ -3,7 +3,8 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import LiveWorkspace from './LiveWorkspace';
-import { HARNESS_PREFERENCES_CHANGED, harnessApi, type Hosted } from '../utils/harness';
+import { HARNESS_PREFERENCES_CHANGED, harnessApi, memoryApi, type Hosted } from '../utils/harness';
+import { resetMemoryConnection } from '../memoryConnection';
 import { pickDirectory } from '../utils/tauri';
 import { useStore } from '../store';
 import { DEFAULT_LIVE_LIST } from '../utils/harness';
@@ -12,7 +13,7 @@ import { hostedDetail } from './SessionRow';
 import { useSessionsLayout } from '../sessionsLayout';
 import { leaves } from '@lambda-house/workbench';
 
-vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), spawn: vi.fn(), signal: vi.fn(), forget: vi.fn(), restart: vi.fn(), resumable: vi.fn(), storeNoticeSeen: vi.fn(), ack: vi.fn(), supervisor: vi.fn(), background: vi.fn(), allowBackground: vi.fn(), stopBackground: vi.fn() } }));
+vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), spawn: vi.fn(), signal: vi.fn(), forget: vi.fn(), restart: vi.fn(), resumable: vi.fn(), storeNoticeSeen: vi.fn(), ack: vi.fn(), supervisor: vi.fn(), background: vi.fn(), allowBackground: vi.fn(), stopBackground: vi.fn() }, memoryApi: { status: vi.fn(), connect: vi.fn(), disconnect: vi.fn() } }));
 vi.mock('./SessionRow', async importOriginal => {
   const original = await importOriginal<typeof import('./SessionRow')>();
   return { ...original, hostedDetail: vi.fn(original.hostedDetail) };
@@ -97,6 +98,9 @@ beforeEach(() => {
   });
   vi.mocked(harnessApi.resumable).mockResolvedValue([]);
   vi.mocked(harnessApi.ack).mockResolvedValue();
+  // Memory is connected unless a test says otherwise: no connect card in the list
+  resetMemoryConnection();
+  vi.mocked(memoryApi.status).mockResolvedValue({ state: 'connected', endpoint: 'https://mcp.memory.teob.cc/mcp', since: 5, defaultMemory: 'mcr-agents', suggestedName: 'me' });
   // The list's choices live in the app's settings, shared by every test here
   useStore.setState({ liveList: DEFAULT_LIVE_LIST });
   vi.spyOn(document, 'hasFocus').mockReturnValue(true);
@@ -1028,6 +1032,24 @@ describe('Live workspace', () => {
     expect(host.querySelector('.hs-gate')).toBeNull();
     expect(host.textContent).not.toContain('Runner pid');
     expect(host.querySelector('.hs-dir')).not.toBeNull();
+  });
+
+  it('offers team memory only once the background runs (MCR-196)', async () => {
+    const status = await harnessApi.status();
+    vi.mocked(memoryApi.status).mockResolvedValue({ state: 'disconnected', endpoint: 'https://mcp.memory.teob.cc/mcp', since: 0, defaultMemory: 'mcr-agents', suggestedName: 'me' });
+    vi.mocked(harnessApi.status).mockRejectedValueOnce(new Error('Background processes are not allowed'));
+    vi.mocked(harnessApi.background).mockResolvedValue({ consent: 'new', units: [], sessions: 0 });
+    vi.mocked(harnessApi.allowBackground).mockResolvedValue(true);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    expect(host.querySelector('[aria-label="Background processes"]')).not.toBeNull();
+    expect(host.querySelector('[aria-label="Team memory"]')).toBeNull();
+    vi.mocked(harnessApi.status).mockResolvedValue(status);
+    await act(async () => (host.querySelector('.hs-gate button') as HTMLButtonElement).click()); await flush();
+    expect(host.querySelector('[aria-label="Background processes"]')).toBeNull();
+    const card = host.querySelector('[aria-label="Team memory"]') as HTMLElement;
+    expect(card.textContent).toContain('Connect team memory');
+    // Right after the gate's place, above the folders
+    expect(card.compareDocumentPosition(host.querySelector('.hs-dirs')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 });
 

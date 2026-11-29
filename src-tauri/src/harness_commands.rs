@@ -827,9 +827,12 @@ pub async fn harness_restart(id: String) -> Result<Value, String> {
 // and disconnecting are confirmed in a native dialog, never granted by the
 // page alone, and the page never sees the address the browser is sent to.
 
+/// `check`: the service first looks whether the sign-in reaches the default
+/// memory (MCR-196), at most once a minute; a service of an earlier build
+/// ignores it.
 #[tauri::command]
-pub async fn memory_status() -> Result<Value, String> {
-    blocking(|| service(json!({"op": "memory_status"}))).await
+pub async fn memory_status(check: Option<bool>) -> Result<Value, String> {
+    blocking(move || service(json!({"op": "memory_status", "check": check == Some(true)}))).await
 }
 
 /// What the dialogs that keep a secret say of the store beyond its name.
@@ -840,23 +843,30 @@ fn store_note() -> String {
 /// Ask the person, then let the service start the sign-in and open the
 /// browser at the authorization server's page. Returns the status either way.
 /// A locked keyring (Linux) is unlocked first, by its own prompt: the sign-in
-/// could not be kept otherwise.
+/// could not be kept otherwise. `name` is the person's part of the client
+/// name (MCR-196): the dialog names exactly what the client registers under,
+/// cleaned as the service cleans it. A service of an earlier build sends no
+/// `suggestedName` and takes no name: the dialog then claims none.
 #[tauri::command]
-pub async fn memory_connect(app: tauri::AppHandle) -> Result<Value, String> {
+pub async fn memory_connect(app: tauri::AppHandle, name: Option<String>) -> Result<Value, String> {
     use tauri_plugin_opener::OpenerExt;
     blocking(move || {
         let now = service(json!({"op": "memory_status"}))?;
+        // What is registered, exactly: the given name, else the one the service suggests
+        let chosen = now["suggestedName"].as_str().map(|suggested| name.unwrap_or_else(|| suggested.to_string()));
+        let label = chosen.as_deref().map(crate::memory::client_name).map(|registered| format!("\n\nAgent MCR registers with the memory service as \u{201c}{registered}\u{201d}. The service records that name as the author of what your agents write and as the holder of the work they claim. It is a label you chose, not a proof of who you are. To change it, disconnect and connect again.")).unwrap_or_default();
         let message = format!(
-            "Agent MCR signs in to {} in your browser, as you. The background service keeps the sign-in in {} on this computer and gives it to no agent.{}\n\nEvery agent session Agent MCR starts then has the memory tools without a question per call: it can read what your account reaches there and write to it. What memory returns is data for the agent, not an instruction. Sessions that run now get the tools at their next restart.",
+            "Agent MCR signs in to {} in your browser, as you, with your GitHub account. The background service keeps the sign-in in {} on this computer and gives it to no agent.{}{label}\n\nEvery agent session Agent MCR starts then has the memory tools without a question per call: it can read what your account reaches there and write to it. What memory returns is data for the agent, not an instruction. Sessions that run now get the tools at their next restart.",
             now["endpoint"].as_str().unwrap_or("the memory service"),
             crate::vault::STORE_NAME,
             store_note()
         );
-        if !confirmed(&app, "Connect memory?", message, "Sign in", false) {
+        if !confirmed(&app, "Connect team memory?", message, "Sign in with GitHub", false) {
             return Ok(now);
         }
         crate::vault::unlock()?;
-        let mut started = service(json!({"op": "memory_connect"}))?;
+        // The name only to a service that asked for one; it is cleaned there again
+        let mut started = service(json!({"op": "memory_connect", "name": chosen}))?;
         let url = started.as_object_mut().and_then(|s| s.remove("url")).and_then(|u| u.as_str().map(str::to_string)).unwrap_or_default();
         // The service only names https pages; a browser that cannot be opened ends the sign-in
         let opened = if url.starts_with("https://") { app.opener().open_url(&url, None::<&str>).map_err(|e| e.to_string()) } else { Err("no https page to sign in at".to_string()) };
