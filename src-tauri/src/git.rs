@@ -1,4 +1,33 @@
 //! Run local Git operations with a deadline and a cap on each output stream.
+//!
+//! On Unix most operations here only read: plumbing, `config`, `status`,
+//! `diff`, `log`. Their Git runs alone (`runs_alone`): it may start no
+//! program at all, no filter driver, textconv, external diff, gpg, fsmonitor,
+//! hook, alias or Git subcommand, whatever the configuration says when Git
+//! reads it. So a driver written into a shared `.git/config` or
+//! `info/attributes` after the guards below looked at the configuration
+//! cannot run there (MCR-194).
+//!
+//! `worktree` and `checkout-index` (`UNCONFINED`) need Git's own children and
+//! parallel-checkout workers, and run with the `-c` and `GIT_CONFIG_*` guards
+//! only, which disable the filter drivers the configuration names when the
+//! guard reads it. A driver configured between that read and Git's own can
+//! still run for those operations, which the harness runs only at a
+//! session's start and end (tracked on MCR-191).
+//!
+//! Windows confines nothing: every operation runs as with the guards only,
+//! through Git for Windows' launcher (`git.exe` on PATH), as before. Its
+//! confinement and the race above are MCR-191.
+//!
+//! The system configuration is read as Git reads it (MCR-194: Git for Windows
+//! keeps `core.autocrlf=true` there). Whoever can write it can replace Git
+//! itself; the name scan sees its filters too, and on Unix the operations
+//! that run alone start no program it names.
+//!
+//! Known limit, failing closed: on Linux, with `core.ignorecase=true` and
+//! 4,000 index entries or more, Git builds its name hash with worker threads,
+//! which the process limit refuses, and a confined `status` fails (the
+//! worktree is kept, the pane shows an error). Tracked on MCR-191.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -32,6 +61,22 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// Operations that start Git's own children (`worktree add` runs `git branch`
+/// and `update-ref`, `worktree remove` runs `git status`) or checkout workers.
+/// They run without the process limit, with the name-scan guard only.
+const UNCONFINED: [&str; 2] = ["worktree", "checkout-index"];
+
+/// Linux counts threads against the process limit, and Git treats a failed
+/// worker thread as fatal: preloading starts threads from 1,000 index
+/// entries, index reading by the core count.
+const ONE_THREAD: [&str; 4] = ["-c", "core.preloadIndex=false", "-c", "index.threads=1"];
+
+/// Whether the Git of `operation` runs alone: on Unix every operation but
+/// `UNCONFINED`, on Windows none.
+fn runs_alone(operation: &OsStr) -> bool {
+    cfg!(unix) && !UNCONFINED.iter().any(|name| operation == OsStr::new(name))
+}
+
 /// Callers supply a fixed Git subcommand followed by its arguments. Place user
 /// data in operands. Check the exit status before using the output.
 ///
@@ -43,6 +88,9 @@ impl std::error::Error for Error {}
 /// run the configured gpg program. `blame`, `grep --textconv` and
 /// `cat-file --textconv` are not guarded: they would still run a configured
 /// textconv program. Add a guard here before calling them.
+///
+/// On Unix every operation but `UNCONFINED` may start no child process: one
+/// that needs a program, or a Git subcommand, fails.
 pub fn run(
     cwd: &Path,
     args: &[impl AsRef<OsStr>],
@@ -77,8 +125,16 @@ pub fn run_from(
         )
         .into());
     }
+    let alone = runs_alone(args.first().map_or(OsStr::new(""), |op| op.as_ref()));
+    // Even the guard's own config reads run alone.
+    #[cfg(unix)]
+    may_run_alone()?;
     let start = Instant::now();
     let mut command = local_command(cwd);
+    #[cfg(unix)]
+    if alone {
+        confine(&mut command);
+    }
     if let Some((operation, operands)) = args.split_first() {
         // Worktree checkout and even status/diff can invoke configured filters.
         // Inspect only their names, and disable them before running the operation.
@@ -92,6 +148,8 @@ pub fn run_from(
                 "--get-regexp",
                 "^filter\\.",
             ]);
+            #[cfg(unix)]
+            confine(&mut config);
             let found = capture(config, timeout.saturating_sub(start.elapsed()), 64 * 1024)?;
             match found.status.code() {
                 Some(0) => {
@@ -127,6 +185,9 @@ pub fn run_from(
             }
             command.env("GIT_CONFIG_COUNT", index.to_string());
         }
+        if alone {
+            command.args(ONE_THREAD);
+        }
         command.arg(operation);
         let operation = operation.as_ref();
         let shows_diff = ["diff", "show", "log"]
@@ -146,7 +207,90 @@ pub fn run_from(
     if remaining.is_zero() {
         return Err(timed_out().into());
     }
+    #[cfg(test)]
+    if let Some(mut hook) = tests::BEFORE_RUN.with(|hook| hook.borrow_mut().take()) {
+        hook()
+    }
     capture(command, remaining, max_output)
+}
+
+/// Refuses credentials the process limit may not bind. Unix exempts user id
+/// 0. Linux also exempts a real user id 0 and the capabilities
+/// `CAP_SYS_ADMIN` and `CAP_SYS_RESOURCE`, and capabilities belong to the
+/// thread: this reads the spawning thread's own status and refuses any real,
+/// effective or saved user id 0 and any permitted, effective or ambient
+/// capability. On Linux the child also gets `no_new_privs` (`confine`), so a
+/// file capability or set-user-id bit adds none.
+#[cfg(unix)]
+fn may_run_alone() -> io::Result<()> {
+    let refuse = |what: &str| {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refuses to run with {what}, where it cannot stop Git from starting programs"),
+        ))
+    };
+    // SAFETY: getuid and geteuid have no preconditions.
+    if unsafe { libc::getuid() == 0 || libc::geteuid() == 0 } {
+        return refuse("user id 0");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Run on the thread that spawns Git.
+        let status = std::fs::read_to_string("/proc/thread-self/status")?;
+        if privileged(&status) != Some(false) {
+            return refuse("user id 0 or a Linux capability");
+        }
+    }
+    Ok(())
+}
+
+/// Whether a Linux `/proc/.../status` shows a real, effective or saved user
+/// id 0, or any permitted, effective or ambient capability. None when the
+/// text does not say.
+#[cfg(any(target_os = "linux", test))]
+fn privileged(status: &str) -> Option<bool> {
+    let field = |name: &str| status.lines().find_map(|line| line.strip_prefix(name));
+    let ids = field("Uid:")?
+        .split_whitespace()
+        .take(3)
+        .map(|id| id.parse::<u32>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    if ids.len() != 3 {
+        return None;
+    }
+    let mut capabilities = 0;
+    for name in ["CapPrm:", "CapEff:", "CapAmb:"] {
+        capabilities |= u64::from_str_radix(field(name)?.trim(), 16).ok()?;
+    }
+    Some(ids.contains(&0) || capabilities != 0)
+}
+
+/// The child may start no other process: with no process allowed for the
+/// user, every fork, posix_spawn and (on Linux) thread of the child fails,
+/// also after it has run Git. Exempt credentials are refused in
+/// `may_run_alone`.
+#[cfg(unix)]
+fn confine(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: prctl and setrlimit are async-signal-safe and touch only this
+    // child.
+    unsafe {
+        command.pre_exec(|| {
+            // No file capability or set-user-id bit takes effect at exec.
+            #[cfg(target_os = "linux")]
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let none = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::setrlimit(libc::RLIMIT_NPROC, &none) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 }
 
 fn local_command(cwd: &Path) -> Command {
@@ -165,15 +309,13 @@ fn local_command(cwd: &Path) -> Command {
     let mut command = Command::new(executable);
     // Inherited Git variables can redirect an operation away from its working directory,
     // add configuration, or send traces to a file.
-    for (key, _) in std::env::vars_os() {
-        if key
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("GIT_")
-        {
-            command.env_remove(key);
+    strip_git_env(&mut command);
+    #[cfg(test)]
+    tests::CONFIG_FILES.with(|files| {
+        for (name, path) in files.borrow().iter() {
+            command.env(name, path);
         }
-    }
+    });
     command
         .args([
             "--no-pager",
@@ -193,7 +335,6 @@ fn local_command(cwd: &Path) -> Command {
             "-c",
             "log.showSignature=false",
         ])
-        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_NO_LAZY_FETCH", "1")
@@ -212,6 +353,18 @@ fn local_command(cwd: &Path) -> Command {
         command.creation_flags(CREATE_NO_WINDOW);
     }
     command
+}
+
+fn strip_git_env(command: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
+            command.env_remove(key);
+        }
+    }
 }
 
 fn capture(mut command: Command, timeout: Duration, max_output: usize) -> Result<Output, Error> {
@@ -310,7 +463,470 @@ pub mod tests {
         pub static RAN: std::cell::RefCell<Vec<(std::path::PathBuf, Vec<std::ffi::OsString>)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
+    thread_local! {
+        /// Runs once, after the guards read the configuration and before Git
+        /// runs the operation.
+        pub static BEFORE_RUN: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+        /// `GIT_CONFIG_SYSTEM` and `GIT_CONFIG_GLOBAL` for the runner's Git
+        /// on this thread, so a test does not read the person's own files.
+        pub static CONFIG_FILES: std::cell::RefCell<Vec<(&'static str, std::path::PathBuf)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
     const TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Git as a person would run it, outside the runner, without the
+    /// person's own global or system configuration.
+    fn raw(cwd: &Path, args: &[&str]) -> Output {
+        let mut command = Command::new("git");
+        strip_git_env(&mut command);
+        command
+            .current_dir(cwd)
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    /// Git as a person would run it with `system` as the system configuration.
+    fn raw_system(cwd: &Path, system: &Path, args: &[&str]) -> Output {
+        let mut command = Command::new("git");
+        strip_git_env(&mut command);
+        command
+            .current_dir(cwd)
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .env("GIT_CONFIG_SYSTEM", system)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn ok(output: Output) -> String {
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn committed(repo: &Path, files: &[(&str, &str)]) {
+        ok(run(repo, &["init", "-q"], TIMEOUT, 4096).unwrap());
+        for (name, text) in files {
+            std::fs::write(repo.join(name), text).unwrap();
+            ok(run(repo, &["add", "--", name], TIMEOUT, 4096).unwrap());
+        }
+        ok(raw(
+            repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "-qm",
+                "fixture",
+            ],
+        ));
+    }
+
+    /// The runner's Git on this thread reads `system` as its system
+    /// configuration and `global` as its global one, until the guard drops.
+    fn config_files(system: &Path, global: &Path) -> ConfigFiles {
+        CONFIG_FILES.with(|files| {
+            *files.borrow_mut() = vec![
+                ("GIT_CONFIG_SYSTEM", system.to_path_buf()),
+                ("GIT_CONFIG_GLOBAL", global.to_path_buf()),
+            ]
+        });
+        ConfigFiles
+    }
+
+    struct ConfigFiles;
+
+    impl Drop for ConfigFiles {
+        fn drop(&mut self) {
+            CONFIG_FILES.with(|files| files.borrow_mut().clear());
+        }
+    }
+
+    /// A filter program that records its own start with shell builtins only,
+    /// so no second program stands between its start and the record. Git
+    /// runs it by this relative path from the top of the checkout. Returns
+    /// the record's path.
+    fn probe(repo: &Path) -> std::path::PathBuf {
+        std::fs::write(
+            repo.join(".git/probe"),
+            "#!/bin/sh\necho entered >> .git/probe-ran\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                repo.join(".git/probe"),
+                std::fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+        }
+        repo.join(".git/probe-ran")
+    }
+
+    /// MCR-194: Git for Windows keeps `core.autocrlf=true` in its system
+    /// configuration, which the runner used to switch off
+    /// (`GIT_CONFIG_NOSYSTEM`), so a clean CRLF checkout read as modified.
+    #[test]
+    fn a_crlf_checkout_reads_clean_under_a_system_autocrlf() {
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path();
+        let system = dir.join("system.gitconfig");
+        std::fs::write(&system, "[core]\n\tautocrlf = true\n").unwrap();
+        let empty = dir.join("empty.gitconfig");
+        std::fs::write(&empty, "").unwrap();
+        let repo = dir.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let _files = config_files(&system, &empty);
+        committed(&repo, &[("a.txt", "one\ntwo\n")]);
+        // What a checkout under core.autocrlf=true writes.
+        std::fs::write(repo.join("a.txt"), "one\r\ntwo\r\n").unwrap();
+        let git = |args: &[&str]| run(&repo, args, TIMEOUT, 4096).unwrap();
+        // Read-tree drops the index's file sizes, so Git compares contents.
+        let status = || {
+            ok(git(&["read-tree", "HEAD"]));
+            ok(git(&["status", "--porcelain"]))
+        };
+        assert_eq!(ok(git(&["config", "--get", "core.autocrlf"])), "true\n");
+        assert_eq!(status(), "");
+        assert_eq!(ok(git(&["diff", "--numstat", "HEAD"])), "");
+        // A later scope decides, as for Git itself.
+        ok(git(&["config", "--local", "core.autocrlf", "false"]));
+        assert_eq!(status(), " M a.txt\n");
+        ok(git(&["config", "--local", "--unset", "core.autocrlf"]));
+        assert_eq!(status(), "");
+        // Without the system setting the clean checkout reads as modified.
+        let _files = config_files(&empty, &empty);
+        assert_eq!(status(), " M a.txt\n");
+    }
+
+    /// The system configuration is read in full, so the name scan must see a
+    /// filter it names: such a filter does not run through the runner, where
+    /// plain Git runs it. On Unix the operation runs alone, so neither does
+    /// one written there after the guard looked; on Windows that is the race
+    /// of MCR-191.
+    #[test]
+    fn a_filter_named_only_in_the_system_file_does_not_run() {
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path();
+        let system = dir.join("system.gitconfig");
+        let empty = dir.join("empty.gitconfig");
+        std::fs::write(&empty, "").unwrap();
+        std::fs::write(&system, "").unwrap();
+        let repo = dir.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let files = config_files(&empty, &empty);
+        committed(
+            &repo,
+            &[
+                (".gitattributes", "file filter=sys\n"),
+                ("file", "original\n"),
+            ],
+        );
+        drop(files);
+        let marker = probe(&repo);
+        let driver = "[filter \"sys\"]\n\tclean = .git/probe\n";
+        let _files = config_files(&system, &empty);
+        let cases: &[bool] = if cfg!(unix) { &[false, true] } else { &[false] };
+        for &late in cases {
+            std::fs::write(&system, if late { "" } else { driver }).unwrap();
+            ok(run(&repo, &["read-tree", "HEAD"], TIMEOUT, 4096).unwrap());
+            std::fs::write(repo.join("file"), "changed\n").unwrap();
+            if late {
+                let system = system.clone();
+                BEFORE_RUN.with(|slot| {
+                    *slot.borrow_mut() =
+                        Some(Box::new(move || std::fs::write(&system, driver).unwrap()))
+                });
+            }
+            let output = run(&repo, &["status", "--porcelain"], TIMEOUT, 4096).unwrap();
+            assert!(BEFORE_RUN.with(|slot| slot.borrow().is_none()));
+            assert!(
+                !marker.exists(),
+                "late {late}: the system filter ran: {output:?}"
+            );
+            assert_eq!(ok(output), " M file\n", "late {late}");
+            // Plain Git with the same system file runs it.
+            ok(raw(&repo, &["read-tree", "HEAD"]));
+            std::fs::write(repo.join("file"), "changed\n").unwrap();
+            let _ = raw_system(&repo, &system, &["status", "--porcelain"]);
+            assert!(
+                marker.exists(),
+                "late {late}: plain Git should run the filter"
+            );
+            std::fs::remove_file(&marker).unwrap();
+        }
+    }
+
+    /// The runner's Git starts no program on Unix, whatever the configuration
+    /// says: here a shell alias. The same alias runs under a plain Git.
+    /// `worktree` still runs Git's own children.
+    #[cfg(unix)]
+    #[test]
+    fn the_runners_git_starts_no_program_except_for_worktrees() {
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = fixture.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        committed(&repo, &[("a.txt", "one\n")]);
+        let ran = |repo: &Path| raw(repo, &["config", "--get", "mcr.ran"]).status.success();
+        ok(raw(
+            &repo,
+            &[
+                "config",
+                "--local",
+                "alias.probe",
+                "!git config --local mcr.ran yes",
+            ],
+        ));
+        ok(raw(&repo, &["probe"]));
+        assert!(ran(&repo), "the alias should run under a plain Git");
+        ok(raw(&repo, &["config", "--local", "--unset", "mcr.ran"]));
+        let output = run(&repo, &["probe"], TIMEOUT, 4096).unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(!ran(&repo), "the alias ran under the runner");
+        // `worktree add -b` runs `git branch`, `worktree remove` runs `git status`.
+        let tree = fixture.path().join("tree");
+        let tree = tree.to_str().unwrap();
+        ok(run(
+            &repo,
+            &["worktree", "add", "-b", "side", "--", tree],
+            TIMEOUT,
+            4096,
+        )
+        .unwrap());
+        ok(run(&repo, &["worktree", "remove", "--", tree], TIMEOUT, 4096).unwrap());
+    }
+
+    /// MCR-194 P1 (Unix): on the operations that run alone, a driver
+    /// configured after the guard read the configuration, and one named by an
+    /// attribute the guard never saw, does not run. The probe records its own
+    /// start with shell builtins only, so no second program stands between
+    /// its start and the record.
+    #[cfg(unix)]
+    #[test]
+    fn a_filter_driver_written_after_the_guard_looked_does_not_run() {
+        let fixture = tempfile::tempdir().unwrap();
+        let cwd = &fixture.path().join("repo");
+        std::fs::create_dir(cwd).unwrap();
+        committed(
+            cwd,
+            &[
+                (".gitattributes", "file filter=late\n"),
+                ("file", "original\n"),
+            ],
+        );
+        let marker = probe(cwd);
+        type Late = (
+            &'static [&'static str],
+            &'static [(&'static str, &'static str)],
+            bool,
+        );
+        // Operation, settings written late, whether `info/attributes` names
+        // the driver, and what the operation itself must answer.
+        let cases: [(Late, Option<&str>); 4] = [
+            (
+                (
+                    &["status", "--porcelain"],
+                    &[("filter.late.clean", ".git/probe")],
+                    false,
+                ),
+                Some(" M file\n"),
+            ),
+            (
+                (
+                    &["diff", "--numstat", "HEAD"],
+                    &[
+                        ("filter.late.clean", ".git/probe"),
+                        ("filter.late.required", "true"),
+                    ],
+                    false,
+                ),
+                // A required filter that cannot start fails the operation.
+                None,
+            ),
+            (
+                (
+                    &["status", "--porcelain"],
+                    &[("filter.later.process", ".git/probe")],
+                    true,
+                ),
+                Some(" M file\n"),
+            ),
+            (
+                (
+                    &["diff", "--numstat", "HEAD"],
+                    &[("filter.later.clean", ".git/probe")],
+                    true,
+                ),
+                Some("1\t1\tfile\n"),
+            ),
+        ];
+        for ((args, settings, attributes), expected) in cases {
+            // Read-tree drops the index's file sizes, so Git reads the file.
+            ok(run(cwd, &["read-tree", "HEAD"], TIMEOUT, 4096).unwrap());
+            std::fs::write(cwd.join("file"), "changed\n").unwrap();
+            let late = cwd.clone();
+            BEFORE_RUN.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    for (key, value) in settings {
+                        ok(raw(&late, &["config", "--local", key, value]));
+                    }
+                    if attributes {
+                        std::fs::write(late.join(".git/info/attributes"), "* filter=later\n")
+                            .unwrap();
+                    }
+                }))
+            });
+            let output = run(cwd, args, TIMEOUT, 64 * 1024).unwrap();
+            assert!(
+                BEFORE_RUN.with(|slot| slot.borrow().is_none()),
+                "the hook did not run"
+            );
+            assert!(
+                !marker.exists(),
+                "{args:?} started the late driver: {output:?}"
+            );
+            match expected {
+                Some(stdout) => {
+                    assert!(output.status.success(), "{args:?}: {output:?}");
+                    assert_eq!(String::from_utf8_lossy(&output.stdout), stdout, "{args:?}");
+                }
+                None => {
+                    assert!(!output.status.success(), "{args:?}: {output:?}");
+                    assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+                }
+            }
+            // The same configuration starts the driver under a plain Git.
+            ok(raw(cwd, &["read-tree", "HEAD"]));
+            std::fs::write(cwd.join("file"), "changed\n").unwrap();
+            let _ = raw(cwd, args);
+            assert!(
+                marker.exists(),
+                "{args:?} should start the driver without the runner"
+            );
+            std::fs::remove_file(&marker).unwrap();
+            for section in ["filter.late", "filter.later"] {
+                let _ = raw(cwd, &["config", "--local", "--remove-section", section]);
+            }
+            let _ = std::fs::remove_file(cwd.join(".git/info/attributes"));
+        }
+    }
+
+    /// Linux counts threads against the process limit. Git preloads the index
+    /// with threads from 1,000 entries; on Unix the runner keeps it to one
+    /// thread.
+    #[cfg(unix)]
+    #[test]
+    fn a_repository_with_many_index_entries_reads_clean_alone() {
+        // 1,500 files: a loaded machine can take longer than `TIMEOUT`; a
+        // refused thread or process still fails at once.
+        const SLOW: Duration = Duration::from_secs(30);
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = fixture.path();
+        ok(run(repo, &["init", "-q"], TIMEOUT, 4096).unwrap());
+        // A system core.autocrlf=true would warn once per file while
+        // staging, past the output cap.
+        ok(run(
+            repo,
+            &["config", "--local", "core.autocrlf", "false"],
+            TIMEOUT,
+            4096,
+        )
+        .unwrap());
+        for dir in 0..30 {
+            let dir = repo.join(format!("d{dir:02}"));
+            std::fs::create_dir(&dir).unwrap();
+            for file in 0..50 {
+                std::fs::write(dir.join(format!("f{file:02}")), format!("{file}\n")).unwrap();
+            }
+        }
+        ok(run(repo, &["add", "--", "."], SLOW, 4096).unwrap());
+        ok(raw(
+            repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "-qm",
+                "many",
+            ],
+        ));
+        let git = |args: &[&str]| run(repo, args, SLOW, 1 << 20).unwrap();
+        assert_eq!(
+            ok(git(&["ls-files", "-z"])).split_terminator('\0').count(),
+            1500
+        );
+        ok(git(&["config", "--local", "core.preloadIndex", "true"]));
+        ok(git(&["config", "--local", "index.threads", "true"]));
+        assert_eq!(
+            ok(git(&["config", "--get", "core.preloadIndex"])),
+            "false\n"
+        );
+        assert_eq!(ok(git(&["config", "--get", "index.threads"])), "1\n");
+        // Read-tree drops the file sizes: every entry is looked at again.
+        ok(git(&["read-tree", "HEAD"]));
+        assert_eq!(ok(git(&["status", "--porcelain"])), "");
+        assert_eq!(ok(git(&["diff", "--numstat", "HEAD"])), "");
+    }
+
+    #[test]
+    fn privileged_linux_credentials_are_found() {
+        let status = |uid: &str, prm: &str, eff: &str, amb: &str| {
+            format!(
+                "Name:\tx\nUid:\t{uid}\nGid:\t1000\t1000\t1000\t1000\n\
+                 CapInh:\t0000000000000000\nCapPrm:\t{prm}\nCapEff:\t{eff}\n\
+                 CapBnd:\t000001ffffffffff\nCapAmb:\t{amb}\n"
+            )
+        };
+        let user = "1000\t1000\t1000\t1000";
+        let none = "0000000000000000";
+        assert_eq!(privileged(&status(user, none, none, none)), Some(false));
+        // A user id 0 in the real, effective or saved place.
+        for uid in [
+            "0\t1000\t1000\t1000",
+            "1000\t0\t1000\t1000",
+            "1000\t1000\t0\t1000",
+        ] {
+            assert_eq!(
+                privileged(&status(uid, none, none, none)),
+                Some(true),
+                "{uid}"
+            );
+        }
+        // Any capability, also one that is only permitted, and not only the
+        // two the limit exempts: CAP_NET_BIND_SERVICE (10).
+        let one = "0000000000000400";
+        assert_eq!(privileged(&status(user, one, none, none)), Some(true));
+        assert_eq!(privileged(&status(user, none, one, none)), Some(true));
+        assert_eq!(privileged(&status(user, none, none, one)), Some(true));
+        assert_eq!(
+            privileged(&status(user, "000001ffffffffff", none, none)),
+            Some(true)
+        );
+        // Text that does not say refuses.
+        assert_eq!(privileged(&status("1000\t1000", none, none, none)), None);
+        assert_eq!(privileged(&status(user, "zz", none, none)), None);
+        assert_eq!(
+            privileged("Name:\tx\nUid:\t1000\t1000\t1000\t1000\nCapPrm:\t0\nCapEff:\t0\n"),
+            None
+        );
+    }
 
     #[test]
     fn runs_git_in_the_given_folder_with_literal_operands() {
@@ -552,31 +1168,6 @@ pub mod tests {
         let status = String::from_utf8_lossy(&safe.stdout);
         assert!(status.contains("module"));
         assert!(!status.contains("* module "));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn system_configuration_is_disabled() {
-        let fixture = tempfile::tempdir().unwrap();
-        let system = fixture.path().join("system.gitconfig");
-        std::fs::write(&system, "[mcr]\n  probe = system\n").unwrap();
-        let args = ["config", "--get", "mcr.probe"];
-        let raw = Command::new("git")
-            .current_dir(fixture.path())
-            .env_remove("GIT_CONFIG_NOSYSTEM")
-            .env("GIT_CONFIG_SYSTEM", &system)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(raw.status.success());
-        assert_eq!(raw.stdout, b"system\n");
-        let safe = local_command(fixture.path())
-            .env("GIT_CONFIG_SYSTEM", &system)
-            .args(args)
-            .output()
-            .unwrap();
-        assert_eq!(safe.status.code(), Some(1));
-        assert!(safe.stdout.is_empty());
     }
 
     #[cfg(unix)]
