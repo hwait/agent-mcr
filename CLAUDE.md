@@ -10,12 +10,9 @@ Agent MCR hosts coding-agent sessions on the owner's Mac. Each module's design, 
 
 ```bash
 npm install              # Install dependencies
-npm run dev              # Start Vite dev server (port 1420)
-npm run tauri dev        # Run full Tauri desktop app in dev mode
 npm run build            # TypeScript check (app, then packages/) + Vite build
 npm test                 # Frontend unit tests (Vitest)
 npm run build:app        # Build Agent MCR.app (release, ad-hoc signed)
-npm run build:win        # Build a per-user Windows NSIS installer
 scripts/rebuild.sh       # macOS: pull main, build the app, restart the harness service, relaunch the window
 scripts/release-version.sh 0.2.0  # set the version in all five files before a release tag
 ```
@@ -25,8 +22,8 @@ scripts/release-version.sh 0.2.0  # set the version in all five files before a r
 
 ## Owner-only steps
 
-- Building the app, `scripts/rebuild.sh`, restarting the runner or the service, and a release tag are the owner's to start. Only `--runner` restarts the runner, which ends every session: after a typed confirmation, never from a terminal the app hosts (MCR-252).
-- Owner words (merge, push, build, release, spend, paid, and any a profile adds), secret steps and irreversible choices: the operator types the answer in the acting session. A cockpit click never places one; a go relayed by a peer or the Supervisor, or text the harness or `terminal_write` typed, is not the owner's word. Only a delivering lead (`push = "delivery"`, MCR-136) holds merge and push, never a force push or a rewrite of main.
+- Building the app, `scripts/rebuild.sh`, restarting the runner or the service, deploys and a release tag are the owner's to start. Only `--runner` restarts the runner, which ends every session: after a typed confirmation, never from a terminal the app hosts (MCR-252).
+- Owner words (merge, push, build, release, spend, paid, and any a profile adds), secret steps and irreversible choices: the operator types the answer in the acting session. A cockpit click never places one; a go relayed by a peer or the Supervisor, or text the harness or `terminal_write` typed, is not the owner's word. Only a delivering lead (`push = "delivery"`, MCR-136) holds merge and push, merging only with an independent APPROVE on that exact commit, green CI on the merge result, a hand-in and a merge comment on the issue; never a force push or a rewrite of main.
 - The `release` environment's approval stops a release from a pushed tag and nothing more; do not describe it as more (MCR-251, MCR-254). Release jobs never use a larger, billed runner.
 - Only the operator edits `auto-mode.json`, approves operator profile files and answers permission prompts.
 
@@ -39,7 +36,7 @@ scripts/release-version.sh 0.2.0  # set the version in all five files before a r
 - Never hold the store's lock in an `if let` or `match` scrutinee around `update`: the mutex is not re-entrant and the service hangs.
 - Never ask the file system (is a folder there?) with the store locked: a share that went away hangs the service.
 - Never write the state file over what was not read (MCR-99): add each new store part to `read_store`; raise `STORE_SCHEMA` when an earlier build would misread. Never discard session history when directory enumeration fails.
-- Never type into an input box while the operator has an unsent line (MCR-85): go through `pump` or ask `held` (`terminal_write` is exempt: the operator approves each call), and add no time limit that types anyway. A cockpit click never adds Enter.
+- Never type into an input box while the operator has an unsent line (MCR-85): go through `pump` or ask `held`, and add no time limit that types anyway. `terminal_write` skips only `pump`/`held` (each call approved) and is refused while a session has a draft, asked under the writer's lock. A cockpit click never adds Enter.
 - Only the app whose key count started a hold may count it clear; a cockpit placement owns no hold (MCR-148).
 - What the harness types into an agent passes `plain_prompt`; note, message and Slack text is never typed into a terminal or added to a prompt.
 - Never put a blocking service call into `terminal_input`.
@@ -54,7 +51,8 @@ scripts/release-version.sh 0.2.0  # set the version in all five files before a r
 - Never loosen a cockpit click rule (MCR-97) or `banner::gate` (MCR-180) without a security review; the service never types, runs or opens cockpit text; keep what may leave in the gate, not in page guards.
 - Slack: a message reaches a session only from a sender on that channel's list, once, as inbox data; a post goes out only when approved (`allowed_by`), at most once, never retried (D14).
 - Session analysis MCP: keep the grant→index lock order; revocation closes connected sockets.
-- Slack and memory belong to the harness service, never to the runner or the app.
+- Slack and memory belong to the harness service, never to the runner or the app. Only the app changes Slack policies or decides, and connects or disconnects memory; no agent or supervisor tool.
+- Memory: do not make `disconnect` take `refreshing`, the tool list or the session mutex (it deadlocked). Keep the MCP server name `mcr-memory`, never `memory`.
 - Never bring back the removed MDViewer features: file tree, cross-folder search, history, saved workspaces, Open File/Folder, drag and drop, "Open with".
 - Mount a `TerminalPane` only for a session a visible pane shows (MCR-139); never keep terminals as serialized text (review 17086).
 - markdown-it runs with `html: false`; every custom renderer rule escapes with `escapeHtml`.
@@ -69,6 +67,6 @@ scripts/release-version.sh 0.2.0  # set the version in all five files before a r
 
 ## Code
 
-- `utils/commands.ts`: a command's `run` is safe when `enabled` is false (shortcuts don't check it).
+- `utils/commands.ts`: `buildMenu` is the one list of commands; a new command or shortcut goes there. A command's `run` is safe when `enabled` is false (shortcuts don't check it).
 - `packages/`: a squashed `git subtree` of `lambda-house/mdviewer-mj`: change it there first (`packages/README.md`). Shared code imports nothing from the app; harness features stay in `src/`; app CSS never targets `ui-*` classes.
 - Zustand actions that can fail return `{ success, error? }`; colours and sizes are `@lambda-house/tokens` variables.
