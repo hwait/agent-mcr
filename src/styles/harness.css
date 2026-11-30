@@ -295,6 +295,17 @@
 .hs-gate b { font-weight: 600; color: var(--text); }
 .hs-gate code { font-size: 11px; }
 .hs-gate-go { align-self: flex-start; margin-top: 2px; }
+/* The welcome card (MCR-251 S2): the gate's frame, with the agents found, the steps' buttons and install commands */
+.hs-welcome-go { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.hs-welcome-go .hs-gate-go { margin-top: 0; }
+.hs-welcome-go small { color: var(--text-muted); }
+.hs-welcome-found { color: var(--text); }
+.hs-welcome-missing { color: var(--text-muted); }
+.hs-welcome-install { margin: 0; padding-left: 16px; display: flex; flex-direction: column; gap: 4px; color: var(--text-muted); }
+.hs-welcome-install code { overflow-wrap: anywhere; color: var(--text); }
+.hs-welcome-folder { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.hs-welcome-folder b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hs-supervisor-open .hs-supervisor-note { color: var(--text-muted); font-size: 11px; line-height: 1.35; white-space: normal; }
 /* The memory card (MCR-196) has the gate's frame; its name field and actions */
 .hs-memory-card-name { display: flex; flex-direction: column; gap: 4px; }
 .hs-memory-card-name > span { font-weight: 600; color: var(--text); }
