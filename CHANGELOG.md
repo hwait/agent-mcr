@@ -1,5 +1,13 @@
 # Changelog
 
+## Agent MCR 0.2.2 (2026-12-01)
+
+### Windows installer (preview)
+
+- Each release now also has a Windows installer, `Agent-MCR_<version>_x64-setup.exe`, for 64-bit Windows 10 (1903 or later) and Windows 11. It installs Agent MCR for the current user into `%LOCALAPPDATA%\Agent MCR`, without administrator rights, and downloads Microsoft's WebView2 Runtime when Windows does not have it.
+- The installer is not code-signed: SmartScreen says "Windows protected your PC", and **More info**, then **Run anyway** starts it.
+- The release workflow builds it from the tag on a GitHub-hosted Windows runner, installs and uninstalls it there silently, lists it in `SHA256SUMS` beside the disk image and attests it. Windows support is still a preview: this build has not been validated on a real Windows machine.
+
 ## Agent MCR 0.2.1 (2026-11-30)
 
 ### First run
