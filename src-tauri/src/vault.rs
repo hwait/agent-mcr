@@ -47,6 +47,11 @@ pub fn take_each(vault: &(impl Vault + ?Sized), accounts: &[&str], within: std::
 /// What `take` found under each account, and whether all were removed
 pub type Taken = (Vec<Result<Option<String>, Unavailable>>, Result<(), Unavailable>);
 
+/// macOS's question whether this program may read the item was refused or
+/// dismissed (MCR-257). Slack shows these words in its own sentence; memory
+/// shows its own text for it (`memory::Fail::Vault`)
+pub const KEYCHAIN_REFUSED: Unavailable = Unavailable("access to the Keychain was refused");
+
 /// A secret store that did not answer within the time a call had
 pub const TOO_LATE: Unavailable = Unavailable("the secret store did not answer in time");
 
@@ -170,7 +175,7 @@ fn from_keychain_status(status: i32) -> Result<Option<String>, Unavailable> {
         // errSecInteractionNotAllowed: locked, and no prompt may be shown
         -25308 => Err(Unavailable("the Keychain is locked")),
         // errSecAuthFailed, errSecUserCanceled: the prompt was refused or dismissed
-        -25293 | -128 => Err(Unavailable("access to the Keychain was refused")),
+        -25293 | -128 => Err(KEYCHAIN_REFUSED),
         _ => Err(Unavailable("the Keychain could not be read")),
     }
 }
@@ -829,7 +834,38 @@ pub struct Held(
     pub std::sync::Mutex<Vec<std::time::Duration>>,
     /// How long the next call alone takes
     std::sync::Mutex<Option<std::time::Duration>>,
+    /// Every `get` from now waits until it is let go; the first says it began (`block_next`)
+    std::sync::Mutex<Option<std::sync::Arc<Gate>>>,
+    /// How many `get`s were begun
+    pub std::sync::atomic::AtomicUsize,
 );
+
+/// Reads held back as while macOS asks (`Held::block_next`)
+#[cfg(test)]
+pub struct Gate {
+    began: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    go: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    open: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+impl Gate {
+    fn pass(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.open.load(SeqCst) {
+            return;
+        }
+        if let Some(began) = self.began.lock().unwrap().take() {
+            let _ = began.send(());
+        }
+        // One read waits for the word at a time; the word opens the gate for all
+        let go = self.go.lock().unwrap();
+        if !self.open.load(SeqCst) {
+            let _ = go.recv();
+            self.open.store(true, SeqCst);
+        }
+    }
+}
 
 #[cfg(test)]
 impl Held {
@@ -858,6 +894,18 @@ impl Held {
         *self.5.lock().unwrap() = Some(by);
     }
 
+    /// Make every `get` from now wait, as a Keychain read waits while macOS
+    /// asks whether this program may use the item (MCR-257; on macOS a second
+    /// read waits as well). The receiver hears when the first such read began;
+    /// all of them go on when the sender is used or dropped.
+    pub fn block_next(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (began, began_heard) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel();
+        let gate = Gate { began: std::sync::Mutex::new(Some(began)), go: std::sync::Mutex::new(wait), open: std::sync::atomic::AtomicBool::new(false) };
+        *self.6.lock().unwrap() = Some(std::sync::Arc::new(gate));
+        (began_heard, go)
+    }
+
     fn refused(&self) -> Result<(), Unavailable> {
         let next = self.5.lock().unwrap().take();
         let slow = next.or(*self.3.lock().unwrap());
@@ -874,6 +922,11 @@ impl Held {
 #[cfg(test)]
 impl Vault for Held {
     fn get(&self, account: &str) -> Result<Option<String>, Unavailable> {
+        self.7.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let gate = self.6.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.pass();
+        }
         self.refused()?;
         Ok(self.0.lock().unwrap().get(account).cloned())
     }
@@ -921,7 +974,8 @@ mod tests {
     fn only_the_stores_own_not_found_means_that_a_secret_is_missing() {
         assert_eq!(from_keychain_status(-25300), Ok(None));
         assert_eq!(from_keychain_status(-25308), Err(Unavailable("the Keychain is locked")));
-        assert_eq!(from_keychain_status(-128), Err(Unavailable("access to the Keychain was refused")));
+        assert_eq!(from_keychain_status(-128), Err(KEYCHAIN_REFUSED));
+        assert_eq!(from_keychain_status(-25293), Err(KEYCHAIN_REFUSED));
         // errSecAuthFailed, errSecNotAvailable, errSecNoSuchKeychain, and a status of no known meaning
         for status in [-25293, -25291, -25294, -1] {
             assert!(from_keychain_status(status).is_err(), "{status}");

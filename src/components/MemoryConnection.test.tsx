@@ -140,6 +140,20 @@ it('does not claim the memory tools while a problem leaves memory unusable', () 
   expect(memoryStateLine({ ...base, state: 'signed_out', problem: { kind: 'unreachable', text: '', at: 3 } })).toContain('Sign in again');
 });
 
+it('says that macOS is asking, and offers neither a reconnect nor an unlock for it (MCR-257)', async () => {
+  const connected = { ...base, state: 'connected' as const, since: 5 };
+  const asking = { kind: 'keychain_question', text: 'macOS is asking whether Agent MCR may use its stored sign-in. Answer the question on screen; memory works again once you allow it. After each update of a preview build it asks once more.', at: 3 };
+  const line = 'Signed in to https://memory.example.com/mcp; no new sign-in is needed. Memory cannot be used now: macOS is asking whether Agent MCR may use its stored sign-in. Answer the question on screen; memory works again once you allow it. Sessions started meanwhile have no memory tools until they are restarted or reconnected (in Claude Code, /mcp and then reconnect mcr-memory).';
+  expect(memoryStateLine({ ...connected, problem: asking })).toBe(line);
+  // An unlock was for the keyring, never for this question
+  expect(memoryStateLine({ ...connected, problem: asking }, true)).toBe(line);
+  vi.mocked(memoryApi.status).mockResolvedValue({ ...connected, on: true, problem: asking });
+  await act(async () => root.render(<MemoryConnection/>)); await flush();
+  expect(host.textContent).toContain(asking.text);
+  expect(host.textContent).not.toContain('Unlock keyring');
+  expect(host.textContent).not.toContain('Connect…');
+});
+
 it('says who and where the sign-in is, as far as the service says it', () => {
   const connected = { ...base, state: 'connected' as const, since: 5 };
   const rest = ' New and restarted sessions have the memory tools; a call that names no memory goes to mcr-agents.';

@@ -474,7 +474,7 @@ export interface MemoryStatus {
   /** The memory a call goes to when it names none */
   defaultMemory: string;
   /** The last thing that went wrong, in the service's words */
-  problem?: { kind: string; text: string; at: number } | null;
+  problem?: { kind: MemoryProblemKind; text: string; at: number } | null;
   /** MCR-196, absent from a service of an earlier build. Who and where the memory service says this sign-in is, while connected */
   organisation?: string | null;
   person?: string | null;
@@ -486,12 +486,21 @@ export interface MemoryStatus {
   defaultMemoryMissing?: boolean;
 }
 
+/** The kinds of `MemoryStatus.problem` (`Fail::kind` and the link's own in memory.rs); a service of a later build may send another.
+ *  `keychain_question` (MCR-257): a call ran out of time while macOS asks whether Agent MCR may use its stored sign-in. */
+export type MemoryProblemKind =
+  | 'off' | 'not_connected' | 'signed_out' | 'no_model_key' | 'unreachable' | 'keychain_question' | 'vault_unavailable' | 'vault_unsaved'
+  | 'sign_in_unusable' | 'refused' | 'sign_in' | 'not_revoked' | 'not_removed'
+  | (string & {});
+
 /** Problems that leave memory unusable while connected: the bridge's tool list fails (`noted` in memory.rs clears them at the next call that gets through).
  *  `no_model_key` is not one: the tools are listed and calls that need no model still work. Neither is `vault_unsaved`
  *  (the store reads but did not save a renewed token): calls go through, and an unlock would not help. */
 const MEMORY_DOWN: Record<string, string> = {
   vault_unavailable: 'the sign-in cannot be read from the secret store',
   unreachable: 'the memory service cannot be reached',
+  // Neither a reconnect nor an unlock: the question on screen is answered, and the next call clears it (MCR-257)
+  keychain_question: 'macOS is asking whether Agent MCR may use its stored sign-in. Answer the question on screen; memory works again once you allow it',
   refused: 'the memory service refuses its calls',
 };
 /** What a session started without the memory tools does to get them: the bridge says `listChanged: false`, so a later fix is not told to it. */
