@@ -834,9 +834,38 @@ pub struct Held(
     pub std::sync::Mutex<Vec<std::time::Duration>>,
     /// How long the next call alone takes
     std::sync::Mutex<Option<std::time::Duration>>,
-    /// The next `get` says it began, then waits until it is let go (`block_next`)
-    std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    /// Every `get` from now waits until it is let go; the first says it began (`block_next`)
+    std::sync::Mutex<Option<std::sync::Arc<Gate>>>,
+    /// How many `get`s were begun
+    pub std::sync::atomic::AtomicUsize,
 );
+
+/// Reads held back as while macOS asks (`Held::block_next`)
+#[cfg(test)]
+pub struct Gate {
+    began: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    go: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    open: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+impl Gate {
+    fn pass(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.open.load(SeqCst) {
+            return;
+        }
+        if let Some(began) = self.began.lock().unwrap().take() {
+            let _ = began.send(());
+        }
+        // One read waits for the word at a time; the word opens the gate for all
+        let go = self.go.lock().unwrap();
+        if !self.open.load(SeqCst) {
+            let _ = go.recv();
+            self.open.store(true, SeqCst);
+        }
+    }
+}
 
 #[cfg(test)]
 impl Held {
@@ -865,13 +894,15 @@ impl Held {
         *self.5.lock().unwrap() = Some(by);
     }
 
-    /// Make the next `get` wait, as a read waits while macOS asks whether this
-    /// program may use the item (MCR-257). The first receiver hears when that
-    /// read began; the read ends when the sender is used or dropped.
+    /// Make every `get` from now wait, as a Keychain read waits while macOS
+    /// asks whether this program may use the item (MCR-257; on macOS a second
+    /// read waits as well). The receiver hears when the first such read began;
+    /// all of them go on when the sender is used or dropped.
     pub fn block_next(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
         let (began, began_heard) = std::sync::mpsc::channel();
         let (go, wait) = std::sync::mpsc::channel();
-        *self.6.lock().unwrap() = Some((began, wait));
+        let gate = Gate { began: std::sync::Mutex::new(Some(began)), go: std::sync::Mutex::new(wait), open: std::sync::atomic::AtomicBool::new(false) };
+        *self.6.lock().unwrap() = Some(std::sync::Arc::new(gate));
         (began_heard, go)
     }
 
@@ -891,10 +922,10 @@ impl Held {
 #[cfg(test)]
 impl Vault for Held {
     fn get(&self, account: &str) -> Result<Option<String>, Unavailable> {
-        let blocked = self.6.lock().unwrap().take();
-        if let Some((began, wait)) = blocked {
-            let _ = began.send(());
-            let _ = wait.recv();
+        self.7.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let gate = self.6.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.pass();
         }
         self.refused()?;
         Ok(self.0.lock().unwrap().get(account).cloned())
