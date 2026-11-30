@@ -416,8 +416,9 @@ pub async fn harness_runner_restart(app: tauri::AppHandle) -> Result<bool, Strin
     blocking(move || {
         let dir = config_dir()?;
         // Read again here, not taken from the page
-        let sessions = service(json!({"op": "runner_restart", "dryRun": true}))?["sessions"].as_u64().unwrap_or(0) as usize;
-        if !confirmed(&app, "Restart the runner?", crate::upgrade::runner_question(sessions, crate::upgrade::version()), "Restart Runner", true) {
+        let counts = service(json!({"op": "runner_restart", "dryRun": true}))?;
+        let count = |k: &str| counts[k].as_u64().unwrap_or(0) as usize;
+        if !confirmed(&app, "Restart the runner?", crate::upgrade::runner_question(count("sessions"), count("resuming"), crate::upgrade::version()), "Restart Runner", true) {
             return Ok(false);
         }
         settle_service();

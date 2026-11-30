@@ -44,7 +44,7 @@ export function runnerLine(runner: BackgroundUnit, sessions: number, appVersion:
   const version = runner.version ?? 'unknown';
   const button = sessions === 0 ? 'Restart now…' : `Restart now (restarts ${sessionsText(sessions)})…`;
   if (runner.tooOld) {
-    return { text: `This app cannot show the runner's ${sessionsText(sessions)}: the runner is version ${version}, too old for it. They keep running. Restart it to use sessions here; they restart with it.`, button };
+    return { text: `This app cannot show the runner's ${sessionsText(sessions)}: the runner is version ${version}, too old for it. They keep running. Restart it to use sessions here; that ends them.`, button };
   }
   const when = sessions === 0 ? 'it updates within ten minutes' : 'it updates when they end';
   const what = version === appVersion ? `The runner runs an earlier build of ${version}` : `The runner is version ${version}`;

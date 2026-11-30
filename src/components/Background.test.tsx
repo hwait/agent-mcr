@@ -23,7 +23,7 @@ it('names the runner of another build, its sessions and the restart', () => {
   expect(runnerLine(runner(), 1, '0.2.1')).toEqual({ text: 'The runner is version 0.2.0 and holds 1 session; it updates when they end.', button: 'Restart now (restarts 1 session)…' });
   expect(runnerLine(runner(), 0, '0.2.1')).toEqual({ text: 'The runner is version 0.2.0 and holds no sessions; it updates within ten minutes.', button: 'Restart now…' });
   expect(runnerLine(runner({ version: '0.2.1' }), 3, '0.2.1')?.text).toBe('The runner runs an earlier build of 0.2.1 and holds 3 sessions; it updates when they end.');
-  expect(runnerLine(runner({ version: '0.1.1', tooOld: true }), 3, '0.2.1')?.text).toBe("This app cannot show the runner's 3 sessions: the runner is version 0.1.1, too old for it. They keep running. Restart it to use sessions here; they restart with it.");
+  expect(runnerLine(runner({ version: '0.1.1', tooOld: true }), 3, '0.2.1')?.text).toBe("This app cannot show the runner's 3 sessions: the runner is version 0.1.1, too old for it. They keep running. Restart it to use sessions here; that ends them.");
 });
 
 it('says nothing of a runner of the app\'s own build, or one that does not run', () => {
@@ -33,6 +33,7 @@ it('says nothing of a runner of the app\'s own build, or one that does not run',
 
 it('says what the automatic restart of the service did', () => {
   expect(serviceLine(null)).toBeNull();
+  expect(serviceLine({ kind: 'failed', from: '0.2.0', error: 'The harness service did not start: gone', at: 0 })).toBe('Agent MCR tried to restart the harness service of version 0.2.0: The harness service did not start: gone');
   expect(serviceLine({ kind: 'updated', from: '0.2.0', to: '0.2.1', at: Date.UTC(2026, 10, 30, 10, 42) })).toMatch(/^Updated to 0\.2\.1 at .+ \(it was 0\.2\.0\)\.$/);
   expect(serviceLine({ kind: 'unchanged', version: '0.2.0', at: 0 })).toBe('Agent MCR restarted the harness service once, and it came back as version 0.2.0. Its LaunchAgent file (below) may name another copy of the app.');
   expect(serviceLine({ kind: 'other_copy', exe: '/Users/me/work/agent-mcr/Agent MCR.app/Contents/MacOS/agent-mcr', version: '0.2.0' }))

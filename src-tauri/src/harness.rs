@@ -1582,13 +1582,32 @@ impl Store {
         t.since = now_ms();
         // A restart ends the process and carries the waits to the new one
         if !self.restarting.contains(id) {
-            let now = now_ms();
-            for wait in self.waits.values_mut().filter(|w| w.cleared == 0 && w.session == id) {
-                wait.cleared = now;
-                wait.outcome = "the session ended".into();
-            }
+            self.close_waits(id);
         }
         true
+    }
+
+    /// The open waits of a session that ended for good. Also after `end`
+    /// ran while the session was being restarted (MCR-251 S3: a resume
+    /// that failed).
+    fn close_waits(&mut self, id: &str) {
+        let now = now_ms();
+        for wait in self.waits.values_mut().filter(|w| w.cleared == 0 && w.session == id) {
+            wait.cleared = now;
+            wait.outcome = "the session ended".into();
+        }
+    }
+
+    /// Keep what the runner still lists: a session's record and its cockpit
+    /// part go with it, except while it is being restarted, when the new
+    /// runner does not list it yet (MCR-251 S3). Whether anything went.
+    fn keep_listed(&mut self, ids: &BTreeSet<&str>) -> bool {
+        let restarting = &self.restarting;
+        let before = self.sessions.len();
+        self.sessions.retain(|k, _| ids.contains(k.as_str()) || restarting.contains(k));
+        // What a forgotten session published for the cockpit goes with it
+        let parts = self.cockpit.keep(|id| ids.contains(id) || restarting.contains(id));
+        parts || self.sessions.len() != before
     }
 
     /// Sessions where a message or a task has waited `HELD_TELL_MS` for the
@@ -3428,10 +3447,10 @@ pub fn live_sessions(dir: &Path) -> Vec<String> {
 /// The background units and the person's decision about them. Starts nothing.
 pub fn background(dir: &Path) -> Value {
     // Another build than this program's, and a runner this program cannot use (MCR-251 S3)
-    let units = [runner::unit_status(&runner_socket(dir), &runner::RUNNER), runner::unit_status(&socket(dir), &SERVICE)].map(|mut unit| {
+    let units = [(runner::unit_status(&runner_socket(dir), &runner::RUNNER), runner::PROTOCOL), (runner::unit_status(&socket(dir), &SERVICE), PROTOCOL)].map(|(mut unit, protocol)| {
         if unit["running"] == true {
             unit["differs"] = json!(crate::upgrade::differs(&unit));
-            unit["tooOld"] = json!(unit["protocol"].as_u64().is_some_and(|p| !runner::protocol_fits(p, runner::PROTOCOL) && p < runner::PROTOCOL as u64));
+            unit["tooOld"] = json!(unit["protocol"].as_u64().is_some_and(|p| !runner::protocol_fits(p, protocol) && p < protocol as u64));
         }
         unit
     });
@@ -3534,10 +3553,13 @@ impl crate::upgrade::RunnerRestart for Harness {
         self.restart_launch(plan).map(|new| new["id"].as_str().unwrap_or("").to_string())
     }
     fn give_up(&self, id: &str) {
-        // As if it had ended now: its queue fails and its askers are told
-        if self.update(|s| s.restarting.remove(id)) {
-            self.runner_event(&json!({"id": id, "event": "exited"}));
-        }
+        // As if it had ended now, whoever took it out of `restarting` (a
+        // failed launch does so itself): its queue fails, its askers are
+        // told, its until-end notes go, and its waits close, although
+        // `end` already ran while it was restarting
+        self.update(|s| s.restarting.remove(id));
+        self.runner_event(&json!({"id": id, "event": "exited"}));
+        self.update(|s| s.close_waits(id));
     }
 }
 
@@ -3762,12 +3784,7 @@ impl Harness {
         // A session being restarted keeps its record while the runner has none
         // for it: a runner restart resumes it under a new id (MCR-251 S3)
         if lock(&self.store).sessions.keys().any(|k| !ids.contains(k.as_str())) {
-            self.update(|s| {
-                let restarting = &s.restarting;
-                s.sessions.retain(|k, _| ids.contains(k.as_str()) || restarting.contains(k));
-                // What a forgotten session published for the cockpit goes with it
-                s.cockpit.keep(|id| ids.contains(id));
-            });
+            self.update(|s| s.keep_listed(&ids));
         }
         // An exit the service did not hear of (it was down, or restarting): the list says so
         let ended: Vec<&str> = {
@@ -3918,12 +3935,22 @@ impl Harness {
     /// creator's profile, recorded at the start). Both are settled before the
     /// old process is ended.
     fn restart(&self, id: &str, force: bool, refresh: bool) -> Result<Value, String> {
+        self.not_while_runner_restarts()?;
         let _lifecycle = lock(&self.worktree_lifecycle);
         let plan = self.restart_plan(id, force, refresh)?;
         if !self.update(|s| s.restarting.insert(id.to_string())) {
             return Err("That session is already being restarted".into());
         }
         self.restart_launch(plan)
+    }
+
+    /// No other launch while the person's runner restart runs (MCR-251 S3):
+    /// it would start in the dying runner, or start a runner mid-stop.
+    fn not_while_runner_restarts(&self) -> Result<(), String> {
+        if self.runner_restarting.load(Ordering::SeqCst) {
+            return Err("The runner is being restarted; try again in a moment".into());
+        }
+        Ok(())
     }
 
     /// What a restart of `id` starts: read while the session still runs, so
@@ -4050,22 +4077,34 @@ impl Harness {
     /// `dry_run` it only says how many sessions run. It takes longer than
     /// the control client's ten seconds: the app waits for it longer.
     fn runner_restart(&self, dry_run: bool) -> Result<Value, String> {
-        let live = live_sessions(&self.dir).len();
+        let live = live_sessions(&self.dir);
         if dry_run {
-            return Ok(json!({"sessions": live}));
+            // How many would resume: the same plan, without marking anything
+            let resuming = live.iter().filter(|id| self.restart_plan(id, true, false).is_ok_and(|p| p.resumed)).count();
+            return Ok(json!({"sessions": live.len(), "resuming": resuming}));
         }
         if self.runner_restarting.swap(true, Ordering::SeqCst) {
             return Err("The runner is already being restarted".into());
         }
-        let outcome = crate::upgrade::restart_runner(self);
-        self.runner_restarting.store(false, Ordering::SeqCst);
-        let resumed = outcome.iter().filter(|(_, r)| r.is_ok()).count();
-        for (id, result) in &outcome {
-            if let Err(why) = result {
-                eprintln!("runner restart: session {id} was not resumed: {why}");
+        // The flag goes down however this ends, a panic included
+        struct Down<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Down<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
             }
         }
-        Ok(json!({"sessions": live, "resumed": resumed}))
+        let _down = Down(&self.runner_restarting);
+        let outcome = crate::upgrade::restart_runner(self);
+        let mut moved = serde_json::Map::new();
+        for (id, result) in outcome {
+            match result {
+                Ok(new) => {
+                    moved.insert(id, json!(new));
+                }
+                Err(why) => eprintln!("runner restart: session {id} was not resumed: {why}"),
+            }
+        }
+        Ok(json!({"sessions": live.len(), "resumed": moved.len(), "moved": moved}))
     }
 
     fn stop_for_restart(&self, id: &str) -> Result<(), String> {
@@ -4145,6 +4184,7 @@ impl Harness {
     /// `req` is an adapter id (a bare launch) or an agent profile id, taken
     /// as it is now (MCR-126 P2). Never profile text from a request.
     fn create_as(&self, req: &Value, supervisor: bool, pinned: Option<crate::profiles::Launchable>, origin: Origin) -> Result<Value, String> {
+        self.not_while_runner_restarts()?;
         let _lifecycle = lock(&self.worktree_lifecycle);
         self.launch_as(req, supervisor, pinned, None, origin)
     }
@@ -7712,6 +7752,62 @@ mod tests {
     /// the macOS temp folder would make the path too long for `sun_path`.
     fn socket_test_dir(prefix: &str) -> PathBuf {
         crate::ipc::test_socket_dir(&format!("{prefix}{}", runner::random_id()))
+    }
+
+    /// MCR-251 S3, review 17801 P2-1: a session the runner restart could not
+    /// resume ends as an exit does, whether its failed launch already took
+    /// it out of `restarting` or the runner never came back: its queued task
+    /// fails, its asker is told, and its wait closes although `end` ran
+    /// while it was restarting.
+    #[test]
+    fn a_session_the_runner_restart_could_not_resume_ends_for_good() {
+        use crate::upgrade::RunnerRestart;
+        for launch_failed in [true, false] {
+            let dir = state_dir(None);
+            let h = Harness::open(&dir);
+            h.update(|s| {
+                s.sessions.insert("gone".into(), Tracked { profile: "claude".into(), state: "idle".into(), ..Tracked::default() });
+                s.sessions.insert("asker".into(), Tracked { profile: "claude".into(), state: "working".into(), ..Tracked::default() });
+                s.add_task_for_test("gone", "later");
+                s.waits.insert("w".into(), Wait { id: "w".into(), session: "gone".into(), ..Wait::default() });
+                s.messages.insert("q1".into(), Message { id: "q1".into(), from: "asker".into(), to: "gone".into(), to_name: "gone".into(), expects_reply: true, ..Message::default() });
+                s.restarting.insert("gone".into());
+            });
+            // The hang-up's exit, while it is being restarted: everything is kept for the new process
+            h.runner_event(&json!({"id": "gone", "event": "exited"}));
+            {
+                let s = lock(&h.store);
+                assert!(s.tasks.values().all(|t| t.state == "queued") && s.waits["w"].cleared == 0 && !s.messages["q1"].answered);
+            }
+            if launch_failed {
+                // `restart_launch` takes it out itself when its launch fails
+                h.update(|s| s.restarting.remove("gone"));
+            }
+            h.give_up("gone");
+            let s = lock(&h.store);
+            assert!(!s.restarting.contains("gone"));
+            assert!(s.tasks.values().all(|t| t.state == "failed"), "launch failed: {launch_failed}");
+            assert!(s.waits["w"].cleared != 0, "launch failed: {launch_failed}");
+            assert!(s.messages["q1"].answered && s.messages.values().any(|m| m.to == "asker" && m.in_reply_to.as_deref() == Some("q1")), "launch failed: {launch_failed}");
+        }
+    }
+
+    /// MCR-251 S3, review 17801 P2-2: while a session is being restarted the
+    /// reconciliation with a runner that does not list it keeps its record
+    /// and its cockpit part, so the resume can move them; once it is not,
+    /// both go.
+    #[test]
+    fn a_restarting_session_keeps_its_record_and_cockpit_part() {
+        let mut s = Store::default();
+        s.sessions.insert("lead".into(), Tracked { profile: "claude".into(), ..Tracked::default() });
+        s.cockpit.parts.insert("lead".into(), crate::cockpit::Part::default());
+        s.restarting.insert("lead".into());
+        let none = BTreeSet::new();
+        s.keep_listed(&none);
+        assert!(s.sessions.contains_key("lead") && s.cockpit.parts.contains_key("lead"));
+        s.restarting.remove("lead");
+        assert!(s.keep_listed(&none));
+        assert!(!s.sessions.contains_key("lead") && !s.cockpit.parts.contains_key("lead"));
     }
 
     /// MCR-251 S3: a hook made while the app restarts the service waits for

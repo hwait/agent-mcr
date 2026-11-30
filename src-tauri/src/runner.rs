@@ -1359,6 +1359,22 @@ fn is_socket_file(file_type: std::fs::FileType) -> bool {
     }
 }
 
+/// Which file a socket path names now: device and inode (none on Windows,
+/// where a unit's socket is never bound again in that moment).
+fn socket_identity(socket: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::symlink_metadata(socket).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        Some((0, 0))
+    }
+}
+
 /// What is known of a unit without starting it.
 pub fn unit_status(socket: &Path, unit: &Unit) -> Value {
     let hello = Client::connect(socket).and_then(|mut c| c.call(json!({"op": "hello"}))).ok();
@@ -1386,6 +1402,9 @@ pub fn unit_status(socket: &Path, unit: &Unit) -> Value {
 /// LaunchAgent file stays unless `remove` is set. Processes the unit started
 /// are not touched: end sessions first.
 pub fn stop_unit(socket: &Path, unit: &Unit, remove: bool) -> Result<(), String> {
+    // The socket file as it is now: only that one is removed at the end, never
+    // one a unit started meanwhile has bound (MCR-251 S3, review 17801 P3-1)
+    let ours = socket_identity(socket);
     let pid = Client::connect(socket).and_then(|mut c| c.call(json!({"op": "hello"}))).ok().and_then(|h| h["pid"].as_i64()).map(|p| p as i32);
     #[cfg(target_os = "macos")]
     if may_manage(socket) {
@@ -1420,7 +1439,7 @@ pub fn stop_unit(socket: &Path, unit: &Unit, remove: bool) -> Result<(), String>
             }
         }
     }
-    if std::fs::symlink_metadata(socket).is_ok_and(|m| is_socket_file(m.file_type())) {
+    if std::fs::symlink_metadata(socket).is_ok_and(|m| is_socket_file(m.file_type())) && socket_identity(socket) == ours {
         let _ = std::fs::remove_file(socket);
     }
     if remove && may_manage(socket) {
@@ -1511,7 +1530,7 @@ pub fn protocol_fits(p: u64, protocol: u32) -> bool {
 
 /// What a runner too old to use is told (MCR-251 S3, Jira 17780): its
 /// sessions keep running, and the way out is the Background panel.
-pub const RUNNER_TOO_OLD: &str = "The runner is too old for this version of Agent MCR. Its sessions keep running. Restart it in Settings \u{2192} Harnesses \u{2192} Background processes; they restart with it.";
+pub const RUNNER_TOO_OLD: &str = "The runner is too old for this version of Agent MCR. Its sessions keep running. Restart it in Settings \u{2192} Harnesses \u{2192} Background processes; that ends them.";
 
 fn check_protocol(hello: Value, unit: &Unit, protocol: u32) -> Result<Value, String> {
     match hello["protocol"].as_u64() {
