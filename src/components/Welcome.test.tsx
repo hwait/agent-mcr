@@ -1,0 +1,248 @@
+// @vitest-environment happy-dom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { INSTALL, Welcome, nextWelcome, welcomeStep, type Consent } from './Welcome';
+import { DEFAULT_LIVE_LIST, harnessApi, type AgentCheck, type HarnessStatus } from '../utils/harness';
+import { pickDirectory } from '../utils/tauri';
+import { useStore } from '../store';
+
+const platform = vi.hoisted(() => ({ value: 'macos' }));
+vi.mock('../utils/platform', async importOriginal => ({ ...await importOriginal<object>(), get PLATFORM() { return platform.value; } }));
+vi.mock('../utils/harness', async importOriginal => ({
+  ...await importOriginal<object>(),
+  harnessApi: { agentCheck: vi.fn(), askNotifications: vi.fn(), allowBackground: vi.fn(), copyText: vi.fn() },
+}));
+vi.mock('../utils/tauri', () => ({ isTauri: () => true, pickDirectory: vi.fn() }));
+
+const profile = (id: string, label: string) => ({ id, label, command: id, optional: false, canSupervise: id !== 'shell', taskTracking: id !== 'shell' });
+const status: HarnessStatus = { runner: { protocol: 1, pid: 7, version: '0.2.0', exe: '/x' }, profiles: [profile('claude', 'Claude Code'), profile('codex', 'Codex'), profile('shell', 'Terminal')], home: '/Users/me', supervisorProfile: 'claude' };
+const checked = (claude: boolean, codex: boolean, more: Partial<AgentCheck> = {}): AgentCheck => ({
+  checked: 'done', shell: 'zsh', posix: true,
+  agents: [
+    { id: 'claude', path: claude ? '/Users/me/.local/bin/claude' : null, function: false, version: claude ? '2.1.326' : null },
+    { id: 'codex', path: codex ? '/opt/homebrew/bin/codex' : null, function: false, version: codex ? '0.172.0' : null },
+  ],
+  ...more,
+});
+
+let root: Root; let host: HTMLDivElement;
+const flush = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); }); };
+const card = () => host.querySelector('[aria-label="Welcome"]') as HTMLElement | null;
+const button = (label: string) => [...host.querySelectorAll('button')].find(b => b.textContent === label) as HTMLButtonElement | undefined;
+const labels = () => [...(card()?.querySelectorAll('button') ?? [])].map(b => b.textContent);
+const progress = () => useStore.getState().liveList.welcome;
+const calls = { allowed: vi.fn(), folder: vi.fn(), start: vi.fn() };
+const show = async (consent: Consent, sessions: boolean | null = null, starting = false) => {
+  await act(async () => root.render(<Welcome consent={consent} sessions={sessions} status={consent === 'allowed' ? status : null} starting={starting} onAllowed={calls.allowed} onFolder={calls.folder} onStart={calls.start}/>));
+  await flush();
+};
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  platform.value = 'macos';
+  useStore.setState({ liveList: DEFAULT_LIVE_LIST });
+  vi.mocked(harnessApi.askNotifications).mockResolvedValue();
+  vi.mocked(harnessApi.copyText).mockResolvedValue();
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+});
+afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
+
+describe('the steps, from what Live knows', () => {
+  it('keeps the progress the design names (17744 section 2)', () => {
+    // This build never showed the card
+    expect(nextWelcome(undefined, 'new', null)).toBe('shown');
+    expect(nextWelcome(undefined, 'allowed', true)).toBe('done');
+    expect(nextWelcome(undefined, 'allowed', false)).toBe('done');
+    expect(nextWelcome(undefined, 'stopped', null)).toBe('done');
+    expect(nextWelcome(undefined, null, null)).toBeUndefined();
+    // Shown: only a session ends it
+    expect(nextWelcome('shown', 'allowed', false)).toBeUndefined();
+    expect(nextWelcome('shown', 'allowed', null)).toBeUndefined();
+    expect(nextWelcome('shown', 'allowed', true)).toBe('done');
+    expect(nextWelcome('done', 'new', null)).toBeUndefined();
+  });
+
+  it('shows the question while unanswered, step 2 only to a new person and the stopped gate after a stop', () => {
+    expect(welcomeStep('new', undefined, null)).toBe('consent');
+    expect(welcomeStep('new', 'done', null)).toBe('consent');
+    expect(welcomeStep('stopped', 'shown', null)).toBe('stopped');
+    expect(welcomeStep('allowed', 'shown', false)).toBe('start');
+    expect(welcomeStep('allowed', 'shown', null)).toBeNull();
+    expect(welcomeStep('allowed', 'shown', true)).toBeNull();
+    expect(welcomeStep('allowed', 'done', false)).toBeNull();
+    expect(welcomeStep(null, 'shown', false)).toBeNull();
+  });
+});
+
+describe('the card', () => {
+  it('consent new, check running: looking for the agents, and Allow can be pressed', async () => {
+    vi.mocked(harnessApi.agentCheck).mockReturnValue(new Promise(() => {}));
+    await show('new');
+    expect(card()!.querySelector('strong')!.textContent).toBe('Run your coding agents here');
+    expect(card()!.textContent).toContain('On this Mac: looking for Claude Code and Codex…');
+    expect(card()!.textContent).toContain('They keep working when you close this window, and the list shows which one waits for you.');
+    expect(card()!.textContent).toContain('macOS will show a "Background Items Added" notice for them.');
+    expect(card()!.textContent).toContain('You can change this later in Settings → Harnesses → Background processes.');
+    expect(button('Allow and continue…')!.disabled).toBe(false);
+    expect(progress()).toBe('shown');
+    expect(harnessApi.agentCheck).toHaveBeenCalledTimes(1);
+  });
+
+  it('consent new, both found: each with its version, the path in the tooltip', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(true, true));
+    await show('new');
+    const line = card()!.querySelector('.hs-welcome-here') as HTMLElement;
+    expect(line.textContent).toBe('On this Mac: ✓ Claude Code 2.1.326 · ✓ Codex 0.172.0');
+    expect((line.querySelector('.hs-welcome-found') as HTMLElement).title).toBe('/Users/me/.local/bin/claude');
+  });
+
+  it('consent new, none found: two crosses, and step 2 after consent is the install help', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(false, false));
+    await show('new');
+    expect(card()!.querySelector('.hs-welcome-here')!.textContent).toBe('On this Mac: ✗ Claude Code not found · ✗ Codex not found');
+    await show('allowed', false);
+    expect(card()!.querySelector('strong')!.textContent).toBe('No Claude Code or Codex found');
+    // The check is not asked again for step 2
+    expect(harnessApi.agentCheck).toHaveBeenCalledTimes(1);
+  });
+
+  it('consent new, check unfinished: says so, and step 2 offers every enabled agent', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue({ checked: 'timeout', shell: 'zsh', posix: true, agents: [] });
+    vi.mocked(pickDirectory).mockResolvedValue('/Users/me/work/app');
+    await show('new');
+    expect(card()!.textContent).toContain('On this Mac: could not check. Your shell did not answer within 4 seconds.');
+    await show('allowed', false);
+    await act(async () => button('Choose folder…')!.click()); await flush();
+    expect(labels()).toEqual(['Change…', 'Start Claude Code', 'Start Codex', 'Open a terminal']);
+    expect(card()!.textContent).toContain('Agent MCR could not check which agents are installed. If the one you start is missing, its terminal says so.');
+  });
+
+  it('allow, dialog cancelled: the card stays and nothing is asked of macOS', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(true, false));
+    vi.mocked(harnessApi.allowBackground).mockResolvedValue(false);
+    await show('new');
+    await act(async () => button('Allow and continue…')!.click()); await flush();
+    expect(harnessApi.allowBackground).toHaveBeenCalledTimes(1);
+    expect(harnessApi.askNotifications).not.toHaveBeenCalled();
+    expect(calls.allowed).not.toHaveBeenCalled();
+    expect(card()!.querySelector('strong')!.textContent).toBe('Run your coding agents here');
+  });
+
+  it('allow, dialog allowed: macOS is asked once, then the notification line and Choose folder', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(true, false));
+    vi.mocked(harnessApi.allowBackground).mockResolvedValue(true);
+    await show('new');
+    await act(async () => button('Allow and continue…')!.click()); await flush();
+    expect(harnessApi.askNotifications).toHaveBeenCalledTimes(1);
+    expect(calls.allowed).toHaveBeenCalledTimes(1);
+    await show('allowed', false);
+    expect(card()!.textContent).toContain('Next, macOS asks whether Agent MCR may send notifications. It sends one when a session needs you or reports that it finished.');
+    expect(card()!.querySelector('strong')!.textContent).toBe('Start your first session');
+    expect(card()!.textContent).toContain('Choose the project folder the agent should work in.');
+    expect(button('Choose folder…')).toBeDefined();
+  });
+
+  it('outside macOS: no notification question and no line', async () => {
+    platform.value = 'linux';
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(true, false));
+    vi.mocked(harnessApi.allowBackground).mockResolvedValue(true);
+    await show('new');
+    expect(card()!.textContent).toContain('On this computer:');
+    expect(card()!.textContent).not.toContain('Background Items Added');
+    await act(async () => button('Allow and continue…')!.click()); await flush();
+    expect(harnessApi.askNotifications).not.toHaveBeenCalled();
+    await show('allowed', false);
+    expect(card()!.textContent).not.toContain('notifications');
+  });
+
+  it('folder chosen: a button for each agent found and enabled, a terminal always', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(true, false));
+    vi.mocked(pickDirectory).mockResolvedValue('/Users/me/work/app');
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, welcome: 'shown' } });
+    await show('allowed', false);
+    await act(async () => button('Choose folder…')!.click()); await flush();
+    expect(calls.folder).toHaveBeenCalledWith('/Users/me/work/app');
+    expect(card()!.querySelector('.hs-welcome-folder b')!.textContent).toBe('~/work/app');
+    expect(labels()).toEqual(['Change…', 'Start Claude Code', 'Open a terminal']);
+    expect(card()!.textContent).toContain('The agent asks whether you trust this folder, and the first time asks you to sign in. Answer in its terminal, which opens on the right.');
+    await act(async () => button('Start Claude Code')!.click());
+    expect(calls.start).toHaveBeenCalledWith('claude', '/Users/me/work/app');
+    await act(async () => button('Open a terminal')!.click());
+    expect(calls.start).toHaveBeenLastCalledWith('shell', '/Users/me/work/app');
+  });
+
+  it('no agent found: copies the vendors\' commands, checks again, and can open a terminal instead', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(false, false));
+    vi.mocked(pickDirectory).mockResolvedValue('/Users/me/work/app');
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, welcome: 'shown' } });
+    await show('allowed', false);
+    expect(card()!.textContent).toContain('Agent MCR runs the coding agents you install yourself. Install one in Terminal, then click Check again:');
+    expect(card()!.textContent).toContain(`(or ${INSTALL.claudeBrew})`);
+    expect(card()!.textContent).toContain('Using Claude Desktop? It does not add the claude command. Install Claude Code and sign in with the same Claude account.');
+    expect(card()!.querySelector('.hs-welcome-shell')).toBeNull();
+    const copies = [...card()!.querySelectorAll('.hs-welcome-install button')] as HTMLButtonElement[];
+    await act(async () => copies[0].click()); await flush();
+    expect(harnessApi.copyText).toHaveBeenLastCalledWith('curl -fsSL https://claude.ai/install.sh | bash');
+    expect(copies[0].textContent).toBe('Copied');
+    await act(async () => copies[1].click()); await flush();
+    expect(harnessApi.copyText).toHaveBeenLastCalledWith('brew install --cask codex');
+    await act(async () => button('Open a terminal instead…')!.click()); await flush();
+    expect(calls.start).toHaveBeenCalledWith('shell', '/Users/me/work/app');
+    // Installed meanwhile: Check again leads to step 2
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(false, true));
+    await act(async () => button('Check again')!.click()); await flush();
+    expect(harnessApi.agentCheck).toHaveBeenCalledTimes(2);
+    expect(card()!.querySelector('strong')!.textContent).toBe('Start your first session');
+  });
+
+  it('no agent found with a login shell that is not POSIX: says where PATH is read', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(false, false, { shell: 'fish', posix: false }));
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, welcome: 'shown' } });
+    await show('allowed', false);
+    expect(card()!.querySelector('.hs-welcome-shell')!.textContent).toBe("Your login shell is fish. Agent MCR starts agents through zsh, so a PATH set only in fish's configuration is not seen. Add the folder to ~/.zprofile as well.");
+  });
+
+  it('first session started: the card goes for good, also for one started elsewhere', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(true, true));
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, welcome: 'shown' } });
+    await show('allowed', false);
+    expect(card()).not.toBeNull();
+    await show('allowed', true);
+    expect(progress()).toBe('done');
+    expect(card()).toBeNull();
+    await show('allowed', false);
+    expect(card()).toBeNull();
+  });
+
+  it('an install that answered before this build sees no card; a new person who quit before a session sees step 2', async () => {
+    await show('allowed', false);
+    expect(progress()).toBe('done');
+    expect(host.textContent).toBe('');
+    expect(harnessApi.agentCheck).not.toHaveBeenCalled();
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, welcome: 'shown' } });
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(true, false));
+    await show('allowed', false);
+    expect(card()!.querySelector('strong')!.textContent).toBe('Start your first session');
+    // Without the notification line: it belongs to the moment of consent
+    expect(card()!.textContent).not.toContain('notifications');
+  });
+
+  it('stopped gives the stopped gate as it was; after Remove background items only the question comes back', async () => {
+    await show('stopped');
+    const gate = host.querySelector('[aria-label="Background processes"]') as HTMLElement;
+    expect(gate.textContent).toContain('Sessions and background processes are stopped');
+    expect(button('Start again…')).toBeDefined();
+    expect(card()).toBeNull();
+    // Done before: the question, then nothing more
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(true, true));
+    vi.mocked(harnessApi.allowBackground).mockResolvedValue(true);
+    await show('new');
+    expect(card()!.querySelector('strong')!.textContent).toBe('Run your coding agents here');
+    await act(async () => button('Allow and continue…')!.click()); await flush();
+    await show('allowed', false);
+    expect(card()).toBeNull();
+    expect(progress()).toBe('done');
+  });
+});
