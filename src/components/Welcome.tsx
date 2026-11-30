@@ -3,6 +3,8 @@ import { Button } from '@lambda-house/ui';
 import { PLATFORM } from '../utils/platform';
 import { harnessApi, tildePath, type AgentCheck, type HarnessStatus, type LiveListPrefs } from '../utils/harness';
 import { pickDirectory } from '../utils/tauri';
+import { sessionApi } from '../utils/sessions';
+import { journal } from '../journal';
 import { useStore } from '../store';
 import { BackgroundGate } from './Background';
 
@@ -213,4 +215,61 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
       </>}
     {error && <div className="hs-error" role="alert">{error}</div>}
   </div>;
+}
+
+/**
+ * Whether the row offering earlier sessions shows (MCR-251 S4, 17705 screen
+ * 9): after the first session (the welcome card is done), while the earlier
+ * sessions are refused for want of the Sessions grant, and never once this
+ * window saw the grant on or the person said Not now.
+ */
+export function earlierOfferShown(welcome: Progress, offer: LiveListPrefs['earlierOffer'], refused: boolean, granted: boolean): boolean {
+  return welcome === 'done' && offer === undefined && refused && !granted;
+}
+
+/**
+ * The quiet row under the welcome area: the earlier sessions need the
+ * Sessions grant, asked in its own native dialog (`enable_sessions`, kept
+ * apart from the background consent, MCR-43). It also says when the earlier
+ * sessions could not be read for any other reason, instead of an empty list.
+ */
+export function EarlierOffer({ refused, granted, error }: {
+  /** The last read of the earlier sessions failed, and the Sessions grant was off when asked */
+  refused: boolean;
+  /** The Sessions grant is on, as the journal knows it */
+  granted: boolean;
+  /** The last read failed while the grant was on (never together with `refused`) */
+  error: string;
+}) {
+  const welcome = useStore(s => s.liveList.welcome);
+  const offer = useStore(s => s.liveList.earlierOffer);
+  const setLiveList = useStore(s => s.setLiveList);
+  // An install that has the grant is never offered it, also after a later revoke
+  useEffect(() => {
+    if (granted && offer === undefined) setLiveList(prefs => ({ ...prefs, earlierOffer: 'granted' }));
+  }, [granted, offer, setLiveList]);
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState('');
+  const grant = async () => {
+    setBusy(true); setFailed('');
+    try {
+      // The same dialog and the same store as the Journal's own button, so every view learns of it; Live reads
+      // the earlier sessions again on that change, once
+      const on = await sessionApi.enable();
+      journal.store.getState().setEnabled(on);
+      if (on) setLiveList(prefs => ({ ...prefs, earlierOffer: 'granted' }));
+    } catch (e) { setFailed(err(e)); }
+    finally { setBusy(false); }
+  };
+  return <>
+    {earlierOfferShown(welcome, offer, refused, granted) && <div className="hs-earlier-offer" role="region" aria-label="Earlier sessions">
+      <p>See your earlier Claude and Codex sessions and continue them here.</p>
+      <div className="hs-welcome-go">
+        <Button variant="secondary" size="xs" disabled={busy} onClick={() => void grant()}>Show earlier sessions…</Button>
+        <Button variant="ghost" size="xs" disabled={busy} onClick={() => setLiveList(prefs => ({ ...prefs, earlierOffer: 'dismissed' }))}>Not now</Button>
+      </div>
+      {failed && <div className="hs-error" role="alert">{failed}</div>}
+    </div>}
+    {error && <div className="hs-error" role="alert">Earlier sessions could not be read: {error}</div>}
+  </>;
 }
