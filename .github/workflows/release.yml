@@ -120,7 +120,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 90
     # It compiles third-party code (npm, cargo) and Tauri fetches NSIS: no
-    # write token, no OIDC
+    # write token, no OIDC, no secret
     permissions:
       contents: read
     env:
@@ -143,70 +143,13 @@ jobs:
 
       - run: npm ci
 
-      # In bash (Git Bash), not pwsh: PowerShell drops the `--` it passes to npm.ps1
-      - name: Build the installer
-        run: npm run tauri -- build --bundles nsis --target x86_64-pc-windows-msvc
-
-      # Inline, not a script of the repository: a checkout on Windows may give
-      # a .sh file CRLF line endings, which bash refuses
-      - name: Name the installer, write SHA256SUMS
+      # The same script .github/workflows/windows-installer.yml runs on pull
+      # requests: it builds the per-user NSIS installer, names it, writes
+      # SHA256SUMS, then installs that very file silently, checks its version
+      # and uninstalls it. The app's window is never opened.
+      - name: Build the installer and smoke-test it
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $version = $env:TAG.Substring(1)
-          $name = "Agent-MCR_${version}_x64-setup.exe"
-          $found = @(Get-ChildItem -File -Filter '*-setup.exe' 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis')
-          if ($found.Count -ne 1) {
-            Write-Output "::error::Expected one NSIS installer, found $($found.Count)"
-            exit 1
-          }
-          New-Item -ItemType Directory -Force out | Out-Null
-          Copy-Item $found[0].FullName "out/$name"
-          $hash = (Get-FileHash -Algorithm SHA256 "out/$name").Hash.ToLowerInvariant()
-          # The format sha256sum and shasum write: two spaces, LF, no BOM
-          [IO.File]::WriteAllText((Join-Path $PWD 'out/SHA256SUMS'), "$hash  $name`n")
-          Get-Content out/SHA256SUMS
-
-      # The very file that is published: a silent install for this user only,
-      # the app's version, a silent uninstall. The app itself is not started
-      # (the installer starts it only when given /R).
-      - name: Install and uninstall the installer silently
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $version = $env:TAG.Substring(1)
-          $setup = "out/Agent-MCR_${version}_x64-setup.exe"
-          $dir = Join-Path $env:LOCALAPPDATA 'Agent MCR'
-          $exe = Join-Path $dir 'agent-mcr.exe'
-          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Agent MCR'
-          function Fail($message) {
-            Write-Output "::error::$message"
-            exit 1
-          }
-          if (Test-Path $dir) { Fail "$dir exists before the install" }
-
-          $install = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
-          if ($install.ExitCode -ne 0) { Fail "The silent install exited with $($install.ExitCode)" }
-          if (-not (Test-Path $exe -PathType Leaf)) { Fail "The install left no $exe" }
-          $product = (Get-Item $exe).VersionInfo.ProductVersion
-          if ($product -ne $version) { Fail "The installed app says version '$product', not $version" }
-          $display = (Get-ItemProperty -Path $key -ErrorAction SilentlyContinue).DisplayVersion
-          if ($display -ne $version) { Fail "The per-user uninstall entry says version '$display', not $version" }
-          if (Test-Path 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Agent MCR') {
-            Fail 'The installer wrote a machine-wide uninstall entry: it is meant to install for the current user only'
-          }
-          if (Get-Process -Name agent-mcr -ErrorAction SilentlyContinue) { Fail 'The silent install started the app' }
-          Write-Output "Installed $exe, version $product"
-
-          $uninstall = Start-Process -FilePath (Join-Path $dir 'uninstall.exe') -ArgumentList '/S' -Wait -PassThru
-          if ($uninstall.ExitCode -ne 0) { Fail "The silent uninstall exited with $($uninstall.ExitCode)" }
-          # NSIS's uninstaller may go on in a copy of itself under %TEMP%
-          $deadline = (Get-Date).AddMinutes(2)
-          while ((Test-Path $exe) -or (Test-Path $key)) {
-            if ((Get-Date) -gt $deadline) { Fail "The silent uninstall left $exe or its uninstall entry" }
-            Start-Sleep -Seconds 2
-          }
-          Write-Output 'Uninstalled'
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build-and-smoke.ps1 -Version ($env:TAG.Substring(1)) -OutDir out
 
       # Kept as long as the disk image: the same 7 days (review 17716 P3-4)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
