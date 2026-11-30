@@ -311,6 +311,14 @@ pub async fn harness_background() -> Result<Value, String> {
     blocking(|| Ok(harness::background(&config_dir()?))).await
 }
 
+/// The welcome card's "On this Mac" line (MCR-251 S2): which agents a
+/// session could start, from the login shell as a session runs it. Asked by
+/// the app before the background processes run; reads no project folder.
+#[tauri::command]
+pub async fn harness_agent_check() -> Result<crate::agent_check::Check, String> {
+    blocking(|| Ok(crate::agent_check::check())).await
+}
+
 fn confirmed(app: &tauri::AppHandle, title: &str, message: String, ok: &str, warn: bool) -> bool {
     use tauri::Manager;
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
