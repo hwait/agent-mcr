@@ -347,7 +347,7 @@ fn confirmed(app: &tauri::AppHandle, title: &str, message: String, ok: &str, war
 /// units: Settings → Harnesses → Background processes. It promises nothing
 /// about updates until a changed service is restarted on its own (S3).
 fn background_question() -> String {
-    format!("Two helper processes keep your agent sessions running when the window is closed. The runner holds their terminals. The harness service tracks the sessions.\n\nThey listen only to programs of your own user, never on the network, and stop ten minutes after the last session ends. {start}\n\nYou can stop and remove them at any time in Settings \u{2192} Harnesses \u{2192} Background processes.", start = if cfg!(windows) { "They are ordinary processes of your user that Agent MCR starts itself; nothing is installed in Windows." } else { "macOS starts them through two files in ~/Library/LaunchAgents and shows a \"Background Items Added\" notice." })
+    format!("Two helper processes keep your agent sessions running when the window is closed. The runner holds their terminals. The harness service tracks the sessions.\n\nThey never listen on the network, and stop ten minutes after the last session ends. {start}\n\nYou can stop and remove them at any time in Settings \u{2192} Harnesses \u{2192} Background processes.", start = if cfg!(windows) { "They are ordinary processes of your user that Agent MCR starts itself; nothing is installed in Windows." } else { "macOS starts them through two files in ~/Library/LaunchAgents and shows a \"Background Items Added\" notice." })
 }
 
 /// Allow the runner and the harness service to be installed and started.
@@ -1417,6 +1417,9 @@ mod tests {
         assert!(!text.contains("Live view"));
         // Nothing about updates until S3 restarts a changed service by itself
         assert!(!text.contains("update"), "{text}");
+        // The owner's words of 17765: no claim about who may connect (a memory sign-in opens a loopback port)
+        assert!(text.contains("They never listen on the network, and stop ten minutes after the last session ends."), "{text}");
+        assert!(!text.contains("your own user"), "{text}");
     }
 
     #[test]

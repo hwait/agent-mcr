@@ -83,7 +83,8 @@ describe('the card', () => {
     expect(card()!.querySelector('strong')!.textContent).toBe('Run your coding agents here');
     expect(card()!.textContent).toContain('On this Mac: looking for Claude Code and Codex…');
     expect(card()!.textContent).toContain('They keep working when you close this window, and the list shows which one waits for you.');
-    expect(card()!.textContent).toContain('macOS will show a "Background Items Added" notice for them.');
+    expect(card()!.textContent).toContain('To keep them running, Agent MCR starts two helper processes of its own. They start only when you allow it and stop by themselves ten minutes after your last session ends. macOS will show a "Background Items Added" notice for them.');
+    expect(card()!.textContent).not.toContain('network');
     expect(card()!.textContent).toContain('You can change this later in Settings → Harnesses → Background processes.');
     expect(button('Allow and continue…')!.disabled).toBe(false);
     expect(progress()).toBe('shown');
@@ -233,6 +234,9 @@ describe('the card', () => {
     await show('stopped');
     const gate = host.querySelector('[aria-label="Background processes"]') as HTMLElement;
     expect(gate.textContent).toContain('Sessions and background processes are stopped');
+    // No promise about updates until S3 is verified (17765)
+    expect(gate.textContent).toContain('keep your agents working when you close the app:');
+    expect(gate.textContent).not.toContain('update');
     expect(button('Start again…')).toBeDefined();
     expect(card()).toBeNull();
     // Done before: the question, then nothing more

@@ -150,7 +150,7 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
       <strong>Run your coding agents here</strong>
       <p>Agent MCR runs Claude Code and Codex in terminals of its own. They keep working when you close this window, and the list shows which one waits for you.</p>
       <OnThisMac check={check}/>
-      <p>To keep them running, Agent MCR starts two helper processes of its own. They start only when you allow it, use no network port, and stop by themselves ten minutes after your last session ends.{PLATFORM === 'macos' ? ' macOS will show a "Background Items Added" notice for them.' : ''}</p>
+      <p>To keep them running, Agent MCR starts two helper processes of its own. They start only when you allow it and stop by themselves ten minutes after your last session ends.{PLATFORM === 'macos' ? ' macOS will show a "Background Items Added" notice for them.' : ''}</p>
       <div className="hs-welcome-go">
         <Button variant="primary" size="sm" className="hs-gate-go" disabled={asking} onClick={allow}>Allow and continue…</Button>
         <small>You can change this later in Settings → Harnesses → Background processes.</small>
