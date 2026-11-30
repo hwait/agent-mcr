@@ -456,6 +456,12 @@ describe('the Live list choices as stored (MCR-107)', () => {
     expect(normalizeLiveList({ memoryCardDismissed: 'yes' }).memoryCardDismissed).toBe(false);
     expect(normalizeLiveList({ hiddenFolders: ['/a'] }).memoryCardDismissed).toBe(false);
   });
+  it('keeps the earlier sessions row\'s choice (MCR-251 S4), and only the two it knows', () => {
+    expect(normalizeLiveList({ earlierOffer: 'dismissed' }).earlierOffer).toBe('dismissed');
+    expect(normalizeLiveList({ earlierOffer: 'granted' }).earlierOffer).toBe('granted');
+    for (const junk of ['yes', true, 1, null, { x: 1 }]) expect('earlierOffer' in normalizeLiveList({ earlierOffer: junk })).toBe(false);
+    expect('earlierOffer' in normalizeLiveList({ hiddenFolders: ['/a'] })).toBe(false);
+  });
 });
 
 describe('runningFor', () => {

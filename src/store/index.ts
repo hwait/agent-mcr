@@ -98,6 +98,7 @@ export function normalizeLiveList(stored: unknown): LiveListPrefs {
     memoryCardDismissed: typeof v.memoryCardDismissed === 'boolean' ? v.memoryCardDismissed : DEFAULT_LIVE_LIST.memoryCardDismissed,
     ...(v.welcome === 'shown' || v.welcome === 'done' ? { welcome: v.welcome } : {}),
     supervisorStarted: v.supervisorStarted === true,
+    ...(v.earlierOffer === 'granted' || v.earlierOffer === 'dismissed' ? { earlierOffer: v.earlierOffer } : {}),
   };
 }
 
