@@ -2,9 +2,11 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { INSTALL, Welcome, nextWelcome, welcomeStep, type Consent } from './Welcome';
+import { EarlierOffer, INSTALL, Welcome, earlierOfferShown, nextWelcome, welcomeStep, type Consent } from './Welcome';
 import { DEFAULT_LIVE_LIST, harnessApi, type AgentCheck, type HarnessStatus } from '../utils/harness';
 import { pickDirectory } from '../utils/tauri';
+import { sessionApi } from '../utils/sessions';
+import { journal } from '../journal';
 import { useStore } from '../store';
 
 const platform = vi.hoisted(() => ({ value: 'macos' }));
@@ -14,6 +16,7 @@ vi.mock('../utils/harness', async importOriginal => ({
   harnessApi: { agentCheck: vi.fn(), askNotifications: vi.fn(), allowBackground: vi.fn(), copyText: vi.fn() },
 }));
 vi.mock('../utils/tauri', () => ({ isTauri: () => true, pickDirectory: vi.fn() }));
+vi.mock('../utils/sessions', async importOriginal => { const real = await importOriginal<typeof import('../utils/sessions')>(); return { ...real, sessionApi: { ...real.sessionApi, enable: vi.fn() } }; });
 
 const profile = (id: string, label: string) => ({ id, label, command: id, optional: false, canSupervise: id !== 'shell', taskTracking: id !== 'shell' });
 const status: HarnessStatus = { runner: { protocol: 1, pid: 7, version: '0.2.0', exe: '/x' }, profiles: [profile('claude', 'Claude Code'), profile('codex', 'Codex'), profile('shell', 'Terminal')], home: '/Users/me', supervisorProfile: 'claude' };
@@ -258,5 +261,87 @@ describe('the card', () => {
     await show('allowed', false);
     expect(card()).toBeNull();
     expect(progress()).toBe('done');
+  });
+});
+
+describe('the earlier sessions row (MCR-251 S4)', () => {
+  const offer = () => host.querySelector('[aria-label="Earlier sessions"]') as HTMLElement | null;
+  const onGranted = vi.fn();
+  const showOffer = async (refused: boolean, granted = false, error = '') => {
+    await act(async () => root.render(<EarlierOffer refused={refused} granted={granted} error={error} onGranted={onGranted}/>));
+    await flush();
+  };
+  const done = (more: Partial<typeof DEFAULT_LIVE_LIST> = {}) => useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, welcome: 'done', ...more } });
+
+  it('shows only after the first session, while refused, never granted and not put off', () => {
+    expect(earlierOfferShown('done', undefined, true, false)).toBe(true);
+    expect(earlierOfferShown(undefined, undefined, true, false)).toBe(false);
+    expect(earlierOfferShown('shown', undefined, true, false)).toBe(false);
+    expect(earlierOfferShown('done', undefined, false, false)).toBe(false);
+    expect(earlierOfferShown('done', undefined, true, true)).toBe(false);
+    expect(earlierOfferShown('done', 'granted', true, false)).toBe(false);
+    expect(earlierOfferShown('done', 'dismissed', true, false)).toBe(false);
+  });
+
+  it('before the first session: no row, even while refused', async () => {
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, welcome: 'shown' } });
+    await showOffer(true);
+    expect(offer()).toBeNull();
+  });
+
+  it('after the first session, while refused: the quiet row', async () => {
+    done();
+    await showOffer(true);
+    expect(offer()!.textContent).toBe('See your earlier Claude and Codex sessions and continue them here.Show earlier sessions…Not now');
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it('granted: no row, and none after a later revoke', async () => {
+    done();
+    await showOffer(false, true);
+    expect(offer()).toBeNull();
+    expect(useStore.getState().liveList.earlierOffer).toBe('granted');
+    // Revoked in Settings later: the earlier sessions are refused again, and the row stays away
+    await showOffer(true, false);
+    expect(offer()).toBeNull();
+  });
+
+  it('Not now hides it for good', async () => {
+    done();
+    await showOffer(true);
+    await act(async () => button('Not now')!.click());
+    expect(offer()).toBeNull();
+    expect(useStore.getState().liveList.earlierOffer).toBe('dismissed');
+    await showOffer(true);
+    expect(offer()).toBeNull();
+  });
+
+  it('Show earlier sessions asks in the Sessions dialog, tells the journal, and reads them again', async () => {
+    done();
+    journal.store.getState().setEnabled(false);
+    await showOffer(true);
+    vi.mocked(sessionApi.enable).mockResolvedValue(false);
+    await act(async () => button('Show earlier sessions…')!.click()); await flush();
+    // Cancelled: the row stays, nothing is read again
+    expect(sessionApi.enable).toHaveBeenCalledTimes(1);
+    expect(onGranted).not.toHaveBeenCalled();
+    expect(offer()).not.toBeNull();
+    vi.mocked(sessionApi.enable).mockResolvedValue(true);
+    await act(async () => button('Show earlier sessions…')!.click()); await flush();
+    expect(journal.store.getState().enabled).toBe(true);
+    expect(useStore.getState().liveList.earlierOffer).toBe('granted');
+    expect(onGranted).toHaveBeenCalledTimes(1);
+    expect(offer()).toBeNull();
+  });
+
+  it('a refusal is the row; another failure is said, not swallowed', async () => {
+    done();
+    await showOffer(false, false, 'The harness service is not running');
+    expect(offer()).toBeNull();
+    expect(host.querySelector('[role="alert"]')!.textContent).toBe('Earlier sessions could not be read: The harness service is not running');
+    // Before the first session too: the failure is not part of the offer
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, welcome: 'shown' } });
+    await showOffer(false, false, 'boom');
+    expect(host.querySelector('[role="alert"]')!.textContent).toBe('Earlier sessions could not be read: boom');
   });
 });
