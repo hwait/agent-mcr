@@ -1123,11 +1123,15 @@ pub struct RemoteMcp {
     /// When the service last could not be reached at a session's start, and why
     away: Mutex<Option<(Instant, Fail)>>,
     next: AtomicU64,
+    /// The time a session's start has when a call needs one (`QUICK`)
+    quick: Duration,
+    /// A call with more time than this waits for a renewal itself (`token`)
+    waits_itself: Duration,
 }
 
 impl RemoteMcp {
     fn new(link: Arc<Link>) -> Self {
-        Self { link, session: Mutex::new(None), away: Mutex::new(None), next: AtomicU64::new(1) }
+        Self { link, session: Mutex::new(None), away: Mutex::new(None), next: AtomicU64::new(1), quick: QUICK, waits_itself: Duration::from_secs(10) }
     }
 
     /// One POST. The answer is the JSON-RPC message with the request's id,
@@ -1178,11 +1182,19 @@ impl RemoteMcp {
     /// never cut short to make that time: a refresh token that was sent is
     /// spent, so its answer has to be taken. When the time is short the
     /// renewal runs on beside the call, which gives up alone.
-    fn token(&self, spent: Option<&str>, until: Instant) -> Result<(String, String), Fail> {
+    ///
+    /// A call that waits itself has no limit on that wait, macOS's Keychain
+    /// question included (MCR-257): the wait moves `until` on by as long, so
+    /// the requests that follow get the time they had, not what is left of it.
+    fn token(&self, spent: Option<&str>, until: &mut Instant) -> Result<(String, String), Fail> {
         // A call with time for a renewal waits for it itself
-        if left(until) > Duration::from_secs(10) {
-            return self.link.bearer(spent);
+        if left(*until) > self.waits_itself {
+            let began = Instant::now();
+            let token = self.link.bearer(spent);
+            *until += began.elapsed();
+            return token;
         }
+        let until = *until;
         let (done, result) = std::sync::mpsc::channel();
         let (link, spent) = (self.link.clone(), spent.map(str::to_string));
         std::thread::spawn(move || {
@@ -1191,13 +1203,14 @@ impl RemoteMcp {
         result.recv_timeout(left(until)).unwrap_or_else(|_| Err(self.link.late("renewing the sign-in takes longer than this call may wait")))
     }
 
-    /// POST with the sign-in, answered by `until`: a refused token is renewed once.
-    fn signed(&self, session: Option<&Session>, message: &Value, until: Instant) -> Result<(Option<Value>, Option<String>), Fail> {
+    /// POST with the sign-in, answered by `until`, which a renewal the call
+    /// waits for itself moves on (`token`): a refused token is renewed once.
+    fn signed(&self, session: Option<&Session>, message: &Value, until: &mut Instant) -> Result<(Option<Value>, Option<String>), Fail> {
         let (token, to) = self.token(None, until)?;
-        match self.post(&to, &token, session, message, left(until)) {
+        match self.post(&to, &token, session, message, left(*until)) {
             Err(Http::Status(401)) => {
                 let (token, to) = self.token(Some(&token), until)?;
-                match self.post(&to, &token, session, message, left(until)) {
+                match self.post(&to, &token, session, message, left(*until)) {
                     Err(Http::Status(401)) => Err(Fail::Refused("the memory service does not accept the renewed sign-in".into())),
                     other => other.map_err(Self::fail),
                 }
@@ -1226,7 +1239,7 @@ impl RemoteMcp {
     }
 
     /// Start an MCP session with the memory service; both messages are answered by `until`.
-    fn start(&self, epoch: u64, until: Instant) -> Result<Session, Fail> {
+    fn start(&self, epoch: u64, until: &mut Instant) -> Result<Session, Fail> {
         let hello = json!({"jsonrpc": "2.0", "id": self.id(), "method": "initialize", "params": {
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": {},
@@ -1246,7 +1259,7 @@ impl RemoteMcp {
         if let Some(session) = held.as_ref().filter(|s| s.epoch == epoch) {
             return Ok(session.clone());
         }
-        let session = self.start(epoch, Instant::now() + QUICK)?;
+        let session = self.start(epoch, &mut (Instant::now() + self.quick))?;
         *held = Some(session.clone());
         Ok(session)
     }
@@ -1256,7 +1269,7 @@ impl RemoteMcp {
         loop {
             let session = self.session()?;
             let message = json!({"jsonrpc": "2.0", "id": self.id(), "method": method, "params": params});
-            match self.signed(Some(&session), &message, Instant::now() + wait) {
+            match self.signed(Some(&session), &message, &mut (Instant::now() + wait)) {
                 // A memory service that keeps sessions no longer knows this one (404, as the
                 // MCP specification says): start one and ask once more. The teob memory keeps
                 // none and sends no session id, so this never runs against it
@@ -1290,7 +1303,7 @@ impl Backend for RemoteMcp {
         // After a service restart every bridge replays its handshake at once. They share
         // one wait: whoever starts the session has `wait` for it in all, and the others
         // wait no longer than that for the outcome
-        let until = Instant::now() + wait;
+        let mut until = Instant::now() + wait;
         // Whoever holds the session may be waiting for macOS's question
         let slow = || self.link.late("the memory service is slow to answer");
         let mut held = lock_until(&self.session, until).ok_or_else(slow)?;
@@ -1305,7 +1318,7 @@ impl Backend for RemoteMcp {
                 return Err(fail.clone());
             }
         }
-        let found = self.start(epoch, until);
+        let found = self.start(epoch, &mut until);
         *lock(&self.away) = match &found {
             Err(fail @ (Fail::Unreachable(_) | Fail::KeychainQuestion)) => Some((Instant::now(), fail.clone())),
             _ => None,
@@ -1333,21 +1346,21 @@ impl Backend for RemoteMcp {
     fn call_tool_within(&self, name: &str, args: Value, wait: Duration) -> Result<Value, Fail> {
         // As `rpc`, but a session that has to be started counts against the same time
         // (`rpc` gives a start `QUICK`, longer than the app waits)
-        let until = Instant::now() + wait;
+        let mut until = Instant::now() + wait;
         let session = {
             let mut held = lock_until(&self.session, until).ok_or_else(|| self.link.late("the memory service is slow to answer"))?;
             let epoch = self.link.epoch();
             match held.as_ref().filter(|s| s.epoch == epoch) {
                 Some(session) => session.clone(),
                 None => {
-                    let session = self.start(epoch, until)?;
+                    let session = self.start(epoch, &mut until)?;
                     *held = Some(session.clone());
                     session
                 }
             }
         };
         let message = json!({"jsonrpc": "2.0", "id": self.id(), "method": "tools/call", "params": {"name": name, "arguments": args}});
-        self.signed(Some(&session), &message, until).and_then(|(answer, _)| Self::result(answer))
+        self.signed(Some(&session), &message, &mut until).and_then(|(answer, _)| Self::result(answer))
     }
     fn reset(&self) {
         // Not waited for: a session that is being started is of another sign-in by its number
@@ -1435,6 +1448,14 @@ impl Memory {
         Arc::new(Self { link, backend, tools: Mutex::new(None), look: Mutex::new(Look::default()), look_every: AtomicU64::new(LOOK_EVERY.as_millis() as u64), flow: AtomicU64::new(0) })
     }
 
+    /// A memory whose `RemoteMcp` a test sets its own times on
+    #[cfg(test)]
+    fn tuned(dir: &Path, vault: Box<dyn Vault>, tune: impl FnOnce(RemoteMcp) -> RemoteMcp) -> Arc<Self> {
+        let link = Arc::new(Link::open(dir, vault));
+        let backend: Box<dyn Backend> = Box::new(tune(RemoteMcp::new(link.clone())));
+        Arc::new(Self { link, backend, tools: Mutex::new(None), look: Mutex::new(Look::default()), look_every: AtomicU64::new(LOOK_EVERY.as_millis() as u64), flow: AtomicU64::new(0) })
+    }
+
     /// For the app: where the connection stands. No token, no tool result.
     pub fn status(&self) -> Value {
         // Where the sign-in is, as the vault says while connected (which may fill in the
@@ -1493,7 +1514,8 @@ impl Memory {
             }
             look.asked = Some(Instant::now());
         }
-        let answer = self.backend.call_tool_within("memory_classes", json!({}), LOOK_WAIT);
+        // What the look meets is noted as any call's is: macOS's question among it (MCR-257)
+        let answer = self.noted(self.backend.call_tool_within("memory_classes", json!({}), LOOK_WAIT));
         let Some(found) = answer.ok().and_then(|result| reaches(&result, DEFAULT_MEMORY)) else { return };
         let mut look = lock(&self.look);
         if look.epoch == epoch && self.link.epoch() == epoch {
@@ -2046,6 +2068,8 @@ pub(crate) mod tests {
         revoke_slow: Duration,
         /// The time each revocation was given to answer, as the client set it
         revoke_given: Vec<Duration>,
+        /// The time each request to the MCP side was given to answer
+        mcp_given: Vec<Duration>,
         /// Paths of requests as they came in, before any wait
         arrived: Vec<String>,
         /// The MCP side takes requests and does not answer
@@ -2347,6 +2371,9 @@ pub(crate) mod tests {
                 let path = target.split('?').next().unwrap_or("");
                 if path == "/oauth/revoke" {
                     lock(&world).revoke_given.push(self.timeout);
+                }
+                if path == "/mcp" {
+                    lock(&world).mcp_given.push(self.timeout);
                 }
                 let req = Req { method: self.method.to_string(), path: if path.is_empty() { "/".into() } else { path.to_string() }, headers, body };
                 // The server works on whether or not anybody still waits, as over a socket
@@ -3357,6 +3384,61 @@ pub(crate) mod tests {
             });
         }
         assert_eq!(QUESTION_AFTER, if cfg!(target_os = "macos") { Some(Duration::from_secs(2)) } else { None });
+    }
+
+    /// Review 17870 P2-1: the tool list that starts the MCP session waits
+    /// for the question itself. Answered after the start's whole time, the
+    /// start's requests still get that time, not what was left of it (once 1 ms)
+    #[test]
+    fn requests_after_a_late_answer_to_macos_get_their_whole_time() {
+        let rig = Rig::signed_in();
+        let quick = Duration::from_secs(1);
+        // A start for a session (AT_START) gives up beside the renewal; the tool list's waits for it
+        let memory = Memory::tuned(&rig.dir, Box::new(rig.vault.clone()), |remote| RemoteMcp { quick, waits_itself: AT_START, ..remote });
+        *lock(&memory.link.question_after) = Some(Duration::ZERO);
+        lock(&rig.world).mcp_given.clear();
+        let (began, go) = rig.vault.block_next();
+        let listing = {
+            let memory = memory.clone();
+            std::thread::spawn(move || memory.handle(&Ok("s1".into()), &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).unwrap())
+        };
+        began.recv().unwrap();
+        // A session that starts meanwhile is told of the question
+        let hello = memory.handle(&Ok("s2".into()), &json!({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {}})).unwrap();
+        assert!(hello["result"]["instructions"].as_str().unwrap().ends_with(&Fail::KeychainQuestion.text()), "{hello}");
+        assert_eq!(memory.status()["problem"]["kind"], "keychain_question");
+        // The person answers after the start's own time has gone by
+        std::thread::sleep(quick + Duration::from_millis(500));
+        go.send(()).unwrap();
+        let listed = listing.join().unwrap();
+        assert!(listed["result"]["tools"].as_array().is_some_and(|t| !t.is_empty()), "{listed}");
+        // Cleared by the call that got through, never turned into `unreachable`
+        assert!(memory.status()["problem"].is_null(), "{}", memory.status());
+        // initialize and initialized of the start, then the list's pages (`QUICK`): before, the
+        // start's two were given what was left of a time that had run out
+        let given = lock(&rig.world).mcp_given.clone();
+        assert!(given.len() >= 3 && given[2..].iter().all(|g| *g > quick), "{given:?}");
+        assert!(given[..2].iter().all(|g| *g > quick / 2 && *g <= quick), "{given:?}");
+    }
+
+    /// Review 17870 P3-1: the app's look notes the question, and clears it once a look gets through
+    #[test]
+    fn the_apps_look_says_that_macos_asks_and_clears_it() {
+        let rig = Rig::signed_in();
+        let memory = Memory::with(&rig.dir, Box::new(rig.vault.clone()), None);
+        *lock(&memory.link.question_after) = Some(Duration::ZERO);
+        memory.look_every.store(0, Ordering::Relaxed);
+        let (began, go) = rig.vault.block_next();
+        let link = memory.link.clone();
+        let renewal = std::thread::spawn(move || link.bearer(None).map(drop));
+        began.recv().unwrap();
+        memory.looked();
+        let problem = &memory.status()["problem"];
+        assert_eq!((problem["kind"].as_str(), problem["text"].as_str()), (Some("keychain_question"), Some(Fail::KeychainQuestion.text().as_str())));
+        go.send(()).unwrap();
+        assert_eq!(renewal.join().unwrap(), Ok(()));
+        memory.looked();
+        assert!(memory.status()["problem"].is_null(), "{}", memory.status());
     }
 
     #[test]
