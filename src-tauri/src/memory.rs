@@ -3762,4 +3762,46 @@ pub(crate) mod tests {
         assert_eq!((status["state"].as_str(), status["on"].as_bool()), (Some("connected"), Some(true)));
         assert_eq!(again.handle(&Ok("s1".into()), &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "clock", "arguments": {}}})).unwrap()["result"]["isError"], false);
     }
+
+    /// MCR-246: no product code offers the team's memory service as a default.
+    /// Its address is in the app once, as `LEGACY_ADDRESS`, which only names
+    /// where an earlier build's sign-in goes. Test code is left out (from a
+    /// file's `#[cfg(test)]` module on, and the page's `*.test.*` files), and
+    /// line endings do not count (Windows CI checks out with CRLF).
+    #[test]
+    fn no_product_code_offers_the_teams_memory_address() {
+        fn files(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                if path.is_dir() {
+                    if name != "test" {
+                        files(&path, out);
+                    }
+                } else if ["rs", "ts", "tsx"].iter().any(|e| path.extension().is_some_and(|x| x == *e)) && !name.contains(".test.") {
+                    out.push(path);
+                }
+            }
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut all = Vec::new();
+        files(&root.join("src"), &mut all);
+        files(&root.join("../src"), &mut all);
+        assert!(all.iter().any(|p| p.ends_with("MemoryConnection.tsx")) && all.iter().any(|p| p.ends_with("memory.rs")), "{all:?}");
+        // Spelt in two, so this test's own lines are not found
+        let address = concat!("memory.", "teob.cc");
+        let mut found = Vec::new();
+        for path in all {
+            let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+            for (n, line) in text.split('\n').enumerate() {
+                if line.trim() == "#[cfg(test)]" && text.split('\n').nth(n + 1).is_some_and(|next| next.contains("mod ") && next.contains("tests {")) {
+                    break;
+                }
+                if line.contains(address) && !line.starts_with("const LEGACY_ADDRESS: &str = ") {
+                    found.push(format!("{}:{}: {}", path.display(), n + 1, line.trim()));
+                }
+            }
+        }
+        assert!(found.is_empty(), "{found:#?}");
+    }
 }

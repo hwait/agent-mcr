@@ -421,6 +421,11 @@ export const slackApi = {
 /** The memory server's connection (D16), as the service reports it. It never carries a token. */
 export interface MemoryStatus {
   state: 'disconnected' | 'connecting' | 'connected' | 'signed_out';
+  /** MCR-246, absent from a service of an earlier build (which has an address built in): memory is turned on */
+  on?: boolean;
+  /** The memory service's address the person entered, kept for the next Connect; none on a fresh install */
+  address?: string | null;
+  /** Where the sign-in is while connected, else the address entered, else "" */
   endpoint: string;
   issuer?: string | null;
   /** When it was connected, ms; 0 when it is not */
@@ -479,17 +484,36 @@ export function memoryStateLine(status: MemoryStatus, unlocked = false): string 
     case 'connected': return `${connectedTo(status)} New and restarted sessions have the memory tools${status.defaultMemoryMissing ? '.' : `; a call that names no memory goes to ${status.defaultMemory}.`}`;
     case 'connecting': return 'Waiting for the sign-in in your browser. It is given up after five minutes.';
     case 'signed_out': return 'The sign-in is no longer valid. Sign in again; until then sessions are told that memory is not available.';
-    default: return 'Not connected. Agent sessions have a memory server that tells them so.';
+    default: return 'Not connected. New and restarted sessions have a memory server that says so.';
   }
+}
+
+/** An example of what the address field takes, and where it says what it takes (MCR-246) */
+export const MEMORY_ADDRESS_EXAMPLE = 'https://memory.example.com/mcp';
+
+/**
+ * Whether the person's entry can be the memory service's address (MCR-246): the
+ * service's rule (`memory::address_ok`), told before it is asked. https, a host,
+ * no user part, query or fragment, no blank or control character.
+ */
+export function memoryAddressOk(address: string): boolean {
+  if (address.length > 2048 || /[\s\p{Cc}]/u.test(address) || !address.startsWith('https://')) return false;
+  const rest = address.slice('https://'.length);
+  const end = rest.search(/[/?#]/);
+  const host = end < 0 ? rest : rest.slice(0, end);
+  return host.length > 0 && !host.includes('@') && !/[?#]/.test(rest.slice(host.length));
 }
 
 export const memoryApi = {
   /** `check`: the service first looks whether the sign-in reaches the default memory (at most once a minute) */
   status: (check = false) => invoke<MemoryStatus>('memory_status', { check }),
-  /** Asks in a native dialog, then opens the browser; resolves to the status either way. `name`: the person's part of the client name */
-  connect: (name?: string) => invoke<MemoryStatus>('memory_connect', { name: name ?? null }),
+  /** Asks in a native dialog, then opens the browser; resolves to the status either way. `name`: the person's part of the client name;
+   *  `address`: the memory service's address the person entered (none: the one entered before) */
+  connect: (name?: string, address?: string) => invoke<MemoryStatus>('memory_connect', { name: name ?? null, address: address ?? null }),
   /** Asks in a native dialog unless a sign-in is only under way */
   disconnect: () => invoke<MemoryStatus>('memory_disconnect'),
+  /** Turn memory on (no question) or off (a question first while signed in; the sign-in ends, the address stays) */
+  switch: (on: boolean) => invoke<MemoryStatus>('memory_switch', { on }),
 };
 
 /** Where the Slack and memory tokens are kept, in the words of the app's native dialogs (`vault::STORE_NAME`). */

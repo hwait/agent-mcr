@@ -1153,7 +1153,7 @@ describe('Live workspace', () => {
     vi.mocked(memoryApi.status).mockResolvedValue({ state: 'signed_out', endpoint: 'https://mcp.memory.teob.cc/mcp', since: 0, defaultMemory: 'mcr-agents', suggestedName: 'me' });
     await act(async () => { window.dispatchEvent(new Event('focus')); }); await flush();
     const card = host.querySelector('[aria-label="Team memory"]') as HTMLElement;
-    expect(card.textContent).toContain('Sign in to team memory again');
+    expect(card.textContent).toContain('Sign in to memory again');
     expect(card.compareDocumentPosition(host.querySelector('.hs-dirs')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 });
