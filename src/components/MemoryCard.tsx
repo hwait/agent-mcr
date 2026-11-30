@@ -32,7 +32,7 @@ export function MemoryCard() {
   if (!status || !memoryCardShown(status.state, status.on === true) || dismissed) return null;
   const connecting = status.state === 'connecting';
   const signedOut = status.state === 'signed_out';
-  return <div className="hs-gate hs-memory-card" role="region" aria-label="Team memory">
+  return <div className="hs-gate hs-memory-card" role="region" aria-label="Memory">
     <strong>{signedOut ? 'Sign in to memory again' : 'Connect memory'} <small className="hs-preview">Preview</small></strong>
     <p>{signedOut
       ? 'The sign-in to the memory your agents share is no longer valid. Until you sign in again, sessions are told that memory is not available.'

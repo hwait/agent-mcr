@@ -18,7 +18,7 @@ const base: MemoryStatus = { state: 'disconnected', on: true, address: null, end
 const ADDRESS = 'https://memory.example.com/mcp';
 let root: Root; let host: HTMLDivElement;
 const flush = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); }); };
-const card = () => host.querySelector('[aria-label="Team memory"]') as HTMLElement | null;
+const card = () => host.querySelector('[aria-label="Memory"]') as HTMLElement | null;
 const button = (label: string) => [...host.querySelectorAll('button')].find(b => b.textContent === label) as HTMLButtonElement | undefined;
 const field = () => card()?.querySelector('input.hs-memory-name') as HTMLInputElement | null;
 const addressField = () => card()?.querySelector('input.hs-memory-address') as HTMLInputElement | null;

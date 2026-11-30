@@ -243,7 +243,9 @@ it('takes the address the person enters, says what it cannot take, and signs in 
   connectsTo({ ...base, state: 'connecting' });
   await act(async () => root.render(<MemoryConnection/>)); await flush();
   expect(host.textContent).toContain('The MCP address your memory service gives you. Agent MCR signs in there in your browser.');
-  for (const wrong of ['memory.example.com/mcp', 'http://memory.example.com/mcp', 'https://me@memory.example.com/mcp', 'https://memory.example.com/mcp#x']) {
+  for (const wrong of ['memory.example.com/mcp', 'http://memory.example.com/mcp', 'https://me@memory.example.com/mcp', 'https://memory.example.com/mcp#x',
+    // Nothing the Connect dialog would show otherwise than it is used (review 17767 P3-5)
+    'https://memory.example.com/mcp\u202E', 'https://memory\u200B.example.com/mcp', 'https://memory.ex\u00E4mple.com/mcp', 'https://memory.examp\u0435.com/mcp']) {
     await typeInto(addressField()!, wrong);
     expect(host.textContent).toContain(`Enter an https address, such as ${ADDRESS}.`);
     expect(button().disabled).toBe(true);

@@ -494,10 +494,12 @@ export const MEMORY_ADDRESS_EXAMPLE = 'https://memory.example.com/mcp';
 /**
  * Whether the person's entry can be the memory service's address (MCR-246): the
  * service's rule (`memory::address_ok`), told before it is asked. https, a host,
- * no user part, query or fragment, no blank or control character.
+ * no user part, query or fragment, printable ASCII only (no blank, control,
+ * format or other invisible character, no look-alike letter: the Connect dialog
+ * shows exactly the address used).
  */
 export function memoryAddressOk(address: string): boolean {
-  if (address.length > 2048 || /[\s\p{Cc}]/u.test(address) || !address.startsWith('https://')) return false;
+  if (address.length > 2048 || !/^[\x21-\x7e]+$/.test(address) || !address.startsWith('https://')) return false;
   const rest = address.slice('https://'.length);
   const end = rest.search(/[/?#]/);
   const host = end < 0 ? rest : rest.slice(0, end);

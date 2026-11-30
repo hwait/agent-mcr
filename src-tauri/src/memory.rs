@@ -56,12 +56,12 @@ use std::time::{Duration, Instant};
 pub const SERVER: &str = "mcr-memory";
 /// The memory service that builds before MCR-246 had built in. Only the
 /// address of a sign-in such a build kept (the vault's names without `.2`,
-/// `State.vault_names` 0): its tokens were issued for it. Never offered, never
+/// `Link::names` 0): its tokens were issued for it. Never offered, never
 /// a default and never the answer of an install that has no such sign-in
 /// (owner's decision of 29 Nov 2026, Jira MCR-251 17707: the person enters
 /// the address).
 const LEGACY_ADDRESS: &str = "https://mcp.memory.teob.cc/mcp";
-/// `State.vault_names` of a sign-in kept as `<account>.2` (MCR-246): every
+/// `Link::names` of a sign-in kept as `<account>.2` (MCR-246): every
 /// sign-in this build makes. An earlier build reads the plain names only, so
 /// it finds no token of a service it does not know and never sends one to
 /// its built-in address.
@@ -90,7 +90,7 @@ const VAULT_SHARE: Duration = Duration::from_millis(if cfg!(test) { 300 } else {
 /// The secrets a sign-in keeps, by account (the plain names; see `NAMES_2`)
 const ACCOUNTS: [&str; 4] = ["meta", "client", "refresh", "access"];
 
-/// The vault's name of `account` under a set of names (`State.vault_names`)
+/// The vault's name of `account` under a set of names (`Link::names`)
 fn names_of(names: u8, account: &str) -> String {
     if names == NAMES_2 {
         format!("{account}.2")
@@ -281,10 +281,14 @@ fn allowed(url: &str) -> bool {
 
 /// An address the person may enter for the memory service (MCR-246): what
 /// `allowed` calls, with a host and no user part, query or fragment
-/// (`split`), no blank or control character, at most `MAX_ADDRESS` long.
-/// Whether the service there is a memory service is for `discover` to find.
+/// (`split`), at most `MAX_ADDRESS` long, and printable ASCII only. So no
+/// blank, control, format or other invisible character, and no letter that
+/// only looks like another (review 17767 P3-5): the native Connect dialog
+/// shows exactly the address that is used. A host or path outside ASCII is
+/// entered in its `xn--` or percent-encoded form. Whether the service there
+/// is a memory service is for `discover` to find.
 pub fn address_ok(address: &str) -> bool {
-    address.len() <= MAX_ADDRESS && !address.chars().any(|c| c.is_whitespace() || c.is_control()) && allowed(address) && split(address).is_some()
+    address.len() <= MAX_ADDRESS && address.bytes().all(|b| b.is_ascii_graphic()) && allowed(address) && split(address).is_some()
 }
 
 /// `(scheme://host[:port], path)` of an absolute URL without userinfo.
@@ -510,10 +514,6 @@ struct State {
     /// and is where the next Connect signs in. Never where a token of the
     /// sign-in goes: that is `Meta.resource`, in the vault
     address: Option<String>,
-    /// Under which names the sign-in's secrets are in the vault: 0, the plain
-    /// names of a sign-in an earlier build made (`LEGACY_ADDRESS`), or
-    /// `NAMES_2`. Which set is read, never where a token goes
-    vault_names: u8,
     /// "" (not connected), `connecting`, `connected`, `signed_out`
     state: String,
     since: u64,
@@ -564,6 +564,15 @@ struct Problem {
 /// The sign-in and its tokens: the single holder (D16).
 pub struct Link {
     dir: PathBuf,
+    /// The state file could not be read nor kept aside: it is not written
+    /// over in this run (MCR-246 review 17767 P3-1)
+    frozen: bool,
+    /// Under which names the sign-in's secrets are in the vault, as the vault
+    /// says (`names`): `NAMES_2`, or 0 for the plain names of a sign-in an
+    /// earlier build made. None: not looked up yet. Never from the state
+    /// file, which any process can write (review 17767 P3-2). Held only for
+    /// a moment, never across a vault call
+    names: Mutex<Option<u8>>,
     agent: Agent,
     vault: Box<dyn Vault>,
     state: Mutex<State>,
@@ -587,9 +596,35 @@ pub struct Link {
     epoch: AtomicU64,
 }
 
+/// Move a state file that cannot be read out of the way, as
+/// `memory-state.unread-<date>-<time>.json` beside it, as the harness does
+/// with its store (MCR-99). Whether it is out of the way.
+fn keep_aside(file: &Path) -> bool {
+    let Some(dir) = file.parent() else { return false };
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let Some(aside) = (1..100).map(|n| dir.join(if n == 1 { format!("memory-state.unread-{stamp}.json") } else { format!("memory-state.unread-{stamp}-{n}.json") })).find(|p| !p.exists()) else { return false };
+    match std::fs::rename(file, &aside) {
+        Ok(()) => {
+            eprintln!("memory: the state file could not be read and is kept as {}", aside.display());
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 impl Link {
     fn open(dir: &Path, vault: Box<dyn Vault>) -> Self {
-        let mut state: State = std::fs::read(dir.join("memory-state.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let path = dir.join("memory-state.json");
+        // A file that is there but cannot be read is kept aside, never written
+        // over (review 17767 P3-1): its sign-in state may be a later build's
+        let (mut state, frozen) = match std::fs::read(&path).map(|bytes| serde_json::from_slice::<State>(&bytes)) {
+            Ok(Ok(state)) => (state, false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (State::default(), false),
+            Ok(Err(_)) | Err(_) => (State::default(), !keep_aside(&path)),
+        };
+        if frozen {
+            eprintln!("memory: the state file cannot be read or kept aside; it is not written in this run");
+        }
         // A sign-in that was under way when the service stopped has no listener any more
         if state.state == "connecting" {
             state.state = String::new();
@@ -603,16 +638,13 @@ impl Link {
         state.address = state.address.filter(|a| address_ok(a));
         // MCR-246: a file that does not say whether memory is on is an earlier
         // build's. An install that kept a sign-in there (the owner's) counts as
-        // on, with the address that build had built in when its sign-in is
-        // under the plain names; any other starts off, with no address
-        let decided = state.on.is_none() || (state.vault_names != NAMES_2 && state.address.is_none() && Self::kept(&state));
+        // on; any other starts off. The address that build had built in is
+        // filled in only once the vault shows a sign-in of it (`resource`)
+        let decided = state.on.is_none();
         if state.on.is_none() {
             state.on = Some(Self::kept(&state));
         }
-        if state.vault_names != NAMES_2 && state.address.is_none() && Self::kept(&state) {
-            state.address = Some(LEGACY_ADDRESS.to_string());
-        }
-        let link = Self { dir: dir.to_path_buf(), agent: agent(), vault, state: Mutex::new(state), meta: Mutex::new(None), refreshing: Mutex::new(()), keeping: Mutex::new(()), unkept: Mutex::new(None), epoch: AtomicU64::new(0) };
+        let link = Self { dir: dir.to_path_buf(), frozen, names: Mutex::new(None), agent: agent(), vault, state: Mutex::new(state), meta: Mutex::new(None), refreshing: Mutex::new(()), keeping: Mutex::new(()), unkept: Mutex::new(None), epoch: AtomicU64::new(0) };
         if decided {
             // Written once, so the decision is the file's from now on
             link.change(|_| {});
@@ -625,31 +657,61 @@ impl Link {
         matches!(state.state.as_str(), "connected" | "signed_out")
     }
 
-    /// The vault's name of `account` for this sign-in (`NAMES_2`)
+    /// Under which names the sign-in is in the vault, as the vault says:
+    /// `meta.2` there, else the plain `meta` (an earlier build's sign-in).
+    /// `Ok(None)`: the vault says it holds neither. Looked up once and kept;
+    /// a sign-in sets it and its end forgets it. No lock is held across the
+    /// vault, and an answer that comes after a sign-in set it changes nothing
+    fn names(&self) -> Result<Option<u8>, Fail> {
+        if let Some(known) = *lock(&self.names) {
+            return Ok(Some(known));
+        }
+        let found = if self.vault.get(&names_of(NAMES_2, "meta")).map_err(Fail::Vault)?.is_some() {
+            NAMES_2
+        } else if self.vault.get(&names_of(0, "meta")).map_err(Fail::Vault)?.is_some() {
+            0
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(*lock(&self.names).get_or_insert(found)))
+    }
+
+    /// The vault's name of `account` for this sign-in, once `names` found it
+    /// (`bearer` looks first); this build's names for one being made
     fn account(&self, account: &str) -> String {
-        names_of(lock(&self.state).vault_names, account)
+        names_of(lock(&self.names).unwrap_or(NAMES_2), account)
     }
 
     /// Where this sign-in's tokens go: the memory service's address kept with
     /// it in the vault, never the state file's. A sign-in an earlier build
     /// kept under the plain names is `LEGACY_ADDRESS`'s, the only one that
-    /// build knew. `Ok(None)`: the vault says it holds no description, so
-    /// there is no sign-in to send a token for. One of this build without an
+    /// build knew; it is then also the address shown and the next Connect's,
+    /// when none was entered. `Ok(None)`: the vault says it holds no sign-in,
+    /// so there is none to send a token for. One of this build without an
     /// address is unusable: no token goes anywhere with it.
     fn resource(&self) -> Result<Option<String>, Fail> {
-        if lock(&self.state).vault_names != NAMES_2 {
-            return Ok(Some(LEGACY_ADDRESS.to_string()));
-        }
-        match self.meta()? {
+        match self.names()? {
             None => Ok(None),
-            Some(meta) if !meta.resource.is_empty() => Ok(Some(meta.resource)),
-            Some(_) => Err(Fail::Unusable),
+            Some(NAMES_2) => match self.meta()? {
+                None => Ok(None),
+                Some(meta) if !meta.resource.is_empty() => Ok(Some(meta.resource)),
+                Some(_) => Err(Fail::Unusable),
+            },
+            Some(_) => {
+                if lock(&self.state).address.is_none() {
+                    self.change(|s| s.address = s.address.take().or_else(|| Some(LEGACY_ADDRESS.to_string())));
+                }
+                Ok(Some(LEGACY_ADDRESS.to_string()))
+            }
         }
     }
 
     fn change(&self, with: impl FnOnce(&mut State)) {
         let mut state = lock(&self.state);
         with(&mut state);
+        if self.frozen {
+            return;
+        }
         let Ok(bytes) = serde_json::to_vec_pretty(&*state) else { return };
         let tmp = self.dir.join("memory-state.json.tmp");
         let mut options = std::fs::OpenOptions::new();
@@ -684,6 +746,7 @@ impl Link {
         }
         *lock(&self.meta) = None;
         *lock(&self.unkept) = None;
+        *lock(&self.names) = None;
         removed
     }
 
@@ -696,7 +759,8 @@ impl Link {
     fn meta(&self) -> Result<Option<Meta>, Fail> {
         let mut held = lock(&self.meta);
         if held.is_none() {
-            let Some(text) = self.vault.get(&self.account("meta")).map_err(Fail::Vault)? else { return Ok(None) };
+            let Some(names) = self.names()? else { return Ok(None) };
+            let Some(text) = self.vault.get(&names_of(names, "meta")).map_err(Fail::Vault)? else { return Ok(None) };
             let meta = serde_json::from_str::<Meta>(&text).ok().filter(Meta::sound).ok_or(Fail::Unusable)?;
             *held = Some(meta);
         }
@@ -755,6 +819,10 @@ impl Link {
         let due = state.access_expires != 0 && now_ms() + RENEW_BEFORE_MS >= state.access_expires;
         // A vault that cannot be read says nothing about the sign-in: it is kept (`Fail::Vault`)
         if let Some(access) = self.vault.get(&self.account("access")).map_err(Fail::Vault)? {
+            // A sign-in or its end since `to` was read: the two may not belong together (review 17767 P3-4)
+            if self.epoch() != epoch {
+                return Err(Fail::NotConnected);
+            }
             let refused = spent == Some(access.as_str());
             if !refused && (spent.is_some() || !due) {
                 return Ok((access, to));
@@ -1272,10 +1340,13 @@ impl Memory {
 
     /// For the app: where the connection stands. No token, no tool result.
     pub fn status(&self) -> Value {
+        // Where the sign-in is, as the vault says while connected (which may fill in the
+        // address of an earlier build's sign-in, so it is asked before the state is read);
+        // else the address entered
+        let signed_in = if self.connected() { self.link.resource().ok().flatten() } else { None };
         let state = self.link.snapshot();
         let connected = state.state == "connected";
-        // Where the sign-in is, as the vault says while connected; else the address entered
-        let endpoint = if connected { self.link.resource().ok().flatten() } else { None }.or_else(|| state.address.clone()).unwrap_or_default();
+        let endpoint = signed_in.or_else(|| state.address.clone()).unwrap_or_default();
         json!({
             "state": if state.state.is_empty() { "disconnected" } else { state.state.as_str() },
             // MCR-246: memory is a preview the person turns on, at an address they enter
@@ -1354,8 +1425,12 @@ impl Memory {
     /// MCR-246), and keeps the address for the next time. On asks nothing
     /// more: it starts no sign-in, which has its own native question.
     pub fn switch(&self, on: bool) -> Value {
-        // Off first, so no Connect starts between the two
-        self.link.change(|s| s.on = Some(on));
+        // Off first, so no Connect starts between the two: in one step with a
+        // Connect's start (`keeping`), which looks at it again (review 17767 P3-4)
+        {
+            let _kept = lock(&self.link.keeping);
+            self.link.change(|s| s.on = Some(on));
+        }
         if !on && !self.link.snapshot().state.is_empty() {
             return self.disconnect();
         }
@@ -1436,6 +1511,10 @@ impl Memory {
             if self.connected() {
                 return Err("Memory is already connected".into());
             }
+            // Turned off while the memory service was asked (review 17767 P3-4)
+            if !self.on() {
+                return Err("Memory is turned off. Turn it on in Settings, Memory for agents, first".into());
+            }
             link.change(|s| {
                 s.state = "connecting".into();
                 s.problem = None;
@@ -1469,7 +1548,7 @@ impl Memory {
                     }
                     link.epoch.fetch_add(1, Ordering::SeqCst);
                     // Kept under this build's names (`NAMES_2`), with the address in `meta`
-                    link.change(|s| s.vault_names = NAMES_2);
+                    *lock(&link.names) = Some(NAMES_2);
                     link.vault.set(&link.account("client"), &client).map_err(kept_text)?;
                     link.keep_meta(&meta)?;
                     let renewed = link.keep(&answer);
@@ -1596,15 +1675,20 @@ impl Memory {
             // of the time: the wait for `keeping` counts, as a renewal or a sign-out may
             // have held it over a slow vault. Nothing is begun once no time is left
             let share = until.saturating_duration_since(Instant::now()).min(VAULT_SHARE);
-            // This sign-in's names first, whose values are read here, then the other set's
-            // (MCR-246), which holds nothing this sign-in uses: one `take`, so all of it
+            // Both sets of names (MCR-246), this build's first: one `take`, so all of it
             // shares the one deadline (on Linux one keyring job) and what was not removed
-            // is said, whichever set it was in
-            let names = lock(&link.state).vault_names;
-            let other = if names == NAMES_2 { 0 } else { NAMES_2 };
-            let accounts: Vec<String> = ACCOUNTS.iter().map(|a| names_of(names, a)).chain(ACCOUNTS.iter().map(|a| names_of(other, a))).collect();
+            // is said, whichever set it was in. The sign-in's set is the one the vault was
+            // found to hold (`names`), else the one whose description the take finds
+            let accounts: Vec<String> = ACCOUNTS.iter().map(|a| names_of(NAMES_2, a)).chain(ACCOUNTS.iter().map(|a| names_of(0, a))).collect();
             let accounts: Vec<&str> = accounts.iter().map(String::as_str).collect();
             let (mut values, removed) = if share.is_zero() { (vec![Err(vault::TOO_LATE); accounts.len()], Err(vault::TOO_LATE)) } else { link.vault.take(&accounts, share) };
+            let plain = match lock(&link.names).take() {
+                Some(names) => names != NAMES_2,
+                None => !matches!(values.first(), Some(Ok(Some(_)))) && matches!(values.get(ACCOUNTS.len()), Some(Ok(Some(_)))),
+            };
+            if plain {
+                values.drain(..ACCOUNTS.len());
+            }
             if let Err(why) = &removed {
                 eprintln!("memory: the tokens could not all be removed from the secret store: {}", why.0);
             }
@@ -2515,7 +2599,10 @@ pub(crate) mod tests {
         assert!(allowed("https://memory.example.com/mcp") && !allowed("http://memory.example.com/mcp") && !allowed("file:///etc/passwd"));
         // What the person may enter as the memory's address (MCR-246)
         assert!(address_ok("https://memory.example.com/mcp") && address_ok("https://memory.example.com:8443/v1/mcp"));
-        for bad in ["", "memory.example.com/mcp", "http://memory.example.com/mcp", "https://me@memory.example.com/mcp", "https://memory.example.com/mcp?x=1", "https://memory.example.com/mcp#x", "https:///mcp", "https://memory.example.com/m cp", "https://memory.example.com/\u{7}"] {
+        // Printable ASCII only: nothing the Connect dialog would show otherwise than it is used
+        assert!(address_ok("https://xn--exmple-cua.com/mcp") && address_ok("https://memory.example.com/m%C3%A4"));
+        for bad in ["", "memory.example.com/mcp", "http://memory.example.com/mcp", "https://me@memory.example.com/mcp", "https://memory.example.com/mcp?x=1", "https://memory.example.com/mcp#x", "https:///mcp", "https://memory.example.com/m cp", "https://memory.example.com/\u{7}",
+            "https://memory.example.com/mcp\u{202E}", "https://memory\u{200B}.example.com/mcp", "https://memory.example.com/\u{00A0}mcp", "https://memory.ex\u{00E4}mple.com/mcp", "https://memory.examp\u{0435}.com/mcp", "https://memory.example.com/mcp\u{FEFF}"] {
             assert!(!address_ok(bad), "{bad}");
         }
         assert!(!address_ok(&format!("https://memory.example.com/{}", "a".repeat(MAX_ADDRESS))));
@@ -3726,12 +3813,14 @@ pub(crate) mod tests {
         std::fs::write(dir.join("memory-state.json"), changed.to_string()).unwrap();
         let again = Memory::with(&dir, Box::new(vault.clone()), None);
         assert_eq!(again.link.bearer(None).unwrap().1, LEGACY_ADDRESS);
-        // A sign-in whose grant ended counts as on; one that was disconnected is off, with no address
+        // A sign-in whose grant ended counts as on; one that was disconnected is off. Neither shows an
+        // address: the vault holds no sign-in of the earlier build (review 17767 P3-3, and so after a
+        // return from a downgrade, which an earlier build signs out)
         for (state, on) in [("signed_out", true), ("", false)] {
             let (_, _, dir) = fresh();
             std::fs::write(dir.join("memory-state.json"), json!({"state": state}).to_string()).unwrap();
             let status = Memory::with(&dir, Box::new(Held::default()), None).status();
-            assert_eq!((status["on"].as_bool(), status["address"].as_str()), (Some(on), on.then_some(LEGACY_ADDRESS)), "{state:?}");
+            assert_eq!((status["on"].as_bool(), &status["address"]), (Some(on), &Value::Null), "{state:?}");
         }
     }
 
@@ -3859,13 +3948,57 @@ pub(crate) mod tests {
         assert_eq!(*lock(&counted.taken), both(&ours, &theirs));
         assert!(rig.vault.0.lock().unwrap().is_empty());
         assert_eq!(lock(&rig.world).revoked, ["refresh-secret-1"]);
-        // An earlier build's sign-in: its plain names first
+        // An earlier build's sign-in: the same one take, whose plain description says which set it is
         let (_, _, dir) = fresh();
         std::fs::write(dir.join("memory-state.json"), json!({"state": "connected"}).to_string()).unwrap();
         let counted = Counted::default();
+        counted.held.set("meta", "{}").unwrap();
         let earlier = Memory::with(&dir, Box::new(counted.clone()), None);
-        earlier.disconnect();
+        let status = earlier.disconnect();
         assert_eq!(*lock(&counted.outside), Vec::<String>::new());
-        assert_eq!(*lock(&counted.taken), both(&theirs, &ours));
+        assert_eq!(*lock(&counted.taken), both(&ours, &theirs));
+        // Nothing to revoke with: the plain set's description holds no address, and no refresh token
+        assert!(status["problem"].is_null(), "{status}");
+        assert!(counted.held.0.lock().unwrap().is_empty());
+    }
+
+    /// Review 17767 P3-2: which vault names are read is the vault's to say,
+    /// never the state file's, which any process can write. A rewritten file
+    /// can turn memory off or show another address; it cannot make the
+    /// service read the wrong set, or end and erase a sign-in
+    #[test]
+    fn the_state_file_does_not_choose_which_vault_names_are_read() {
+        let rig = Rig::signed_in();
+        let mut state = file(&rig.dir);
+        // Round 1 kept the set in the file; a file that says the plain set changes nothing
+        state["vaultNames"] = json!(0);
+        std::fs::write(rig.dir.join("memory-state.json"), state.to_string()).unwrap();
+        let again = Memory::with(&rig.dir, Box::new(rig.vault.clone()), None);
+        again.link.change(|s| s.access_expires = 1);
+        assert_eq!(again.handle(&Ok("s1".into()), &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "clock", "arguments": {}}})).unwrap()["result"]["isError"], false);
+        assert_eq!(again.status()["state"], "connected");
+        let held: Vec<String> = rig.vault.0.lock().unwrap().keys().cloned().collect();
+        assert_eq!(held, ["access.2", "client.2", "meta.2", "refresh.2"]);
+        // An earlier build's sign-in stays the plain set's, whatever the file says
+        let (_, vault, dir) = fresh();
+        std::fs::write(dir.join("memory-state.json"), json!({"state": "connected", "on": true, "vaultNames": 2}).to_string()).unwrap();
+        vault.set("meta", &json!({"issuer": "https://auth.example.com", "authorizationEndpoint": "https://auth.example.com/authorize", "tokenEndpoint": "https://auth.example.com/oauth/token", "registrationEndpoint": "https://auth.example.com/oauth/register"}).to_string()).unwrap();
+        vault.set("access", "access-old").unwrap();
+        let memory = Memory::with(&dir, Box::new(vault.clone()), None);
+        assert_eq!(memory.link.bearer(None), Ok(("access-old".to_string(), LEGACY_ADDRESS.to_string())));
+    }
+
+    /// Review 17767 P3-1: a state file that cannot be read is kept aside,
+    /// with its bytes, and not written over
+    #[test]
+    fn an_unreadable_state_file_is_kept_aside_and_not_written_over() {
+        let (_, _, dir) = fresh();
+        std::fs::write(dir.join("memory-state.json"), "{\"state\": \"connected\", \"on\": tr").unwrap();
+        let memory = Memory::with(&dir, Box::new(Held::default()), None);
+        assert_eq!((memory.status()["state"].as_str(), memory.status()["on"].as_bool()), (Some("disconnected"), Some(false)));
+        let aside: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("memory-state.unread-")).collect();
+        assert_eq!(aside.len(), 1, "{aside:?}");
+        assert_eq!(std::fs::read_to_string(&aside[0]).unwrap(), "{\"state\": \"connected\", \"on\": tr");
+        assert_eq!(file(&dir)["on"], false);
     }
 }
