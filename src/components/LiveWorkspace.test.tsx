@@ -449,6 +449,20 @@ describe('Live workspace', () => {
     expect(host.textContent).toContain('Fixing tests');
   });
 
+  it('says on a delivering profile in the "+" menu that it pushes and merges without asking (MCR-251 17755)', async () => {
+    const status = await vi.mocked(harnessApi.status)();
+    const lead = { version: 2, role: 'lead', summary: 'Leads one track', effort: 'high' };
+    vi.mocked(harnessApi.status).mockResolvedValue({ ...status, agentProfiles: [
+      { ...lead, id: 'lead@claude-opus', adapter: 'claude', model: 'opus', mode: 'acceptEdits', deliversWithoutAsking: true },
+      { ...lead, id: 'lead@codex', adapter: 'codex', mode: 'workspace-write', deliversWithoutAsking: false },
+    ] });
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    await act(async () => button('Start a session in /work/repo').click());
+    const title = (id: string) => ([...host.querySelectorAll('[role="menuitem"]')].find(b => b.textContent?.trim() === id) as HTMLElement).getAttribute('title');
+    expect(title('lead@claude-opus')).toBe('Leads one track (v2; model opus, effort high, mode acceptEdits). Pushes branches and merges pull requests without asking.');
+    expect(title('lead@codex')).toBe('Leads one track (v2; effort high, mode workspace-write)');
+  });
+
   it('lists sessions under their folder, with the state on the dot', async () => {
     await act(async () => root.render(<LiveWorkspace active recentDirectories={['/work/repo']}/>)); await flush();
     // One section per folder, headed by its path (home as ~)

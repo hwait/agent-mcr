@@ -260,7 +260,6 @@ fn service(req: Value) -> Result<Value, String> {
 #[tauri::command]
 pub async fn harness_status() -> Result<Value, String> {
     blocking(|| {
-        // Before the service starts and writes its store, which the first decision reads
         let supervision = crate::previews::supervision(&config_dir()?);
         let hello = runner::ensure(&socket()?)?;
         let service_info = harness::ensure(&config_dir()?)?;
@@ -272,7 +271,7 @@ pub async fn harness_status() -> Result<Value, String> {
         // The service can outlive an app update and return an older settings shape.
         let preferences = crate::harness_preferences::HarnessPreferences::load(&config_dir()?)?;
         // Agent profiles for the start menu (MCR-126 P2): ids only reach the service, which loads and checks them itself.
-        // A preview of supervision, offered only while it is on (MCR-251; MCR-246 brings the switch)
+        // Supervision is on unless previews.json turns it off (MCR-251, owner's decision of 30 Nov in MCR-246 17750)
         let agent_profiles = if supervision { crate::profiles::picker(&config_dir()?, &preferences) } else { Vec::new() };
         Ok(json!({ "runner": hello, "service": service_info, "profiles": preferences.profiles(), "agentProfiles": agent_profiles, "supervisorProfile": preferences.supervisor_profile, "home": home, "supervisorCommand": supervisor, "outsideSupervisors": settings["outsideSupervisors"], "codexHooks": settings["codexHooks"], "codexHooksReporting": settings["codexHooksReporting"], "programQuery": settings["programQuery"], "storeNotice": settings["storeNotice"] }))
     })

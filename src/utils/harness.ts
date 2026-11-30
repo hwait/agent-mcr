@@ -109,12 +109,20 @@ export interface Resumable {
   gone?: boolean;
 }
 /** An agent profile the app may start a session from (MCR-126): the service loads and checks it again */
-export interface AgentProfileChoice { id: string; version: number; role: string; adapter: string; summary: string; model?: string | null; effort?: string | null; mode?: string | null }
+export interface AgentProfileChoice {
+  id: string; version: number; role: string; adapter: string; summary: string; model?: string | null; effort?: string | null; mode?: string | null;
+  /** Its launch pre-approves pushing and merging pull requests (a delivering profile on Claude Code); absent from an older build */
+  deliversWithoutAsking?: boolean;
+}
 
-/** The tooltip of a profile in a start menu: what it is and how it runs */
+/** What the tooltip says of a profile that pushes and merges without the operator's prompt (MCR-251, owner's decision 17755) */
+export const DELIVERS_WITHOUT_ASKING = 'Pushes branches and merges pull requests without asking.';
+
+/** The tooltip of a profile in a start menu: what it is, how it runs, and whether it delivers without asking */
 export function agentProfileTitle(p: AgentProfileChoice): string {
   const how = [p.model && `model ${p.model}`, p.effort && `effort ${p.effort}`, p.mode && `mode ${p.mode}`].filter(Boolean).join(', ');
-  return `${p.summary || p.id} (v${p.version}${how ? `; ${how}` : ''})`;
+  const what = `${p.summary || p.id} (v${p.version}${how ? `; ${how}` : ''})`;
+  return p.deliversWithoutAsking ? `${what}. ${DELIVERS_WITHOUT_ASKING}` : what;
 }
 
 export interface HarnessStatus {

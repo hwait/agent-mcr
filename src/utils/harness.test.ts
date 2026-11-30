@@ -527,6 +527,17 @@ describe('agentProfileTitle', () => {
       .toBe('lead@codex (v2; effort high, mode workspace-write)');
     expect(agentProfileTitle({ id: 'custom@pi', version: 1, role: 'custom', adapter: 'pi', summary: 'Pi' })).toBe('Pi (v1)');
   });
+
+  it('says that a delivering profile pushes and merges without asking, from the flag and not the id (MCR-251 17755)', () => {
+    const lead = { id: 'lead@claude-opus', version: 2, role: 'lead', adapter: 'claude', summary: 'Leads one track', model: 'opus', mode: 'acceptEdits' };
+    expect(agentProfileTitle({ ...lead, deliversWithoutAsking: true }))
+      .toBe('Leads one track (v2; model opus, mode acceptEdits). Pushes branches and merges pull requests without asking.');
+    // lead@codex asks first; an older build sends no flag
+    expect(agentProfileTitle({ ...lead, id: 'lead@codex', adapter: 'codex', deliversWithoutAsking: false })).not.toContain('without asking');
+    expect(agentProfileTitle(lead)).not.toContain('without asking');
+    // An operator's own delivering profile
+    expect(agentProfileTitle({ ...lead, id: 'lead@mine', summary: 'Mine', deliversWithoutAsking: true })).toContain('Pushes branches and merges pull requests without asking.');
+  });
 });
 
 describe('terminal output frames (MCR-139)', () => {
