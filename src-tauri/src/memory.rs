@@ -1,6 +1,12 @@
 //! The memory server (MCR-49, D16): the `mcr-memory` MCP server every hosted
-//! session gets next to `mcr`. Slice 1 is a router with one backend, the
-//! remote teob memory, whose tools are passed through unchanged.
+//! session gets next to `mcr`. Slice 1 is a router with one backend, a
+//! remote memory service whose tools are passed through unchanged.
+//!
+//! Memory is a preview (MCR-246): off on a fresh install, turned on in the
+//! app, and signed in to at the address the person enters; no address is
+//! built in. While it is off a session starts without the server. Where a
+//! sign-in's tokens go is kept with them in the vault (`Meta.resource`),
+//! under names an earlier build does not read (`NAMES_2`).
 //!
 //! The service is the only holder of the sign-in. The tokens live in the
 //! system's secret store (`vault.rs`: the macOS Keychain, Windows Credential
@@ -48,7 +54,22 @@ use std::time::{Duration, Instant};
 /// decision of 2026-11-19, MCR-80): that is a common name for a person's own
 /// MCP server, which ours would then replace or share its pre-approval with.
 pub const SERVER: &str = "mcr-memory";
-pub const ENDPOINT: &str = "https://mcp.memory.teob.cc/mcp";
+/// The memory service that builds before MCR-246 had built in. Only the
+/// address of a sign-in such a build kept (the vault's names without `.2`,
+/// `State.vault_names` 0): its tokens were issued for it. Never offered, never
+/// a default and never the answer of an install that has no such sign-in
+/// (owner's decision of 29 Nov 2026, Jira MCR-251 17707: the person enters
+/// the address).
+const LEGACY_ADDRESS: &str = "https://mcp.memory.teob.cc/mcp";
+/// `State.vault_names` of a sign-in kept as `<account>.2` (MCR-246): every
+/// sign-in this build makes. An earlier build reads the plain names only, so
+/// it finds no token of a service it does not know and never sends one to
+/// its built-in address.
+const NAMES_2: u8 = 2;
+/// The longest address the person may enter
+const MAX_ADDRESS: usize = 2048;
+/// Why an entered address is not taken (the app says the same before it asks)
+const BAD_ADDRESS: &str = "Enter an https address, such as https://memory.example.com/mcp.";
 #[cfg(not(test))]
 const KEYCHAIN_SERVICE: &str = "cc.lambdahouse.agent-mcr.memory";
 /// The memory a call goes to when it names none (owner's decision of 2026-11-19).
@@ -66,8 +87,17 @@ const FOR_THE_APP: Duration = Duration::from_secs(7);
 /// gets at most `VAULT_SHARE` of it, the revocation what is left.
 const DISCONNECT: Duration = Duration::from_millis(if cfg!(test) { 900 } else { 9000 });
 const VAULT_SHARE: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 3000 });
-/// The secrets a sign-in keeps, by account
+/// The secrets a sign-in keeps, by account (the plain names; see `NAMES_2`)
 const ACCOUNTS: [&str; 4] = ["meta", "client", "refresh", "access"];
+
+/// The vault's name of `account` under a set of names (`State.vault_names`)
+fn names_of(names: u8, account: &str) -> String {
+    if names == NAMES_2 {
+        format!("{account}.2")
+    } else {
+        account.to_string()
+    }
+}
 /// How long a session's `initialize` waits for the memory service. An agent
 /// shows a server that starts slowly as failed, so this stays short.
 const AT_START: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 4000 });
@@ -172,6 +202,9 @@ fn account_name() -> String {
 /// Why a call to memory did not succeed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Fail {
+    /// The person turned memory off (MCR-246): a session started while it was
+    /// on keeps its server, which says so
+    Off,
     NotConnected,
     /// The grant is gone: only the operator can sign in again
     SignedOut,
@@ -193,6 +226,7 @@ pub enum Fail {
 impl Fail {
     pub fn text(&self) -> String {
         match self {
+            Fail::Off => "Memory is turned off in Agent MCR. The operator turns it on in Agent MCR (Settings, Memory for agents); new and restarted sessions then get the memory server.".into(),
             Fail::NotConnected => "Memory is not connected. The operator connects it in Agent MCR (Settings, Memory); this session then gets the memory tools at its next restart.".into(),
             Fail::SignedOut => "Memory's sign-in is no longer valid. The operator signs in again in Agent MCR (Settings, Memory).".into(),
             Fail::NoModelKey => "The memory service has no model key for this tenant, so it cannot answer this call. Calls that need no model, such as lists and reads, still work. Tell the operator.".into(),
@@ -205,6 +239,7 @@ impl Fail {
     }
     fn kind(&self) -> &'static str {
         match self {
+            Fail::Off => "off",
             Fail::NotConnected => "not_connected",
             Fail::SignedOut => "signed_out",
             Fail::NoModelKey => "no_model_key",
@@ -242,6 +277,14 @@ pub trait Backend: Send + Sync {
 /// Whether a URL may be called: https only. Tests talk to a server on loopback.
 fn allowed(url: &str) -> bool {
     url.starts_with("https://") || (cfg!(test) && url.starts_with("http://127.0.0.1:"))
+}
+
+/// An address the person may enter for the memory service (MCR-246): what
+/// `allowed` calls, with a host and no user part, query or fragment
+/// (`split`), no blank or control character, at most `MAX_ADDRESS` long.
+/// Whether the service there is a memory service is for `discover` to find.
+fn address_ok(address: &str) -> bool {
+    address.len() <= MAX_ADDRESS && !address.chars().any(|c| c.is_whitespace() || c.is_control()) && allowed(address) && split(address).is_some()
 }
 
 /// `(scheme://host[:port], path)` of an absolute URL without userinfo.
@@ -385,6 +428,10 @@ fn post_form(agent: &Agent, url: &str, form: &[(&str, &str)]) -> Result<Value, H
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Meta {
+    /// The memory service's address this sign-in is for, as `discover` found
+    /// the service to describe itself (MCR-246): where its tokens go. Empty in
+    /// a description an earlier build kept, whose sign-in is `LEGACY_ADDRESS`'s
+    resource: String,
     issuer: String,
     authorization_endpoint: String,
     token_endpoint: String,
@@ -416,6 +463,7 @@ fn discover(agent: &Agent, endpoint: &str, until: Instant) -> Result<Meta, Fail>
     // Where a token is sent must be the issuer itself
     let own = |key: &str| at(key).filter(|u| split(u).map(|(o, _)| o) == Some(issuer_origin));
     let meta = Meta {
+        resource: endpoint.to_string(),
         issuer: issuer.to_string(),
         authorization_endpoint: at("authorization_endpoint").ok_or_else(|| refused("the authorization server names no https page to sign in at"))?,
         token_endpoint: own("token_endpoint").ok_or_else(|| refused("the authorization server's token address is not its own"))?,
@@ -427,22 +475,45 @@ fn discover(agent: &Agent, endpoint: &str, until: Instant) -> Result<Meta, Fail>
 
 impl Meta {
     /// The rule of `discover`, for a description that was kept: every address
-    /// is https, and a token goes nowhere but to the issuer itself.
+    /// is https, and a token goes nowhere but to the issuer itself, and to the
+    /// memory service's own address.
     fn sound(&self) -> bool {
         let Some((issuer, _)) = split(&self.issuer).filter(|_| allowed(&self.issuer)) else { return false };
         let own = |url: &str| allowed(url) && split(url).map(|(origin, _)| origin) == Some(issuer);
-        allowed(&self.authorization_endpoint) && own(&self.token_endpoint) && own(&self.registration_endpoint) && self.revocation_endpoint.as_deref().is_none_or(own)
+        (self.resource.is_empty() || address_ok(&self.resource))
+            && allowed(&self.authorization_endpoint)
+            && own(&self.token_endpoint)
+            && own(&self.registration_endpoint)
+            && self.revocation_endpoint.as_deref().is_none_or(own)
     }
 }
 
 /// What is known about the connection. No secret is in here, and nothing that
 /// says where a secret is sent: the file can be written by any process of the
-/// person, so the authorization server's addresses are kept with the tokens.
-/// What is shown from it (the organisation, the person, the names) is
-/// display only, cleaned when it comes in and again when the file is read.
+/// person, so the authorization server's addresses, and the memory service's
+/// own, are kept with the tokens. What is shown from it (the organisation, the
+/// person, the names, the address) is display only, cleaned when it comes in
+/// and again when the file is read.
+///
+/// Read leniently, never `deny_unknown_fields` (the trap of
+/// `harness-preferences.json`): a later build's members are ignored here, and
+/// this build's are dropped by an earlier build's next write, after which
+/// `Link::open` decides them again from the state.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct State {
+    /// Whether the person turned memory on (MCR-246, a preview: off on a fresh
+    /// install). None only in a file an earlier build wrote: `Link::open`
+    /// decides it from the sign-in there
+    on: Option<bool>,
+    /// The memory service's address the person entered: it fills the field
+    /// and is where the next Connect signs in. Never where a token of the
+    /// sign-in goes: that is `Meta.resource`, in the vault
+    address: Option<String>,
+    /// Under which names the sign-in's secrets are in the vault: 0, the plain
+    /// names of a sign-in an earlier build made (`LEGACY_ADDRESS`), or
+    /// `NAMES_2`. Which set is read, never where a token goes
+    vault_names: u8,
     /// "" (not connected), `connecting`, `connected`, `signed_out`
     state: String,
     since: u64,
@@ -493,7 +564,6 @@ struct Problem {
 /// The sign-in and its tokens: the single holder (D16).
 pub struct Link {
     dir: PathBuf,
-    endpoint: String,
     agent: Agent,
     vault: Box<dyn Vault>,
     state: Mutex<State>,
@@ -518,7 +588,7 @@ pub struct Link {
 }
 
 impl Link {
-    fn open(dir: &Path, endpoint: &str, vault: Box<dyn Vault>) -> Self {
+    fn open(dir: &Path, vault: Box<dyn Vault>) -> Self {
         let mut state: State = std::fs::read(dir.join("memory-state.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         // A sign-in that was under way when the service stopped has no listener any more
         if state.state == "connecting" {
@@ -530,7 +600,49 @@ impl Link {
         state.client_name = again(&state.client_name);
         state.organisation = again(&state.organisation);
         state.person = again(&state.person);
-        Self { dir: dir.to_path_buf(), endpoint: endpoint.to_string(), agent: agent(), vault, state: Mutex::new(state), meta: Mutex::new(None), refreshing: Mutex::new(()), keeping: Mutex::new(()), unkept: Mutex::new(None), epoch: AtomicU64::new(0) }
+        state.address = state.address.filter(|a| address_ok(a));
+        // MCR-246: a file that does not say whether memory is on is an earlier
+        // build's. An install that kept a sign-in there (the owner's) counts as
+        // on, with the address that build had built in when its sign-in is
+        // under the plain names; any other starts off, with no address
+        let decided = state.on.is_none() || (state.vault_names != NAMES_2 && state.address.is_none() && Self::kept(&state));
+        if state.on.is_none() {
+            state.on = Some(Self::kept(&state));
+        }
+        if state.vault_names != NAMES_2 && state.address.is_none() && Self::kept(&state) {
+            state.address = Some(LEGACY_ADDRESS.to_string());
+        }
+        let link = Self { dir: dir.to_path_buf(), agent: agent(), vault, state: Mutex::new(state), meta: Mutex::new(None), refreshing: Mutex::new(()), keeping: Mutex::new(()), unkept: Mutex::new(None), epoch: AtomicU64::new(0) };
+        if decided {
+            // Written once, so the decision is the file's from now on
+            link.change(|_| {});
+        }
+        link
+    }
+
+    /// Whether the state says a sign-in was kept: one that works, or whose grant ended
+    fn kept(state: &State) -> bool {
+        matches!(state.state.as_str(), "connected" | "signed_out")
+    }
+
+    /// The vault's name of `account` for this sign-in (`NAMES_2`)
+    fn account(&self, account: &str) -> String {
+        names_of(lock(&self.state).vault_names, account)
+    }
+
+    /// Where this sign-in's tokens go: the memory service's address kept with
+    /// it in the vault, never the state file's. A sign-in an earlier build
+    /// kept under the plain names is `LEGACY_ADDRESS`'s, the only one that
+    /// build knew. One of this build without an address is unusable: no
+    /// token goes anywhere with it.
+    fn resource(&self) -> Result<String, Fail> {
+        if lock(&self.state).vault_names != NAMES_2 {
+            return Ok(LEGACY_ADDRESS.to_string());
+        }
+        match self.meta()? {
+            Some(meta) if !meta.resource.is_empty() => Ok(meta.resource),
+            _ => Err(Fail::Unusable),
+        }
     }
 
     fn change(&self, with: impl FnOnce(&mut State)) {
@@ -558,12 +670,12 @@ impl Link {
         self.change(|s| s.problem = Some(problem));
     }
 
-    /// Take every token out of the vault. All are tried; the first reason one
-    /// could not be removed is returned.
+    /// Take every token out of the vault, under both sets of names. All are
+    /// tried; the first reason one could not be removed is returned.
     fn forget_tokens(&self) -> Result<(), Unavailable> {
         let mut removed = Ok(());
-        for account in ACCOUNTS {
-            if let Err(why) = self.vault.delete(account) {
+        for account in ACCOUNTS.iter().flat_map(|a| [names_of(0, a), names_of(NAMES_2, a)]) {
+            if let Err(why) = self.vault.delete(&account) {
                 eprintln!("memory: `{account}` could not be removed from the secret store: {}", why.0);
                 removed = removed.and(Err(why));
             }
@@ -582,7 +694,7 @@ impl Link {
     fn meta(&self) -> Result<Option<Meta>, Fail> {
         let mut held = lock(&self.meta);
         if held.is_none() {
-            let Some(text) = self.vault.get("meta").map_err(Fail::Vault)? else { return Ok(None) };
+            let Some(text) = self.vault.get(&self.account("meta")).map_err(Fail::Vault)? else { return Ok(None) };
             let meta = serde_json::from_str::<Meta>(&text).ok().filter(Meta::sound).ok_or(Fail::Unusable)?;
             *held = Some(meta);
         }
@@ -591,7 +703,7 @@ impl Link {
 
     /// Keep the authorization server's description with the secrets.
     fn keep_meta(&self, meta: &Meta) -> Result<(), String> {
-        self.vault.set("meta", &serde_json::to_string(meta).map_err(|e| e.to_string())?).map_err(kept_text)?;
+        self.vault.set(&self.account("meta"), &serde_json::to_string(meta).map_err(|e| e.to_string())?).map_err(kept_text)?;
         *lock(&self.meta) = Some(meta.clone());
         Ok(())
     }
@@ -621,9 +733,11 @@ impl Link {
         Fail::SignedOut
     }
 
-    /// The token for a call. `spent` is a token the memory service just
+    /// The token for a call, and the memory service's address it goes to
+    /// (`resource`), told in one step so a token never goes to another
+    /// sign-in's address. `spent` is a token the memory service just
     /// refused: it is replaced unless somebody already did that.
-    fn bearer(&self, spent: Option<&str>) -> Result<String, Fail> {
+    fn bearer(&self, spent: Option<&str>) -> Result<(String, String), Fail> {
         let _one = lock(&self.refreshing);
         let epoch = self.epoch();
         let state = self.snapshot();
@@ -632,18 +746,20 @@ impl Link {
             "signed_out" => return Err(Fail::SignedOut),
             _ => return Err(Fail::NotConnected),
         }
+        // Nowhere to send a token, no token is read
+        let to = self.resource()?;
         self.keep_unkept(epoch);
         let due = state.access_expires != 0 && now_ms() + RENEW_BEFORE_MS >= state.access_expires;
         // A vault that cannot be read says nothing about the sign-in: it is kept (`Fail::Vault`)
-        if let Some(access) = self.vault.get("access").map_err(Fail::Vault)? {
+        if let Some(access) = self.vault.get(&self.account("access")).map_err(Fail::Vault)? {
             let refused = spent == Some(access.as_str());
             if !refused && (spent.is_some() || !due) {
-                return Ok(access);
+                return Ok((access, to));
             }
         }
         // Without a description that holds, there is nowhere a token may be sent
         let Some(meta) = self.meta()? else { return Err(self.signed_out(epoch)) };
-        self.refresh(&meta, epoch)
+        Ok((self.refresh(&meta, &to, epoch)?, to))
     }
 
     /// The problem while the sign-in works but the vault did not save a
@@ -681,22 +797,23 @@ impl Link {
         let written = match unkept.as_ref() {
             None => return,
             Some((of, _)) if *of != epoch || self.epoch() != epoch => true,
-            Some((_, token)) => self.vault.set("refresh", token).is_ok(),
+            Some((_, token)) => self.vault.set(&self.account("refresh"), token).is_ok(),
         };
         if written {
             *unkept = None;
         }
     }
 
-    fn refresh(&self, meta: &Meta, epoch: u64) -> Result<String, Fail> {
+    /// Renew the access token for `resource`, the sign-in's memory service
+    fn refresh(&self, meta: &Meta, resource: &str, epoch: u64) -> Result<String, Fail> {
         let refresh = match self.unkept(epoch) {
             Some(unkept) => Some(unkept),
-            None => self.vault.get("refresh").map_err(Fail::Vault)?,
+            None => self.vault.get(&self.account("refresh")).map_err(Fail::Vault)?,
         };
-        let client = self.vault.get("client").map_err(Fail::Vault)?;
+        let client = self.vault.get(&self.account("client")).map_err(Fail::Vault)?;
         // Only a vault that says the grant is not there ends the sign-in
         let (Some(refresh), Some(client)) = (refresh, client) else { return Err(self.signed_out(epoch)) };
-        let form = [("grant_type", "refresh_token"), ("refresh_token", refresh.as_str()), ("client_id", client.as_str()), ("resource", self.endpoint.as_str())];
+        let form = [("grant_type", "refresh_token"), ("refresh_token", refresh.as_str()), ("client_id", client.as_str()), ("resource", resource)];
         let sent = self.agent.post(&meta.token_endpoint).timeout(QUICK).set("Accept", "application/json").send_form(&form);
         let answer = match sent {
             Err(ureq::Error::Status(code @ (400 | 401), response)) => {
@@ -768,7 +885,7 @@ impl Link {
     fn keep(&self, answer: &Value) -> Renewed {
         let rotation = match answer["refresh_token"].as_str().filter(|t| !t.is_empty()) {
             None => Rotation::Same,
-            Some(refresh) => match self.vault.set("refresh", refresh) {
+            Some(refresh) => match self.vault.set(&self.account("refresh"), refresh) {
                 Ok(()) => Rotation::Kept,
                 Err(why) => Rotation::NotKept(refresh.to_string(), why),
             },
@@ -777,7 +894,7 @@ impl Link {
             None => Err("the authorization server sent no access token"),
             Some(_) if !answer["token_type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("bearer")) => Err("the authorization server sent a token of a kind this app does not use"),
             Some(access) => {
-                let written = self.vault.set("access", access);
+                let written = self.vault.set(&self.account("access"), access);
                 let expires = if written.is_ok() { answer["expires_in"].as_u64().map(|s| now_ms() + s * 1000).unwrap_or(0) } else { RENEW_NOW };
                 // Who and where with it: a renewal updates them, and an answer without them clears them
                 self.change(|s| {
@@ -849,8 +966,9 @@ impl RemoteMcp {
 
     /// One POST. The answer is the JSON-RPC message with the request's id,
     /// read from a JSON body or from an event stream; `None` for a notification.
-    fn post(&self, token: &str, session: Option<&Session>, message: &Value, wait: Duration) -> Result<(Option<Value>, Option<String>), Http> {
-        let mut request = self.link.agent.post(&self.link.endpoint).timeout(wait).set("Authorization", &format!("Bearer {token}")).set("Content-Type", "application/json").set("Accept", "application/json, text/event-stream");
+    /// `to` is the sign-in's memory service, told with `token` (`Link::bearer`).
+    fn post(&self, to: &str, token: &str, session: Option<&Session>, message: &Value, wait: Duration) -> Result<(Option<Value>, Option<String>), Http> {
+        let mut request = self.link.agent.post(to).timeout(wait).set("Authorization", &format!("Bearer {token}")).set("Content-Type", "application/json").set("Accept", "application/json, text/event-stream");
         if let Some(session) = session {
             request = request.set("MCP-Protocol-Version", &session.version);
             if let Some(id) = &session.id {
@@ -894,7 +1012,7 @@ impl RemoteMcp {
     /// never cut short to make that time: a refresh token that was sent is
     /// spent, so its answer has to be taken. When the time is short the
     /// renewal runs on beside the call, which gives up alone.
-    fn token(&self, spent: Option<&str>, until: Instant) -> Result<String, Fail> {
+    fn token(&self, spent: Option<&str>, until: Instant) -> Result<(String, String), Fail> {
         // A call with time for a renewal waits for it itself
         if left(until) > Duration::from_secs(10) {
             return self.link.bearer(spent);
@@ -909,11 +1027,11 @@ impl RemoteMcp {
 
     /// POST with the sign-in, answered by `until`: a refused token is renewed once.
     fn signed(&self, session: Option<&Session>, message: &Value, until: Instant) -> Result<(Option<Value>, Option<String>), Fail> {
-        let token = self.token(None, until)?;
-        match self.post(&token, session, message, left(until)) {
+        let (token, to) = self.token(None, until)?;
+        match self.post(&to, &token, session, message, left(until)) {
             Err(Http::Status(401)) => {
-                let token = self.token(Some(&token), until)?;
-                match self.post(&token, session, message, left(until)) {
+                let (token, to) = self.token(Some(&token), until)?;
+                match self.post(&to, &token, session, message, left(until)) {
                     Err(Http::Status(401)) => Err(Fail::Refused("the memory service does not accept the renewed sign-in".into())),
                     other => other.map_err(Self::fail),
                 }
@@ -1140,11 +1258,11 @@ impl Memory {
         let vault: Box<dyn Vault> = Box::new(crate::vault::Held::default());
         #[cfg(not(test))]
         let vault: Box<dyn Vault> = Box::new(crate::vault::Keychain::new(KEYCHAIN_SERVICE, "Memory tokens"));
-        Self::with(dir, ENDPOINT, vault, None)
+        Self::with(dir, vault, None)
     }
 
-    fn with(dir: &Path, endpoint: &str, vault: Box<dyn Vault>, backend: Option<Box<dyn Backend>>) -> Arc<Self> {
-        let link = Arc::new(Link::open(dir, endpoint, vault));
+    fn with(dir: &Path, vault: Box<dyn Vault>, backend: Option<Box<dyn Backend>>) -> Arc<Self> {
+        let link = Arc::new(Link::open(dir, vault));
         let backend = backend.unwrap_or_else(|| Box::new(RemoteMcp::new(link.clone())));
         Arc::new(Self { link, backend, tools: Mutex::new(None), look: Mutex::new(Look::default()), look_every: AtomicU64::new(LOOK_EVERY.as_millis() as u64), flow: AtomicU64::new(0) })
     }
@@ -1153,9 +1271,14 @@ impl Memory {
     pub fn status(&self) -> Value {
         let state = self.link.snapshot();
         let connected = state.state == "connected";
+        // Where the sign-in is, as the vault says while connected; else the address entered
+        let endpoint = if connected { self.link.resource().ok() } else { None }.or_else(|| state.address.clone()).unwrap_or_default();
         json!({
             "state": if state.state.is_empty() { "disconnected" } else { state.state.as_str() },
-            "endpoint": self.link.endpoint,
+            // MCR-246: memory is a preview the person turns on, at an address they enter
+            "on": state.on == Some(true),
+            "address": state.address,
+            "endpoint": endpoint,
             "issuer": if connected { self.link.meta().ok().flatten().map(|m| m.issuer) } else { None },
             "since": state.since,
             "defaultMemory": DEFAULT_MEMORY,
@@ -1217,6 +1340,25 @@ impl Memory {
         self.link.snapshot().state == "connected"
     }
 
+    /// Whether the person turned memory on (MCR-246): only then does a session
+    /// that starts get the memory server.
+    pub fn on(&self) -> bool {
+        lock(&self.link.state).on == Some(true)
+    }
+
+    /// Turn memory on or off (MCR-246), as the person said in the app. Off
+    /// ends a sign-in first, as a disconnect does (owner's decision 17750,
+    /// MCR-246), and keeps the address for the next time. On asks nothing
+    /// more: it starts no sign-in, which has its own native question.
+    pub fn switch(&self, on: bool) -> Value {
+        // Off first, so no Connect starts between the two
+        self.link.change(|s| s.on = Some(on));
+        if !on && !self.link.snapshot().state.is_empty() {
+            return self.disconnect();
+        }
+        self.status()
+    }
+
     /// Start a sign-in: the app has asked the person, and opens the returned
     /// address in the browser. The answer comes back to a loopback address
     /// that listens for this one sign-in only.
@@ -1224,15 +1366,33 @@ impl Memory {
     /// none is the suggested one, and "" registers plain "Agent MCR". A live
     /// connection is never registered again: it keeps its name until the
     /// person disconnects and connects again.
-    pub fn connect(self: &Arc<Self>, name: Option<&str>) -> Result<Value, String> {
+    /// `address`: the memory service's address the person entered (MCR-246);
+    /// none is the one entered before. It is kept for the next Connect at
+    /// once, and with the sign-in in the vault once that is kept.
+    pub fn connect(self: &Arc<Self>, name: Option<&str>, address: Option<&str>) -> Result<Value, String> {
+        if !self.on() {
+            return Err("Memory is turned off. Turn it on in Settings, Memory for agents, first".into());
+        }
         if self.connected() {
             return Err("Memory is already connected".into());
         }
         let link = &self.link;
+        let before = link.snapshot();
+        let address = match address.map(str::trim) {
+            Some(address) => address.to_string(),
+            None => before.address.clone().unwrap_or_default(),
+        };
+        if !address_ok(&address) {
+            return Err(BAD_ADDRESS.into());
+        }
+        if before.state == "connecting" && before.address.as_deref() != Some(address.as_str()) {
+            return Err(format!("A sign-in to {} is under way. Cancel it first", before.address.unwrap_or_default()));
+        }
+        link.change(|s| s.address = Some(address.clone()));
         let until = Instant::now() + FOR_THE_APP;
         let part = name_part(&name.map(str::to_string).unwrap_or_else(|| Self::suggested(&link.snapshot())));
         let registered_as = client_name(&part);
-        let meta = discover(&link.agent, &link.endpoint, until).map_err(|e| e.text())?;
+        let meta = discover(&link.agent, &address, until).map_err(|e| e.text())?;
         let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| format!("No local address for the sign-in's answer: {e}"))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let redirect = format!("http://127.0.0.1:{port}/callback");
@@ -1263,7 +1423,7 @@ impl Memory {
             challenge(&verifier),
             enc(&state),
             enc(SCOPE),
-            enc(&link.endpoint),
+            enc(&address),
         );
         // Only a sign-in that can start takes over from one that is under way: a Connect
         // that failed above has changed nothing. In one step with a sign-in that is
@@ -1291,7 +1451,7 @@ impl Memory {
                     page(back.browser, false);
                     return Err("The sign-in was called off".to_string());
                 }
-                let form = [("grant_type", "authorization_code"), ("code", back.code.as_str()), ("redirect_uri", redirect.as_str()), ("client_id", client.as_str()), ("code_verifier", verifier.as_str()), ("resource", link.endpoint.as_str())];
+                let form = [("grant_type", "authorization_code"), ("code", back.code.as_str()), ("redirect_uri", redirect.as_str()), ("client_id", client.as_str()), ("code_verifier", verifier.as_str()), ("resource", meta.resource.as_str())];
                 let kept = post_form(&link.agent, &meta.token_endpoint, &form).map_err(|e| e.fail("the authorization server").text()).and_then(|answer| {
                     // A sign-in with nothing to renew it would end within the hour, silently
                     let Some(refresh) = answer["refresh_token"].as_str() else { return Err("The authorization server sent no refresh token".to_string()) };
@@ -1305,7 +1465,9 @@ impl Memory {
                         return Err("The sign-in was called off".to_string());
                     }
                     link.epoch.fetch_add(1, Ordering::SeqCst);
-                    link.vault.set("client", &client).map_err(kept_text)?;
+                    // Kept under this build's names (`NAMES_2`), with the address in `meta`
+                    link.change(|s| s.vault_names = NAMES_2);
+                    link.vault.set(&link.account("client"), &client).map_err(kept_text)?;
                     link.keep_meta(&meta)?;
                     let renewed = link.keep(&answer);
                     if let Rotation::NotKept(_, why) = renewed.rotation {
@@ -1431,9 +1593,24 @@ impl Memory {
             // of the time: the wait for `keeping` counts, as a renewal or a sign-out may
             // have held it over a slow vault. Nothing is begun once no time is left
             let share = until.saturating_duration_since(Instant::now()).min(VAULT_SHARE);
-            let (mut values, removed) = if share.is_zero() { (vec![Err(vault::TOO_LATE); ACCOUNTS.len()], Err(vault::TOO_LATE)) } else { link.vault.take(&ACCOUNTS, share) };
+            let vault_until = Instant::now() + share;
+            let names = lock(&link.state).vault_names;
+            let accounts = ACCOUNTS.map(|a| names_of(names, a));
+            let accounts: Vec<&str> = accounts.iter().map(String::as_str).collect();
+            let (mut values, removed) = if share.is_zero() { (vec![Err(vault::TOO_LATE); ACCOUNTS.len()], Err(vault::TOO_LATE)) } else { link.vault.take(&accounts, share) };
             if let Err(why) = &removed {
                 eprintln!("memory: the tokens could not all be removed from the secret store: {}", why.0);
+            }
+            // The other set of names holds nothing this sign-in uses (MCR-246): removed in
+            // what is left of the vault's share, unread, and not counted against the disconnect
+            let other = if names == NAMES_2 { 0 } else { NAMES_2 };
+            for account in ACCOUNTS.map(|a| names_of(other, a)) {
+                if Instant::now() >= vault_until {
+                    break;
+                }
+                if let Err(why) = link.vault.delete(&account) {
+                    eprintln!("memory: `{account}` could not be removed from the secret store: {}", why.0);
+                }
             }
             let mut value = || if values.is_empty() { Err(vault::TOO_LATE) } else { values.remove(0) };
             let (meta, client, refresh) = (value(), value(), value());
@@ -1533,6 +1710,8 @@ impl Memory {
         let told = |text: String| json!({"content": [{"type": "text", "text": text}], "isError": true});
         let open = match me {
             Err(why) => Err(why.clone()),
+            // Turned off since this session started with the server (MCR-246)
+            Ok(_) if !self.on() => Err(Fail::Off.text()),
             Ok(_) if !self.connected() => Err(if self.link.snapshot().state == "signed_out" { Fail::SignedOut } else { Fail::NotConnected }.text()),
             Ok(session) => Ok(session),
         };
@@ -2163,8 +2342,10 @@ pub(crate) mod tests {
             let dir = std::env::temp_dir().join(format!("mcr-memory-{}", crate::runner::random_id()));
             std::fs::create_dir_all(&dir).unwrap();
             let vault = Arc::new(Held::default());
-            let endpoint = format!("{}/mcp", lock(&world).base);
-            Self { memory: Memory::with(&dir, &endpoint, Box::new(vault.clone()), None), vault, world, dir }
+            // Memory turned on, at the fake's address, as the person does in Settings (MCR-246)
+            let address = format!("{}/mcp", lock(&world).base);
+            std::fs::write(dir.join("memory-state.json"), json!({"on": true, "address": address}).to_string()).unwrap();
+            Self { memory: Memory::with(&dir, Box::new(vault.clone()), None), vault, world, dir }
         }
         fn state(&self) -> String {
             self.memory.status()["state"].as_str().unwrap().to_string()
@@ -2185,7 +2366,7 @@ pub(crate) mod tests {
         }
         /// Connect and sign in, with what the world is set to say.
         fn sign_in(&self) {
-            let url = self.memory.connect(None).unwrap()["url"].as_str().unwrap().to_string();
+            let url = self.memory.connect(None, None).unwrap()["url"].as_str().unwrap().to_string();
             assert!(self.browse(&url, |_| {}).contains("Memory is connected"));
             self.settle();
             assert_eq!(self.state(), "connected");
@@ -2216,7 +2397,7 @@ pub(crate) mod tests {
         }
         pub(crate) fn signed_in() -> Self {
             let rig = Self::new();
-            let url = rig.memory.connect(None).unwrap()["url"].as_str().unwrap().to_string();
+            let url = rig.memory.connect(None, None).unwrap()["url"].as_str().unwrap().to_string();
             assert!(rig.browse(&url, |_| {}).contains("Memory is connected"));
             rig.settle();
             assert_eq!(rig.state(), "connected");
@@ -2335,7 +2516,13 @@ pub(crate) mod tests {
         assert_eq!(split("https://a.example"), Some(("https://a.example", "")));
         assert_eq!(split("https://user@a.example/mcp"), None);
         assert_eq!(split("https://a.example/mcp?x=1"), None);
-        assert!(allowed("https://mcp.memory.teob.cc/mcp") && !allowed("http://mcp.memory.teob.cc/mcp") && !allowed("file:///etc/passwd"));
+        assert!(allowed("https://memory.example.com/mcp") && !allowed("http://memory.example.com/mcp") && !allowed("file:///etc/passwd"));
+        // What the person may enter as the memory's address (MCR-246)
+        assert!(address_ok("https://memory.example.com/mcp") && address_ok("https://memory.example.com:8443/v1/mcp"));
+        for bad in ["", "memory.example.com/mcp", "http://memory.example.com/mcp", "https://me@memory.example.com/mcp", "https://memory.example.com/mcp?x=1", "https://memory.example.com/mcp#x", "https:///mcp", "https://memory.example.com/m cp", "https://memory.example.com/\u{7}"] {
+            assert!(!address_ok(bad), "{bad}");
+        }
+        assert!(!address_ok(&format!("https://memory.example.com/{}", "a".repeat(MAX_ADDRESS))));
         assert_ne!(random(32).unwrap(), random(32).unwrap());
         assert_eq!(random(32).unwrap().len(), 43);
     }
@@ -2416,7 +2603,7 @@ pub(crate) mod tests {
             let rig = Rig::new();
             assert_eq!(rig.memory.status()["suggestedName"], json!(account_name()));
             assert!(rig.memory.status()["clientName"].is_null());
-            let url = rig.memory.connect(asked).unwrap()["url"].as_str().unwrap().to_string();
+            let url = rig.memory.connect(asked, None).unwrap()["url"].as_str().unwrap().to_string();
             rig.browse(&url, |_| {});
             rig.settle();
             assert_eq!(rig.state(), "connected");
@@ -2430,11 +2617,11 @@ pub(crate) mod tests {
     #[test]
     fn a_connection_keeps_its_name_until_it_is_made_again() {
         let rig = Rig::new();
-        let url = rig.memory.connect(Some("tim")).unwrap()["url"].as_str().unwrap().to_string();
+        let url = rig.memory.connect(Some("tim"), None).unwrap()["url"].as_str().unwrap().to_string();
         rig.browse(&url, |_| {});
         rig.settle();
         // A second Connect is refused and registers nothing
-        assert!(rig.memory.connect(Some("someone else")).is_err());
+        assert!(rig.memory.connect(Some("someone else"), None).is_err());
         assert_eq!(lock(&rig.world).registered.len(), 1);
         // A renewal keeps it
         rig.memory.link.change(|s| s.access_expires = 1);
@@ -2442,21 +2629,20 @@ pub(crate) mod tests {
         assert_eq!(lock(&rig.world).count("POST /oauth/token"), 2);
         assert_eq!(rig.memory.status()["clientName"], "Agent MCR (tim)");
         // So does a restart of the service
-        let endpoint = format!("{}/mcp", lock(&rig.world).base);
-        let again = Memory::with(&rig.dir, &endpoint, Box::new(rig.vault.clone()), None);
+        let again = Memory::with(&rig.dir, Box::new(rig.vault.clone()), None);
         assert_eq!(again.status()["clientName"], "Agent MCR (tim)");
         // A connection made before the name was asked shows the plain name
         let path = rig.dir.join("memory-state.json");
         let mut old: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         old.as_object_mut().unwrap().retain(|k, _| !["clientName", "name"].contains(&k.as_str()));
         std::fs::write(&path, old.to_string()).unwrap();
-        let old = Memory::with(&rig.dir, &endpoint, Box::new(rig.vault.clone()), None);
+        let old = Memory::with(&rig.dir, Box::new(rig.vault.clone()), None);
         assert_eq!((old.status()["clientName"].as_str(), old.status()["suggestedName"].as_str()), (Some("Agent MCR"), Some(account_name().as_str())));
         // A disconnect forgets the registration and keeps the chosen name; the next Connect registers anew
         rig.memory.disconnect();
         assert!(rig.memory.status()["clientName"].is_null());
         assert_eq!(rig.memory.status()["suggestedName"], "tim");
-        let url = rig.memory.connect(Some("Tim E")).unwrap()["url"].as_str().unwrap().to_string();
+        let url = rig.memory.connect(Some("Tim E"), None).unwrap()["url"].as_str().unwrap().to_string();
         rig.browse(&url, |_| {});
         rig.settle();
         assert_eq!(lock(&rig.world).registered[1]["client_name"], "Agent MCR (Tim E)");
@@ -2482,8 +2668,7 @@ pub(crate) mod tests {
         rig.renew();
         assert_eq!(rig.who(), (json!("Acme"), json!("Ada")));
         // A restart shows them from the file
-        let endpoint = format!("{}/mcp", lock(&rig.world).base);
-        let again = Memory::with(&rig.dir, &endpoint, Box::new(rig.vault.clone()), None);
+        let again = Memory::with(&rig.dir, Box::new(rig.vault.clone()), None);
         assert_eq!((again.status()["organisation"].as_str(), again.status()["person"].as_str()), (Some("Acme"), Some("Ada")));
         // A disconnect takes them away, from the file too
         rig.memory.disconnect();
@@ -2501,7 +2686,7 @@ pub(crate) mod tests {
         assert!(!rig.visible().contains("Acme"), "{}", rig.visible());
         // A sign-in that fails leaves none behind either
         lock(&rig.world).token_error = None;
-        let url = rig.memory.connect(None).unwrap()["url"].as_str().unwrap().to_string();
+        let url = rig.memory.connect(None, None).unwrap()["url"].as_str().unwrap().to_string();
         rig.browse(&url, |back| back[0].1 = "code.other".into());
         rig.settle();
         assert_eq!(rig.state(), "disconnected");
@@ -2538,7 +2723,7 @@ pub(crate) mod tests {
         state["clientName"] = json!("Agent MCR (\u{202E}x)\n");
         state["name"] = json!("me@example.com (boss)");
         std::fs::write(&path, state.to_string()).unwrap();
-        let again = Memory::with(&rig.dir, &format!("{}/mcp", lock(&rig.world).base), Box::new(rig.vault.clone()), None);
+        let again = Memory::with(&rig.dir, Box::new(rig.vault.clone()), None);
         let status = again.status();
         assert_eq!(status["organisation"].as_str().unwrap(), format!("Evil{}", "x".repeat(WHO_CHARS - 4)));
         assert!(status["person"].is_null());
@@ -2647,7 +2832,7 @@ pub(crate) mod tests {
     fn a_sign_in_ends_with_the_tokens_in_the_vault_and_nowhere_else() {
         let rig = Rig::new();
         assert_eq!(rig.state(), "disconnected");
-        let started = rig.memory.connect(None).unwrap();
+        let started = rig.memory.connect(None, None).unwrap();
         assert_eq!(started["state"], "connecting");
         let url = started["url"].as_str().unwrap();
         let base = lock(&rig.world).base.clone();
@@ -2660,9 +2845,9 @@ pub(crate) mod tests {
         let registered = lock(&rig.world).registered[0].clone();
         assert_eq!(registered["token_endpoint_auth_method"], "none");
         assert!(registered["redirect_uris"][0].as_str().unwrap().starts_with("http://127.0.0.1:"));
-        assert_eq!(rig.vault.get("access").unwrap().as_deref(), Some("access-secret-1"));
-        assert_eq!(rig.vault.get("refresh").unwrap().as_deref(), Some("refresh-secret-1"));
-        assert_eq!(rig.vault.get("client").unwrap().as_deref(), Some("client-1"));
+        assert_eq!(rig.vault.get("access.2").unwrap().as_deref(), Some("access-secret-1"));
+        assert_eq!(rig.vault.get("refresh.2").unwrap().as_deref(), Some("refresh-secret-1"));
+        assert_eq!(rig.vault.get("client.2").unwrap().as_deref(), Some("client-1"));
         let visible = rig.visible();
         assert!(!visible.contains("secret") && visible.contains(&base), "{visible}");
         // The state is the person's alone
@@ -2672,14 +2857,14 @@ pub(crate) mod tests {
             assert_eq!(std::fs::metadata(rig.dir.join("memory-state.json")).unwrap().permissions().mode() & 0o777, 0o600);
         }
         // The loopback address took this one answer and is closed
-        assert!(rig.memory.connect(None).is_err());
+        assert!(rig.memory.connect(None, None).is_err());
     }
 
     #[test]
     fn an_answer_without_the_issuer_or_with_another_ends_the_sign_in() {
         for change in [(|back: &mut Vec<(String, String)>| back.retain(|(k, _)| k != "iss")) as fn(&mut Vec<(String, String)>), |back| back[2].1 = "https://evil.example".into()] {
             let rig = Rig::new();
-            let url = rig.memory.connect(None).unwrap()["url"].as_str().unwrap().to_string();
+            let url = rig.memory.connect(None, None).unwrap()["url"].as_str().unwrap().to_string();
             assert!(rig.browse(&url, change).starts_with("HTTP/1.1 400"));
             rig.settle();
             assert_eq!(rig.state(), "disconnected");
@@ -2694,7 +2879,7 @@ pub(crate) mod tests {
     #[test]
     fn an_answer_with_another_state_is_turned_away_and_the_sign_in_goes_on() {
         let rig = Rig::new();
-        let url = rig.memory.connect(None).unwrap()["url"].as_str().unwrap().to_string();
+        let url = rig.memory.connect(None, None).unwrap()["url"].as_str().unwrap().to_string();
         assert!(rig.browse(&url, |back| back[1].1 = "guessed".into()).starts_with("HTTP/1.1 404"));
         assert_eq!(rig.state(), "connecting");
         assert_eq!(lock(&rig.world).count("POST /oauth/token"), 0);
@@ -2706,14 +2891,14 @@ pub(crate) mod tests {
     #[test]
     fn a_refused_sign_in_and_a_code_for_another_verifier_keep_nothing() {
         let rig = Rig::new();
-        let url = rig.memory.connect(None).unwrap()["url"].as_str().unwrap().to_string();
+        let url = rig.memory.connect(None, None).unwrap()["url"].as_str().unwrap().to_string();
         rig.browse(&url, |back| back[0] = ("error".into(), "access_denied<script>".into()));
         rig.settle();
         assert_eq!(rig.state(), "disconnected");
         assert_eq!(rig.memory.status()["problem"]["text"], "The authorization server did not sign in: access_deniedscript");
 
         // A code that was not given for this sign-in's challenge: the token endpoint refuses it
-        let url = rig.memory.connect(None).unwrap()["url"].as_str().unwrap().to_string();
+        let url = rig.memory.connect(None, None).unwrap()["url"].as_str().unwrap().to_string();
         assert!(rig.browse(&url, |back| back[0].1 = "code.other".into()).contains("could not be completed"));
         rig.settle();
         assert_eq!(rig.state(), "disconnected");
@@ -2732,7 +2917,7 @@ pub(crate) mod tests {
         ] {
             let rig = Rig::new();
             lock(&rig.world).meta = meta;
-            let refused = rig.memory.connect(None).unwrap_err();
+            let refused = rig.memory.connect(None, None).unwrap_err();
             assert!(refused.contains(why), "{refused}");
             assert_eq!(rig.state(), "disconnected");
             assert_eq!(lock(&rig.world).count("POST /oauth/register"), 0);
@@ -2805,11 +2990,11 @@ pub(crate) mod tests {
         assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
         assert_eq!(lock(&rig.world).count("POST /oauth/token"), 2);
         // The rotated pair is kept, the spent one is gone
-        assert_eq!(rig.vault.get("refresh").unwrap().as_deref(), Some("refresh-secret-2"));
-        assert_eq!(rig.vault.get("access").unwrap().as_deref(), Some("access-secret-2"));
+        assert_eq!(rig.vault.get("refresh.2").unwrap().as_deref(), Some("refresh-secret-2"));
+        assert_eq!(rig.vault.get("access.2").unwrap().as_deref(), Some("access-secret-2"));
         assert_eq!(lock(&rig.world).spent, ["refresh-secret-1"]);
         // Somebody who was refused with the old token finds the new one and does not renew again
-        assert_eq!(rig.memory.link.bearer(Some("access-secret-1")).unwrap(), "access-secret-2");
+        assert_eq!(rig.memory.link.bearer(Some("access-secret-1")).unwrap().0, "access-secret-2");
         assert_eq!(lock(&rig.world).count("POST /oauth/token"), 2);
 
         // A memory service that refuses the renewed token too: one more renewal, then it is said
@@ -2852,7 +3037,7 @@ pub(crate) mod tests {
         assert_eq!(rig.ask("tools/list", json!({}))["result"]["tools"], json!([]));
         assert_eq!(lock(&rig.world).count("POST /oauth/token"), 2);
         // The person signs in again from there
-        let url = rig.memory.connect(None).unwrap()["url"].as_str().unwrap().to_string();
+        let url = rig.memory.connect(None, None).unwrap()["url"].as_str().unwrap().to_string();
         rig.browse(&url, |_| {});
         rig.settle();
         assert_eq!(rig.state(), "connected");
@@ -2872,7 +3057,7 @@ pub(crate) mod tests {
             assert!(text.contains(refusal.1) && text.contains("The sign-in is kept"), "{text}");
             // Nothing is thrown away over an answer that does not say the grant ended
             assert_eq!(rig.state(), "connected");
-            assert_eq!(rig.vault.get("refresh").unwrap().as_deref(), Some("refresh-secret-1"));
+            assert_eq!(rig.vault.get("refresh.2").unwrap().as_deref(), Some("refresh-secret-1"));
             assert_eq!(rig.memory.status()["problem"]["kind"], "refused");
         }
         // When it does say so, the sign-in is over
@@ -2903,7 +3088,7 @@ pub(crate) mod tests {
         assert!(told["result"]["content"][0]["text"].as_str().unwrap().starts_with("The memory service could not be reached"), "{told}");
         assert_eq!(rig.state(), "connected");
         assert_eq!(rig.memory.status()["problem"]["kind"], "unreachable");
-        assert_eq!(rig.vault.get("refresh").unwrap().as_deref(), Some("refresh-secret-1"));
+        assert_eq!(rig.vault.get("refresh.2").unwrap().as_deref(), Some("refresh-secret-1"));
         // It comes back: the kept token still renews, and the trouble is no longer shown
         lock(&rig.world).token_fails = false;
         assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
@@ -2926,7 +3111,7 @@ pub(crate) mod tests {
         assert_eq!(lock(&rig.world).count("POST /oauth/token"), 1);
         // The vault opens again: the kept token renews, and the trouble is no longer shown
         rig.vault.refuse(None);
-        assert_eq!(rig.vault.get("refresh").unwrap().as_deref(), Some("refresh-secret-1"));
+        assert_eq!(rig.vault.get("refresh.2").unwrap().as_deref(), Some("refresh-secret-1"));
         assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
         assert_eq!(lock(&rig.world).count("POST /oauth/token"), 2);
         assert!(rig.memory.status()["problem"].is_null());
@@ -2940,7 +3125,7 @@ pub(crate) mod tests {
             let rig = Rig::signed_in();
             lock(&rig.world).no_rotation = !rotation;
             rig.memory.link.change(|s| s.access_expires = now_ms() + 1000);
-            rig.vault.refuse_set("access", Some(Unavailable("the vault is locked")));
+            rig.vault.refuse_set("access.2", Some(Unavailable("the vault is locked")));
             assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
             assert_eq!(rig.state(), "connected");
             // The fake takes only its newest access token: the call went out with a renewed one.
@@ -2950,9 +3135,9 @@ pub(crate) mod tests {
             assert_eq!(lock(&rig.world).count("POST /oauth/token"), issued);
             // The refresh token the server holds is the one the vault holds, rotated or not
             let refresh = if rotation { format!("refresh-secret-{issued}") } else { "refresh-secret-1".into() };
-            assert_eq!(rig.vault.get("refresh").unwrap(), Some(refresh.clone()));
+            assert_eq!(rig.vault.get("refresh.2").unwrap(), Some(refresh.clone()));
             assert_eq!(lock(&rig.world).refresh, refresh);
-            assert_eq!(rig.vault.get("access").unwrap().as_deref(), Some("access-secret-1"));
+            assert_eq!(rig.vault.get("access.2").unwrap().as_deref(), Some("access-secret-1"));
             assert_eq!(rig.memory.link.snapshot().access_expires, RENEW_NOW);
             assert!(lock(&rig.memory.link.unkept).is_none());
             // The call got through, and the operator still sees why: nothing was written yet.
@@ -2965,11 +3150,11 @@ pub(crate) mod tests {
             assert_eq!(rig.memory.status()["problem"]["kind"], UNSAVED);
             let issued = lock(&rig.world).issued as usize;
             // The next call renews again, and once the vault keeps the token it is used as before
-            rig.vault.refuse_set("access", None);
+            rig.vault.refuse_set("access.2", None);
             assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
             assert!(rig.memory.status()["problem"].is_null());
             assert_eq!(lock(&rig.world).count("POST /oauth/token"), issued + 1);
-            assert_eq!(rig.vault.get("access").unwrap(), Some(format!("access-secret-{}", issued + 1)));
+            assert_eq!(rig.vault.get("access.2").unwrap(), Some(format!("access-secret-{}", issued + 1)));
             assert!(rig.memory.link.snapshot().access_expires > RENEW_NOW);
             assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
             assert_eq!(lock(&rig.world).count("POST /oauth/token"), issued + 1);
@@ -2984,11 +3169,11 @@ pub(crate) mod tests {
     fn a_rotated_refresh_token_the_vault_did_not_keep_is_held_and_written_again() {
         let rig = Rig::signed_in();
         rig.memory.link.change(|s| s.access_expires = now_ms() + 1000);
-        rig.vault.refuse_set("refresh", Some(Unavailable("the vault is locked")));
+        rig.vault.refuse_set("refresh.2", Some(Unavailable("the vault is locked")));
         assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
         assert_eq!(rig.state(), "connected");
-        assert_eq!(rig.vault.get("refresh").unwrap().as_deref(), Some("refresh-secret-1"));
-        assert_eq!(rig.vault.get("access").unwrap().as_deref(), Some("access-secret-2"));
+        assert_eq!(rig.vault.get("refresh.2").unwrap().as_deref(), Some("refresh-secret-1"));
+        assert_eq!(rig.vault.get("access.2").unwrap().as_deref(), Some("access-secret-2"));
         assert_eq!(rig.memory.status()["problem"]["kind"], UNSAVED);
         // Held in memory only: a restart of the service would need a new Connect, and the text says so
         let text = rig.memory.status()["problem"]["text"].as_str().unwrap().to_string();
@@ -3000,9 +3185,9 @@ pub(crate) mod tests {
         assert_eq!(rig.state(), "connected");
         assert_eq!(rig.memory.status()["problem"]["kind"], UNSAVED);
         // The vault keeps it again: the next call writes it, renews nothing and clears the problem
-        rig.vault.refuse_set("refresh", None);
+        rig.vault.refuse_set("refresh.2", None);
         assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
-        assert_eq!(rig.vault.get("refresh").unwrap().as_deref(), Some("refresh-secret-3"));
+        assert_eq!(rig.vault.get("refresh.2").unwrap().as_deref(), Some("refresh-secret-3"));
         assert_eq!(lock(&rig.world).count("POST /oauth/token"), 3);
         assert!(rig.memory.status()["problem"].is_null());
         assert!(!rig.visible().contains("secret"));
@@ -3010,7 +3195,7 @@ pub(crate) mod tests {
         // A disconnect while one is held revokes the held one: it is the grant's live token
         let rig = Rig::signed_in();
         rig.memory.link.change(|s| s.access_expires = now_ms() + 1000);
-        rig.vault.refuse_set("refresh", Some(Unavailable("the vault is locked")));
+        rig.vault.refuse_set("refresh.2", Some(Unavailable("the vault is locked")));
         rig.call("clock", json!({}));
         assert_eq!(rig.memory.disconnect()["state"], "disconnected");
         assert_eq!(lock(&rig.world).revoked, ["refresh-secret-2"]);
@@ -3022,15 +3207,14 @@ pub(crate) mod tests {
     #[test]
     fn a_description_in_the_vault_that_cannot_be_read_keeps_the_sign_in() {
         let rig = Rig::signed_in();
-        rig.vault.set("meta", "{not json").unwrap();
-        let base = lock(&rig.world).base.clone();
-        let again = Memory::with(&rig.dir, &format!("{base}/mcp"), Box::new(rig.vault.clone()), None);
+        rig.vault.set("meta.2", "{not json").unwrap();
+        let again = Memory::with(&rig.dir, Box::new(rig.vault.clone()), None);
         again.link.change(|s| s.access_expires = now_ms() + 1000);
         let told = again.handle(&Ok("s1".into()), &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "clock", "arguments": {}}})).unwrap();
         assert_eq!(told["result"]["content"][0]["text"], Fail::Unusable.text());
         assert_eq!(again.status()["state"], "connected");
         assert_eq!(again.status()["problem"]["kind"], "sign_in_unusable");
-        assert_eq!(rig.vault.get("refresh").unwrap().as_deref(), Some("refresh-secret-1"));
+        assert_eq!(rig.vault.get("refresh.2").unwrap().as_deref(), Some("refresh-secret-1"));
         assert_eq!(lock(&rig.world).count("POST /oauth/token"), 1);
         // A disconnect cannot revoke the grant without it, and says so
         let status = again.disconnect();
@@ -3044,7 +3228,7 @@ pub(crate) mod tests {
     fn a_grant_the_vault_says_it_does_not_hold_is_over() {
         let rig = Rig::signed_in();
         rig.memory.link.change(|s| s.access_expires = now_ms() + 1000);
-        rig.vault.delete("refresh").unwrap();
+        rig.vault.delete("refresh.2").unwrap();
         assert_eq!(rig.call("clock", json!({}))["result"]["content"][0]["text"], Fail::SignedOut.text());
         assert_eq!(rig.state(), "signed_out");
         assert!(rig.vault.0.lock().unwrap().is_empty());
@@ -3114,7 +3298,7 @@ pub(crate) mod tests {
                     let _kept = lock(&link.keeping);
                     held.send(()).unwrap();
                     // As a renewal keeps a rotated token
-                    let _ = link.vault.set("refresh", "refresh-synthetic-held");
+                    let _ = link.vault.set("refresh.2", "refresh-synthetic-held");
                 });
                 holds.recv().unwrap();
                 rig.memory.disconnect()
@@ -3129,7 +3313,7 @@ pub(crate) mod tests {
         assert!(text.contains("(the secret store did not answer in time)") && text.contains("revoke it in the memory console"), "{text}");
         assert!(rig.vault.4.lock().unwrap().is_empty(), "the vault was asked");
         assert!(lock(&rig.world).revoked.is_empty());
-        assert!(rig.vault.0.lock().unwrap().contains_key("access"));
+        assert!(rig.vault.0.lock().unwrap().contains_key("access.2"));
 
         // The write ends with less than the vault's share left: the share is cut to it.
         // The wait is about the write, so about DISCONNECT - write (half the share) is left
@@ -3156,17 +3340,17 @@ pub(crate) mod tests {
         assert!(!rig.vault.0.lock().unwrap().is_empty());
         assert_eq!(rig.memory.link.bearer(None), Err(Fail::NotConnected));
         assert_eq!(rig.ask("tools/list", json!({}))["result"]["tools"], json!([]));
-        let url = rig.memory.connect(None).unwrap()["url"].as_str().unwrap().to_string();
+        let url = rig.memory.connect(None, None).unwrap()["url"].as_str().unwrap().to_string();
         assert!(rig.browse(&url, |_| {}).contains("Memory is connected"));
         rig.settle();
         assert_eq!(rig.state(), "connected");
-        assert_eq!(rig.vault.get("refresh").unwrap().as_deref(), Some("refresh-secret-2"));
+        assert_eq!(rig.vault.get("refresh.2").unwrap().as_deref(), Some("refresh-secret-2"));
     }
 
     #[test]
     fn a_disconnect_calls_off_a_sign_in_under_way() {
         let rig = Rig::new();
-        let url = rig.memory.connect(None).unwrap()["url"].as_str().unwrap().to_string();
+        let url = rig.memory.connect(None, None).unwrap()["url"].as_str().unwrap().to_string();
         rig.memory.disconnect();
         assert_eq!(rig.state(), "disconnected");
         // The answer that arrives afterwards connects nothing
@@ -3182,7 +3366,7 @@ pub(crate) mod tests {
     fn a_disconnect_while_the_code_is_exchanged_leaves_no_grant_behind() {
         let rig = Arc::new(Rig::new());
         lock(&rig.world).token_slow = Duration::from_millis(400);
-        let url = rig.memory.connect(None).unwrap()["url"].as_str().unwrap().to_string();
+        let url = rig.memory.connect(None, None).unwrap()["url"].as_str().unwrap().to_string();
         // The browser came back; the token endpoint takes its time
         let browser = { let rig = rig.clone(); std::thread::spawn(move || rig.browse(&url, |_| {})) };
         let until = Instant::now() + Duration::from_secs(3);
@@ -3201,10 +3385,10 @@ pub(crate) mod tests {
     #[test]
     fn a_connect_that_fails_early_leaves_the_sign_in_under_way_alone() {
         let rig = Rig::new();
-        let url = rig.memory.connect(None).unwrap()["url"].as_str().unwrap().to_string();
+        let url = rig.memory.connect(None, None).unwrap()["url"].as_str().unwrap().to_string();
         // A second Connect that gets no further than the authorization server's description
         lock(&rig.world).meta = json!({"code_challenge_methods_supported": ["plain"]});
-        assert!(rig.memory.connect(None).is_err());
+        assert!(rig.memory.connect(None, None).is_err());
         lock(&rig.world).meta = json!({});
         // The first is still listening and its answer still connects
         assert_eq!(rig.state(), "connecting");
@@ -3214,8 +3398,8 @@ pub(crate) mod tests {
 
         // A second Connect that does start takes over: the first one's address is closed
         let rig = Rig::new();
-        let first = rig.memory.connect(None).unwrap()["url"].as_str().unwrap().to_string();
-        let second = rig.memory.connect(None).unwrap()["url"].as_str().unwrap().to_string();
+        let first = rig.memory.connect(None, None).unwrap()["url"].as_str().unwrap().to_string();
+        let second = rig.memory.connect(None, None).unwrap()["url"].as_str().unwrap().to_string();
         std::thread::sleep(Duration::from_millis(200));
         let redirect = query(first.split_once('?').unwrap().1).into_iter().find(|(k, _)| k == "redirect_uri").unwrap().1;
         assert!(TcpStream::connect(redirect.strip_prefix("http://").unwrap().split('/').next().unwrap()).is_err());
@@ -3283,7 +3467,7 @@ pub(crate) mod tests {
         let world = serve();
         lock(&world).session = Some("one".into());
         let rig = Rig::at(world);
-        let url = rig.memory.connect(None).unwrap()["url"].as_str().unwrap().to_string();
+        let url = rig.memory.connect(None, None).unwrap()["url"].as_str().unwrap().to_string();
         rig.browse(&url, |_| {});
         rig.settle();
         assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
@@ -3298,7 +3482,11 @@ pub(crate) mod tests {
         let rig = Rig::signed_in();
         // Nothing answers at the address any more
         let gone = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
-        let away = Memory::with(&rig.dir, &format!("http://127.0.0.1:{gone}/mcp"), Box::new(rig.vault.clone()), None);
+        // The address is the one kept with the sign-in
+        let mut meta: Value = serde_json::from_str(&rig.vault.get("meta.2").unwrap().unwrap()).unwrap();
+        meta["resource"] = json!(format!("http://127.0.0.1:{gone}/mcp"));
+        rig.vault.set("meta.2", &meta.to_string()).unwrap();
+        let away = Memory::with(&rig.dir, Box::new(rig.vault.clone()), None);
         let hello = |m: &Memory| m.handle(&Ok("s1".into()), &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})).unwrap();
         let started = Instant::now();
         let first = hello(&away);
@@ -3349,10 +3537,10 @@ pub(crate) mod tests {
         // The renewal was not given up half way: a refresh token that was sent is spent,
         // so its answer is waited for and kept
         let until = Instant::now() + Duration::from_secs(5);
-        while rig.vault.get("refresh").unwrap().as_deref() != Some("refresh-secret-2") && Instant::now() < until {
+        while rig.vault.get("refresh.2").unwrap().as_deref() != Some("refresh-secret-2") && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(rig.vault.get("refresh").unwrap().as_deref(), Some("refresh-secret-2"));
+        assert_eq!(rig.vault.get("refresh.2").unwrap().as_deref(), Some("refresh-secret-2"));
         assert_eq!(rig.state(), "connected");
         lock(&rig.world).token_slow = Duration::ZERO;
         std::thread::sleep(AWAY_FOR.min(Duration::from_millis(50)));
@@ -3372,7 +3560,6 @@ pub(crate) mod tests {
     #[test]
     fn a_rewritten_state_file_does_not_say_where_the_refresh_token_goes() {
         let rig = Rig::signed_in();
-        let endpoint = format!("{}/mcp", lock(&rig.world).base);
         let elsewhere = serve();
         let other = lock(&elsewhere).base.clone();
         // Any process of the person can write the state file, a hosted agent included
@@ -3380,6 +3567,9 @@ pub(crate) mod tests {
         let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         state["meta"] = json!({"issuer": other, "authorizationEndpoint": format!("{other}/authorize"), "tokenEndpoint": format!("{other}/oauth/token"), "registrationEndpoint": format!("{other}/oauth/register"), "revocationEndpoint": format!("{other}/oauth/revoke")});
         state["accessExpires"] = json!(1);
+        // Nor the address the person entered (MCR-246): it fills the field, and a token goes
+        // only to the address kept with the sign-in
+        state["address"] = json!(format!("{other}/mcp"));
         // Nor do the members shown about the sign-in (MCR-196)
         state["organisation"] = json!(other);
         state["person"] = json!(format!("{other}/oauth/token"));
@@ -3387,7 +3577,7 @@ pub(crate) mod tests {
         state["name"] = json!(other);
         std::fs::write(&path, state.to_string()).unwrap();
         // The service starts again and the access token is due
-        let again = Memory::with(&rig.dir, &endpoint, Box::new(rig.vault.clone()), None);
+        let again = Memory::with(&rig.dir, Box::new(rig.vault.clone()), None);
         let told = again.handle(&Ok("s1".into()), &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "clock", "arguments": {}}})).unwrap();
         assert_eq!(told["result"]["isError"], false, "{told}");
         // The renewal went to the authorization server that was signed in to, and so does the revocation
@@ -3402,14 +3592,14 @@ pub(crate) mod tests {
         // is removed (plan c17451): the operator connects again
         let rig = Rig::signed_in();
         let base = lock(&rig.world).base.clone();
-        rig.vault.set("meta", &json!({"issuer": base, "authorizationEndpoint": format!("{base}/authorize"), "tokenEndpoint": format!("{other}/oauth/token"), "registrationEndpoint": format!("{base}/oauth/register")}).to_string()).unwrap();
-        let again = Memory::with(&rig.dir, &format!("{base}/mcp"), Box::new(rig.vault.clone()), None);
+        rig.vault.set("meta.2", &json!({"resource": format!("{base}/mcp"), "issuer": base, "authorizationEndpoint": format!("{base}/authorize"), "tokenEndpoint": format!("{other}/oauth/token"), "registrationEndpoint": format!("{base}/oauth/register")}).to_string()).unwrap();
+        let again = Memory::with(&rig.dir, Box::new(rig.vault.clone()), None);
         again.link.change(|s| s.access_expires = 1);
         let told = again.handle(&Ok("s1".into()), &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "clock", "arguments": {}}})).unwrap();
         assert_eq!(told["result"]["content"][0]["text"], Fail::Unusable.text());
         assert_eq!((again.status()["state"].as_str(), again.status()["problem"]["kind"].as_str()), (Some("connected"), Some("sign_in_unusable")));
         assert!(lock(&elsewhere).seen.is_empty());
-        assert_eq!(rig.vault.get("refresh").unwrap().as_deref(), Some("refresh-secret-1"));
+        assert_eq!(rig.vault.get("refresh.2").unwrap().as_deref(), Some("refresh-secret-1"));
         assert_eq!(lock(&rig.world).count("POST /oauth/token"), 1);
         // A disconnect has nowhere to revoke at, and says so; the token went nowhere
         let status = again.disconnect();
@@ -3422,13 +3612,154 @@ pub(crate) mod tests {
     #[test]
     fn a_sign_in_under_way_does_not_outlive_the_service() {
         let rig = Rig::new();
-        rig.memory.connect(None).unwrap();
-        let again = Memory::with(&rig.dir, &format!("{}/mcp", lock(&rig.world).base), Box::new(Held::default()), None);
+        rig.memory.connect(None, None).unwrap();
+        let again = Memory::with(&rig.dir, Box::new(Held::default()), None);
         assert_eq!(again.status()["state"], "disconnected");
         // A connected one does
         let rig = Rig::signed_in();
-        let again = Memory::with(&rig.dir, &format!("{}/mcp", lock(&rig.world).base), Box::new(rig.vault.clone()), None);
+        let again = Memory::with(&rig.dir, Box::new(rig.vault.clone()), None);
         assert_eq!(again.status()["state"], "connected");
         assert_eq!(again.handle(&Ok("s2".into()), &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).unwrap()["result"]["tools"].as_array().unwrap().len(), 2);
+    }
+
+    /// A memory without a state file, as on a fresh install
+    fn fresh() -> (Arc<Memory>, Arc<Held>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("mcr-memory-{}", crate::runner::random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = Arc::new(Held::default());
+        (Memory::with(&dir, Box::new(vault.clone()), None), vault, dir)
+    }
+
+    fn file(dir: &Path) -> Value {
+        serde_json::from_slice(&std::fs::read(dir.join("memory-state.json")).unwrap()).unwrap()
+    }
+
+    /// MCR-246: a fresh install has memory off and no address: nothing to
+    /// sign in to, and a session that has the server anyway is told so
+    #[test]
+    fn a_fresh_install_has_memory_off_and_no_address() {
+        let (memory, vault, dir) = fresh();
+        let status = memory.status();
+        assert_eq!((status["on"].as_bool(), &status["address"], status["endpoint"].as_str(), status["state"].as_str()), (Some(false), &Value::Null, Some(""), Some("disconnected")));
+        assert!(!memory.on());
+        // Decided once and kept
+        assert_eq!(file(&dir)["on"], false);
+        assert!(memory.connect(None, Some("https://memory.example.com/mcp")).unwrap_err().contains("turned off"));
+        assert_eq!(file(&dir)["address"], Value::Null);
+        let ask = |method: &str, params: Value| memory.handle(&Ok("s1".into()), &json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})).unwrap();
+        assert_eq!(ask("initialize", json!({}))["result"]["instructions"], Fail::Off.text());
+        assert_eq!(ask("tools/list", json!({}))["result"]["tools"], json!([]));
+        assert_eq!(ask("tools/call", json!({"name": "memory_list", "arguments": {}}))["result"]["content"][0]["text"], Fail::Off.text());
+        assert!(vault.0.lock().unwrap().is_empty());
+        // Turning it on starts no sign-in and still has no address
+        let status = memory.switch(true);
+        assert_eq!((status["on"].as_bool(), &status["address"], status["state"].as_str()), (Some(true), &Value::Null, Some("disconnected")));
+        assert_eq!(memory.connect(None, None).unwrap_err(), BAD_ADDRESS);
+        assert_eq!(ask("tools/call", json!({"name": "memory_list", "arguments": {}}))["result"]["content"][0]["text"], Fail::NotConnected.text());
+    }
+
+    /// The address the person enters is checked, kept for the next Connect,
+    /// and goes with the sign-in into the vault, under this build's names
+    #[test]
+    fn a_sign_in_goes_to_the_entered_address_and_keeps_it_with_its_secrets() {
+        let world = serve();
+        let address = format!("{}/mcp", lock(&world).base);
+        let (memory, vault, dir) = fresh();
+        memory.switch(true);
+        for bad in ["http://memory.example.com/mcp", "https://me@memory.example.com/mcp", "  ", "https://memory.example.com/mcp#x"] {
+            assert_eq!(memory.connect(None, Some(bad)).unwrap_err(), BAD_ADDRESS, "{bad}");
+        }
+        assert_eq!(file(&dir)["address"], Value::Null);
+        let rig = Rig { memory, vault, world, dir };
+        let url = rig.memory.connect(None, Some(&format!(" {address} "))).unwrap()["url"].as_str().unwrap().to_string();
+        assert_eq!(file(&rig.dir)["address"], json!(address));
+        // A sign-in under way takes no other address
+        assert!(rig.memory.connect(None, Some("https://memory.example.com/mcp")).unwrap_err().contains("under way"));
+        assert!(rig.browse(&url, |_| {}).contains("Memory is connected"));
+        rig.settle();
+        assert_eq!(rig.state(), "connected");
+        assert_eq!(rig.memory.status()["endpoint"], json!(address));
+        // Only this build's names: an earlier build reads the plain ones and finds no token to
+        // send to the address it had built in
+        let held: Vec<String> = rig.vault.0.lock().unwrap().keys().cloned().collect();
+        assert_eq!(held, ["access.2", "client.2", "meta.2", "refresh.2"]);
+        let meta: Value = serde_json::from_str(&rig.vault.get("meta.2").unwrap().unwrap()).unwrap();
+        assert_eq!(meta["resource"], json!(address));
+        assert_eq!(rig.call("clock", json!({}))["result"]["isError"], false);
+        assert!(rig.memory.connect(None, Some("https://memory.example.com/mcp")).unwrap_err().contains("already connected"));
+        // A disconnect removes the other names too, and keeps the address for the next time
+        rig.vault.set("access", "left-by-an-earlier-build").unwrap();
+        rig.memory.disconnect();
+        assert!(rig.vault.0.lock().unwrap().is_empty());
+        assert_eq!(rig.memory.status()["address"], json!(address));
+    }
+
+    /// The owner's install (MCR-246 c): a sign-in an earlier build kept counts
+    /// as memory on, at the address that build had built in, and goes on
+    /// with the same secrets under the plain names
+    #[test]
+    fn an_earlier_builds_sign_in_counts_as_on_at_the_address_it_was_made_for() {
+        let (_, _, dir) = fresh();
+        std::fs::write(dir.join("memory-state.json"), json!({"state": "connected", "since": 5, "clientName": "Agent MCR (tim)", "name": "tim"}).to_string()).unwrap();
+        let vault = Arc::new(Held::default());
+        let meta = json!({"issuer": "https://auth.example.com", "authorizationEndpoint": "https://auth.example.com/authorize", "tokenEndpoint": "https://auth.example.com/oauth/token", "registrationEndpoint": "https://auth.example.com/oauth/register"});
+        for (account, value) in [("meta", meta.to_string()), ("client", "client-old".into()), ("refresh", "refresh-old".into()), ("access", "access-old".into())] {
+            vault.set(account, &value).unwrap();
+        }
+        let memory = Memory::with(&dir, Box::new(vault.clone()), None);
+        let status = memory.status();
+        assert_eq!((status["on"].as_bool(), status["address"].as_str(), status["endpoint"].as_str(), status["state"].as_str()), (Some(true), Some(LEGACY_ADDRESS), Some(LEGACY_ADDRESS), Some("connected")));
+        assert_eq!((file(&dir)["on"].as_bool(), file(&dir)["address"].as_str(), file(&dir)["clientName"].as_str()), (Some(true), Some(LEGACY_ADDRESS), Some("Agent MCR (tim)")));
+        // The same token, to the address it was issued for
+        assert_eq!(memory.link.bearer(None), Ok(("access-old".to_string(), LEGACY_ADDRESS.to_string())));
+        // A state file whose address another process rewrote changes nothing of that
+        let mut changed = file(&dir);
+        changed["address"] = json!("https://elsewhere.example.com/mcp");
+        std::fs::write(dir.join("memory-state.json"), changed.to_string()).unwrap();
+        let again = Memory::with(&dir, Box::new(vault.clone()), None);
+        assert_eq!(again.link.bearer(None).unwrap().1, LEGACY_ADDRESS);
+        // A sign-in whose grant ended counts as on; one that was disconnected is off, with no address
+        for (state, on) in [("signed_out", true), ("", false)] {
+            let (_, _, dir) = fresh();
+            std::fs::write(dir.join("memory-state.json"), json!({"state": state}).to_string()).unwrap();
+            let status = Memory::with(&dir, Box::new(Held::default()), None).status();
+            assert_eq!((status["on"].as_bool(), status["address"].as_str()), (Some(on), on.then_some(LEGACY_ADDRESS)), "{state:?}");
+        }
+    }
+
+    /// Off (owner's decision 17750): the sign-in ends as at a disconnect, the
+    /// address stays, and a session that kept its server is told memory is off
+    #[test]
+    fn turning_memory_off_disconnects_and_keeps_the_address() {
+        let rig = Rig::signed_in();
+        let address = format!("{}/mcp", lock(&rig.world).base);
+        let status = rig.memory.switch(false);
+        assert_eq!((status["on"].as_bool(), status["state"].as_str(), status["address"].as_str()), (Some(false), Some("disconnected"), Some(address.as_str())));
+        assert_eq!(lock(&rig.world).revoked, ["refresh-secret-1"]);
+        assert!(rig.vault.0.lock().unwrap().is_empty());
+        assert!(!rig.memory.on());
+        assert_eq!(rig.call("clock", json!({}))["result"]["content"][0]["text"], Fail::Off.text());
+        assert_eq!(rig.ask("tools/list", json!({}))["result"]["tools"], json!([]));
+        assert!(rig.memory.connect(None, None).unwrap_err().contains("turned off"));
+        // Turned on again: the address is there, the sign-in is not
+        let status = rig.memory.switch(true);
+        assert_eq!((status["on"].as_bool(), status["state"].as_str(), status["address"].as_str()), (Some(true), Some("disconnected"), Some(address.as_str())));
+        // Off without a sign-in asks the memory service nothing
+        rig.memory.switch(false);
+        assert_eq!(lock(&rig.world).count("POST /oauth/revoke"), 1);
+    }
+
+    /// The state file is read leniently: what a later build adds is ignored,
+    /// never the reason the sign-in is lost (the trap of `harness-preferences.json`)
+    #[test]
+    fn a_state_file_with_members_of_a_later_build_is_read() {
+        let rig = Rig::signed_in();
+        let mut state = file(&rig.dir);
+        state["memoryOfALaterBuild"] = json!({"x": [1, 2]});
+        std::fs::write(rig.dir.join("memory-state.json"), state.to_string()).unwrap();
+        let again = Memory::with(&rig.dir, Box::new(rig.vault.clone()), None);
+        let status = again.status();
+        assert_eq!((status["state"].as_str(), status["on"].as_bool()), (Some("connected"), Some(true)));
+        assert_eq!(again.handle(&Ok("s1".into()), &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "clock", "arguments": {}}})).unwrap()["result"]["isError"], false);
     }
 }

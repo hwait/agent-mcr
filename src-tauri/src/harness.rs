@@ -6433,9 +6433,15 @@ impl Harness {
                 }
                 Ok(self.memory.status())
             }
-            // `name`: the person's part of the client name (MCR-196); the memory module cleans it
-            "memory_connect" => self.memory.connect(req["name"].as_str()),
+            // `name`: the person's part of the client name (MCR-196); the memory module cleans it.
+            // `address`: the memory service's address the person entered (MCR-246), checked there
+            "memory_connect" => self.memory.connect(req["name"].as_str(), req["address"].as_str()),
             "memory_disconnect" => Ok(self.memory.disconnect()),
+            // Memory is a preview the person turns on and off (MCR-246); off ends a sign-in
+            "memory_switch" => match req["on"].as_bool() {
+                Some(on) => Ok(self.memory.switch(on)),
+                None => Err("memory_switch: give on, true or false".into()),
+            },
             // The Slack connector, as the app sees and steers it. Only the app gets here (see `handle`)
             "slack" if req["waitingOnly"] == true => Ok(json!(self.slack.waiting())),
             "slack" => Ok(self.slack.status_live(self)),
@@ -10596,6 +10602,13 @@ mod tests {
         let harness = Arc::new(Harness::open(&dir));
         // Not connected until the person connects it, and the app can ask
         assert_eq!(harness.control(&json!({"op": "memory_status"})).unwrap()["state"], "disconnected");
+        // Off on a fresh install, with no address (MCR-246): the app turns it on
+        let status = harness.control(&json!({"op": "memory_status"})).unwrap();
+        assert_eq!((status["on"].as_bool(), &status["address"]), (Some(false), &Value::Null));
+        assert!(harness.control(&json!({"op": "memory_connect", "address": "https://memory.example.com/mcp"})).unwrap_err().contains("turned off"));
+        assert!(harness.control(&json!({"op": "memory_switch"})).is_err());
+        assert_eq!(harness.control(&json!({"op": "memory_switch", "on": true})).unwrap()["on"], true);
+        assert!(harness.memory.on());
         let (mut bridge, service) = Stream::pair().unwrap();
         let serving = harness.clone();
         std::thread::spawn(move || serving.handle(service, now_ms()));
