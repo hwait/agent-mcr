@@ -1,5 +1,37 @@
 # Changelog
 
+## Agent MCR 0.2.1 (2026-11-30)
+
+### First run
+
+- On a first run a welcome card replaces the background question. It shows which of Claude Code and Codex it found on this Mac, with their version numbers. Then it asks before it starts the two background processes, macOS asks whether Agent MCR may send notifications, and you choose a project folder and start your first session there. When neither agent is found, the card shows their install commands with a Copy button and **Check again**.
+- To find the agents, the app runs your login shell once to learn its PATH, then each agent's `--version`, with a time limit for each. Only the version number is shown.
+- After the first session, while Session access is off, the Live list shows one quiet row: "See your earlier Claude and Codex sessions and continue them here", with **Show earlier sessions…** (the Session access dialog) and **Not now**, which hides the row for good. An install that already has Session access never sees it. When the earlier sessions cannot be read for another reason, the list says so instead of showing none.
+- The dialogs for the background processes and Session access are reworded.
+
+### Upgrades
+
+- After an upgrade, the app restarts the harness service when it runs an earlier build, once, and only when its program, LaunchAgent file and process are this app's own. Sessions keep running. When the app cannot restart it, Settings → Harnesses → Background processes says why.
+- The runner, which holds the sessions' terminals, is never restarted without asking. Background processes says "The runner is version 0.2.0 and holds 3 sessions; it updates when they end", with **Restart now…**. A native dialog says what the restart does. After the restart, Claude Code and Codex sessions continue their conversations. Terminals, and conversations that cannot be found again, end, and unsaved work in them is lost.
+- While the harness service restarts, a session's hooks try to reach it for up to 2 seconds, so the end of a turn is not missed.
+- A runner too old for this version says to restart it in Background processes.
+- While Agent MCR is a preview, macOS asks once after each upgrade whether it may use its stored sign-ins (memory and Slack, if you connected them). While macOS asks, the memory status says so and Settings shows the question. If you choose Deny, the status says that macOS did not let Agent MCR read its sign-in, and that macOS asks again the next time memory is used.
+
+### Memory (preview)
+
+- Memory is off until you turn on **Use memory** in Settings → Memories. While it is off, sessions get no `mcr-memory` server and Agent MCR connects to nothing. When it is on, new and restarted sessions get the server. Turning it off while connected disconnects (the sign-in is revoked) and keeps the address; a session that is already running keeps its server, which says memory is turned off.
+- You enter the memory service's address yourself: there is no built-in address any more. The address a sign-in's token is sent to is kept with the sign-in in the Keychain, never taken from a file agents can write. To use another address, disconnect first.
+- The "Connect memory" card in the Live list shows only while memory is on and not connected, and asks for the address too.
+- An install that signed in with 0.2.0 keeps working: its sign-in counts as on, at the address 0.2.0 used.
+
+### Live
+
+- A session's agent documents (CLAUDE.md, AGENTS.md, rules, memory, plans and skills of its folder) have their own **Documents** button in the session's header, beside **Changes** and **Usage**, and open in a side pane of their own. **Changes** shows the Git work tree only; in 0.2.0, Documents was a tab of Changes. A pane that was left on that tab opens Documents.
+
+### Fixes
+
+- On Windows, recording Claude Code's trust of a folder in `.claude.json` retries for up to a second when Windows briefly refuses the file or its lock, as it can while Claude Code writes the same file. Each try reads the file again, so another writer's change is never overwritten.
+
 ## Agent MCR 0.2.0 (2026-11-30)
 
 ### Install and background
