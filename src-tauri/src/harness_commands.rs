@@ -342,10 +342,12 @@ fn confirmed(app: &tauri::AppHandle, title: &str, message: String, ok: &str, war
     dialog.blocking_show()
 }
 
-/// What the background question says. It names where the person stops and
-/// removes the units: Settings → Harnesses → Background processes.
+/// What the background question says (MCR-251 S2, Jira 17744 screen 4). It
+/// names what gets installed and where the person stops and removes the
+/// units: Settings → Harnesses → Background processes. It promises nothing
+/// about updates until a changed service is restarted on its own (S3).
 fn background_question() -> String {
-    format!("Agent MCR runs your agents in two background processes of its own, so they keep working when you close or update the app:\n\n\u{2022} the runner holds the terminals\n\u{2022} the harness service tracks sessions and gives agents their tools\n\n{start} They listen only on sockets private to your user, never on the network, and exit on their own ten minutes after the last session ends.\n\nYou can see, stop and remove them at any time in Settings \u{2192} Harnesses \u{2192} Background processes.", start = if cfg!(windows) { "They are ordinary processes of your user that Agent MCR starts itself; nothing is installed in Windows." } else { "macOS starts them through two files in ~/Library/LaunchAgents and may show a \"Background Items Added\" notice." })
+    format!("Two helper processes keep your agent sessions running when the window is closed. The runner holds their terminals. The harness service tracks the sessions.\n\nThey listen only to programs of your own user, never on the network, and stop ten minutes after the last session ends. {start}\n\nYou can stop and remove them at any time in Settings \u{2192} Harnesses \u{2192} Background processes.", start = if cfg!(windows) { "They are ordinary processes of your user that Agent MCR starts itself; nothing is installed in Windows." } else { "macOS starts them through two files in ~/Library/LaunchAgents and shows a \"Background Items Added\" notice." })
 }
 
 /// Allow the runner and the harness service to be installed and started.
@@ -1410,8 +1412,11 @@ mod tests {
     #[test]
     fn the_background_question_names_where_the_units_are_stopped() {
         let text = background_question();
-        assert!(text.ends_with("You can see, stop and remove them at any time in Settings \u{2192} Harnesses \u{2192} Background processes."), "{text}");
+        assert!(text.ends_with("You can stop and remove them at any time in Settings \u{2192} Harnesses \u{2192} Background processes."), "{text}");
+        assert!(text.starts_with("Two helper processes keep your agent sessions running when the window is closed."), "{text}");
         assert!(!text.contains("Live view"));
+        // Nothing about updates until S3 restarts a changed service by itself
+        assert!(!text.contains("update"), "{text}");
     }
 
     #[test]
