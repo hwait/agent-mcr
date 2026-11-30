@@ -633,15 +633,17 @@ impl Link {
     /// Where this sign-in's tokens go: the memory service's address kept with
     /// it in the vault, never the state file's. A sign-in an earlier build
     /// kept under the plain names is `LEGACY_ADDRESS`'s, the only one that
-    /// build knew. One of this build without an address is unusable: no
-    /// token goes anywhere with it.
-    fn resource(&self) -> Result<String, Fail> {
+    /// build knew. `Ok(None)`: the vault says it holds no description, so
+    /// there is no sign-in to send a token for. One of this build without an
+    /// address is unusable: no token goes anywhere with it.
+    fn resource(&self) -> Result<Option<String>, Fail> {
         if lock(&self.state).vault_names != NAMES_2 {
-            return Ok(LEGACY_ADDRESS.to_string());
+            return Ok(Some(LEGACY_ADDRESS.to_string()));
         }
         match self.meta()? {
-            Some(meta) if !meta.resource.is_empty() => Ok(meta.resource),
-            _ => Err(Fail::Unusable),
+            None => Ok(None),
+            Some(meta) if !meta.resource.is_empty() => Ok(Some(meta.resource)),
+            Some(_) => Err(Fail::Unusable),
         }
     }
 
@@ -746,8 +748,9 @@ impl Link {
             "signed_out" => return Err(Fail::SignedOut),
             _ => return Err(Fail::NotConnected),
         }
-        // Nowhere to send a token, no token is read
-        let to = self.resource()?;
+        // Nowhere to send a token, no token is read; the vault's word that the
+        // description is not there ends the sign-in, as a missing grant does
+        let Some(to) = self.resource()? else { return Err(self.signed_out(epoch)) };
         self.keep_unkept(epoch);
         let due = state.access_expires != 0 && now_ms() + RENEW_BEFORE_MS >= state.access_expires;
         // A vault that cannot be read says nothing about the sign-in: it is kept (`Fail::Vault`)
@@ -1272,7 +1275,7 @@ impl Memory {
         let state = self.link.snapshot();
         let connected = state.state == "connected";
         // Where the sign-in is, as the vault says while connected; else the address entered
-        let endpoint = if connected { self.link.resource().ok() } else { None }.or_else(|| state.address.clone()).unwrap_or_default();
+        let endpoint = if connected { self.link.resource().ok().flatten() } else { None }.or_else(|| state.address.clone()).unwrap_or_default();
         json!({
             "state": if state.state.is_empty() { "disconnected" } else { state.state.as_str() },
             // MCR-246: memory is a preview the person turns on, at an address they enter
@@ -3221,6 +3224,18 @@ pub(crate) mod tests {
         assert_eq!((status["state"].as_str(), status["problem"]["kind"].as_str()), (Some("disconnected"), Some("not_revoked")));
         assert!(status["problem"]["text"].as_str().unwrap().contains("could not be read or used"), "{status}");
         assert!(lock(&rig.world).revoked.is_empty());
+        assert!(rig.vault.0.lock().unwrap().is_empty());
+    }
+
+    /// A description the vault says it does not hold leaves nowhere a token may go: the sign-in is over
+    #[test]
+    fn a_description_the_vault_says_it_does_not_hold_ends_the_sign_in() {
+        let rig = Rig::signed_in();
+        rig.memory.link.change(|s| s.access_expires = now_ms() + 1000);
+        rig.vault.delete("meta.2").unwrap();
+        *lock(&rig.memory.link.meta) = None;
+        assert_eq!(rig.call("clock", json!({}))["result"]["content"][0]["text"], Fail::SignedOut.text());
+        assert_eq!(rig.state(), "signed_out");
         assert!(rig.vault.0.lock().unwrap().is_empty());
     }
 
