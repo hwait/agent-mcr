@@ -1596,24 +1596,17 @@ impl Memory {
             // of the time: the wait for `keeping` counts, as a renewal or a sign-out may
             // have held it over a slow vault. Nothing is begun once no time is left
             let share = until.saturating_duration_since(Instant::now()).min(VAULT_SHARE);
-            let vault_until = Instant::now() + share;
+            // This sign-in's names first, whose values are read here, then the other set's
+            // (MCR-246), which holds nothing this sign-in uses: one `take`, so all of it
+            // shares the one deadline (on Linux one keyring job) and what was not removed
+            // is said, whichever set it was in
             let names = lock(&link.state).vault_names;
-            let accounts = ACCOUNTS.map(|a| names_of(names, a));
+            let other = if names == NAMES_2 { 0 } else { NAMES_2 };
+            let accounts: Vec<String> = ACCOUNTS.iter().map(|a| names_of(names, a)).chain(ACCOUNTS.iter().map(|a| names_of(other, a))).collect();
             let accounts: Vec<&str> = accounts.iter().map(String::as_str).collect();
-            let (mut values, removed) = if share.is_zero() { (vec![Err(vault::TOO_LATE); ACCOUNTS.len()], Err(vault::TOO_LATE)) } else { link.vault.take(&accounts, share) };
+            let (mut values, removed) = if share.is_zero() { (vec![Err(vault::TOO_LATE); accounts.len()], Err(vault::TOO_LATE)) } else { link.vault.take(&accounts, share) };
             if let Err(why) = &removed {
                 eprintln!("memory: the tokens could not all be removed from the secret store: {}", why.0);
-            }
-            // The other set of names holds nothing this sign-in uses (MCR-246): removed in
-            // what is left of the vault's share, unread, and not counted against the disconnect
-            let other = if names == NAMES_2 { 0 } else { NAMES_2 };
-            for account in ACCOUNTS.map(|a| names_of(other, a)) {
-                if Instant::now() >= vault_until {
-                    break;
-                }
-                if let Err(why) = link.vault.delete(&account) {
-                    eprintln!("memory: `{account}` could not be removed from the secret store: {}", why.0);
-                }
             }
             let mut value = || if values.is_empty() { Err(vault::TOO_LATE) } else { values.remove(0) };
             let (meta, client, refresh) = (value(), value(), value());
@@ -3818,5 +3811,61 @@ pub(crate) mod tests {
             }
         }
         assert!(found.is_empty(), "{found:#?}");
+    }
+
+    /// A vault that says what it was asked outside `take`, and what `take` was asked for
+    #[derive(Clone, Default)]
+    struct Counted {
+        held: Arc<Held>,
+        outside: Arc<Mutex<Vec<String>>>,
+        taken: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+
+    impl Vault for Counted {
+        fn get(&self, account: &str) -> Result<Option<String>, Unavailable> {
+            lock(&self.outside).push(format!("get {account}"));
+            self.held.get(account)
+        }
+        fn set(&self, account: &str, secret: &str) -> Result<(), Unavailable> {
+            lock(&self.outside).push(format!("set {account}"));
+            self.held.set(account, secret)
+        }
+        fn delete(&self, account: &str) -> Result<(), Unavailable> {
+            lock(&self.outside).push(format!("delete {account}"));
+            self.held.delete(account)
+        }
+        fn take(&self, accounts: &[&str], within: Duration) -> vault::Taken {
+            lock(&self.taken).push(accounts.iter().map(|a| a.to_string()).collect());
+            self.held.take(accounts, within)
+        }
+    }
+
+    /// MCR-246 round 2: all the vault work of a disconnect, both sets of
+    /// names, is one `take` with the one deadline (on Linux one keyring job),
+    /// this sign-in's names first; nothing is asked of the vault beside it
+    #[test]
+    fn a_disconnect_asks_the_vault_once_for_both_sets_of_names() {
+        let ours = ACCOUNTS.map(|a| format!("{a}.2"));
+        let theirs = ACCOUNTS.map(String::from);
+        let both = |first: &[String; 4], then: &[String; 4]| vec![first.iter().chain(then).cloned().collect::<Vec<_>>()];
+        // A sign-in of this build, with a token an earlier build left
+        let rig = Rig::signed_in();
+        rig.vault.set("access", "left-by-an-earlier-build").unwrap();
+        let counted = Counted { held: rig.vault.clone(), ..Counted::default() };
+        let again = Memory::with(&rig.dir, Box::new(counted.clone()), None);
+        let status = again.disconnect();
+        assert!(status["problem"].is_null(), "{status}");
+        assert_eq!(*lock(&counted.outside), Vec::<String>::new());
+        assert_eq!(*lock(&counted.taken), both(&ours, &theirs));
+        assert!(rig.vault.0.lock().unwrap().is_empty());
+        assert_eq!(lock(&rig.world).revoked, ["refresh-secret-1"]);
+        // An earlier build's sign-in: its plain names first
+        let (_, _, dir) = fresh();
+        std::fs::write(dir.join("memory-state.json"), json!({"state": "connected"}).to_string()).unwrap();
+        let counted = Counted::default();
+        let earlier = Memory::with(&dir, Box::new(counted.clone()), None);
+        earlier.disconnect();
+        assert_eq!(*lock(&counted.outside), Vec::<String>::new());
+        assert_eq!(*lock(&counted.taken), both(&theirs, &ours));
     }
 }
