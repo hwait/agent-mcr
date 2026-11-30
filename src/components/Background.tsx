@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { PLATFORM } from '../utils/platform';
-import { harnessApi, type Background, type BackgroundUnit } from '../utils/harness';
+import { harnessApi, type Background, type BackgroundUnit, type ServiceUpdate } from '../utils/harness';
 import { Button, keepSame } from '@lambda-house/ui';
 
 const err = (e: unknown) => e instanceof Error ? e.message : String(e);
@@ -32,6 +32,36 @@ const unitLine = (u: BackgroundUnit) => u.running
   ? `pid ${u.pid ?? '?'}${u.version ? ` · ${u.version}` : ''}${u.since ? ` · since ${u.since}` : ''}`
   : 'not running';
 
+const sessionsText = (n: number) => n === 0 ? 'no sessions' : n === 1 ? '1 session' : `${n} sessions`;
+
+/**
+ * What the panel says of a runner of another build than the app (MCR-251
+ * S3, Jira 17780 section 1, owner's answers 17782): null when it is the
+ * app's own. `sessions` is the runner's count of running sessions.
+ */
+export function runnerLine(runner: BackgroundUnit, sessions: number, appVersion: string | undefined): { text: string; button: string } | null {
+  if (!runner.running || !(runner.differs || runner.tooOld)) return null;
+  const version = runner.version ?? 'unknown';
+  const button = sessions === 0 ? 'Restart now…' : `Restart now (restarts ${sessionsText(sessions)})…`;
+  if (runner.tooOld) {
+    return { text: `This app cannot show the runner's ${sessionsText(sessions)}: the runner is version ${version}, too old for it. They keep running. Restart it to use sessions here; that ends them.`, button };
+  }
+  const when = sessions === 0 ? 'it updates within ten minutes' : 'it updates when they end';
+  const what = version === appVersion ? `The runner runs an earlier build of ${version}` : `The runner is version ${version}`;
+  return { text: `${what} and holds ${sessionsText(sessions)}; ${when}.`, button };
+}
+
+/** What the panel says of the app's automatic restart of the harness service. */
+export function serviceLine(update: ServiceUpdate | null | undefined): string | null {
+  if (!update) return null;
+  switch (update.kind) {
+    case 'updated': return `Updated to ${update.to} at ${new Date(update.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} (it was ${update.from}).`;
+    case 'unchanged': return `Agent MCR restarted the harness service once, and it came back as version ${update.version}. Its LaunchAgent file (below) may name another copy of the app.`;
+    case 'failed': return `Agent MCR tried to restart the harness service of version ${update.from}: ${update.error}`;
+    case 'other_copy': return `The harness service runs from another copy of Agent MCR (${(update.exe ?? 'unknown').replace(/^\/Users\/[^/]+/, '~')}). Quit that copy and stop its background processes first.`;
+  }
+}
+
 /**
  * What runs in the background, since when and from which files, with the
  * person's off switch. Both actions are confirmed in a native dialog.
@@ -47,6 +77,10 @@ export function BackgroundPanel({ onStopped }: { onStopped: () => void }) {
     const timer = setInterval(() => { if (!document.hidden) void load(); }, 5000);
     return () => { live = false; clearInterval(timer); };
   }, []);
+  const restart = () => {
+    setBusy(true);
+    harnessApi.restartRunner().then(done => { if (done) return harnessApi.background().then(setBackground); }).catch(e => setError(err(e))).finally(() => setBusy(false));
+  };
   const stop = (uninstall: boolean) => {
     setBusy(true);
     harnessApi.stopBackground(uninstall).then(done => { if (done) onStopped(); }).catch(e => setError(err(e))).finally(() => setBusy(false));
@@ -57,6 +91,10 @@ export function BackgroundPanel({ onStopped }: { onStopped: () => void }) {
       {background?.units.map(u => <div key={u.label}>
         <dt><span className={`hs-dot ${u.running ? 'working' : 'exited'}`} aria-hidden="true"/>{u.name === 'runner' ? 'Runner' : 'Harness service'}</dt>
         <dd>{unitLine(u)}</dd>
+        {u.name === 'runner' && background && (line => line && <dd className="hs-background-update">
+          {line.text} <Button variant="secondary" size="sm" disabled={busy} onClick={restart}>{line.button}</Button>
+        </dd>)(runnerLine(u, background.sessions, background.app?.version))}
+        {u.name !== 'runner' && (line => line && <dd className="hs-background-update">{line}</dd>)(serviceLine(background?.serviceUpdate))}
         {u.plist && <dd className="hs-background-file" title={u.plist}>{u.installed ? u.plist.replace(/^\/Users\/[^/]+/, '~') : 'no LaunchAgent file'}</dd>}
       </div>)}
     </dl>

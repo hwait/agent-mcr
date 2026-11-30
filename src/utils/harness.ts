@@ -168,9 +168,23 @@ export function storeNoticeLines(n: StoreNotice): { what: string; kept: string }
 export interface BackgroundUnit {
   name: 'runner' | 'harness service'; label: string; plist: string | null; installed: boolean;
   running: boolean; pid: number | null; since: string | null; version: string | null; exe: string | null;
+  /** Running another build than this app (MCR-251 S3): another version or another program file */
+  differs?: boolean;
+  /** A runner this app cannot use: its protocol is too old */
+  tooOld?: boolean;
 }
+/** What the app's automatic restart of the harness service did in this app process (MCR-251 S3) */
+export type ServiceUpdate =
+  | { kind: 'updated'; from: string; to: string; at: number }
+  | { kind: 'unchanged'; version: string; at: number }
+  | { kind: 'failed'; from: string; error: string; at: number }
+  | { kind: 'other_copy'; exe: string | null; version: string | null };
 /** `consent`: the person allowed the background processes, stopped them, or was never asked. */
-export interface Background { consent: 'allowed' | 'stopped' | 'new'; units: BackgroundUnit[]; sessions: number }
+export interface Background {
+  consent: 'allowed' | 'stopped' | 'new'; units: BackgroundUnit[]; sessions: number;
+  app?: { version: string; build: string | null };
+  serviceUpdate?: ServiceUpdate | null;
+}
 
 /** One agent as the welcome card's check found it (MCR-251 S2, `agent_check.rs`) */
 export interface AgentFound {
@@ -572,6 +586,8 @@ export const harnessApi = {
   allowBackground: () => invoke<boolean>('harness_background_allow'),
   /** Ends every session and both processes after a native dialog; resolves to whether it was done */
   stopBackground: (uninstall: boolean) => invoke<boolean>('harness_background_stop', { uninstall }),
+  /** The runner restart, asked in a native dialog; its Claude Code and Codex sessions resume (MCR-251 S3) */
+  restartRunner: () => invoke<boolean>('harness_runner_restart'),
   /** The welcome card's "On this Mac" line: the login shell's PATH searched for the agents, at most about 7 s */
   agentCheck: () => invoke<AgentCheck>('harness_agent_check'),
   /** macOS's notification question, asked right after consent; returns at once */

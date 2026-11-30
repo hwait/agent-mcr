@@ -28,6 +28,7 @@ mod secret_shape;
 mod changes;
 mod task_copy;
 mod harness;
+mod upgrade;
 mod banner;
 mod git;
 mod worktrees;
@@ -1238,6 +1239,8 @@ fn apply_linux_rendering_workarounds() {
 }
 
 fn main() {
+    // Which program file this process runs, taken before anything can replace it (MCR-251 S3)
+    upgrade::build();
     // The runner owns agent terminals and outlives the app (started by launchd).
     // Like the MCP bridge, it must branch before any AppKit/Tauri initialization.
     if std::env::args().nth(1).as_deref() == Some("--runner") {
@@ -1354,6 +1357,7 @@ fn main() {
             harness_commands::harness_agent_check,
             harness_commands::harness_notifications_ask,
             harness_commands::harness_background_stop,
+            harness_commands::harness_runner_restart,
             harness_commands::harness_list,
             harness_commands::harness_clear_draft,
             harness_commands::harness_list_since,
