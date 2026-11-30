@@ -8,6 +8,7 @@ Some sections are one long paragraph from the old file (the harness service, the
 
 ## Index
 
+- [Module map](#module-map)
 - [Project Overview](#project-overview)
 - [Build Commands](#build-commands)
 - [Architecture](#architecture)
@@ -41,6 +42,13 @@ Some sections are one long paragraph from the old file (the harness service, the
 - [Configuration](#configuration)
 - [Key Patterns](#key-patterns)
 
+## Module map
+
+Moved from `CLAUDE.md` (MCR-268, round 5). The stack and `upstream` are in Project Overview.
+
+- `src-tauri/src/`: `main.rs` (commands, access), `runner.rs` (PTYs), `harness.rs` (service), `agents.rs` (adapters), `profiles.rs`, `cockpit.rs`, `memory.rs`, `slack.rs`, `banner.rs`.
+- `src/`: `components/` (`LiveWorkspace`, `TerminalPane`), `utils/harness.ts` (IPC), `utils/commands.ts` (every command and shortcut; `run` safe when `enabled` is false).
+
 ## Project Overview
 
 Agent MCR (Agent Mission Control Room) is a local harness for coding-agent sessions, built on MDViewer. The harness architecture, its signed decisions and the delivery sequence are in `docs/AGENT_HARNESS_DESIGN.md`. Read it before changing harness code. `upstream` is `lambda-house/mdviewer-mj`; viewer fixes are merged from there, and the shared frontend packages in `packages/` come from there by `git subtree` (see "Shared packages" below).
@@ -68,6 +76,8 @@ Windows requires the MSVC Rust toolchain, C++ build tools and WebView2. From mac
 Releases (MCR-251, review 17714): a tag `v<MAJOR.MINOR.PATCH>` runs `.github/workflows/release.yml` and nothing else does (no branch push, no pull request); a release is the owner's word. Every action there is pinned by full commit SHA, every checkout has `persist-credentials: false`, and the workflow's token has no permission but what each job names. `check` (`contents: read`, `actions: read`) refuses a tag that is not on main or whose version `scripts/release-version.sh --check` does not find in all five files, and runs `packaging/release/check-environment.sh`: the GitHub environment `release` must exist with a required reviewer and accept tags `v*` only, or nothing is built (GitHub creates an environment a job names when it is missing, unprotected). `build`, on the standard `macos-26` runner (free in a public repository; never a larger runner, which is billed), holds `contents: read` only while npm and cargo run third-party code, uses no cache, and checks the app with `packaging/release/check-bundle.sh` (ad-hoc signed, arm64 only, `LSMinimumSystemVersion` 26.0 from `bundle.macOS.minimumSystemVersion`, one disk image) before it uploads `Agent-MCR_<version>_aarch64.dmg` and `SHA256SUMS` as an artifact, kept 7 days (`retention-days`: an approval or a re-run of `publish` after that fails, and only a re-run of all jobs builds again). `publish` runs in the environment `release`, so it waits for the owner's approval, and runs `check-environment.sh` again as its first step (`actions: read`), because a re-run of `publish` alone keeps `check`'s earlier result (review 17716); it alone holds `contents: write`, the OIDC token and the tap's deploy key (`HOMEBREW_TAP_DEPLOY_KEY`, a secret of that environment), checks the artifact against `SHA256SUMS`, attests it, publishes the GitHub pre-release (a re-run goes on when the release holds the same files) and writes `Casks/agent-mcr.rb` with `packaging/homebrew/update-tap.sh`, which never takes the tap back to an older version; one tap update at a time (`concurrency: homebrew-tap`). Without the deploy key the tap step says so and does nothing. The cask removes the two LaunchAgents under `zap` only: Homebrew runs every `uninstall` directive but `signal:` on `brew upgrade` too, and removing the runner there would end every hosted session. The environment's approval stops a release from a pushed tag, and only that: do not describe it as more. It does not stop a change of the workflow itself reaching main, which has no branch protection (MCR-195): a delivering lead pushes to main and merges pull requests without a prompt (MCR-143), so a `release.yml` without the environment can land there and a tag on it runs it, and a version tag can be moved to an older commit of main whose workflow had no such check (MCR-254). Nor does it stop a program that holds the owner's GitHub token (agents run as the owner), which can approve the deployment or change the environment. The design is Jira MCR-251 (comments 17701, 17705, 17707).
 
 Frontend unit tests are Vitest files next to the code (`src/utils/*.test.ts`; DOM tests declare `// @vitest-environment happy-dom`). There is no linter. The Rust backend has unit tests: `cd src-tauri && cargo test`.
+
+CI runs Linux and Windows; cross-compiling runs no Windows tests (moved from `CLAUDE.md`, MCR-268 round 5).
 
 ## Architecture
 

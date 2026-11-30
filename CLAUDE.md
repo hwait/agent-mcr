@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-Agent MCR hosts coding-agent sessions on the owner's Mac (Tauri 2, React 19, TypeScript, Rust; built on MDViewer, `upstream` `lambda-house/mdviewer-mj`). Each module's design, invariants and history: `docs/ARCHITECTURE.md` (read its index, then your module's section). Harness design, signed decisions and delivery sequence: `docs/AGENT_HARNESS_DESIGN.md`; read it before changing harness code.
+Agent MCR hosts coding-agent sessions on the owner's Mac. Each module's design, invariants and history: `docs/ARCHITECTURE.md` (read its index, then your module's section). Harness design, signed decisions and delivery sequence: `docs/AGENT_HARNESS_DESIGN.md`; read it before changing harness code.
 
 **Keep this file short: a test fails above 8,192 bytes.** No design detail, edge case or review history here; it goes into the module's section of `docs/ARCHITECTURE.md`, in the same PR as the code.
 
@@ -20,7 +20,7 @@ scripts/rebuild.sh       # macOS: pull main, build the app, restart the harness 
 scripts/release-version.sh 0.2.0  # set the version in all five files before a release tag
 ```
 
-- Full gate: `npm run build`, `npm test`, and in `src-tauri` `cargo clippy --all-targets -- -D warnings` and `cargo test`. A frontend-only or Rust-only change runs its own checks; a merge runs all. CI runs Linux and Windows; cross-compiling runs no Windows tests.
+- Full gate: `npm run build`, `npm test`, and in `src-tauri` `cargo clippy --all-targets -- -D warnings` and `cargo test`. A frontend-only or Rust-only change runs its own checks; a merge runs all.
 - Windows compile gate (in `src-tauri`): `PATH="/opt/homebrew/opt/llvm/bin:$PATH" cargo xwin clippy --target x86_64-pc-windows-msvc --all-targets -- -D warnings`.
 
 ## Owner-only steps
@@ -30,7 +30,7 @@ scripts/release-version.sh 0.2.0  # set the version in all five files before a r
 - The `release` environment's approval stops a release from a pushed tag and nothing more; do not describe it as more (MCR-251, MCR-254). Release jobs never use a larger, billed runner.
 - Only the operator edits `auto-mode.json`, approves operator profile files and answers permission prompts.
 
-## Never (incident or owner decision behind each; details in docs/ARCHITECTURE.md)
+## Never
 
 - Never weaken `runner::may_manage` or reach `launchctl` around it: on 17 Nov a test rewrote the live runner's LaunchAgent and ended every session.
 - Never start a unit around `runner::consent`, or set the consent from the page or an agent's request.
@@ -61,15 +61,14 @@ scripts/release-version.sh 0.2.0  # set the version in all five files before a r
 
 ## Tests
 
-- Vitest files sit next to the code; a DOM test starts with `// @vitest-environment happy-dom`. No linter.
+- Vitest files sit next to the code; a DOM test starts with `// @vitest-environment happy-dom`.
 - No test listens on or connects over TCP or UDP (MCR-171): use `memory::tests::net`. Every test Unix socket goes below `ipc::test_socket_dir`.
 - No test reaches the Keychain or the live service: `Memory::open` takes an in-memory vault under `cfg(test)`; no test calls the `memory_connect` op.
 - `apply_hook`, `apply_look` and `cockpit.rs` are pure: test state changes there.
 - A separate run (`scripts/cockpit-demo`) keeps its `Library/LaunchAgents` a regular file and `background.state` `stopped`.
 
-## Map
+## Code
 
-- `src-tauri/src/`: `main.rs` (commands, access), `runner.rs` (PTYs), `harness.rs` (service), `agents.rs` (adapters), `profiles.rs`, `cockpit.rs`, `memory.rs`, `slack.rs`, `banner.rs`.
-- `src/`: `components/` (`LiveWorkspace`, `TerminalPane`), `utils/harness.ts` (IPC), `utils/commands.ts` (every command and shortcut; `run` safe when `enabled` is false).
+- `utils/commands.ts`: a command's `run` is safe when `enabled` is false (shortcuts don't check it).
 - `packages/`: a squashed `git subtree` of `lambda-house/mdviewer-mj`: change it there first (`packages/README.md`). Shared code imports nothing from the app; harness features stay in `src/`; app CSS never targets `ui-*` classes.
 - Zustand actions that can fail return `{ success, error? }`; colours and sizes are `@lambda-house/tokens` variables.
