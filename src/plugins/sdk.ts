@@ -143,6 +143,9 @@ export interface ComponentOverrideMap {
     /** The Changes pane beside the terminal (MCR-176) */
     changesOpen: boolean;
     toggleChanges: () => void;
+    /** The Documents pane beside the terminal: the agent documents of the session's folder */
+    documentsOpen: boolean;
+    toggleDocuments: () => void;
     controller: LiveControllerContext;
     defaultRender: () => React.ReactNode;
   }) => React.ReactNode;

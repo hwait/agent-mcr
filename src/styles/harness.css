@@ -229,9 +229,8 @@
 .hs-diff-hidden { color: var(--warn); font-style: italic; }
 .hs-diff-note { color: var(--text-muted); font-style: italic; }
 
-/* The Changes pane's two tabs, Git and Documents; the Documents tab lists the agent documents of the
-   session's folder and shows one at a time, scrolling in its own column (SessionDocuments.tsx) */
-.hs-changes-tabs { flex: 0 0 auto; margin: 0 0 6px; }
+/* The Documents pane beside Changes: the agent documents of the session's folder, one shown at a
+   time, scrolling in its own column (SessionDocuments.tsx). It takes the Changes pane's layout */
 .hs-docs-list button.unread .hs-stats-name { font-weight: 600; }
 .hs-docs-dot { width: 6px; height: 6px; margin: 0 4px; border-radius: 50%; align-self: center; }
 .hs-docs-list button.unread .hs-docs-dot { background: var(--accent); }

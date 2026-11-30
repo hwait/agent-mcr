@@ -21,7 +21,7 @@ import { appSettingsTabs } from './components/SettingsTabs';
 // its views (Live, Past: the journal, Integrations), the panels of Board and
 // Slack in Live and Slack's in Integrations, and its Settings tabs. The main
 // window has no Documents surface: a session's agent documents are in its
-// Changes pane (SessionDocuments.tsx). A memory reader window is the Documents
+// Documents pane, beside Changes (SessionDocuments.tsx). A memory reader window is the Documents
 // surface, with its one document and no list.
 
 /** An empty document group: how to open a document here. */

@@ -9,8 +9,8 @@ import { formatAge } from '../utils/agent';
 import { byKind, documentsOf, placeOf } from '../utils/sessionDocs';
 import { AGENT_DOCUMENTS_SETTING } from './AgentDocumentsAccess';
 
-// The agent documents of a session's folder, in its Changes pane: what was
-// the Documents surface, limited to the folder the session works in, then the
+// The agent documents of a session's folder, in its Documents pane beside its
+// terminal (next to Changes and Usage): what was the Documents surface, limited to the folder the session works in, then the
 // agents' own (utils/sessionDocs.ts). A list by kind, and one document at a
 // time in the reader's rendering (Shiki, Mermaid, "changed since you read
 // it"). Read only: nothing here edits. Reading them is turned off in Settings
@@ -39,6 +39,13 @@ function useHomeFolder(): string | null {
     return () => { live = false; };
   }, [home]);
   return home;
+}
+
+/** The Documents pane beside a session's terminal: the agent documents of its folder. */
+export function DocumentsPane({ folder, active }: { folder: string; active: boolean }) {
+  return <aside className="hs-stats hs-changes hs-documents" aria-label="Session documents">
+    <SessionDocuments folder={folder} active={active}/>
+  </aside>;
 }
 
 export default function SessionDocuments({ folder, active }: { folder: string; active: boolean }) {

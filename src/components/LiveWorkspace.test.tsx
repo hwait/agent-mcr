@@ -25,6 +25,7 @@ vi.mock('../utils/sessions', async importOriginal => { const real = await import
 // The panes beside a terminal: which session each was shown for (MCR-176)
 const sidePanes = vi.hoisted(() => [] as string[]);
 vi.mock('./ChangesPane', () => ({ default: ({ session, active }: { session: { id: string }; active: boolean }) => { sidePanes.push(`changes:${session.id}:${active}`); return <aside data-changes={session.id}/>; } }));
+vi.mock('./SessionDocuments', () => ({ DocumentsPane: ({ folder }: { folder: string }) => { sidePanes.push(`documents:${folder}`); return <aside data-documents={folder}/>; } }));
 vi.mock('./SessionStats', () => ({ default: ({ session }: { session: { id: string } }) => { sidePanes.push(`usage:${session.id}`); return <aside data-usage={session.id}/>; } }));
 // Terminals need a real canvas; the pane itself is exercised in the app
 // The link button stands for a click on `mcr:<linkTo>` in that terminal's text
@@ -1323,7 +1324,7 @@ describe('Live workspace', () => {
 });
 
 describe('the pane beside the terminal (MCR-176)', () => {
-  beforeEach(() => { localStorage.removeItem('hs-side'); localStorage.removeItem('hs-stats'); sidePanes.length = 0; });
+  beforeEach(() => { localStorage.removeItem('hs-side'); localStorage.removeItem('hs-stats'); localStorage.removeItem('hs-changes-tab'); sidePanes.length = 0; });
   const toggle = (label: string) => [...host.querySelectorAll('.hs-pane-title .hs-pane-tools button')].find(b => b.textContent?.includes(label)) as HTMLButtonElement;
 
   it('opens Changes for the session the pane shows, one side pane at a time, and keeps the choice', async () => {
@@ -1343,6 +1344,33 @@ describe('the pane beside the terminal (MCR-176)', () => {
     await act(async () => toggle('Usage').click());
     expect(host.querySelector('[data-usage], [data-changes]')).toBeNull();
     expect(localStorage.getItem('hs-side')).toBe('');
+  });
+
+  it('opens Documents beside Changes, not under it, for the folder of the session the pane shows', async () => {
+    vi.mocked(harnessApi.list).mockResolvedValue([ended, running]);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>));
+    await act(async () => rows().find(r => r.textContent?.includes('Fixing tests'))!.querySelector('button')!.click());
+    const tools = [...host.querySelectorAll('.hs-pane-title .hs-pane-tools button')].map(b => b.textContent);
+    expect(tools.indexOf('Documents')).toBe(tools.indexOf('Changes') + 1);
+    await act(async () => toggle('Documents').click());
+    expect(host.querySelector('[data-documents]')?.getAttribute('data-documents')).toBe(running.cwd);
+    expect(host.querySelector('[data-changes]')).toBeNull();
+    expect(toggle('Documents').getAttribute('aria-pressed')).toBe('true');
+    expect(localStorage.getItem('hs-side')).toBe('documents');
+    // Changes takes its place: one side pane at a time
+    await act(async () => toggle('Changes').click());
+    expect(host.querySelector('[data-documents]')).toBeNull();
+    expect(host.querySelector('[data-changes]')).not.toBeNull();
+  });
+
+  it('opens Documents for a viewer who had the Documents tab of the older Changes pane open', async () => {
+    localStorage.setItem('hs-side', 'changes');
+    localStorage.setItem('hs-changes-tab', 'documents');
+    vi.mocked(harnessApi.list).mockResolvedValue([running]);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>));
+    await act(async () => rows().find(r => r.textContent?.includes('Fixing tests'))!.querySelector('button')!.click());
+    expect(toggle('Documents').getAttribute('aria-pressed')).toBe('true');
+    expect(toggle('Changes').getAttribute('aria-pressed')).toBe('false');
   });
 
   it('reads the older usage key', async () => {

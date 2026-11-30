@@ -1,7 +1,7 @@
 import { AGENT_SECTIONS, type AgentEntry, type AgentKind } from '@lambda-house/agents';
 import { pathBelow } from './harness';
 
-// A session's agent documents (its Changes pane, SessionDocuments.tsx): the
+// A session's agent documents (its Documents pane, SessionDocuments.tsx): the
 // instructions, rules, memory, plans, skills, agents and commands of the
 // folder the session works in and the folders below it, then the agents' own
 // (the instructions, rules, plans, skills, agents and commands kept in

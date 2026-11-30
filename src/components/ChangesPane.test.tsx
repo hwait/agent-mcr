@@ -55,9 +55,9 @@ describe('Changes pane', () => {
     expect(host.querySelector('.hs-changes-diff h4')?.textContent).toBe('.env · +2 −0 · staged');
     expect([...host.querySelectorAll('.hs-diff span')].map(s => s.className)).toEqual(['hs-diff-meta', 'hs-diff-hunk', 'hs-diff-add', 'hs-diff-hidden']);
     expect(text).toContain('One line is hidden: they have the shape of a credential');
-    // Read only: the only buttons are the pane's two tabs, Refresh and the files
+    // Read only: the only buttons are Refresh and the files
     const buttons = [...host.querySelectorAll('button')].map(b => b.getAttribute('aria-label') ?? b.querySelector('.hs-stats-name')?.textContent ?? b.textContent);
-    expect(buttons).toEqual(['Git', 'Documents', 'Refresh changes', 'big.json', '.env', 'src/lib.rs']);
+    expect(buttons).toEqual(['Refresh changes', 'big.json', '.env', 'src/lib.rs']);
     await act(async () => (host.querySelectorAll('.hs-changes-files button')[0] as HTMLButtonElement).click());
     expect(host.querySelector('.hs-changes-diff')?.textContent).toContain('too large to show here');
     await act(async () => (host.querySelectorAll('.hs-changes-files button')[2] as HTMLButtonElement).click());

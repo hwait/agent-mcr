@@ -1,12 +1,13 @@
 import { basename as base, isAbsolutePath } from '../utils/paths';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, BarChart3, BellRing, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eye, EyeOff, Folder, FolderOpen, FolderPlus, GitCompare, History, Link2, ListTree, MoreHorizontal, Network, Play, Plus, Radar, RotateCw, Search, SquareDashed, Terminal, Unlink, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, BarChart3, BellRing, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eye, EyeOff, FileText, Folder, FolderOpen, FolderPlus, GitCompare, History, Link2, ListTree, MoreHorizontal, Network, Play, Plus, Radar, RotateCw, Search, SquareDashed, Terminal, Unlink, X } from 'lucide-react';
 import { Button, Dialog, Menu, keepSame } from '@lambda-house/ui';
 import { LayoutView, Pane, PaneMenu, PaneTitle, ShellTools, closeLeaf, findLeaf, leaves as leavesOf, splitLeaf, usePaneTypes, type Layout, type LayoutNode, type PaneContext, type PaneRef, type PaneType } from '@lambda-house/workbench';
 import TerminalPane, { keep } from './TerminalPane';
 import AgentMark from './AgentMark';
 import SessionStats from './SessionStats';
 import ChangesPane from './ChangesPane';
+import { DocumentsPane } from './SessionDocuments';
 import CockpitPanel, { useCockpit } from './CockpitPanel';
 import { ROOT_PART } from '../utils/cockpit';
 import { EarlierOffer, Welcome } from './Welcome';
@@ -47,7 +48,7 @@ const rowUsesClock = (h: Hosted, session?: Session) => {
 };
 
 /** The pane beside a terminal */
-type SidePane = '' | 'usage' | 'changes';
+type SidePane = '' | 'usage' | 'changes' | 'documents';
 
 interface Action { label: string; icon: React.ReactNode; run: () => void; title?: string }
 
@@ -297,12 +298,14 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const [hiddenOpen, setHiddenOpen] = useState(false);
   // The session being connected to a supervisor: its row shows the chooser
   const [binding, setBinding] = useState('');
-  // The pane beside the terminal, usage or changes (MCR-176), or none: this viewer's preference.
-  // 'hs-stats' is the older key, from when usage was the only one.
+  // The pane beside the terminal, usage, changes (MCR-176) or documents, or none: this viewer's preference.
+  // 'hs-stats' is the older key, from when usage was the only one; 'hs-changes-tab' is from when
+  // the documents were a tab of the Changes pane.
   const [side, setSide] = useState<SidePane>(() => {
     try {
       const kept = localStorage.getItem('hs-side');
-      if (kept === 'usage' || kept === 'changes' || kept === '') return kept;
+      if (kept === 'changes' && localStorage.getItem('hs-changes-tab') === 'documents') return 'documents';
+      if (kept === 'usage' || kept === 'changes' || kept === 'documents' || kept === '') return kept;
       return localStorage.getItem('hs-stats') === '1' ? 'usage' : '';
     } catch { return ''; }
   });
@@ -314,6 +317,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const stats = side === 'usage';
   const toggleStats = () => toggleSide('usage');
   const toggleChanges = () => toggleSide('changes');
+  const toggleDocuments = () => toggleSide('documents');
   // Sessions to forget after exit and any report acknowledgement. The value says whether the pane was cleared.
   const closing = useRef(new Map<string, boolean>());
   // The service's list has been read since this view mounted: before that an empty list says nothing
@@ -1274,7 +1278,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                     <span title={h.cwd}>{h.cwd}</span>
                     <ProgramLine hosted={h} compact/>
                     <div className="hs-pane-tools">
-                      <Button variant="ghost" size="xs" icon={<GitCompare size={13}/>} aria-pressed={side === 'changes'} title="This session's git work tree (branch, commits, uncommitted work, diffs; read only) and the agent documents of its folder" onClick={toggleChanges}>Changes</Button>
+                      <Button variant="ghost" size="xs" icon={<GitCompare size={13}/>} aria-pressed={side === 'changes'} title="This session's git work tree: branch, commits, uncommitted work and diffs (read only)" onClick={toggleChanges}>Changes</Button>
+                      <Button variant="ghost" size="xs" icon={<FileText size={13}/>} aria-pressed={side === 'documents'} title="CLAUDE.md, AGENTS.md, rules, memory, plans and skills of this session's folder" onClick={toggleDocuments}>Documents</Button>
                       <Button variant="ghost" size="xs" icon={<BarChart3 size={13}/>} aria-pressed={stats} title="Tokens, context size, tools and skills of this session" onClick={toggleStats}>Usage</Button>
                       {paneTools?.({ leafId: node.id, multiPane, controller })}
                       <PaneMenu/>
@@ -1284,7 +1289,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                 return (
                   <>
                     {!parked && (sessionHeaderOverride
-                      ? sessionHeaderOverride({ session: h, leafId: node.id, multiPane, isFocused, statsOpen: stats, toggleStats, changesOpen: side === 'changes', toggleChanges, controller, defaultRender: defaultHeader })
+                      ? sessionHeaderOverride({ session: h, leafId: node.id, multiPane, isFocused, statsOpen: stats, toggleStats, changesOpen: side === 'changes', toggleChanges, documentsOpen: side === 'documents', toggleDocuments, controller, defaultRender: defaultHeader })
                       : defaultHeader())}
                     {/* The cockpit sits over the Supervisor's own terminal and nowhere else (MCR-96) */}
                     {!parked && !h.exit && isSupervisor(h) && <CockpitPanel read={cockpitRead} hosted={hosted} label={sessionLabel} onSession={follow} focus={needFocus} onFocused={() => setNeedFocus(null)} onCardLeft={cardLeft}/>}
@@ -1297,6 +1302,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                     }}>
                       {!parked && stats && isFocused && <SessionStats session={h} active={active}/>}
                       {!parked && side === 'changes' && isFocused && <ChangesPane session={h} active={active}/>}
+                      {!parked && side === 'documents' && isFocused && <DocumentsPane folder={h.cwd} active={active}/>}
                     </PaneBody>
                   </>
                 );

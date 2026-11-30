@@ -4,12 +4,10 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createReaderStore, ReaderProvider, type Reader } from '@lambda-house/reader';
 import type { AgentEntry } from '@lambda-house/agents';
-import SessionDocuments from './SessionDocuments';
-import ChangesPane from './ChangesPane';
+import SessionDocuments, { DocumentsPane } from './SessionDocuments';
 import { agents, useAgentsShown } from '../agents';
 import { changesApi } from '../utils/changes';
 import { enableAgentWorkspace } from '../utils/tauri';
-import type { Hosted } from '../utils/harness';
 
 vi.mock('../utils/tauri', () => ({
   isTauri: () => true,
@@ -46,7 +44,6 @@ function fakeReader(): Reader {
     },
   };
 }
-const hosted = (): Hosted => ({ id: 'h1', pid: 1, argv: [], cwd: '/work/repo', started: 1, cols: 80, rows: 24, title: '', exit: null, meta: { profile: 'claude' } });
 
 let root: Root; let host: HTMLDivElement; let reader: Reader;
 const flush = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); }); };
@@ -157,20 +154,13 @@ describe('A session’s agent documents', () => {
     FILES['/work/repo/docs/PLAN.md'] = '# The plan\n\nStep one.\n';
   });
 
-  it('is the Changes pane’s second tab, which reads no git while shown and is kept for the next time', async () => {
-    vi.mocked(changesApi.read).mockResolvedValue({ note: 'This folder is not in a git work tree.', repo: null });
-    await render(<ChangesPane session={hosted()} active/>); await flush();
-    expect(changesApi.read).toHaveBeenCalledTimes(1);
-    expect(host.textContent).toContain('This folder is not in a git work tree.');
-    await act(async () => [...host.querySelectorAll('button')].find(b => b.textContent === 'Documents')!.click()); await flush();
+  it('is a pane of its own beside Changes, which reads no git', async () => {
+    await render(<DocumentsPane folder="/work/repo" active/>); await flush();
+    expect(host.querySelector('aside')?.getAttribute('aria-label')).toBe('Session documents');
     expect(titles('This folder')).toEqual(['CLAUDE.md', 'Plan', 'ship']);
+    // No Git/Documents switch: the pane is the documents alone
+    expect([...host.querySelectorAll('button')].map(b => b.textContent)).not.toContain('Git');
     await act(async () => { window.dispatchEvent(new Event('focus')); }); await flush();
-    expect(changesApi.read).toHaveBeenCalledTimes(1);
-    expect(localStorage.getItem('hs-changes-tab')).toBe('documents');
-    // Opened again, the pane shows the documents
-    await act(async () => root.render(<ReaderProvider reader={reader}>{null}</ReaderProvider>));
-    await render(<ChangesPane session={hosted()} active/>); await flush();
-    expect(titles('This folder')).toEqual(['CLAUDE.md', 'Plan', 'ship']);
-    expect(changesApi.read).toHaveBeenCalledTimes(1);
+    expect(changesApi.read).not.toHaveBeenCalled();
   });
 });
