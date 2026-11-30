@@ -109,12 +109,20 @@ export interface Resumable {
   gone?: boolean;
 }
 /** An agent profile the app may start a session from (MCR-126): the service loads and checks it again */
-export interface AgentProfileChoice { id: string; version: number; role: string; adapter: string; summary: string; model?: string | null; effort?: string | null; mode?: string | null }
+export interface AgentProfileChoice {
+  id: string; version: number; role: string; adapter: string; summary: string; model?: string | null; effort?: string | null; mode?: string | null;
+  /** Its launch pre-approves pushing and merging pull requests (a delivering profile on Claude Code); absent from an older build */
+  deliversWithoutAsking?: boolean;
+}
 
-/** The tooltip of a profile in a start menu: what it is and how it runs */
+/** What the tooltip says of a profile that pushes and merges without the operator's prompt (MCR-251, owner's decision 17755) */
+export const DELIVERS_WITHOUT_ASKING = 'Pushes branches and merges pull requests without asking.';
+
+/** The tooltip of a profile in a start menu: what it is, how it runs, and whether it delivers without asking */
 export function agentProfileTitle(p: AgentProfileChoice): string {
   const how = [p.model && `model ${p.model}`, p.effort && `effort ${p.effort}`, p.mode && `mode ${p.mode}`].filter(Boolean).join(', ');
-  return `${p.summary || p.id} (v${p.version}${how ? `; ${how}` : ''})`;
+  const what = `${p.summary || p.id} (v${p.version}${how ? `; ${how}` : ''})`;
+  return p.deliversWithoutAsking ? `${what}. ${DELIVERS_WITHOUT_ASKING}` : what;
 }
 
 export interface HarnessStatus {
@@ -163,6 +171,25 @@ export interface BackgroundUnit {
 }
 /** `consent`: the person allowed the background processes, stopped them, or was never asked. */
 export interface Background { consent: 'allowed' | 'stopped' | 'new'; units: BackgroundUnit[]; sessions: number }
+
+/** One agent as the welcome card's check found it (MCR-251 S2, `agent_check.rs`) */
+export interface AgentFound {
+  id: string;
+  /** The program on the login shell's PATH a session would run */
+  path: string | null;
+  /** A zsh function of that name, which a session's `exec` runs first */
+  function: boolean;
+  /** Only the version number its `--version` printed */
+  version: string | null;
+}
+/** Which agents a session could start here, from the login shell as a session runs it; reads no project folder */
+export interface AgentCheck {
+  checked: 'done' | 'timeout' | 'no_answer' | 'not_here';
+  /** The login shell's name, and whether it is POSIX (if not, agents start through zsh) */
+  shell: string;
+  posix: boolean;
+  agents: AgentFound[];
+}
 /** The backend's answer while the background processes are not allowed (`runner::NOT_ALLOWED`). */
 export const notAllowed = (e: unknown) => String(e instanceof Error ? e.message : e).includes('Background processes are not allowed');
 
@@ -545,6 +572,10 @@ export const harnessApi = {
   allowBackground: () => invoke<boolean>('harness_background_allow'),
   /** Ends every session and both processes after a native dialog; resolves to whether it was done */
   stopBackground: (uninstall: boolean) => invoke<boolean>('harness_background_stop', { uninstall }),
+  /** The welcome card's "On this Mac" line: the login shell's PATH searched for the agents, at most about 7 s */
+  agentCheck: () => invoke<AgentCheck>('harness_agent_check'),
+  /** macOS's notification question, asked right after consent; returns at once */
+  askNotifications: () => invoke<void>('harness_notifications_ask'),
   list: () => invoke<{ sessions: Hosted[] }>('harness_list').then(r => r.sessions),
   /** `banner`: the app's banner hold after the rows were read, and in `rowsAfter` the stamp it had before (MCR-180) */
   listSince: (stamp: string) => invoke<{ stamp: string; sessions: Hosted[] | null; banner?: { at: number; held: boolean; session: string | null; rowsAfter: number } }>('harness_list_since', { stamp: stamp || null }),
@@ -1016,8 +1047,16 @@ export interface LiveListPrefs {
   hideNoise: boolean;
   /** The person said "Not now" to the memory card; a read that shows memory connected resets it (MCR-196) */
   memoryCardDismissed: boolean;
+  /**
+   * The welcome card (MCR-251 S2): absent while this build never showed it, `shown` from its first
+   * showing, `done` for good once a first session started or the install answered the background
+   * question before this build (`nextWelcome` in Welcome.tsx)
+   */
+  welcome?: 'shown' | 'done';
+  /** A Supervisor was started from this window once: the tile's line about its folder's trust question goes */
+  supervisorStarted: boolean;
 }
-export const DEFAULT_LIVE_LIST: LiveListPrefs = { hiddenFolders: [], shownFolders: [], hiddenSessions: [], hideNoise: true, memoryCardDismissed: false };
+export const DEFAULT_LIVE_LIST: LiveListPrefs = { hiddenFolders: [], shownFolders: [], hiddenSessions: [], hideNoise: true, memoryCardDismissed: false, supervisorStarted: false };
 
 /**
  * An agent's temporary folder: under the system's temp folder (scratchpads,

@@ -6,11 +6,12 @@ import { Button, keepSame } from '@lambda-house/ui';
 const err = (e: unknown) => e instanceof Error ? e.message : String(e);
 
 /**
- * Shown instead of the session list while the background processes are not
- * allowed: on a first start, and after the person stopped them. Allowing is
- * asked in a native dialog; this page only opens it.
+ * Shown at the top of the Live list after the person stopped the background
+ * processes: nothing runs until they allow them again. Allowing is asked in a
+ * native dialog; this page only opens it. A first start shows the welcome
+ * card instead (`Welcome.tsx`, MCR-251 S2).
  */
-export function BackgroundGate({ stopped, onAllowed }: { stopped: boolean; onAllowed: () => void }) {
+export function BackgroundGate({ onAllowed }: { onAllowed: () => void }) {
   const [error, setError] = useState('');
   const [asking, setAsking] = useState(false);
   const allow = () => {
@@ -18,11 +19,11 @@ export function BackgroundGate({ stopped, onAllowed }: { stopped: boolean; onAll
     harnessApi.allowBackground().then(ok => { if (ok) onAllowed(); }).catch(e => setError(err(e))).finally(() => setAsking(false));
   };
   return <div className="hs-gate" role="region" aria-label="Background processes">
-    <strong>{stopped ? 'Sessions and background processes are stopped' : 'Agent MCR runs agents in the background'}</strong>
-    <p>Two processes of its own keep your agents working when you close or update the app: the <b>runner</b> holds their terminals, the <b>harness service</b> tracks sessions and gives agents their tools.</p>
-    <p>{PLATFORM === 'windows' ? <>They are ordinary processes of your user that Agent MCR starts itself; nothing is installed in Windows. They listen</> : <>macOS starts them through two files in <code>~/Library/LaunchAgents</code>. They listen</>} only on sockets private to your user, never on the network, and exit ten minutes after the last session ends.</p>
-    <p>{stopped ? 'Nothing runs now, and nothing starts until you allow it.' : 'Nothing is installed or started until you allow it. You can stop and remove them at any time in Settings → Harnesses → Background processes.'}</p>
-    <Button variant="primary" size="sm" className="hs-gate-go" disabled={asking} onClick={allow}>{stopped ? 'Start again…' : 'Allow and start…'}</Button>
+    <strong>Sessions and background processes are stopped</strong>
+    <p>Two processes of its own keep your agents working when you close the app: the <b>runner</b> holds their terminals, the <b>harness service</b> tracks sessions and gives agents their tools.</p>
+    <p>{PLATFORM === 'windows' ? <>They are ordinary processes of your user that Agent MCR starts itself; nothing is installed in Windows.</> : <>macOS starts them through two files in <code>~/Library/LaunchAgents</code>.</>} They never listen on the network, and exit ten minutes after the last session ends.</p>
+    <p>Nothing runs now, and nothing starts until you allow it.</p>
+    <Button variant="primary" size="sm" className="hs-gate-go" disabled={asking} onClick={allow}>Start again…</Button>
     {error && <div className="hs-error" role="alert">{error}</div>}
   </div>;
 }

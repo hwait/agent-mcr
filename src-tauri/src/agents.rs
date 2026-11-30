@@ -540,6 +540,14 @@ pub trait Adapter: Sync {
     fn asks_before_terminal_write(&self) -> bool {
         false
     }
+    /// Whether a launch from this agent profile pushes branches and merges
+    /// pull requests without the operator's prompt: its launch pre-approves
+    /// the delivery commands (Claude's `--allowedTools` for `push =
+    /// "delivery"`). An adapter that keeps its approvals for them (Codex's
+    /// `on-request`) asks first. The start menu says so (MCR-251 17755)
+    fn delivers_unasked(&self, _p: &crate::profiles::AgentProfile) -> bool {
+        false
+    }
     /// Whether the terminal title says that the agent waits for the operator's
     /// answer. `None`: its title says nothing about that
     fn title_asks(&self, _title: &str) -> Option<bool> {
@@ -722,6 +730,9 @@ impl Adapter for Claude {
     }
     fn asks_before_terminal_write(&self) -> bool {
         true
+    }
+    fn delivers_unasked(&self, p: &crate::profiles::AgentProfile) -> bool {
+        p.delivers()
     }
     fn reports_from_start(&self) -> bool {
         true

@@ -13,7 +13,7 @@ import { hostedDetail } from './SessionRow';
 import { useSessionsLayout } from '../sessionsLayout';
 import { leaves } from '@lambda-house/workbench';
 
-vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), spawn: vi.fn(), signal: vi.fn(), forget: vi.fn(), restart: vi.fn(), resumable: vi.fn(), storeNoticeSeen: vi.fn(), ack: vi.fn(), supervisor: vi.fn(), cockpit: vi.fn(), cockpitAct: vi.fn(), background: vi.fn(), allowBackground: vi.fn(), stopBackground: vi.fn() }, memoryApi: { status: vi.fn(), connect: vi.fn(), disconnect: vi.fn() } }));
+vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), spawn: vi.fn(), signal: vi.fn(), forget: vi.fn(), restart: vi.fn(), resumable: vi.fn(), storeNoticeSeen: vi.fn(), ack: vi.fn(), supervisor: vi.fn(), cockpit: vi.fn(), cockpitAct: vi.fn(), background: vi.fn(), allowBackground: vi.fn(), stopBackground: vi.fn(), agentCheck: vi.fn(), askNotifications: vi.fn(), copyText: vi.fn() }, memoryApi: { status: vi.fn(), connect: vi.fn(), disconnect: vi.fn() } }));
 vi.mock('./SessionRow', async importOriginal => {
   const original = await importOriginal<typeof import('./SessionRow')>();
   return { ...original, hostedDetail: vi.fn(original.hostedDetail) };
@@ -61,6 +61,8 @@ const withReport = (h: Hosted, report: 'done' | 'needs_human', text: string, sin
 let root: Root; let host: HTMLDivElement;
 const flush = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); }); };
 const button = (label: string) => host.querySelector(`button[aria-label="${label}"]`) as HTMLButtonElement;
+/** A button by its text, for the welcome card's labelled buttons */
+const byText = (text: string) => [...host.querySelectorAll('button')].find(b => b.textContent === text) as HTMLButtonElement;
 let slotHeight: number;
 let intersectionHeight: number;
 const intersections = new Map<Element, () => void>();
@@ -298,7 +300,8 @@ describe('hiding folders and cleaning up (MCR-107)', () => {
     vi.mocked(harnessApi.list).mockResolvedValue([running]);
     vi.mocked(harnessApi.resumable).mockResolvedValue([{ agent: 'codex', id: 'p3', cwd: '/Users/me/api', modified: 7 }]);
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
-    expect(useStore.getState().liveList).toEqual({ ...DEFAULT_LIVE_LIST, hiddenFolders: ['/Users/me/old', '/Users/me/api'], shownFolders: ['/Users/me/gone-for-good'], hiddenSessions: ['p3'] });
+    // An install that answered the background question before this build: the welcome card is done (MCR-251 S2)
+    expect(useStore.getState().liveList).toEqual({ ...DEFAULT_LIVE_LIST, hiddenFolders: ['/Users/me/old', '/Users/me/api'], shownFolders: ['/Users/me/gone-for-good'], hiddenSessions: ['p3'], welcome: 'done' });
   });
 
   it('keeps every folder choice when the status arrives last, or without the profile of a folder\'s history', async () => {
@@ -310,7 +313,7 @@ describe('hiding folders and cleaning up (MCR-107)', () => {
     vi.mocked(harnessApi.status).mockReturnValue(new Promise(r => { arrive = r; }));
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
     await act(async () => arrive({ ...status, profiles: status.profiles.filter(p => p.id !== 'codex') })); await flush();
-    expect(useStore.getState().liveList).toEqual(kept);
+    expect(useStore.getState().liveList).toEqual({ ...kept, welcome: 'done' });
   });
 
   it.each(['done', 'needs_human'] as const)('keeps an ended row with an open %s report until it is marked as seen', async report => {
@@ -447,6 +450,20 @@ describe('Live workspace', () => {
     expect(button('Start a session in /work/repo').disabled).toBe(true);
     expect((host.querySelector('.hs-supervisor-open') as HTMLButtonElement).disabled).toBe(true);
     expect(host.textContent).toContain('Fixing tests');
+  });
+
+  it('says on a delivering profile in the "+" menu that it pushes and merges without asking (MCR-251 17755)', async () => {
+    const status = await vi.mocked(harnessApi.status)();
+    const lead = { version: 2, role: 'lead', summary: 'Leads one track', effort: 'high' };
+    vi.mocked(harnessApi.status).mockResolvedValue({ ...status, agentProfiles: [
+      { ...lead, id: 'lead@claude-opus', adapter: 'claude', model: 'opus', mode: 'acceptEdits', deliversWithoutAsking: true },
+      { ...lead, id: 'lead@codex', adapter: 'codex', mode: 'workspace-write', deliversWithoutAsking: false },
+    ] });
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    await act(async () => button('Start a session in /work/repo').click());
+    const title = (id: string) => ([...host.querySelectorAll('[role="menuitem"]')].find(b => b.textContent?.trim() === id) as HTMLElement).getAttribute('title');
+    expect(title('lead@claude-opus')).toBe('Leads one track (v2; model opus, effort high, mode acceptEdits). Pushes branches and merges pull requests without asking.');
+    expect(title('lead@codex')).toBe('Leads one track (v2; effort high, mode workspace-write)');
   });
 
   it('lists sessions under their folder, with the state on the dot', async () => {
@@ -857,7 +874,7 @@ describe('Live workspace', () => {
     vi.mocked(harnessApi.list).mockResolvedValue([]);
     vi.mocked(harnessApi.spawn).mockResolvedValue({ ...running, cwd: '/Users/me/new' });
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
-    expect(host.textContent).toContain('Add a project above');
+    expect(host.textContent).toContain('No sessions. Add a project with the folder button above, then start an agent from its +. Sessions keep running when you close the window.');
     vi.mocked(pickDirectory).mockResolvedValue('/Users/me/new/');
     await act(async () => button('Add project').click()); await flush();
     expect(folders().map(f => f.querySelector('.hs-dir-path')?.textContent)).toEqual(['~/new']);
@@ -1117,22 +1134,56 @@ describe('Live workspace', () => {
     expect(host.querySelector('[role="alert"]')?.textContent).toContain('Start sessions in a folder you opened');
   });
 
-  it('asks before anything runs in the background, and starts once allowed', async () => {
+  it('welcomes a fresh install: the question first, then a folder and a first session (MCR-251 S2)', async () => {
     const status = await harnessApi.status();
     vi.mocked(harnessApi.status).mockRejectedValueOnce(new Error('Background processes are not allowed'));
     vi.mocked(harnessApi.background).mockResolvedValue({ consent: 'new', units: [], sessions: 0 });
     vi.mocked(harnessApi.allowBackground).mockResolvedValue(true);
+    vi.mocked(harnessApi.askNotifications).mockResolvedValue();
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue({ checked: 'done', shell: 'zsh', posix: true, agents: [{ id: 'claude', path: '/bin/claude', function: false, version: '2.1.326' }, { id: 'codex', path: null, function: false, version: null }] });
+    vi.mocked(harnessApi.list).mockResolvedValue([]);
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
-    const gate = host.querySelector('.hs-gate') as HTMLElement;
-    expect(gate.textContent).toContain('Nothing is installed or started until you allow it');
+    const card = () => host.querySelector('[aria-label="Welcome"]') as HTMLElement | null;
+    expect(card()!.querySelector('.hs-welcome-here')!.textContent).toMatch(/^On this (Mac|computer): ✓ Claude Code 2\.1\.326 · ✗ Codex not found$/);
     expect(harnessApi.list).not.toHaveBeenCalled();
     expect(host.querySelector('[role="alert"]')).toBeNull();
+    // The Supervisor's line waits for the service: there is no status yet
+    expect(host.querySelector('.hs-supervisor-note')).toBeNull();
     vi.mocked(harnessApi.status).mockResolvedValue(status);
-    await act(async () => (gate.querySelector('button') as HTMLButtonElement).click()); await flush();
+    await act(async () => byText('Allow and continue…').click()); await flush();
     expect(harnessApi.allowBackground).toHaveBeenCalled();
-    expect(host.querySelector('.hs-gate')).toBeNull();
-    expect(host.textContent).not.toContain('Runner pid');
-    expect(host.querySelector('.hs-dir')).not.toBeNull();
+    // Step 2 in place of the empty list's line
+    expect(card()!.querySelector('strong')!.textContent).toBe('Start your first session');
+    expect(host.querySelector('.hs-empty')).toBeNull();
+    expect(host.querySelector('.hs-supervisor-note')!.textContent).toBe("Claude asks whether you trust Agent MCR's own folder. It holds nothing of yours.");
+    vi.mocked(pickDirectory).mockResolvedValue('/Users/me/work/app');
+    vi.mocked(harnessApi.spawn).mockResolvedValue({ ...running, cwd: '/Users/me/work/app' });
+    await act(async () => byText('Choose folder…').click()); await flush();
+    // The folder joins the list as with Add project
+    expect(host.querySelector('[aria-label="Folder /Users/me/work/app"]')).not.toBeNull();
+    vi.mocked(harnessApi.list).mockResolvedValue([{ ...running, cwd: '/Users/me/work/app' }]);
+    await act(async () => byText('Start Claude Code').click()); await flush();
+    expect(harnessApi.spawn).toHaveBeenCalledWith('claude', '/Users/me/work/app', 120, 32);
+    expect(card()).toBeNull();
+    expect(useStore.getState().liveList.welcome).toBe('done');
+  });
+
+  it('keeps the stopped gate after the person stopped everything', async () => {
+    vi.mocked(harnessApi.status).mockRejectedValueOnce(new Error('Background processes are not allowed'));
+    vi.mocked(harnessApi.background).mockResolvedValue({ consent: 'stopped', units: [], sessions: 0 });
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    expect(host.querySelector('[aria-label="Background processes"]')!.textContent).toContain('Sessions and background processes are stopped');
+    expect(host.querySelector('[aria-label="Welcome"]')).toBeNull();
+    expect(harnessApi.agentCheck).not.toHaveBeenCalled();
+  });
+
+  it('drops the Supervisor\'s line once a Supervisor ran here', async () => {
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    expect(host.querySelector('.hs-supervisor-note')).not.toBeNull();
+    vi.mocked(harnessApi.list).mockResolvedValue([running, { ...running, id: 'sup1', meta: { ...running.meta, role: 'supervisor' } }]);
+    await act(async () => { window.dispatchEvent(new Event('focus')); }); await flush();
+    expect(useStore.getState().liveList.supervisorStarted).toBe(true);
+    expect(host.querySelector('.hs-supervisor-note')).toBeNull();
   });
 
   it('offers team memory only once the background runs (MCR-196), and on a fresh install not at all (MCR-251)', async () => {
@@ -1141,12 +1192,13 @@ describe('Live workspace', () => {
     vi.mocked(harnessApi.status).mockRejectedValueOnce(new Error('Background processes are not allowed'));
     vi.mocked(harnessApi.background).mockResolvedValue({ consent: 'new', units: [], sessions: 0 });
     vi.mocked(harnessApi.allowBackground).mockResolvedValue(true);
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue({ checked: 'timeout', shell: 'zsh', posix: true, agents: [] });
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
-    expect(host.querySelector('[aria-label="Background processes"]')).not.toBeNull();
+    expect(host.querySelector('[aria-label="Welcome"]')).not.toBeNull();
     expect(host.querySelector('[aria-label="Memory"]')).toBeNull();
     vi.mocked(harnessApi.status).mockResolvedValue(status);
-    await act(async () => (host.querySelector('.hs-gate button') as HTMLButtonElement).click()); await flush();
-    expect(host.querySelector('[aria-label="Background processes"]')).toBeNull();
+    await act(async () => byText('Allow and continue…').click()); await flush();
+    expect(host.querySelector('[aria-label="Welcome"]')).toBeNull();
     // Memory is a preview: a fresh install is offered no sign-in
     expect(host.querySelector('[aria-label="Memory"]')).toBeNull();
     // A sign-in that lapsed is still said, right after the gate's place, above the folders

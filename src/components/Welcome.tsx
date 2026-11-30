@@ -1,0 +1,216 @@
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Button } from '@lambda-house/ui';
+import { PLATFORM } from '../utils/platform';
+import { harnessApi, tildePath, type AgentCheck, type HarnessStatus, type LiveListPrefs } from '../utils/harness';
+import { pickDirectory } from '../utils/tauri';
+import { useStore } from '../store';
+import { BackgroundGate } from './Background';
+
+const err = (e: unknown) => e instanceof Error ? e.message : String(e);
+
+/** The person's background decision as Live knows it: still unknown (null), or the service's own record */
+export type Consent = 'new' | 'stopped' | 'allowed' | null;
+type Progress = LiveListPrefs['welcome'];
+
+/** The vendors' own install commands (17705 [C1, C2]); copied, never run */
+export const INSTALL = {
+  claude: 'curl -fsSL https://claude.ai/install.sh | bash',
+  claudeBrew: 'brew install --cask claude-code',
+  codex: 'brew install --cask codex',
+} as const;
+
+const AGENT_NAMES: Record<string, string> = { claude: 'Claude Code', codex: 'Codex' };
+const CHECKED: readonly string[] = ['claude', 'codex'];
+/** What an answer the page cannot read counts as: not checked */
+const UNCHECKED: AgentCheck = { checked: 'no_answer', shell: '', posix: true, agents: [] };
+
+/**
+ * The progress to keep after what Live saw, or undefined to leave it
+ * (design: Jira MCR-251 comment 17744 section 2). This build never showed
+ * the card: the background question unanswered makes it `shown`, answered
+ * before this build makes it `done`, for good. Shown: the first list with
+ * any hosted session makes it `done`.
+ */
+export function nextWelcome(progress: Progress, consent: Consent, sessions: boolean | null): Progress {
+  if (progress === undefined) {
+    if (consent === 'new') return 'shown';
+    if (consent === 'allowed' || consent === 'stopped') return 'done';
+    return undefined;
+  }
+  if (progress === 'shown' && sessions === true) return 'done';
+  return undefined;
+}
+
+/**
+ * What the card shows: the background question while it is unanswered
+ * (`consent`), the stopped gate after the person's own stop, and step 2
+ * (`start`) after the question was answered from the card, until a first
+ * session runs. An install that is not new gets the question only.
+ */
+export function welcomeStep(consent: Consent, progress: Progress, sessions: boolean | null): 'consent' | 'start' | 'stopped' | null {
+  if (consent === 'stopped') return 'stopped';
+  if (consent === 'new') return 'consent';
+  if (consent === 'allowed' && progress === 'shown' && sessions === false) return 'start';
+  return null;
+}
+
+/** The agents found, by id: a program on PATH, or a zsh function */
+const foundIds = (check: AgentCheck) => check.agents.filter(a => a.path || a.function).map(a => a.id);
+
+/** "On this Mac": what the check found, and only its version numbers */
+function OnThisMac({ check }: { check: AgentCheck | null }) {
+  if (check?.checked === 'not_here') return null;
+  const label = PLATFORM === 'macos' ? 'On this Mac:' : 'On this computer:';
+  let line: ReactNode;
+  if (!check) line = 'looking for Claude Code and Codex…';
+  else if (check.checked === 'timeout') line = 'could not check. Your shell did not answer within 4 seconds.';
+  else if (check.checked === 'no_answer') line = 'could not check. Your shell ended without an answer.';
+  else line = CHECKED.map((id, i) => {
+    const found = check.agents.find(a => a.id === id);
+    const name = AGENT_NAMES[id];
+    const sep = i > 0 ? ' · ' : '';
+    if (!found || !(found.path || found.function)) return <span key={id} className="hs-welcome-missing">{sep}✗ {name} not found</span>;
+    return <span key={id} className="hs-welcome-found" title={found.path ?? 'a zsh function'}>{sep}✓ {name}{found.version ? ` ${found.version}` : ''}</span>;
+  });
+  return <p className="hs-welcome-here" aria-live="polite"><b>{label}</b> {line}</p>;
+}
+
+/**
+ * The welcome card (MCR-251 S2) at the top of the Live list, in place of the
+ * background gate: what an agent session is, which agents are installed, the
+ * background question (asked in a native dialog; this page only opens it),
+ * then macOS's notification question, then a folder and a first session.
+ * Nothing here runs an install command: those are copied.
+ */
+export function Welcome({ consent, sessions, status, starting, onAllowed, onFolder, onStart }: {
+  consent: Consent;
+  /** Whether the last list read shows any hosted session; null before the first read */
+  sessions: boolean | null;
+  status: HarnessStatus | null;
+  starting: boolean;
+  onAllowed: () => void;
+  /** A folder the person chose: it joins the list as with Add project */
+  onFolder: (dir: string) => void;
+  onStart: (profile: string, dir: string) => void;
+}) {
+  const progress = useStore(s => s.liveList.welcome);
+  const setLiveList = useStore(s => s.setLiveList);
+  useEffect(() => {
+    const next = nextWelcome(progress, consent, sessions);
+    if (next) setLiveList(prefs => ({ ...prefs, welcome: next }));
+  }, [progress, consent, sessions, setLiveList]);
+  const step = welcomeStep(consent, progress, sessions);
+
+  const [check, setCheck] = useState<AgentCheck | null>(null);
+  const mounted = useRef(true);
+  useEffect(() => () => { mounted.current = false; }, []);
+  // Check again keeps what the last check said on screen, busy, until the new answer (review 17763 P3.2)
+  const [checking, setChecking] = useState(false);
+  const runCheck = useCallback((again = false) => {
+    if (again) setChecking(true); else setCheck(null);
+    Promise.resolve().then(() => harnessApi.agentCheck())
+      .then(c => { if (mounted.current) setCheck(c ?? UNCHECKED); })
+      .catch(() => { if (mounted.current) setCheck(UNCHECKED); })
+      .finally(() => { if (mounted.current) setChecking(false); });
+  }, []);
+  // Asked once while the card shows, and again on Check again; never later
+  const asked = useRef(false);
+  const showing = step === 'consent' || step === 'start';
+  useEffect(() => {
+    if (showing && !asked.current) { asked.current = true; runCheck(); }
+  }, [showing, runCheck]);
+
+  const [error, setError] = useState('');
+  const [asking, setAsking] = useState(false);
+  // The person allowed in this card just now: the notification line shows in step 2
+  const [allowedNow, setAllowedNow] = useState(false);
+  const [folder, setFolder] = useState('');
+  const [copied, setCopied] = useState('');
+
+  if (step === 'stopped') return <BackgroundGate onAllowed={onAllowed}/>;
+  if (!step) return null;
+
+  const allow = () => {
+    setAsking(true); setError('');
+    harnessApi.allowBackground().then(ok => {
+      if (!ok || !mounted.current) return;
+      setAllowedNow(true);
+      // macOS asks once per app; a later call gets the stored answer
+      if (PLATFORM === 'macos') Promise.resolve().then(() => harnessApi.askNotifications()).catch(() => {});
+      onAllowed();
+    }).catch(e => setError(err(e))).finally(() => { if (mounted.current) setAsking(false); });
+  };
+  const pick = async () => {
+    try { const dir = await pickDirectory(); if (dir) { setFolder(dir); onFolder(dir); } return dir || ''; }
+    catch (e) { setError(err(e)); return ''; }
+  };
+  const copy = (text: string) => {
+    harnessApi.copyText(text).then(() => { if (mounted.current) setCopied(text); }).catch(e => setError(err(e)));
+  };
+
+  if (step === 'consent') {
+    return <div className="hs-gate hs-welcome" role="region" aria-label="Welcome">
+      <strong>Run your coding agents here</strong>
+      <p>Agent MCR runs Claude Code and Codex in terminals of its own. They keep working when you close this window, and the list shows which one waits for you.</p>
+      <OnThisMac check={check}/>
+      <p>To keep them running, Agent MCR starts two helper processes of its own. They start only when you allow it and stop by themselves ten minutes after your last session ends.{PLATFORM === 'macos' ? ' macOS will show a "Background Items Added" notice for them.' : ''}</p>
+      <div className="hs-welcome-go">
+        <Button variant="primary" size="sm" className="hs-gate-go" disabled={asking} onClick={allow}>Allow and continue…</Button>
+        <small>You can change this later in Settings → Harnesses → Background processes.</small>
+      </div>
+      {error && <div className="hs-error" role="alert">{error}</div>}
+    </div>;
+  }
+
+  const agents = (status?.profiles ?? []).filter(p => p.id !== 'shell');
+  const terminal = status?.profiles.find(p => p.id === 'shell');
+  const result = check?.checked === 'done' ? check : null;
+  const found = result ? foundIds(result) : [];
+  const startable = result ? agents.filter(p => found.includes(p.id)) : agents;
+  const unfinished = check?.checked === 'timeout' || check?.checked === 'no_answer';
+  const notifications = allowedNow && PLATFORM === 'macos'
+    ? <p className="hs-welcome-note" role="status">Next, macOS asks whether Agent MCR may send notifications. It sends one when a session needs you or reports that it finished.</p>
+    : null;
+
+  if (result && !found.length) {
+    const shell = result.shell || 'not POSIX';
+    const terminalInstead = async () => { const dir = await pick(); if (dir && terminal) onStart(terminal.id, dir); };
+    return <div className="hs-gate hs-welcome" role="region" aria-label="Welcome" aria-busy={checking}>
+      {notifications}
+      <strong>No Claude Code or Codex found</strong>
+      <p>Agent MCR runs the coding agents you install yourself. Install one in Terminal, then click Check again:</p>
+      <ul className="hs-welcome-install">
+        <li>Claude Code: <code>{INSTALL.claude}</code> <Button variant="ghost" size="xs" onClick={() => copy(INSTALL.claude)}>{copied === INSTALL.claude ? 'Copied' : 'Copy'}</Button> (or <code>{INSTALL.claudeBrew}</code>)</li>
+        <li>Codex: <code>{INSTALL.codex}</code> <Button variant="ghost" size="xs" onClick={() => copy(INSTALL.codex)}>{copied === INSTALL.codex ? 'Copied' : 'Copy'}</Button></li>
+      </ul>
+      <p>Using Claude Desktop? It does not add the <code>claude</code> command. Install Claude Code and sign in with the same Claude account.</p>
+      {!result.posix && <p className="hs-welcome-shell">Your login shell is {shell}. Agent MCR starts agents through zsh, so a PATH set only in {shell}'s configuration is not seen. Add the folder to ~/.zprofile as well.</p>}
+      <div className="hs-welcome-go">
+        <Button variant="primary" size="sm" disabled={checking} onClick={() => runCheck(true)}>{checking ? 'Checking…' : 'Check again'}</Button>
+        {terminal && <Button variant="secondary" size="sm" disabled={starting} onClick={() => void terminalInstead()}>Open a terminal instead…</Button>}
+      </div>
+      {error && <div className="hs-error" role="alert">{error}</div>}
+    </div>;
+  }
+
+  return <div className="hs-gate hs-welcome" role="region" aria-label="Welcome">
+    {notifications}
+    <strong>Start your first session</strong>
+    {!folder
+      ? <>
+        <p>Choose the project folder the agent should work in.</p>
+        <Button variant="primary" size="sm" className="hs-gate-go" onClick={() => void pick()}>Choose folder…</Button>
+      </>
+      : <>
+        <p className="hs-welcome-folder"><b title={folder}>{tildePath(folder, status?.home ?? '')}</b> <Button variant="ghost" size="xs" onClick={() => void pick()}>Change…</Button></p>
+        {!check && <p>Looking for Claude Code and Codex…</p>}
+        <div className="hs-welcome-go">
+          {check && startable.map((p, i) => <Button key={p.id} variant={i === 0 ? 'primary' : 'secondary'} size="sm" disabled={starting} onClick={() => onStart(p.id, folder)}>Start {p.label}</Button>)}
+          {terminal && <Button variant="secondary" size="sm" disabled={starting} onClick={() => onStart(terminal.id, folder)}>Open a terminal</Button>}
+        </div>
+        {unfinished && <p>Agent MCR could not check which agents are installed. If the one you start is missing, its terminal says so.</p>}
+        <p>The agent asks whether you trust this folder, and the first time asks you to sign in. Answer in its terminal, which opens on the right.</p>
+      </>}
+    {error && <div className="hs-error" role="alert">{error}</div>}
+  </div>;
+}

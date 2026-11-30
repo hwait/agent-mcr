@@ -31,13 +31,23 @@ pub fn session_access(access: State<'_, AccessState>) -> bool {
         .map(|a| a.session_workspace)
         .unwrap_or(false)
 }
+/// The Sessions grant's question (MCR-251 S2, Jira 17744): what is read, what
+/// is kept and where it is turned off. This app makes no remote ticket or
+/// memory requests from transcripts (MCR-24), so the dialog names none.
+const SESSIONS_TITLE: &str = "Show your earlier sessions?";
+const SESSIONS_QUESTION: &str = "Agent MCR reads the Claude Code and Codex transcripts on this Mac, so you can search your earlier sessions and continue one here. It shows their messages, tool activity and token counts, and keeps a private index of them in its own folder. Transcript files are never changed. Credentials and agent settings are not read.\n\nYou can turn this off in Settings \u{2192} Session access, which also deletes the index.";
+
 #[tauri::command]
 pub async fn enable_sessions(
     app: AppHandle,
     access: State<'_, AccessState>,
 ) -> Result<bool, String> {
-    let confirmed=app.dialog().message("Read Codex and Claude session transcripts on this machine?\n\nSessions shows messages, tool activity and token counts for recorded workspaces on this machine. A private local SQLite index retains parsed activity and checkpoints across restarts. Transcript files are never modified. Credentials and agent settings are not read. Remote ticket and memory requests happen only when you use their connection controls.")
-        .title("Enable Sessions").buttons(MessageDialogButtons::OkCancel).blocking_show();
+    let confirmed = app
+        .dialog()
+        .message(SESSIONS_QUESTION)
+        .title(SESSIONS_TITLE)
+        .buttons(MessageDialogButtons::OkCancelCustom("Allow".into(), "Cancel".into()))
+        .blocking_show();
     if confirmed {
         let mut a = access.access.lock().map_err(|_| "Access lock poisoned")?;
         a.session_workspace = true;
@@ -485,6 +495,20 @@ pub async fn open_session_memory_window(
         .build()
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod grant_tests {
+    use super::{SESSIONS_QUESTION, SESSIONS_TITLE};
+
+    #[test]
+    fn the_sessions_question_names_what_is_kept_and_where_it_is_turned_off() {
+        assert_eq!(SESSIONS_TITLE, "Show your earlier sessions?");
+        assert!(SESSIONS_QUESTION.ends_with("You can turn this off in Settings \u{2192} Session access, which also deletes the index."), "{SESSIONS_QUESTION}");
+        assert!(SESSIONS_QUESTION.contains("Transcript files are never changed."));
+        // No remote requests are made from transcripts in this app
+        assert!(!SESSIONS_QUESTION.contains("Remote") && !SESSIONS_QUESTION.contains("ticket"));
+    }
 }
 
 #[cfg(test)]

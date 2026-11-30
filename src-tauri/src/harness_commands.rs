@@ -260,7 +260,6 @@ fn service(req: Value) -> Result<Value, String> {
 #[tauri::command]
 pub async fn harness_status() -> Result<Value, String> {
     blocking(|| {
-        // Before the service starts and writes its store, which the first decision reads
         let supervision = crate::previews::supervision(&config_dir()?);
         let hello = runner::ensure(&socket()?)?;
         let service_info = harness::ensure(&config_dir()?)?;
@@ -272,7 +271,7 @@ pub async fn harness_status() -> Result<Value, String> {
         // The service can outlive an app update and return an older settings shape.
         let preferences = crate::harness_preferences::HarnessPreferences::load(&config_dir()?)?;
         // Agent profiles for the start menu (MCR-126 P2): ids only reach the service, which loads and checks them itself.
-        // A preview of supervision, offered only while it is on (MCR-251; MCR-246 brings the switch)
+        // Supervision is on unless previews.json turns it off (MCR-251, owner's decision of 30 Nov in MCR-246 17750)
         let agent_profiles = if supervision { crate::profiles::picker(&config_dir()?, &preferences) } else { Vec::new() };
         Ok(json!({ "runner": hello, "service": service_info, "profiles": preferences.profiles(), "agentProfiles": agent_profiles, "supervisorProfile": preferences.supervisor_profile, "home": home, "supervisorCommand": supervisor, "outsideSupervisors": settings["outsideSupervisors"], "codexHooks": settings["codexHooks"], "codexHooksReporting": settings["codexHooksReporting"], "programQuery": settings["programQuery"], "storeNotice": settings["storeNotice"] }))
     })
@@ -311,6 +310,22 @@ pub async fn harness_background() -> Result<Value, String> {
     blocking(|| Ok(harness::background(&config_dir()?))).await
 }
 
+/// The welcome card's "On this Mac" line (MCR-251 S2): which agents a
+/// session could start, from the login shell as a session runs it. Asked by
+/// the app before the background processes run; reads no project folder.
+#[tauri::command]
+pub async fn harness_agent_check() -> Result<crate::agent_check::Check, String> {
+    blocking(|| Ok(crate::agent_check::check())).await
+}
+
+/// macOS's notification question, asked by the app right after the person
+/// allowed the background processes (MCR-251 S2) instead of at the service's
+/// first banner. Returns at once; the answer goes to the log only.
+#[tauri::command]
+pub fn harness_notifications_ask() {
+    crate::banner::ask();
+}
+
 fn confirmed(app: &tauri::AppHandle, title: &str, message: String, ok: &str, warn: bool) -> bool {
     use tauri::Manager;
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
@@ -326,10 +341,12 @@ fn confirmed(app: &tauri::AppHandle, title: &str, message: String, ok: &str, war
     dialog.blocking_show()
 }
 
-/// What the background question says. It names where the person stops and
-/// removes the units: Settings → Harnesses → Background processes.
+/// What the background question says (MCR-251 S2, Jira 17744 screen 4). It
+/// names what gets installed and where the person stops and removes the
+/// units: Settings → Harnesses → Background processes. It promises nothing
+/// about updates until a changed service is restarted on its own (S3).
 fn background_question() -> String {
-    format!("Agent MCR runs your agents in two background processes of its own, so they keep working when you close or update the app:\n\n\u{2022} the runner holds the terminals\n\u{2022} the harness service tracks sessions and gives agents their tools\n\n{start} They listen only on sockets private to your user, never on the network, and exit on their own ten minutes after the last session ends.\n\nYou can see, stop and remove them at any time in Settings \u{2192} Harnesses \u{2192} Background processes.", start = if cfg!(windows) { "They are ordinary processes of your user that Agent MCR starts itself; nothing is installed in Windows." } else { "macOS starts them through two files in ~/Library/LaunchAgents and may show a \"Background Items Added\" notice." })
+    format!("Two helper processes keep your agent sessions running when the window is closed. The runner holds their terminals. The harness service tracks the sessions.\n\nThey never listen on the network, and stop ten minutes after the last session ends. {start}\n\nYou can stop and remove them at any time in Settings \u{2192} Harnesses \u{2192} Background processes.", start = if cfg!(windows) { "They are ordinary processes of your user that Agent MCR starts itself; nothing is installed in Windows." } else { "macOS starts them through two files in ~/Library/LaunchAgents and shows a \"Background Items Added\" notice." })
 }
 
 /// Allow the runner and the harness service to be installed and started.
@@ -1462,8 +1479,14 @@ mod tests {
     #[test]
     fn the_background_question_names_where_the_units_are_stopped() {
         let text = background_question();
-        assert!(text.ends_with("You can see, stop and remove them at any time in Settings \u{2192} Harnesses \u{2192} Background processes."), "{text}");
+        assert!(text.ends_with("You can stop and remove them at any time in Settings \u{2192} Harnesses \u{2192} Background processes."), "{text}");
+        assert!(text.starts_with("Two helper processes keep your agent sessions running when the window is closed."), "{text}");
         assert!(!text.contains("Live view"));
+        // Nothing about updates until S3 restarts a changed service by itself
+        assert!(!text.contains("update"), "{text}");
+        // The owner's words of 17765: no claim about who may connect (a memory sign-in opens a loopback port)
+        assert!(text.contains("They never listen on the network, and stop ten minutes after the last session ends."), "{text}");
+        assert!(!text.contains("your own user"), "{text}");
     }
 
     #[test]

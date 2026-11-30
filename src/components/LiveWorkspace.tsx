@@ -9,7 +9,7 @@ import SessionStats from './SessionStats';
 import ChangesPane from './ChangesPane';
 import CockpitPanel, { useCockpit } from './CockpitPanel';
 import { ROOT_PART } from '../utils/cockpit';
-import { BackgroundGate } from './Background';
+import { Welcome } from './Welcome';
 import { MemoryCard } from './MemoryCard';
 import { cacheClass, indexedSession, useSessionMetrics } from './SessionMetrics';
 import { EarlierRow, HostedRow, hostedDetail, needsYou, ProgramLine } from './SessionRow';
@@ -680,6 +680,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   };
   const cardLeft = useCallback(() => setCardKeeps(false), []);
   useEffect(() => { if (selected !== supervisor?.id) setCardKeeps(false); }, [selected, supervisor?.id]);
+  // The tile's line about the Supervisor folder's trust question goes once a Supervisor ran here (MCR-251 S2)
+  useEffect(() => { if (supervisor && !liveList.supervisorStarted) setLiveList(prefs => ({ ...prefs, supervisorStarted: true })); }, [supervisor, liveList.supervisorStarted, setLiveList]);
   const openSupervisor = async () => {
     if (supervisor) { select(supervisor.id); return; }
     setStarting(true); setError('');
@@ -988,6 +990,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
           <Radar size={15}/>
           <span className="hs-item-text">
             <strong>{supervisor ? 'Supervisor' : 'Open supervisor'}{supervisor && <span className={`hs-dot ${hostedState(supervisor)}`} aria-label={STATE_LABEL[hostedState(supervisor)]}/>}</strong>
+            {!supervisor && status?.supervisorProfile === 'claude' && !liveList.supervisorStarted && <small className="hs-supervisor-note">Claude asks whether you trust Agent MCR's own folder. It holds nothing of yours.</small>}
             {supervisor && referenced === supervisor.id && <small>reference copied</small>}
             {supervisor && needsYou(supervisor) && <small className="hs-needs">{supervisor.harness?.attention?.text}</small>}
             {supervisorSummary && <small className="hs-status" title={supervisorSummary.full || undefined}>{supervisorSummary.lead && <span className="hs-lead">{supervisorSummary.lead}</span>}{supervisorSummary.text && <span>{supervisorSummary.text}</span>}</small>}
@@ -995,7 +998,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
         </button>
         {supervisor && <RowMenu label="Actions for the supervisor" actions={actions(supervisor)}/>}
       </div>
-      {gate && <BackgroundGate stopped={gate === 'stopped'} onAllowed={connect}/>}
+      <Welcome consent={gate ?? (status ? 'allowed' : null)} sessions={listed ? hosted.length > 0 : null} status={status} starting={starting} onAllowed={connect} onFolder={addFolder} onStart={(p, dir) => void start(p, dir)}/>
       {/* Memory is a service's: no card while the background is not allowed or the service cannot be asked */}
       {!gate && status && <MemoryCard/>}
       <ul className="hs-dirs">
@@ -1053,7 +1056,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
           {liveList.hideNoise && <li className="hs-earlier-more">Folders that are gone and agents' temporary folders are left out by themselves; turn that off in Settings → Harnesses.</li>}
         </ul>}
       </div>}
-      {!sections.length && status && <p className="hs-empty">No sessions yet. Add a project above and start an agent in it; it keeps running when you close the app.</p>}
+      {!sections.length && status && liveList.welcome !== 'shown' && <p className="hs-empty">No sessions. Add a project with the folder button above, then start an agent from its +. Sessions keep running when you close the window.</p>}
       </div>
     </Pane>
   );

@@ -1238,7 +1238,8 @@ pub fn picker(config_dir: &Path, prefs: &crate::harness_preferences::HarnessPref
         .filter(|e| e.profile.role != Role::Supervisor && prefs.require_enabled(&e.profile.adapter).is_ok())
         .map(|e| {
             let p = &e.profile;
-            json!({ "id": p.id, "version": p.version, "role": p.role, "adapter": p.adapter, "summary": p.summary, "model": p.inference.model, "effort": p.inference.effort, "mode": p.permissions.mode })
+            let unasked = crate::agents::adapter(&p.adapter).delivers_unasked(p);
+            json!({ "id": p.id, "version": p.version, "role": p.role, "adapter": p.adapter, "summary": p.summary, "model": p.inference.model, "effort": p.inference.effort, "mode": p.permissions.mode, "deliversWithoutAsking": unasked })
         })
         .collect()
 }
@@ -2217,6 +2218,42 @@ mod tests {
         let claude = ids(&["claude"]);
         assert!(!claude.is_empty() && claude.iter().all(|id| !id.ends_with("codex")));
         assert!(ids(&[]).is_empty());
+    }
+
+    /// MCR-251 17755: the start menu says which profile pushes and merges
+    /// without asking. The flag is the launch's own pre-approval of the
+    /// delivery commands, so it follows the profile's push setting and its
+    /// adapter, never its id
+    #[test]
+    fn the_picker_says_which_profile_delivers_without_asking() {
+        let dir = Path::new("/nonexistent-config-dir");
+        let prefs = crate::harness_preferences::HarnessPreferences { enabled_profiles: vec!["claude".into(), "codex".into()], supervisor_profile: None };
+        let offered = picker(dir, &prefs);
+        let flag = |id: &str| offered.iter().find(|p| p["id"] == id).unwrap_or_else(|| panic!("{id} offered"))["deliversWithoutAsking"].clone();
+        assert_eq!(flag("lead@claude-opus"), true);
+        assert_eq!(flag("lead@codex"), false, "Codex keeps its on-request approvals");
+        assert_eq!(flag("implementer@claude-opus"), false);
+        assert!(offered.iter().all(|p| p["deliversWithoutAsking"].is_boolean()));
+
+        // For every built-in: the flag is exactly what its launch pre-approves
+        let unasked = |p: &AgentProfile| {
+            let a = crate::agents::adapter(&p.adapter);
+            let words = a.profile_words(p).unwrap();
+            let allowed = words.iter().any(|w| w == "Bash(git push origin *)") && words.iter().any(|w| w == "Bash(gh pr merge --merge -- *)");
+            assert_eq!(a.delivers_unasked(p), allowed, "{}", p.id);
+            allowed
+        };
+        let loaded = load(dir);
+        for e in &loaded.profiles {
+            unasked(&e.profile);
+        }
+        // An operator's own delivering Claude profile gets it, and a lead that does not deliver does not
+        let mut own = loaded.get("implementer@claude-opus").unwrap().profile.clone();
+        (own.id, own.role, own.permissions.push) = ("lead@mine".into(), Role::Lead, Push::Delivery);
+        assert!(unasked(&own));
+        let mut quiet = loaded.get("lead@claude-opus").unwrap().profile.clone();
+        quiet.permissions.push = Push::None;
+        assert!(!unasked(&quiet));
     }
 
     /// MCR-130: the implementer on Codex is a built-in, mirrors the Claude

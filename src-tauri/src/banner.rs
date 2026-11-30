@@ -357,6 +357,16 @@ fn listen_with(
     }));
 }
 
+/// Ask macOS whether Agent MCR may post banners (MCR-251 S2). The app asks
+/// right after the person allowed the background processes, so the question
+/// does not come in the middle of their first session; macOS asks once per
+/// app and later calls get the stored answer. `post` still asks before each
+/// banner, for an install whose app never did. This touches nothing of the
+/// hold: no token, no gate, no delegate, no monitor.
+pub fn ask() {
+    platform::ask();
+}
+
 /// Post a banner; `session` is the one a click on it opens.
 pub fn post(title: &str, text: &str, session: Option<&str>) {
     let id = identifier(session, &crate::runner::random_id());
@@ -442,6 +452,19 @@ mod platform {
     }
 
     #[allow(unused_unsafe)]
+    pub fn ask() {
+        if !bundled() {
+            return;
+        }
+        unsafe {
+            let decided = RcBlock::new(|granted: Bool, _error: *mut NSError| {
+                eprintln!("notifications {}for Agent MCR", if granted.as_bool() { "allowed " } else { "not allowed " });
+            });
+            UNUserNotificationCenter::currentNotificationCenter().requestAuthorizationWithOptions_completionHandler(UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound, &decided);
+        }
+    }
+
+    #[allow(unused_unsafe)]
     pub fn post(title: &str, text: &str, session: Option<&str>, id: &str) {
         if !bundled() {
             return;
@@ -480,6 +503,8 @@ mod platform {
         super::watched(false, || None::<()>)
     }
 
+    pub fn ask() {}
+
     pub fn post(_title: &str, _text: &str, _session: Option<&str>, _id: &str) {}
 }
 
@@ -487,6 +512,16 @@ mod platform {
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    /// The app's notification question (MCR-251 S2) issues no token and
+    /// changes nothing the gate asks: outside an app bundle it does nothing
+    #[test]
+    fn asking_for_notifications_leaves_the_hold_as_it_was() {
+        let before = current();
+        ask();
+        assert_eq!(current(), before);
+        assert!(gate(Exit::Ack).is_ok() || before.held);
+    }
 
     #[test]
     fn a_banner_about_a_session_names_it_in_its_identifier() {

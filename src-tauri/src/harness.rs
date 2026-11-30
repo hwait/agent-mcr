@@ -275,12 +275,19 @@ pub fn argv_for(l: &Launch) -> Result<Vec<String>, String> {
     Ok(login_argv(command_line(l)?))
 }
 
-/// A command line run as a session's is: in the login shell, `-l -i -c`
+/// Whether a shell reads a command line quoted for a POSIX shell; fish and
+/// others read quotes differently, and agents' lines then go to zsh
 #[cfg(unix)]
-fn login_argv(cmd: String) -> Vec<String> {
+pub(crate) fn posix_shell(shell: &str) -> bool {
+    ["sh", "bash", "zsh", "dash", "ksh"].contains(&Path::new(shell).file_name().and_then(|n| n.to_str()).unwrap_or(""))
+}
+
+/// A command line run as a session's is: in the login shell, `-l -i -c`.
+/// The welcome card's agent check (`agent_check`) runs its line the same way.
+#[cfg(unix)]
+pub(crate) fn login_argv(cmd: String) -> Vec<String> {
     let mut shell = login_shell();
-    // The command line is quoted for a POSIX shell; fish and others read quotes differently
-    let posix = ["sh", "bash", "zsh", "dash", "ksh"].contains(&Path::new(&shell).file_name().and_then(|n| n.to_str()).unwrap_or(""));
+    let posix = posix_shell(&shell);
     if !cmd.is_empty() && !posix {
         shell = if Path::new("/bin/zsh").is_file() { "/bin/zsh" } else { "/bin/sh" }.into();
     }
