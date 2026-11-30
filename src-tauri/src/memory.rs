@@ -90,6 +90,12 @@ const VAULT_SHARE: Duration = Duration::from_millis(if cfg!(test) { 300 } else {
 /// The secrets a sign-in keeps, by account (the plain names; see `NAMES_2`)
 const ACCOUNTS: [&str; 4] = ["meta", "client", "refresh", "access"];
 
+/// Every name a sign-in's secrets may have, this build's first: what a
+/// disconnect and the end of a sign-in take out of the vault, in one `take`
+fn both_sets() -> Vec<String> {
+    ACCOUNTS.iter().map(|a| names_of(NAMES_2, a)).chain(ACCOUNTS.iter().map(|a| names_of(0, a))).collect()
+}
+
 /// The vault's name of `account` under a set of names (`Link::names`)
 fn names_of(names: u8, account: &str) -> String {
     if names == NAMES_2 {
@@ -734,15 +740,16 @@ impl Link {
         self.change(|s| s.problem = Some(problem));
     }
 
-    /// Take every token out of the vault, under both sets of names. All are
-    /// tried; the first reason one could not be removed is returned.
+    /// Take every token out of the vault, under both sets of names, in one
+    /// `take` with one deadline (`VAULT_SHARE`; on Linux one keyring job), as a
+    /// disconnect does. What it read is dropped; the first reason one could
+    /// not be removed is returned.
     fn forget_tokens(&self) -> Result<(), Unavailable> {
-        let mut removed = Ok(());
-        for account in ACCOUNTS.iter().flat_map(|a| [names_of(0, a), names_of(NAMES_2, a)]) {
-            if let Err(why) = self.vault.delete(&account) {
-                eprintln!("memory: `{account}` could not be removed from the secret store: {}", why.0);
-                removed = removed.and(Err(why));
-            }
+        let accounts = both_sets();
+        let accounts: Vec<&str> = accounts.iter().map(String::as_str).collect();
+        let (_, removed) = self.vault.take(&accounts, VAULT_SHARE);
+        if let Err(why) = &removed {
+            eprintln!("memory: the tokens could not all be removed from the secret store: {}", why.0);
         }
         *lock(&self.meta) = None;
         *lock(&self.unkept) = None;
@@ -1679,7 +1686,7 @@ impl Memory {
             // shares the one deadline (on Linux one keyring job) and what was not removed
             // is said, whichever set it was in. The sign-in's set is the one the vault was
             // found to hold (`names`), else the one whose description the take finds
-            let accounts: Vec<String> = ACCOUNTS.iter().map(|a| names_of(NAMES_2, a)).chain(ACCOUNTS.iter().map(|a| names_of(0, a))).collect();
+            let accounts = both_sets();
             let accounts: Vec<&str> = accounts.iter().map(String::as_str).collect();
             let (mut values, removed) = if share.is_zero() { (vec![Err(vault::TOO_LATE); accounts.len()], Err(vault::TOO_LATE)) } else { link.vault.take(&accounts, share) };
             let plain = match lock(&link.names).take() {
@@ -1947,6 +1954,8 @@ pub(crate) mod tests {
         token_slow: Duration,
         /// How long the revocation endpoint takes to answer
         revoke_slow: Duration,
+        /// The time each revocation was given to answer, as the client set it
+        revoke_given: Vec<Duration>,
         /// Paths of requests as they came in, before any wait
         arrived: Vec<String>,
         /// The MCP side takes requests and does not answer
@@ -2246,6 +2255,9 @@ pub(crate) mod tests {
                     headers.entry("content-type".into()).or_insert_with(|| kind.to_string());
                 }
                 let path = target.split('?').next().unwrap_or("");
+                if path == "/oauth/revoke" {
+                    lock(&world).revoke_given.push(self.timeout);
+                }
                 let req = Req { method: self.method.to_string(), path: if path.is_empty() { "/".into() } else { path.to_string() }, headers, body };
                 // The server works on whether or not anybody still waits, as over a socket
                 let (answered, answer) = mpsc::channel();
@@ -3366,14 +3378,20 @@ pub(crate) mod tests {
         rig.vault.slow(None);
         assert_eq!(rig.memory.link.bearer(None), Err(Fail::NotConnected));
 
-        // A slow revocation gets what is left of the time, not seven seconds of its own
+        // A slow revocation gets what is left of the time, not seven seconds of its own. Told by
+        // the time it was given, not by the clock: a loaded runner is slow after the deadline too
+        // (MCR-246 round 2, run 46397763582)
         let rig = Rig::signed_in();
         lock(&rig.world).revoke_slow = Duration::from_secs(3);
         let asked = Instant::now();
         let status = rig.memory.disconnect();
-        assert!(asked.elapsed() < DISCONNECT + Duration::from_millis(200), "{:?}", asked.elapsed());
+        let given = lock(&rig.world).revoke_given.clone();
+        assert_eq!(given.len(), 1, "{given:?}");
+        assert!(given[0] <= DISCONNECT, "{given:?}");
         assert_eq!(status["problem"]["kind"], "not_revoked");
         assert!(rig.vault.0.lock().unwrap().is_empty());
+        // Only against a hang
+        assert!(asked.elapsed() < DISCONNECT + Duration::from_secs(2), "{:?}", asked.elapsed());
     }
 
     /// A renewal or a sign-out may hold `keeping` over a slow vault write. The
@@ -4000,5 +4018,22 @@ pub(crate) mod tests {
         assert_eq!(aside.len(), 1, "{aside:?}");
         assert_eq!(std::fs::read_to_string(&aside[0]).unwrap(), "{\"state\": \"connected\", \"on\": tr");
         assert_eq!(file(&dir)["on"], false);
+    }
+
+    /// The end of a grant takes both sets of names out of the vault the way a
+    /// disconnect does: one `take` with one deadline, no delete beside it
+    #[test]
+    fn a_sign_out_takes_both_sets_of_names_in_one_take() {
+        let rig = Rig::signed_in();
+        rig.vault.delete("refresh.2").unwrap();
+        rig.vault.set("access", "left-by-an-earlier-build").unwrap();
+        let counted = Counted { held: rig.vault.clone(), ..Counted::default() };
+        let again = Memory::with(&rig.dir, Box::new(counted.clone()), None);
+        again.link.change(|s| s.access_expires = 1);
+        let told = again.handle(&Ok("s1".into()), &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "clock", "arguments": {}}})).unwrap();
+        assert_eq!(told["result"]["content"][0]["text"], Fail::SignedOut.text());
+        assert_eq!(*lock(&counted.taken), [both_sets()]);
+        assert!(lock(&counted.outside).iter().all(|call| call.starts_with("get ")), "{:?}", lock(&counted.outside));
+        assert!(rig.vault.0.lock().unwrap().is_empty());
     }
 }
