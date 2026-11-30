@@ -1045,6 +1045,11 @@ export interface LiveListPrefs {
   welcome?: 'shown' | 'done';
   /** A Supervisor was started from this window once: the tile's line about its folder's trust question goes */
   supervisorStarted: boolean;
+  /**
+   * The row offering earlier sessions (MCR-251 S4): absent while it may still be offered, `granted` once this
+   * window saw the Sessions grant on (it is never offered again, also after a revoke), `dismissed` after Not now
+   */
+  earlierOffer?: 'granted' | 'dismissed';
 }
 export const DEFAULT_LIVE_LIST: LiveListPrefs = { hiddenFolders: [], shownFolders: [], hiddenSessions: [], hideNoise: true, memoryCardDismissed: false, supervisorStarted: false };
 
