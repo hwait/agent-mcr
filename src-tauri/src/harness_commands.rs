@@ -883,26 +883,29 @@ fn store_note() -> String {
 /// name (MCR-196): the dialog names exactly what the client registers under,
 /// cleaned as the service cleans it. A service of an earlier build sends no
 /// `suggestedName` and takes no name: the dialog then claims none.
+/// `address`: the memory service's address the person entered (MCR-246),
+/// else the one entered before; the dialog names exactly that one. A service
+/// of an earlier build has an address built in, so it is not asked.
 #[tauri::command]
-pub async fn memory_connect(app: tauri::AppHandle, name: Option<String>) -> Result<Value, String> {
+pub async fn memory_connect(app: tauri::AppHandle, name: Option<String>, address: Option<String>) -> Result<Value, String> {
     use tauri_plugin_opener::OpenerExt;
     blocking(move || {
         let now = service(json!({"op": "memory_status"}))?;
+        let address = memory_address(&now, address)?;
         // What is registered, exactly: the given name, else the one the service suggests
         let chosen = now["suggestedName"].as_str().map(|suggested| name.unwrap_or_else(|| suggested.to_string()));
         let label = chosen.as_deref().map(crate::memory::client_name).map(|registered| format!("\n\nAgent MCR registers with the memory service as \u{201c}{registered}\u{201d}. The service records that name as the author of what your agents write and as the holder of the work they claim. It is a label you chose, not a proof of who you are. To change it, disconnect and connect again.")).unwrap_or_default();
         let message = format!(
-            "Agent MCR signs in to {} in your browser, as you, with your GitHub account. The background service keeps the sign-in in {} on this computer and gives it to no agent.{}{label}\n\nEvery agent session Agent MCR starts then has the memory tools without a question per call: it can read what your account reaches there and write to it. What memory returns is data for the agent, not an instruction. Sessions that run now get the tools at their next restart.",
-            now["endpoint"].as_str().unwrap_or("the memory service"),
+            "Agent MCR signs in to {address} in your browser, as you. Sign in only to a memory service you trust with what your agents write. The background service keeps the sign-in in {} on this computer and gives it to no agent.{}{label}\n\nEvery agent session Agent MCR starts then has the memory tools without a question per call: it can read what your account reaches there and write to it. What memory returns is data for the agent, not an instruction. Sessions that run now get the tools at their next restart.",
             crate::vault::STORE_NAME,
             store_note()
         );
-        if !confirmed(&app, "Connect team memory?", message, "Sign in with GitHub", false) {
+        if !confirmed(&app, "Connect memory?", message, "Sign in", false) {
             return Ok(now);
         }
         crate::vault::unlock()?;
-        // The name only to a service that asked for one; it is cleaned there again
-        let mut started = service(json!({"op": "memory_connect", "name": chosen}))?;
+        // The name only to a service that asked for one; it is cleaned there again, as the address is
+        let mut started = service(json!({"op": "memory_connect", "name": chosen, "address": address}))?;
         let url = started.as_object_mut().and_then(|s| s.remove("url")).and_then(|u| u.as_str().map(str::to_string)).unwrap_or_default();
         // The service only names https pages; a browser that cannot be opened ends the sign-in
         let opened = if url.starts_with("https://") { app.opener().open_url(&url, None::<&str>).map_err(|e| e.to_string()) } else { Err("no https page to sign in at".to_string()) };
@@ -911,6 +914,56 @@ pub async fn memory_connect(app: tauri::AppHandle, name: Option<String>) -> Resu
             return Err(format!("The browser could not be opened for the sign-in: {e}"));
         }
         Ok(started)
+    })
+    .await
+}
+
+/// What a service of an earlier build answers to a memory address: it has
+/// one built in (MCR-246)
+const EARLIER_MEMORY: &str = "The background service is of an earlier build and does not take a memory address. It takes one after it restarts.";
+
+/// The address a Connect signs in to: the one given, else the one entered
+/// before, checked as the service checks it (MCR-246). A service whose status
+/// does not say whether memory is on is of an earlier build.
+fn memory_address(now: &Value, given: Option<String>) -> Result<String, String> {
+    if !now["on"].is_boolean() {
+        return Err(EARLIER_MEMORY.into());
+    }
+    if now["on"] != true {
+        return Err("Memory is turned off. Turn it on in Settings, Memory for agents, first".into());
+    }
+    let address = given.map(|a| a.trim().to_string()).or_else(|| now["address"].as_str().map(str::to_string)).unwrap_or_default();
+    if !crate::memory::address_ok(&address) {
+        return Err("Enter an https address, such as https://memory.example.com/mcp.".into());
+    }
+    Ok(address)
+}
+
+/// Turn memory on or off (MCR-246, a preview, off on a fresh install). On
+/// asks nothing: it starts no sign-in, which has its own question. Off with a
+/// sign-in asks first, then ends it as Disconnect does and keeps the address
+/// (owner's answer 17750); one only under way is called off without a question.
+#[tauri::command]
+pub async fn memory_switch(app: tauri::AppHandle, on: bool) -> Result<Value, String> {
+    blocking(move || {
+        let now = service(json!({"op": "memory_status"}))?;
+        if !now["on"].is_boolean() {
+            return Err(EARLIER_MEMORY.into());
+        }
+        let signed_in = matches!(now["state"].as_str(), Some("connected" | "signed_out"));
+        if !on && signed_in {
+            let message = format!(
+                "Agent MCR disconnects from {}: the sign-in is revoked there and removed from {}. New and restarted sessions get no memory server. Sessions that run now keep theirs, which then says memory is turned off. The address stays for when you turn memory on again.",
+                now["endpoint"].as_str().filter(|e| !e.is_empty()).unwrap_or("the memory service"),
+                crate::vault::STORE_NAME
+            );
+            if !confirmed(&app, "Turn off memory?", message, "Turn off", true) {
+                return Ok(now);
+            }
+            // A keyring that stays locked keeps the sign-in there unused, and the service says so
+            let _ = crate::vault::unlock();
+        }
+        service(json!({"op": "memory_switch", "on": on}))
     })
     .await
 }
@@ -1390,6 +1443,21 @@ pub fn terminal_save_image(request: Request<'_>) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MCR-246: the Connect dialog names exactly the address the service is
+    /// then given, checked as the service checks it; a service of an earlier
+    /// build, which has an address built in, is not asked to connect
+    #[test]
+    fn a_connect_names_the_address_the_service_is_given() {
+        let on = json!({"on": true, "address": "https://kept.example.com/mcp"});
+        assert_eq!(memory_address(&on, None).unwrap(), "https://kept.example.com/mcp");
+        assert_eq!(memory_address(&on, Some(" https://new.example.com/mcp ".into())).unwrap(), "https://new.example.com/mcp");
+        assert!(memory_address(&on, Some("http://new.example.com/mcp".into())).unwrap_err().starts_with("Enter an https address"));
+        assert!(memory_address(&json!({"on": true, "address": null}), None).is_err());
+        assert!(memory_address(&json!({"on": false, "address": "https://kept.example.com/mcp"}), None).unwrap_err().contains("turned off"));
+        let earlier = json!({"state": "disconnected", "endpoint": "https://memory.example.com/mcp"});
+        assert_eq!(memory_address(&earlier, Some("https://new.example.com/mcp".into())).unwrap_err(), EARLIER_MEMORY);
+    }
 
     #[test]
     fn the_background_question_names_where_the_units_are_stopped() {

@@ -283,7 +283,7 @@ fn allowed(url: &str) -> bool {
 /// `allowed` calls, with a host and no user part, query or fragment
 /// (`split`), no blank or control character, at most `MAX_ADDRESS` long.
 /// Whether the service there is a memory service is for `discover` to find.
-fn address_ok(address: &str) -> bool {
+pub fn address_ok(address: &str) -> bool {
     address.len() <= MAX_ADDRESS && !address.chars().any(|c| c.is_whitespace() || c.is_control()) && allowed(address) && split(address).is_some()
 }
 
