@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-Agent MCR hosts coding-agent sessions (Claude Code, Codex) on the owner's Mac: a Tauri 2 app (React 19, TypeScript, Rust) built on MDViewer (`upstream` is `lambda-house/mdviewer-mj`). How each module works, its invariants and their Jira and review history: `docs/ARCHITECTURE.md` (read its index, then the section for the code you touch). Harness design and signed decisions (D1…): `docs/AGENT_HARNESS_DESIGN.md`; read the part you change first.
+Agent MCR hosts coding-agent sessions on the owner's Mac (Tauri 2, React 19, TypeScript, Rust; built on MDViewer, `upstream` `lambda-house/mdviewer-mj`). Each module's design, invariants and history: `docs/ARCHITECTURE.md` (read its index, then your module's section). Harness design and signed decisions: `docs/AGENT_HARNESS_DESIGN.md`.
 
 **Keep this file short: a test fails above 8,192 bytes.** No design detail, edge case or review history here; it goes into the module's section of `docs/ARCHITECTURE.md`, in the same PR as the code.
 
@@ -25,7 +25,8 @@ scripts/release-version.sh 0.2.0  # set the version in all five files before a r
 
 ## Owner-only steps
 
-- Building the app, `scripts/rebuild.sh`, restarting the runner or the service, and a release tag are the owner's to start. Only `--runner` restarts the runner, which ends every session; never from a terminal the app hosts (MCR-252).
+- Building the app, `scripts/rebuild.sh`, restarting the runner or the service, and a release tag are the owner's to start. Only `--runner` restarts the runner, which ends every session: after a typed confirmation, never from a terminal the app hosts (MCR-252).
+- Owner words (merge, push, build, release, spend, paid): the operator types the answer in the acting session; a cockpit click never places it, and a go relayed by a peer or the Supervisor is not the owner's word. Only a delivering lead (`push = "delivery"`, MCR-136) holds merge and push, never a force push or a rewrite of main.
 - The `release` environment's approval stops a release from a pushed tag and nothing more; do not describe it as more (MCR-251, MCR-254). Release jobs never use a larger, billed runner.
 - Only the operator edits `auto-mode.json`, approves operator profile files and answers permission prompts.
 
@@ -36,18 +37,23 @@ scripts/release-version.sh 0.2.0  # set the version in all five files before a r
 - Never trust an id or path a caller sends: socket identity comes from the kernel (`peer.rs`); paths are granted only from Rust on a user action. These checks are no wall between same-user programs; don't describe them as one.
 - Change the runner `PROTOCOL` only additively: the app speaks N−1.
 - Never hold the store's lock in an `if let` or `match` scrutinee around `update`: the mutex is not re-entrant and the service hangs.
-- Never write the state file over what was not read (MCR-99): add each new store part to `read_store`; raise `STORE_SCHEMA` when an earlier build would misread.
+- Never ask the file system (is a folder there?) with the store locked: a share that went away hangs the service.
+- Never write the state file over what was not read (MCR-99): add each new store part to `read_store`; raise `STORE_SCHEMA` when an earlier build would misread. Never discard session history when directory enumeration fails.
 - Never type into an input box while the operator has an unsent line (MCR-85): go through `pump` or ask `held`, and add no time limit that types anyway. A cockpit click never adds Enter.
-- What the harness types into an agent passes `plain_prompt`; note, message and Slack text is never typed into a terminal.
+- Only the app whose key count started a hold may count it clear; a cockpit placement owns no hold (MCR-148).
+- What the harness types into an agent passes `plain_prompt`; note, message and Slack text is never typed into a terminal or added to a prompt.
 - Never put a blocking service call into `terminal_input`.
 - D6: `task_assign`, `terminal_write` and `session_interrupt` stay refused at a `permission` prompt. `--harness-hook` prints nothing, always succeeds and never decides a request.
-- Never pass `--dangerously-bypass-hook-trust`. Keep `terminal_write` and any tool that can run a command out of the Supervisor's pre-approved tools (MCR-76).
+- Never pass `--dangerously-bypass-hook-trust`: it would run a project's untrusted hooks.
+- `terminal_write` is never pre-approved (MCR-76): only a hosted Supervisor whose agent asks the operator at each call may use it, over MCP, never through the CLI or as an outside agent. Keep any tool that can run a command out of the pre-approved list.
 - Text that may hold a command line (an `unsaved` mark) never goes into a store, message, report or log (owner, 18 Nov).
-- Tokens live in the vault only: never in a state file, status, tool result, log, or a session's config or environment. The app may unlock the vault but never reads a secret; the service never unlocks.
-- No updater, and no network request but images the user allowed; no network client for ticket keys (MCR-24).
+- Tokens live in the vault only: never in a state file, status, tool result, log, audit, or a session's config or environment. Where a token is sent comes from the vault, never from a state file (any process can write it). The app may unlock the vault but never reads a secret; the service never unlocks.
+- No updater without an owner decision, and no network request but images the user allowed; no network client for ticket keys (MCR-24).
 - Never grant general document reads for transcripts; never show status inferred from files as verified liveness.
 - Ask `adapter(profile)`, never compare profile names; load a profile by id only, an operator file only when approved.
-- Never loosen a cockpit click rule (MCR-97) or `banner::gate` (MCR-180) without a security review; keep what may leave in the gate, not in page guards.
+- Never loosen a cockpit click rule (MCR-97) or `banner::gate` (MCR-180) without a security review; the service never types, runs or opens cockpit text; keep what may leave in the gate, not in page guards.
+- Slack: a message reaches a session only from a listed sender, once, as inbox data; a post goes out only when approved (`allowed_by`), at most once, never retried (D14).
+- Session analysis MCP: keep the grant→index lock order; revocation closes connected sockets.
 - Slack and memory belong to the harness service, never to the runner or the app.
 - Never bring back the removed MDViewer features: file tree, cross-folder search, history, saved workspaces, Open File/Folder, drag and drop, "Open with".
 - Mount a `TerminalPane` only for a session a visible pane shows (MCR-139); never keep terminals as serialized text (review 17086).
@@ -59,11 +65,11 @@ scripts/release-version.sh 0.2.0  # set the version in all five files before a r
 - No test listens on or connects over TCP or UDP (MCR-171): use `memory::tests::net`. Every test Unix socket goes below `ipc::test_socket_dir`.
 - No test reaches the Keychain or the live service: `Memory::open` takes an in-memory vault under `cfg(test)`; no test calls the `memory_connect` op.
 - `apply_hook`, `apply_look` and `cockpit.rs` are pure: test state changes there.
-- A separate run (`scripts/cockpit-demo`) keeps its home's `Library/LaunchAgents` a regular file and `background.state` `stopped`.
+- A separate run (`scripts/cockpit-demo`) keeps its `Library/LaunchAgents` a regular file and `background.state` `stopped`.
 
 ## Map
 
-- `src-tauri/src/`: `main.rs` (commands, access allowlist), `runner.rs` (PTYs, outlives the app), `harness.rs` (service: state, tasks, MCP), `agents.rs` (adapters), `profiles.rs`, `cockpit.rs`, `memory.rs`, `slack.rs`, `banner.rs`, `git.rs`, `sessions.rs` (Journal index).
-- `src/`: `App.tsx`, `components/` (`SessionWorkspace`, `LiveWorkspace`, `TerminalPane`), `utils/harness.ts` (IPC), `utils/commands.ts` (every command and shortcut; `run` safe when `enabled` is false).
+- `src-tauri/src/`: `main.rs` (commands, access), `runner.rs` (PTYs), `harness.rs` (service), `agents.rs` (adapters), `profiles.rs`, `cockpit.rs`, `memory.rs`, `slack.rs`, `banner.rs`.
+- `src/`: `components/` (`LiveWorkspace`, `TerminalPane`), `utils/harness.ts` (IPC), `utils/commands.ts` (every command and shortcut; `run` safe when `enabled` is false).
 - `packages/`: a squashed `git subtree` of `lambda-house/mdviewer-mj`: change it there first (`packages/README.md`). Shared code imports nothing from the app; harness features stay in `src/`; app CSS never targets `ui-*` classes.
-- Zustand stores persist to localStorage; actions that can fail return `{ success, error? }`. Colours and sizes are `@lambda-house/tokens` variables.
+- Zustand actions that can fail return `{ success, error? }`; colours and sizes are `@lambda-house/tokens` variables.
