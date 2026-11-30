@@ -304,9 +304,22 @@ pub fn claude_hook_command(exe: &str, event: &str, windows: bool) -> String {
     }
 }
 
+/// The per-launch Claude files (hooks, MCP servers) of a kind of session.
+/// Without memory (MCR-246) they have names of their own, so two launches
+/// around a change of the memory switch never read each other's.
+pub fn claude_file_names(supervisor: bool, memory: bool) -> (&'static str, &'static str) {
+    match (supervisor, memory) {
+        (false, true) => ("claude-hooks.json", "claude-mcp.json"),
+        (true, true) => ("claude-supervisor-hooks.json", "claude-supervisor-mcp.json"),
+        (false, false) => ("claude-hooks-no-memory.json", "claude-mcp-no-memory.json"),
+        (true, false) => ("claude-supervisor-hooks-no-memory.json", "claude-supervisor-mcp-no-memory.json"),
+    }
+}
+
 /// Claude Code hooks for one launch (`--settings`): each reports to this
 /// service and prints nothing, so it never changes what the agent does.
-pub fn claude_settings(exe: &str, supervisor: bool) -> Value {
+/// `memory`: memory is turned on (MCR-246), and its server allowed.
+pub fn claude_settings(exe: &str, supervisor: bool, memory: bool) -> Value {
     let hook = |event: &str| json!([{ "hooks": [{ "type": "command", "command": claude_hook_command(exe, event, cfg!(windows)), "timeout": 5 }] }]);
     let mut hooks = serde_json::Map::new();
     for event in ["SessionStart", "UserPromptSubmit", "PostToolUse", "Notification", "Stop"] {
@@ -315,8 +328,12 @@ pub fn claude_settings(exe: &str, supervisor: bool) -> Value {
     // The harness tools need no approval: they only reach other sessions' inboxes.
     // The memory tools need none either (owner's decision of 2026-11-19, MCR-49):
     // they read and write the connected memory and run nothing here. The rule names
-    // our server only: `mcr-memory` is not a name a person's own server has (MCR-80)
-    let mut allow = vec![format!("mcp__{AGENT_SERVER}"), format!("mcp__{}", memory::SERVER)];
+    // our server only: `mcr-memory` is not a name a person's own server has (MCR-80).
+    // While memory is off it is not passed (MCR-246), and so not allowed either
+    let mut allow = vec![format!("mcp__{AGENT_SERVER}")];
+    if memory {
+        allow.push(format!("mcp__{}", memory::SERVER));
+    }
     if supervisor {
         // D5: the supervisor has the harness without a question per tool, except
         // typing into a terminal: that can run any command, so the operator is asked
@@ -328,10 +345,13 @@ pub fn claude_settings(exe: &str, supervisor: bool) -> Value {
 }
 
 /// Claude Code MCP config for one launch (`--mcp-config`): the harness tools
-/// and the memory server. Both are bridges to this service; neither entry
-/// carries a credential.
-pub fn claude_mcp(exe: &str, supervisor: bool) -> Value {
-    let mut servers = json!({ AGENT_SERVER: { "command": exe, "args": ["--harness-mcp"] }, memory::SERVER: { "command": exe, "args": ["--memory-mcp"] } });
+/// and, while memory is turned on (MCR-246), the memory server. Both are
+/// bridges to this service; neither entry carries a credential.
+pub fn claude_mcp(exe: &str, supervisor: bool, memory: bool) -> Value {
+    let mut servers = json!({ AGENT_SERVER: { "command": exe, "args": ["--harness-mcp"] } });
+    if memory {
+        servers[memory::SERVER] = json!({ "command": exe, "args": ["--memory-mcp"] });
+    }
     if supervisor {
         servers[SUPERVISOR_SERVER] = json!({ "command": exe, "args": ["--supervise"] });
     }
@@ -4124,20 +4144,22 @@ impl Harness {
         }
         let assigner = req["by"].as_str().unwrap_or("").to_string();
         let exe = std::env::current_exe().map_err(|e| e.to_string())?.display().to_string();
-        for (name, content) in agent.files(&exe, supervisor) {
+        // Asked once for the launch: the files and the command line agree (MCR-246)
+        let memory = self.memory.on();
+        for (name, content) in agent.files(&exe, supervisor, memory) {
             let path = self.dir.join(name);
             if std::fs::read(&path).ok().as_deref() != Some(content.as_bytes()) {
                 std::fs::create_dir_all(path.parent().unwrap_or(&self.dir)).map_err(|e| e.to_string())?;
                 std::fs::write(&path, content).map_err(|e| e.to_string())?;
             }
         }
-        let settings = self.dir.join(if supervisor { "claude-supervisor-hooks.json" } else { "claude-hooks.json" });
-        let mcp = self.dir.join(if supervisor { "claude-supervisor-mcp.json" } else { "claude-mcp.json" });
+        let (settings, mcp) = claude_file_names(supervisor, memory);
+        let (settings, mcp) = (self.dir.join(settings), self.dir.join(mcp));
         // A session with a role gets the plugin with its role skill too (agent-mcr:role);
         // the bare root Supervisor gets the supervisor's (16647 M5)
         let role = chosen.as_ref().map(|c| c.profile.role.as_str()).or(supervisor.then_some("supervisor"));
         let plugin = match role {
-            Some(role) if agent.files(&exe, supervisor).iter().any(|(name, _)| name.starts_with("claude-plugin/")) => {
+            Some(role) if agent.files(&exe, supervisor, memory).iter().any(|(name, _)| name.starts_with("claude-plugin/")) => {
                 let folder = self.dir.join(format!("claude-plugin-{role}"));
                 crate::profiles::write_tree(&folder, &role_plugin(role))?;
                 folder
@@ -4236,6 +4258,7 @@ impl Harness {
             codex_ports,
             ports_refused,
             network_off_checked,
+            memory,
         };
         let (argv, mut spawn_env) = launch_for(&launch)?;
         // The text launched is kept, so a restart starts the same version (L5)
@@ -8395,7 +8418,7 @@ mod tests {
             let argv = argv_for(&launch("claude")).unwrap();
             assert_eq!(&argv[1..4], &["-l", "-i", "-c"]);
         }
-        let hooks = claude_settings("/Apps/Agent MCR.app/agent-mcr", false);
+        let hooks = claude_settings("/Apps/Agent MCR.app/agent-mcr", false, true);
         #[cfg(unix)]
         assert_eq!(hooks["hooks"]["Stop"][0]["hooks"][0]["command"], "'/Apps/Agent MCR.app/agent-mcr' --harness-hook Stop");
         #[cfg(windows)]
@@ -8651,6 +8674,62 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// MCR-246 (b): a session gets the memory server, and its allow rule,
+    /// only while memory is turned on; the Claude files of the two kinds
+    /// have names of their own
+    #[test]
+    #[cfg(unix)]
+    fn a_launch_has_the_memory_server_only_while_memory_is_on() {
+        let dir = socket_test_dir("mcr-mem-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dunce::canonicalize(&dir).unwrap().display().to_string();
+        let listener = Listener::bind(dir.join("runner.sock")).unwrap();
+        let spawned: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let seen = spawned.clone();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let out = match req["op"].as_str().unwrap() {
+                    "stop-test" => break,
+                    "hello" => json!({"protocol": runner::PROTOCOL}),
+                    "spawn" => {
+                        seen.lock().unwrap().push(req.clone());
+                        json!({})
+                    }
+                    "list" => json!({ "sessions": seen.lock().unwrap().iter().map(|r| json!({"id": r["id"], "cwd": r["cwd"], "meta": r["meta"]})).collect::<Vec<_>>() }),
+                    _ => json!({}),
+                };
+                writeln!(stream, "{out}").unwrap();
+            }
+        });
+        let h = Harness::open(&dir);
+        let line = |i: usize| spawned.lock().unwrap()[i]["argv"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect::<Vec<_>>().join(" ");
+        let file = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        // A fresh install: memory off
+        assert!(!h.memory.on());
+        h.tool("session_create", &json!({"profile": "claude", "cwd": cwd})).unwrap();
+        h.tool("session_create", &json!({"profile": "codex", "cwd": cwd})).unwrap();
+        let (claude, codex) = (line(0), line(1));
+        assert!(claude.contains("/claude-mcp-no-memory.json") && claude.contains("/claude-hooks-no-memory.json"), "{claude}");
+        assert!(!file("claude-mcp-no-memory.json").contains("mcr-memory") && !file("claude-hooks-no-memory.json").contains("mcr-memory"));
+        assert!(codex.contains("mcp_servers.mcr.command") && !codex.contains("mcr-memory"), "{codex}");
+        // Turned on: the server and its allow rule come with every launch
+        h.memory.switch(true);
+        h.tool("session_create", &json!({"profile": "claude", "cwd": cwd})).unwrap();
+        h.tool("session_create", &json!({"profile": "codex", "cwd": cwd})).unwrap();
+        let (claude, codex) = (line(2), line(3));
+        assert!(claude.contains("/claude-mcp.json") && claude.contains("/claude-hooks.json"), "{claude}");
+        assert!(file("claude-mcp.json").contains("\"mcr-memory\"") && file("claude-hooks.json").contains("mcp__mcr-memory"));
+        assert!(codex.contains("mcp_servers.mcr-memory.args=[\"--memory-mcp\"]"), "{codex}");
+        let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
+        writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
+        server.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     #[cfg(unix)]
     fn auto_mode_trusts_promoted_claude_sessions_before_spawn() {
@@ -8742,9 +8821,11 @@ mod tests {
             assert_eq!(*trusted, expected_auto, "{line}");
             assert_eq!(line.matches("'--permission-mode'").count(), 1, "{line}");
             assert!(line.contains(&format!("'--permission-mode' '{mode}'")), "{line}");
-            for tool in ["mcp__teob-memory", "mcp__teob-harness", "mcp__mcr-memory", "mcp__atlassian"] {
+            for tool in ["mcp__teob-memory", "mcp__teob-harness", "mcp__atlassian"] {
                 assert_eq!(line.contains(tool), expected_auto, "{line}");
             }
+            // Memory is off here, as on a fresh install (MCR-246): its server is neither passed nor allowed
+            assert!(!line.contains("mcr-memory"), "{line}");
         }
         let first = spawned[0].0["argv"].as_array().unwrap().last().unwrap().as_str().unwrap();
         assert!(first.contains("'--allowedTools' 'Bash(git push origin *)' 'Bash(gh pr merge --merge -- *)' 'mcp__teob-memory'"));
@@ -9340,7 +9421,7 @@ mod tests {
         for name in ["cockpit_publish", "cockpit_patch", "cockpit_read"] {
             assert!(supervisor_tools()["tools"].as_array().unwrap().iter().any(|t| t["name"] == name) && agent_tools()["tools"].as_array().unwrap().iter().any(|t| t["name"] == name));
             // They run nothing, so the Supervisor has them without a question, like its other tools
-            assert!(claude_settings("/x", true)["permissions"]["allow"].as_array().unwrap().iter().any(|a| a.as_str() == Some(&format!("mcp__supervisor__{name}"))));
+            assert!(claude_settings("/x", true, true)["permissions"]["allow"].as_array().unwrap().iter().any(|a| a.as_str() == Some(&format!("mcp__supervisor__{name}"))));
             assert!(REPORT_GUIDE.contains(name), "{name} is not explained");
         }
         // Only the Supervisor is offered the order and another session's part
@@ -9693,16 +9774,26 @@ mod tests {
     fn launches_carry_the_harness_tools() {
         let claude = command_line(&Launch { mcp: "/cfg dir/claude-mcp.json", ..launch("claude") }).unwrap();
         assert_eq!(claude, "exec claude --permission-mode acceptEdits --mcp-config '/cfg dir/claude-mcp.json' --settings '/cfg dir/claude-hooks.json'");
-        let codex = command_line(&launch("codex")).unwrap();
+        let codex = command_line(&Launch { memory: true, ..launch("codex") }).unwrap();
         assert!(codex.contains(" -c 'mcp_servers.mcr.command=\"/Apps/Agent MCR.app/agent-mcr\"' -c 'mcp_servers.mcr.args=[\"--harness-mcp\"]'"), "{codex}");
-        assert_eq!(claude_settings("/x", false)["permissions"]["allow"], json!(["mcp__mcr", "mcp__mcr-memory"]));
-        assert_eq!(claude_mcp("/x", false)["mcpServers"]["mcr"]["args"][0], "--harness-mcp");
-        // The memory server comes with every launch, the Supervisor's too, as a bridge: a program and one flag
+        assert_eq!(claude_settings("/x", false, true)["permissions"]["allow"], json!(["mcp__mcr", "mcp__mcr-memory"]));
+        assert_eq!(claude_mcp("/x", false, true)["mcpServers"]["mcr"]["args"][0], "--harness-mcp");
+        // While memory is on the memory server comes with every launch, the Supervisor's too, as a bridge: a program and one flag
         assert!(codex.contains("' -c 'mcp_servers.mcr-memory.command=\"/Apps/Agent MCR.app/agent-mcr\"' -c 'mcp_servers.mcr-memory.args=[\"--memory-mcp\"]'"), "{codex}");
         for supervisor in [false, true] {
-            assert_eq!(claude_mcp("/x", supervisor)["mcpServers"]["mcr-memory"], json!({"command": "/x", "args": ["--memory-mcp"]}));
-            assert!(claude_settings("/x", supervisor)["permissions"]["allow"].as_array().unwrap().contains(&json!("mcp__mcr-memory")));
+            assert_eq!(claude_mcp("/x", supervisor, true)["mcpServers"]["mcr-memory"], json!({"command": "/x", "args": ["--memory-mcp"]}));
+            assert!(claude_settings("/x", supervisor, true)["permissions"]["allow"].as_array().unwrap().contains(&json!("mcp__mcr-memory")));
         }
+        // While it is off (MCR-246, a fresh install) no launch has the server or its allow rule,
+        // so a person's own server of that name is never pre-approved (MCR-80)
+        let codex = command_line(&launch("codex")).unwrap();
+        assert!(codex.contains("mcp_servers.mcr.command") && !codex.contains("mcr-memory"), "{codex}");
+        for supervisor in [false, true] {
+            assert!(!claude_mcp("/x", supervisor, false).to_string().contains("mcr-memory"));
+            assert!(!claude_settings("/x", supervisor, false).to_string().contains("mcr-memory"));
+            assert_eq!(claude_mcp("/x", supervisor, false)["mcpServers"]["mcr"]["args"][0], "--harness-mcp");
+        }
+        assert_eq!(claude_settings("/x", false, false)["permissions"]["allow"], json!(["mcp__mcr"]));
         // Every agent kind is told about its peers, and Claude gets the skill
         let told = command_line(&Launch { plugin: "/cfg dir/claude-plugin", note: true, ..launch("claude") }).unwrap();
         assert!(told.contains(" --plugin-dir '/cfg dir/claude-plugin' --append-system-prompt 'You run in a terminal hosted by Agent MCR"), "{told}");
@@ -9726,9 +9817,9 @@ mod tests {
             assert!(PEER_NOTE.contains(name) || PEER_GUIDE.contains(name) || REPORT_GUIDE.contains(name), "{name} is not explained");
         }
         // Only the supervisor session is given the supervisor tools
-        assert!(claude_mcp("/x", false)["mcpServers"]["supervisor"].is_null());
-        assert_eq!(claude_mcp("/x", true)["mcpServers"]["supervisor"]["args"][0], "--supervise");
-        let allow = claude_settings("/x", true)["permissions"]["allow"].clone();
+        assert!(claude_mcp("/x", false, true)["mcpServers"]["supervisor"].is_null());
+        assert_eq!(claude_mcp("/x", true, false)["mcpServers"]["supervisor"]["args"][0], "--supervise");
+        let allow = claude_settings("/x", true, false)["permissions"]["allow"].clone();
         let allow: Vec<&str> = allow.as_array().unwrap().iter().filter_map(|a| a.as_str()).collect();
         assert!(allow.contains(&"mcp__mcr") && allow.contains(&"mcp__supervisor__task_assign"));
         // Typing into a terminal can run any command: the operator is asked each time
