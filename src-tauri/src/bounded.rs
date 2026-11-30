@@ -9,12 +9,14 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// Why a run gave nothing: callers turn these into their own fixed words
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fault {
     /// The program could not be started
     NotStarted,
-    /// The deadline came first; the whole group was killed
-    Timeout,
+    /// The deadline came first; the whole group was killed. `out` is what
+    /// stdout gave before that: a caller that trusts only whole lines it can
+    /// recognise may still use them, any other caller ignores it
+    Timeout { out: String },
 }
 
 /// What a run printed on stdout, at most `max_output` bytes, and whether
@@ -62,7 +64,7 @@ pub fn run(argv: &[String], cwd: Option<&Path>, env: &[(String, String)], until:
         if left.is_zero() {
             kill_group();
             let _ = child.wait();
-            return Err(Fault::Timeout);
+            return Err(Fault::Timeout { out: String::from_utf8_lossy(&out).into_owned() });
         }
         if !eof {
             let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
@@ -140,7 +142,9 @@ mod tests {
         let ran = run(&sh("echo one; sleep 30 & exit 0"), None, &[], Instant::now() + Duration::from_secs(2), MAX).unwrap();
         assert!(ran.success && ran.out == "one\n" && started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
         let started = Instant::now();
-        assert_eq!(run(&sh("sleep 30"), None, &[], Instant::now() + Duration::from_millis(300), MAX).err(), Some(Fault::Timeout));
+        assert_eq!(run(&sh("sleep 30"), None, &[], Instant::now() + Duration::from_millis(300), MAX).err(), Some(Fault::Timeout { out: String::new() }));
+        // What came before the deadline comes with the fault
+        assert_eq!(run(&sh("echo early; sleep 30"), None, &[], Instant::now() + Duration::from_millis(500), MAX).err(), Some(Fault::Timeout { out: "early\n".to_owned() }));
         assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
         // The environment and folder are the session's
         let dir = tempfile::tempdir().unwrap();

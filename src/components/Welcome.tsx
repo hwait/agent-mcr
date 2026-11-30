@@ -104,11 +104,14 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
   const [check, setCheck] = useState<AgentCheck | null>(null);
   const mounted = useRef(true);
   useEffect(() => () => { mounted.current = false; }, []);
-  const runCheck = useCallback(() => {
-    setCheck(null);
+  // Check again keeps what the last check said on screen, busy, until the new answer (review 17763 P3.2)
+  const [checking, setChecking] = useState(false);
+  const runCheck = useCallback((again = false) => {
+    if (again) setChecking(true); else setCheck(null);
     Promise.resolve().then(() => harnessApi.agentCheck())
       .then(c => { if (mounted.current) setCheck(c ?? UNCHECKED); })
-      .catch(() => { if (mounted.current) setCheck(UNCHECKED); });
+      .catch(() => { if (mounted.current) setCheck(UNCHECKED); })
+      .finally(() => { if (mounted.current) setChecking(false); });
   }, []);
   // Asked once while the card shows, and again on Check again; never later
   const asked = useRef(false);
@@ -172,7 +175,7 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
   if (result && !found.length) {
     const shell = result.shell || 'not POSIX';
     const terminalInstead = async () => { const dir = await pick(); if (dir && terminal) onStart(terminal.id, dir); };
-    return <div className="hs-gate hs-welcome" role="region" aria-label="Welcome">
+    return <div className="hs-gate hs-welcome" role="region" aria-label="Welcome" aria-busy={checking}>
       {notifications}
       <strong>No Claude Code or Codex found</strong>
       <p>Agent MCR runs the coding agents you install yourself. Install one in Terminal, then click Check again:</p>
@@ -183,7 +186,7 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
       <p>Using Claude Desktop? It does not add the <code>claude</code> command. Install Claude Code and sign in with the same Claude account.</p>
       {!result.posix && <p className="hs-welcome-shell">Your login shell is {shell}. Agent MCR starts agents through zsh, so a PATH set only in {shell}'s configuration is not seen. Add the folder to ~/.zprofile as well.</p>}
       <div className="hs-welcome-go">
-        <Button variant="primary" size="sm" onClick={runCheck}>Check again</Button>
+        <Button variant="primary" size="sm" disabled={checking} onClick={() => runCheck(true)}>{checking ? 'Checking…' : 'Check again'}</Button>
         {terminal && <Button variant="secondary" size="sm" disabled={starting} onClick={() => void terminalInstead()}>Open a terminal instead…</Button>}
       </div>
       {error && <div className="hs-error" role="alert">{error}</div>}

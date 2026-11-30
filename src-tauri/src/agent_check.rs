@@ -95,8 +95,11 @@ pub fn script(nonce: &str) -> String {
 
 /// What the shell said with this nonce: its PATH (the first such line) and
 /// the agent names that are shell functions. Lines with another nonce, and
-/// everything else a startup file printed, are ignored.
+/// everything else a startup file printed, are ignored, and so is a last
+/// line without its newline: output cut at a deadline or a size limit may
+/// end in the middle of the PATH.
 pub fn parse(out: &str, nonce: &str) -> Option<(String, Vec<&'static str>)> {
+    let out = &out[..out.rfind('\n').map_or(0, |end| end + 1)];
     let tagged = |line: &str, tag: &str| -> Option<String> {
         let line = line.strip_suffix('\r').unwrap_or(line);
         line.strip_prefix(tag)?.strip_prefix(' ')?.strip_prefix(nonce)?.strip_prefix(' ').map(str::to_owned)
@@ -106,9 +109,22 @@ pub fn parse(out: &str, nonce: &str) -> Option<(String, Vec<&'static str>)> {
     Some((path, functions))
 }
 
-/// The first executable file `name` in an absolute entry of `path`
-pub fn search(path: &str, name: &str) -> Option<PathBuf> {
-    path.split(':').take(MAX_ENTRIES).filter(|dir| dir.starts_with('/')).map(|dir| Path::new(dir).join(name)).find(|file| executable(file))
+/// The first executable file `name` in an absolute entry of `path`. With
+/// `home` (the line runs in bash, whose `exec` expands it; zsh's and dash's
+/// do not, tried on 30 Nov 2026), an entry `~` or `~/…` is read below that
+/// folder; `~user` is skipped like any other relative entry.
+pub fn search(path: &str, name: &str, home: Option<&Path>) -> Option<PathBuf> {
+    let home = home.filter(|h| h.is_absolute());
+    path.split(':')
+        .take(MAX_ENTRIES)
+        .filter_map(|dir| match (dir, home) {
+            ("~", Some(home)) => Some(home.to_path_buf()),
+            (_, Some(home)) if dir.starts_with("~/") => Some(home.join(&dir[2..])),
+            _ if dir.starts_with('/') => Some(PathBuf::from(dir)),
+            _ => None,
+        })
+        .map(|dir| dir.join(name))
+        .find(|file| executable(file))
 }
 
 #[cfg(unix)]
@@ -177,9 +193,10 @@ pub fn version_of(out: &str) -> Option<String> {
 
 /// The check with its shell line and deadlines given: `argv` runs the
 /// script (the login shell, or a fake in tests), `shell` is the login
-/// shell's path, as the account names it
+/// shell's path, as the account names it, and `home` the HOME the shell
+/// inherits
 #[cfg(unix)]
-pub fn check_with(argv: &[String], nonce: &str, shell: &str, shell_deadline: Duration, version_deadline: Duration) -> Check {
+pub fn check_with(argv: &[String], nonce: &str, shell: &str, home: Option<&Path>, shell_deadline: Duration, version_deadline: Duration) -> Check {
     use crate::bounded::{run, Fault};
     use std::time::Instant;
     let name = Path::new(shell).file_name().and_then(|n| n.to_str()).unwrap_or("").to_owned();
@@ -188,16 +205,24 @@ pub fn check_with(argv: &[String], nonce: &str, shell: &str, shell_deadline: Dur
     let env: Vec<(String, String)> = crate::runner::pty_env().into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
     let said = match run(argv, Some(Path::new("/")), &env, Instant::now() + shell_deadline, MAX_OUTPUT) {
         Ok(ran) => parse(&ran.out, nonce),
-        Err(Fault::Timeout) => {
-            answer.checked = Checked::Timeout;
-            return answer;
-        }
+        // The PATH line may have come before the deadline, from a shell whose
+        // startup left a process holding stdout: a whole line with this nonce counts
+        Err(Fault::Timeout { out }) => match parse(&out, nonce) {
+            Some(said) => Some(said),
+            None => {
+                answer.checked = Checked::Timeout;
+                return answer;
+            }
+        },
         Err(Fault::NotStarted) => None,
     };
     let Some((path, functions)) = said else { return answer };
     answer.checked = Checked::Done;
-    // A function runs only where the line runs in zsh: the agent line's shell, not the account's
-    let zsh = argv.first().and_then(|a| Path::new(a).file_name()).is_some_and(|n| n == "zsh");
+    // A function runs only where the line runs in zsh, and `~` in PATH is read only by bash:
+    // the agent line's shell, not the account's
+    let line_shell = argv.first().and_then(|a| Path::new(a).file_name()).and_then(|n| n.to_str()).unwrap_or("");
+    let zsh = line_shell == "zsh";
+    let home = home.filter(|_| line_shell == "bash");
     let until = Instant::now() + version_deadline;
     let functions = &functions;
     std::thread::scope(|scope| {
@@ -205,7 +230,7 @@ pub fn check_with(argv: &[String], nonce: &str, shell: &str, shell_deadline: Dur
             .agents
             .iter_mut()
             .map(|found| {
-                let program = search(&path, found.id);
+                let program = search(&path, found.id, home);
                 let path = &path;
                 scope.spawn(move || {
                     found.function = zsh && functions.contains(&found.id);
@@ -231,7 +256,8 @@ pub fn check() -> Check {
     let nonce = crate::runner::random_id();
     let shell = crate::harness::login_shell();
     let argv = crate::harness::login_argv(script(&nonce));
-    check_with(&argv, &nonce, &shell, SHELL_DEADLINE, VERSION_DEADLINE)
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    check_with(&argv, &nonce, &shell, home.as_deref(), SHELL_DEADLINE, VERSION_DEADLINE)
 }
 
 /// Not checked outside Unix: Windows launches through cmd.exe, and its
@@ -256,6 +282,9 @@ mod tests {
         assert_eq!(parse("AMCR-PATH abc /bin\r\n", "abc").unwrap().0, "/bin");
         assert_eq!(parse("nothing here\n", "abc"), None);
         assert_eq!(parse("AMCR-PATH abcd /bin\n", "abc"), None);
+        // A last line without its newline may be a PATH cut short: it does not count
+        assert_eq!(parse("AMCR-PATH abc /usr/bi", "abc"), None);
+        assert_eq!(parse("AMCR-PATH abc /bin\nAMCR-FN abc claude", "abc"), Some(("/bin".to_owned(), vec![])));
     }
 
     #[test]
@@ -308,7 +337,13 @@ mod tests {
         /// A stand-in for the login shell, called as `<shell> -l -i -c <script>`:
         /// it prints startup noise, points PATH at `path` and runs the script
         fn fake_shell(dir: &Path, path: &str, before: &str) -> Vec<String> {
-            let shell = script_file(dir, "zsh", &format!("echo 'Last login: Mon'\nprintf 'no newline'\n{before}\nPATH='{path}'\nshift 3\neval \"$1\""));
+            fake_shell_named(dir, "zsh", path, before, "")
+        }
+
+        /// The same, named as a shell (the agent line's shell decides functions
+        /// and `~`), with commands after the script too
+        fn fake_shell_named(dir: &Path, name: &str, path: &str, before: &str, after: &str) -> Vec<String> {
+            let shell = script_file(dir, name, &format!("echo 'Last login: Mon'\nprintf 'no newline'\n{before}\nPATH='{path}'\nshift 3\neval \"$1\"\n{after}"));
             let nonce = "n0nce";
             vec![shell.display().to_string(), "-l".into(), "-i".into(), "-c".into(), script(nonce)]
         }
@@ -324,7 +359,7 @@ mod tests {
             std::fs::create_dir(&bin).unwrap();
             script_file(&bin, "claude", "echo '2.1.326 (Claude Code)'");
             let argv = fake_shell(dir.path(), &format!("relative:{}:/usr/bin:/bin", bin.display()), "");
-            let check = check_with(&argv, "n0nce", "/bin/zsh", Duration::from_secs(4), Duration::from_secs(3));
+            let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_secs(4), Duration::from_secs(3));
             assert_eq!(check.checked, Checked::Done);
             assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", false, None)]);
             assert_eq!(check.agents[0].path.as_deref(), Some(bin.join("claude").display().to_string().as_str()));
@@ -343,30 +378,83 @@ mod tests {
             std::fs::write(b.join("claude"), "#!/bin/sh\necho 9.9.9\n").unwrap();
             script_file(&c, "claude", "echo 1.0.0");
             let path = format!(":.:{}:{}:{}", a.display(), b.display(), c.display());
-            assert_eq!(search(&path, "claude"), Some(c.join("claude")));
-            assert_eq!(search(&path, "codex"), None);
-            assert_eq!(search("", "claude"), None);
+            assert_eq!(search(&path, "claude", None), Some(c.join("claude")));
+            assert_eq!(search(&path, "codex", None), None);
+            assert_eq!(search("", "claude", None), None);
         }
 
         #[test]
         fn a_shell_that_prints_no_path_gives_no_answer() {
             let dir = tempfile::tempdir().unwrap();
             let argv = fake_shell(dir.path(), "/usr/bin", "exit 0");
-            let check = check_with(&argv, "n0nce", "/bin/zsh", Duration::from_secs(4), Duration::from_secs(3));
+            let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_secs(4), Duration::from_secs(3));
             assert_eq!(check.checked, Checked::NoAnswer);
             assert_eq!(ids(&check), [("claude", false, None), ("codex", false, None)]);
-            let gone = check_with(&["/nonexistent/shell".to_owned()], "n0nce", "/bin/zsh", Duration::from_secs(1), Duration::from_secs(1));
+            let gone = check_with(&["/nonexistent/shell".to_owned()], "n0nce", "/bin/zsh", None, Duration::from_secs(1), Duration::from_secs(1));
             assert_eq!(gone.checked, Checked::NoAnswer);
         }
 
         #[test]
         fn a_slow_shell_times_out_within_its_deadline() {
             let dir = tempfile::tempdir().unwrap();
-            let argv = fake_shell(dir.path(), "/usr/bin", "sleep 30");
+            // The shell leaves a child behind in its group, then hangs itself
+            let pid_file = dir.path().join("pid");
+            let argv = fake_shell(dir.path(), "/usr/bin", &format!("echo $$ > '{}'\nsleep 30 &\nsleep 30", pid_file.display()));
             let started = Instant::now();
-            let check = check_with(&argv, "n0nce", "/bin/zsh", Duration::from_millis(400), Duration::from_secs(1));
+            let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_millis(400), Duration::from_secs(1));
             assert_eq!(check.checked, Checked::Timeout);
             assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+            // Its whole process group is gone: the shell was the group's leader (its pid is the group's id)
+            let group: libc::pid_t = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+            assert!(group_gone(group), "process group {group} still has members");
+        }
+
+        /// Whether no process of group `group` is left; one reparented to init may take a moment to be reaped
+        fn group_gone(group: libc::pid_t) -> bool {
+            let until = Instant::now() + Duration::from_secs(2);
+            loop {
+                // SAFETY: signal 0 only asks whether the group has members
+                let alive = unsafe { libc::killpg(group, 0) } == 0;
+                if !alive || Instant::now() > until {
+                    return !alive;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        #[test]
+        fn a_path_line_read_before_the_deadline_counts() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            script_file(&bin, "claude", "echo 2.1.326");
+            // The script ran and printed its line, then something keeps the shell from ending
+            let argv = fake_shell_named(dir.path(), "zsh", &bin.display().to_string(), "", "/bin/sleep 30");
+            let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_millis(600), Duration::from_secs(3));
+            assert_eq!(check.checked, Checked::Done);
+            assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", false, None)]);
+        }
+
+        #[test]
+        fn a_tilde_in_path_is_read_as_home_only_where_the_line_runs_in_bash() {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("home");
+            std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+            script_file(&home.join(".local/bin"), "claude", "echo 2.1.326");
+            script_file(&home, "codex", "echo 0.172.0");
+            // As bash's exec reads them: "~/…" and "~" below HOME, "~user/…" not at all
+            assert_eq!(search("~nobody/bin:~/.local/bin", "claude", Some(&home)), Some(home.join(".local/bin/claude")));
+            assert_eq!(search("~", "codex", Some(&home)), Some(home.join("codex")));
+            assert_eq!(search("~/.local/bin", "claude", None), None);
+            assert_eq!(search("~/.local/bin", "claude", Some(Path::new("relative"))), None);
+            let path = "~/.local/bin:~:/usr/bin";
+            let bash = fake_shell_named(dir.path(), "bash", path, "", "");
+            let check = check_with(&bash, "n0nce", "/bin/bash", Some(&home), Duration::from_secs(4), Duration::from_secs(3));
+            assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", true, Some("0.172.0"))]);
+            // zsh's exec reads "~" in PATH as a folder named "~": nothing is found there
+            let zsh = fake_shell_named(dir.path(), "zsh", path, "", "");
+            let check = check_with(&zsh, "n0nce", "/bin/zsh", Some(&home), Duration::from_secs(4), Duration::from_secs(3));
+            assert_eq!(ids(&check), [("claude", false, None), ("codex", false, None)]);
         }
 
         #[test]
@@ -378,7 +466,7 @@ mod tests {
             script_file(&bin, "claude", "echo 'Claude Code, no number'");
             let argv = fake_shell(dir.path(), &bin.display().to_string(), "");
             let started = Instant::now();
-            let check = check_with(&argv, "n0nce", "/bin/zsh", Duration::from_secs(4), Duration::from_millis(500));
+            let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_secs(4), Duration::from_millis(500));
             assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
             assert_eq!(ids(&check), [("claude", true, None), ("codex", true, None)]);
         }
@@ -388,14 +476,14 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             // The fake shell prints the function line itself: /bin/sh has no typeset -f
             let argv = fake_shell(dir.path(), "/usr/bin", "printf '\\nAMCR-FN n0nce claude\\n'");
-            let check = check_with(&argv, "n0nce", "/bin/zsh", Duration::from_secs(4), Duration::from_secs(1));
+            let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_secs(4), Duration::from_secs(1));
             assert!(check.agents[0].function && check.agents[0].path.is_none());
             // The same answer from a shell that is not zsh: bash's exec runs no function
             let bash = dir.path().join("bash");
             std::fs::copy(dir.path().join("zsh"), &bash).unwrap();
             let mut argv = argv;
             argv[0] = bash.display().to_string();
-            let check = check_with(&argv, "n0nce", "/bin/bash", Duration::from_secs(4), Duration::from_secs(1));
+            let check = check_with(&argv, "n0nce", "/bin/bash", None, Duration::from_secs(4), Duration::from_secs(1));
             assert!(!check.agents[0].function);
         }
 
@@ -414,7 +502,7 @@ mod tests {
         fn a_login_shell_that_is_not_posix_is_named_for_the_card() {
             let dir = tempfile::tempdir().unwrap();
             let argv = fake_shell(dir.path(), "/usr/bin", "");
-            let check = check_with(&argv, "n0nce", "/opt/homebrew/bin/fish", Duration::from_secs(4), Duration::from_secs(1));
+            let check = check_with(&argv, "n0nce", "/opt/homebrew/bin/fish", None, Duration::from_secs(4), Duration::from_secs(1));
             assert_eq!((check.shell.as_str(), check.posix), ("fish", false));
             // Its agent lines go to zsh, as a session's do
             assert!(!crate::harness::posix_shell("/usr/local/bin/fish") && crate::harness::posix_shell("/bin/zsh") && crate::harness::posix_shell("/bin/bash"));

@@ -231,7 +231,7 @@ use crate::bounded::Ran;
 /// `bounded::run` with this check's fixed words for its two faults
 fn run_bounded(argv: &[String], cwd: Option<&Path>, env: &[(String, String)], until: Instant) -> Result<Ran, &'static str> {
     crate::bounded::run(argv, cwd, env, until, MAX_OUTPUT).map_err(|fault| match fault {
-        crate::bounded::Fault::Timeout => TIMEOUT,
+        crate::bounded::Fault::Timeout { .. } => TIMEOUT,
         crate::bounded::Fault::NotStarted => NOT_STARTED,
     })
 }

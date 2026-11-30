@@ -191,11 +191,18 @@ describe('the card', () => {
     expect(harnessApi.copyText).toHaveBeenLastCalledWith('brew install --cask codex');
     await act(async () => button('Open a terminal instead…')!.click()); await flush();
     expect(calls.start).toHaveBeenCalledWith('shell', '/Users/me/work/app');
-    // Installed meanwhile: Check again leads to step 2
-    vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(false, true));
+    // Installed meanwhile: while Check again runs the screen stays, busy; then step 2
+    let answer: (c: AgentCheck) => void = () => {};
+    vi.mocked(harnessApi.agentCheck).mockReturnValue(new Promise(resolve => { answer = resolve; }));
     await act(async () => button('Check again')!.click()); await flush();
     expect(harnessApi.agentCheck).toHaveBeenCalledTimes(2);
+    expect(card()!.querySelector('strong')!.textContent).toBe('No Claude Code or Codex found');
+    expect(card()!.getAttribute('aria-busy')).toBe('true');
+    expect(button('Checking…')!.disabled).toBe(true);
+    expect(button('Check again')).toBeUndefined();
+    await act(async () => answer(checked(false, true))); await flush();
     expect(card()!.querySelector('strong')!.textContent).toBe('Start your first session');
+    expect(card()!.getAttribute('aria-busy')).toBeNull();
   });
 
   it('no agent found with a login shell that is not POSIX: says where PATH is read', async () => {
