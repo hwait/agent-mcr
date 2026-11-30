@@ -109,6 +109,33 @@ pub fn trust_cwd(config: &Path, cwd: &Path) -> Result<(), String> {
     update_trust(config, &key).map_err(|e| format!("Cannot record Claude folder trust in {}: {e}", config.display()))
 }
 
+// Windows refuses a file or folder for a moment while another handle holds it
+// (MCR-166): MoveFileEx will not replace a target that any handle has open,
+// FILE_SHARE_DELETE or not; a name that is delete-pending (the lock folder
+// being removed while a handle is still open on it) answers ERROR_ACCESS_DENIED
+// to every open and to mkdir; and a handle without the share flags we need
+// answers ERROR_SHARING_VIOLATION. Antivirus scans and Claude Code reading
+// or replacing .claude.json hold such handles. A refusal of that kind is
+// tried again for at most SHARING_PATIENCE; elsewhere a refusal is final.
+const SHARING_PATIENCE: Duration = Duration::from_secs(1);
+const SHARING_STEP: Duration = Duration::from_millis(20);
+const ERROR_SHARING_VIOLATION: i32 = 32;
+
+fn transient(e: &io::Error) -> bool {
+    cfg!(windows)
+        && (e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
+}
+
+fn patiently<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let deadline = Instant::now() + SHARING_PATIENCE;
+    loop {
+        match op() {
+            Err(e) if transient(&e) && Instant::now() < deadline => std::thread::sleep(SHARING_STEP),
+            done => return done,
+        }
+    }
+}
+
 // Claude Code acquires <config>.lock with mkdir, then reloads the config
 // under the lock. Share that protocol across MCR launches and Claude writers.
 // Never steal a lock: a busy writer can finish and the launch can be retried.
@@ -133,9 +160,14 @@ impl ConfigLock {
                     })?;
                     return Ok(Self { path, modified, since });
                 }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                // On Windows a lock folder that its holder is removing is
+                // delete-pending for a moment, and mkdir is refused: busy too.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists || transient(&e) => {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
+                        if transient(&e) {
+                            return Err(e);
+                        }
                         return Err(io::Error::new(io::ErrorKind::TimedOut, "Claude config lock was busy for 2 seconds"));
                     }
                     std::thread::sleep(remaining.min(Duration::from_millis(25)));
@@ -156,18 +188,18 @@ impl ConfigLock {
 impl Drop for ConfigLock {
     fn drop(&mut self) {
         if self.still_held() {
-            let _ = fs::remove_dir(&self.path);
+            let _ = patiently(|| fs::remove_dir(&self.path));
         }
     }
 }
 
 fn read_config(config: &Path) -> io::Result<Option<Vec<u8>>> {
-    match fs::symlink_metadata(config) {
+    patiently(|| match fs::symlink_metadata(config) {
         Ok(meta) if meta.is_file() => fs::read(config).map(Some),
         Ok(_) => Err(io::Error::other("expected a regular file")),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
-    }
+    })
 }
 
 fn update_trust(config: &Path, key: &str) -> io::Result<()> {
@@ -193,16 +225,23 @@ fn update_trust(config: &Path, key: &str) -> io::Result<()> {
     serde_json::to_writer_pretty(tmp.as_file_mut(), &all)?;
     tmp.write_all(b"\n")?;
     tmp.as_file().sync_all()?;
-    // Also catch changes by a writer that does not follow Claude's lock.
-    if read_config(config)? != before || !lock.still_held() {
-        return Err(io::Error::other("config changed during the write, retry the launch"));
+    let deadline = Instant::now() + SHARING_PATIENCE;
+    loop {
+        // Also catch changes by a writer that does not follow Claude's lock,
+        // again before each try: the handle that refused us may be its write.
+        if read_config(config)? != before || !lock.still_held() {
+            return Err(io::Error::other("config changed during the write, retry the launch"));
+        }
+        let kept = if before.is_some() { tmp.persist(config) } else { tmp.persist_noclobber(config) };
+        match kept {
+            Ok(_) => return Ok(()),
+            Err(e) if transient(&e.error) && Instant::now() < deadline => {
+                tmp = e.file;
+                std::thread::sleep(SHARING_STEP);
+            }
+            Err(e) => return Err(e.error),
+        }
     }
-    if before.is_some() {
-        tmp.persist(config)?;
-    } else {
-        tmp.persist_noclobber(config)?;
-    }
-    Ok(())
 }
 
 type Fields = BTreeMap<String, Box<RawValue>>;
@@ -384,6 +423,33 @@ mod tests {
         assert_eq!(fs::read(&config).unwrap(), bytes);
         drop(lock);
         assert_eq!(fs::read_dir(home.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn only_windows_waits_out_a_refusal_and_never_another_error() {
+        let refused = || io::Error::from(io::ErrorKind::PermissionDenied);
+        let mut calls = 0;
+        let after_two = patiently(|| {
+            calls += 1;
+            if calls < 3 { Err(refused()) } else { Ok(calls) }
+        });
+        if cfg!(windows) {
+            assert_eq!(after_two.unwrap(), 3);
+        } else {
+            assert_eq!(after_two.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(calls, 1);
+        }
+        let mut calls = 0;
+        let missing = patiently::<()>(|| {
+            calls += 1;
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        });
+        assert_eq!(missing.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(calls, 1);
+        let started = Instant::now();
+        let lasting = patiently::<()>(|| Err(refused()));
+        assert_eq!(lasting.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(started.elapsed() < SHARING_PATIENCE + Duration::from_secs(5));
     }
 
     #[test]
