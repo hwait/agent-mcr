@@ -109,7 +109,19 @@ fn leader_ended(pid: libc::pid_t) -> bool {
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     // SAFETY: waitid writes only into `info`; WNOWAIT leaves the child unreaped
     let r = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
-    r == 0 && info.si_pid == pid
+    r == 0 && waited_pid(&info) == pid
+}
+
+/// The pid `waitid` reported: a field on macOS, an accessor of the union on Linux
+#[cfg(target_os = "linux")]
+fn waited_pid(info: &libc::siginfo_t) -> libc::pid_t {
+    // SAFETY: waitid with WEXITED filled the SIGCHLD part of the union (or left it zeroed)
+    unsafe { info.si_pid() }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn waited_pid(info: &libc::siginfo_t) -> libc::pid_t {
+    info.si_pid
 }
 
 #[cfg(test)]
