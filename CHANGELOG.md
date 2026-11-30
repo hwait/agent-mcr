@@ -4,26 +4,26 @@
 
 ### Install and background
 
-- Homebrew: `brew install --cask lambda-house/tap/agent-mcr` (Apple silicon, macOS 26 or later), from 0.2.0 on. A tag on main builds the disk image without write access; after the owner approves it in the GitHub environment `release`, it is published as a GitHub pre-release with `SHA256SUMS` and a provenance attestation, and the cask is updated. `brew uninstall --zap` also removes the background items' files, settings and session history.
+- Homebrew: `brew install --cask lambda-house/tap/agent-mcr` (Apple silicon, macOS 26 or later), from 0.2.0 on. A tag on main builds the disk image without write access; after the owner approves it in the GitHub environment `release`, it is published as a GitHub pre-release with `SHA256SUMS` and a provenance attestation, and the cask is updated. `brew uninstall --zap` also removes the background items' files, the settings and Agent MCR's session index and state; the agents' own transcripts stay.
 - The app asks before it installs and starts its two background processes (the runner and the harness service), in a native dialog that says what they do. Until then nothing is installed, and no agent or outside supervisor can start them.
 - **Background processes** in Settings → Harnesses (**Manage…**) shows both processes, since when they run and their LaunchAgent files, with **Stop everything** (ends every session and both processes; nothing restarts them until you allow it) and **Remove background items** (also deletes the LaunchAgent files); session history and settings stay. `agent-mcr --stop-background [--uninstall]` does the same from a terminal. Quit from the menu or with Cmd-Q says how many sessions keep running and offers **Quit and Stop Them**; quitting from the Dock does not ask.
 
 ### Sessions and Live
 
-- One top bar, which is the title bar on macOS, switches between the views Live, Past and Integrations. Live is a layout of panes: split, swap and close them, or pick one pane, two columns or a 2×2 grid; each pane shows a session or a panel, and the panes come back at the next launch. A terminal no pane shows lets go and catches up when shown again, so the window no longer gets heavier over time.
+- One top bar, which is the title bar on macOS, switches between the views Live, Past and Integrations. Live is a layout of panes: split, swap and close them, or pick one pane, two columns or a 2×2 grid; each pane shows a session or a panel, and the panes come back at the next launch. A terminal no pane shows stops parsing its output and catches up when it is shown again.
 - The command panel (Shift-Cmd-P) finds sessions by folder, with a preview, and the views. Back and Forward (Cmd-[ and Cmd-]) step through the sessions you looked at.
 - The Live list: hide a folder; removed and temporary folders go to Hidden folders by themselves (Settings → Harnesses); ended sessions leave the list, and Settings → Harnesses forgets them; an executor working in a folder below its lead's is listed under its lead.
 - In a terminal, `mcr:<id>` is an underlined link to that session, and an http(s) address opens in your browser, after a question when it may not go where it looks. **Copy as task** (right click or Shift-Cmd-C on a selection) puts the passage and your instruction on the clipboard.
-- Clicking a notification opens its session; that session gets no keys until you click in the window.
+- A folder's "+" menu also starts a plain Terminal, and Settings → Harnesses → **Supervisor** chooses the harness of the next Supervisor (Claude Code by default).
 - Nothing is typed into a session (a task, a peer's notice) while you have an unsent line in its input box, and its row says what waits for it.
 - Settings → Harnesses offers Antigravity, OpenCode and Pi as optional terminals without state tracking, and **Use Codex hooks**, which reports a Codex session's state from Codex's own hooks; all are off by default. A Codex session at an approval prompt shows as waiting, and tells you when another Codex conversation is opened in its terminal.
 - An optional `auto-mode.json` in the config folder (`{"roots": ["~/work"]}`) starts Claude sessions below those folders in auto mode; on macOS, Codex sessions there may also use Unix sockets, build caches and, with the macOS firewall on, local ports, once a launch check passes.
 
 ### Past and documents
 
-- Past (the journal) draws a found session like a Live row, and opens its details beside the list (Cmd-click for another one).
+- Search is now **Past** (the journal): it draws a found session like a Live row and opens its details beside the list (Cmd-click for another one). Its User memories and Agent access are in Settings.
 - **Changes** beside a session's terminal: **Git** reads its work tree (branch, commits ahead, uncommitted files, diffs; lines shaped like credentials are hidden) and changes nothing; **Documents** shows the CLAUDE.md, AGENTS.md, rules, memory, plans and skills of its folder and the agents' own, read only, once you allow it.
-- The main window no longer opens documents: the file tree, folder search, document tabs, the editor and Open File/Folder are gone.
+- The main window has no Documents surface any more: the list of every folder's agent documents, document tabs, the table of contents, find and editing (Edit Document, Save, Export) are gone. Read a session's documents in Changes → Documents, read only.
 
 ### Supervision
 
@@ -33,7 +33,7 @@
 
 ### Memory and Slack (previews)
 
-- **Memory for agents** (Settings, Preview): sign in to the team memory service, and every Claude and Codex session gets it as the MCP server `mcr-memory`. The Live list offers the sign-in only when an earlier one has lapsed or is under way, so a fresh install is not offered it.
+- **Memory for agents** (Settings, Preview, off until you sign in): signs in to the team's memory service at `mcp.memory.teob.cc`, an address fixed in this version. Every Claude and Codex session gets the MCP server `mcr-memory`, which says memory is not connected until you sign in. The Live list offers the sign-in only when an earlier one has lapsed or is under way.
 - **Integrations** (Preview) connects a Slack app: messages from senders you allow reach a session's inbox as data, and a post goes out only once it is approved, by you or by a channel's policy.
 
 ## Agent MCR 0.1.1 (2026-11-17)
