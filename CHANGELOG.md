@@ -21,7 +21,7 @@
 
 ### Past and documents
 
-- Search is now **Past** (the journal): it draws a found session like a Live row and opens its details beside the list (Cmd-click for another one). Its User memories and Agent access are in Settings.
+- Search is now **Past** (the journal): it draws a found session like a Live row and opens its details beside the list (Cmd-click for another one). Its User memories are in Settings → Memories, and Agent access in Settings → Session access.
 - **Changes** beside a session's terminal: **Git** reads its work tree (branch, commits ahead, uncommitted files, diffs; lines shaped like credentials are hidden) and changes nothing; **Documents** shows the CLAUDE.md, AGENTS.md, rules, memory, plans and skills of its folder and the agents' own, read only, once you allow it.
 - The main window has no Documents surface any more: the list of every folder's agent documents, document tabs, the table of contents, find and editing (Edit Document, Save, Export) are gone. Read a session's documents in Changes → Documents, read only.
 
@@ -29,7 +29,7 @@
 
 - A **Cockpit** panel over the Supervisor's terminal lists what waits for you (prompts, unsent lines, reports, questions a session asks with choices) and the tracks sessions publish. A click places an answer in a session's input box unsent, copies a command or opens a checked link; it never sends or runs anything.
 - Sessions can start executors, also in a Git worktree that the harness makes and removes when it is clean, give them tasks, register waits and post status reports, which the Reports panel shows. **New executor** in a row's menu is a preview. The Board view is gone: Reports and the Bulletin board are panels that open in a Live pane.
-- A folder's "+" menu starts sessions from agent profiles (role, model, permission mode, tool limits), on a fresh install too; `{"supervision": false}` in `previews.json` in the config folder hides them.
+- A folder's "+" menu starts sessions from agent profiles (role, model, permission mode, tool limits), on a fresh install too; `{"supervision": false}` in `previews.json` in the config folder hides them. `lead@claude-opus` pushes to origin (main included) and merges pull requests without asking, as its tooltip says; `lead@codex` asks first.
 
 ### Memory and Slack (previews)
 
