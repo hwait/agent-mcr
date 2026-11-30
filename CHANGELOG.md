@@ -29,7 +29,7 @@
 
 - A **Cockpit** panel over the Supervisor's terminal lists what waits for you (prompts, unsent lines, reports, questions a session asks with choices) and the tracks sessions publish. A click places an answer in a session's input box unsent, copies a command or opens a checked link; it never sends or runs anything.
 - Sessions can start executors, also in a Git worktree that the harness makes and removes when it is clean, give them tasks, register waits and post status reports, which the Reports panel shows. **New executor** in a row's menu is a preview. The Board view is gone: Reports and the Bulletin board are panels that open in a Live pane.
-- Agent profiles (role, model, permission mode, tool limits) in a folder's "+" menu are a preview, off on a fresh install; an install that already has sessions or profiles, or answered the background question, keeps them.
+- A folder's "+" menu starts sessions from agent profiles (role, model, permission mode, tool limits), on a fresh install too; `{"supervision": false}` in `previews.json` in the config folder hides them.
 
 ### Memory and Slack (previews)
 
