@@ -1352,6 +1352,7 @@ fn main() {
             harness_commands::harness_background,
             harness_commands::harness_background_allow,
             harness_commands::harness_agent_check,
+            harness_commands::harness_notifications_ask,
             harness_commands::harness_background_stop,
             harness_commands::harness_list,
             harness_commands::harness_clear_draft,

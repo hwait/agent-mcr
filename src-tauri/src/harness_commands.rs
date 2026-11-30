@@ -319,6 +319,14 @@ pub async fn harness_agent_check() -> Result<crate::agent_check::Check, String> 
     blocking(|| Ok(crate::agent_check::check())).await
 }
 
+/// macOS's notification question, asked by the app right after the person
+/// allowed the background processes (MCR-251 S2) instead of at the service's
+/// first banner. Returns at once; the answer goes to the log only.
+#[tauri::command]
+pub fn harness_notifications_ask() {
+    crate::banner::ask();
+}
+
 fn confirmed(app: &tauri::AppHandle, title: &str, message: String, ok: &str, warn: bool) -> bool {
     use tauri::Manager;
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
