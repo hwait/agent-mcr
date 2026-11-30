@@ -244,6 +244,9 @@ describe('the card', () => {
     // No promise about updates until S3 is verified (17765)
     expect(gate.textContent).toContain('keep your agents working when you close the app:');
     expect(gate.textContent).not.toContain('update');
+    // No claim about who may connect, as in the dialog (17765)
+    expect(gate.textContent).toContain('They never listen on the network, and exit ten minutes after the last session ends.');
+    expect(gate.textContent).not.toContain('private to your user');
     expect(button('Start again…')).toBeDefined();
     expect(card()).toBeNull();
     // Done before: the question, then nothing more
