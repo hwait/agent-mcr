@@ -9,11 +9,11 @@ import SessionStats from './SessionStats';
 import ChangesPane from './ChangesPane';
 import CockpitPanel, { useCockpit } from './CockpitPanel';
 import { ROOT_PART } from '../utils/cockpit';
-import { Welcome } from './Welcome';
+import { EarlierOffer, Welcome } from './Welcome';
 import { MemoryCard } from './MemoryCard';
 import { cacheClass, indexedSession, useSessionMetrics } from './SessionMetrics';
 import { EarlierRow, HostedRow, hostedDetail, needsYou, ProgramLine } from './SessionRow';
-import { agentProfileTitle, canRestart, directorySections, ENDED_ROW_GRACE_MS, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, harnessApi, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type HarnessStatus, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
+import { agentProfileTitle, canRestart, directorySections, ENDED_ROW_GRACE_MS, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, harnessApi, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, sessionsOff, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type HarnessStatus, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
 import { useStore } from '../store';
 import { EMPTY_HISTORY, renamed, step, visit } from '../utils/liveHistory';
 import { liveNav } from '../utils/liveNav';
@@ -393,15 +393,20 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     return () => clearInterval(timer);
   }, [active, status, refresh]);
 
-  // Earlier sessions to resume; without the Sessions grant there are none to offer
+  // Earlier sessions to resume. Without the Sessions grant the read is refused, and the list offers the grant
+  // instead (MCR-251 S4, `EarlierOffer`); any other failure is said there, never swallowed
   const resumableRequest = useRef(0);
+  const [resumableRefused, setResumableRefused] = useState(false);
+  const [earlierError, setEarlierError] = useState('');
   const loadResumable = useCallback(() => {
     const request = ++resumableRequest.current;
+    const current = () => mounted.current && request === resumableRequest.current;
     harnessApi.resumable()
-      .then(r => { if (mounted.current && request === resumableRequest.current) setResumable(held => keepSame(held, r)); })
-      .catch(() => {});
+      .then(r => { if (!current()) return; setResumable(held => keepSame(held, r)); setResumableRefused(false); setEarlierError(''); })
+      .catch(e => { if (!current()) return; if (sessionsOff(e)) { setResumableRefused(true); setEarlierError(''); } else setEarlierError(err(e)); });
   }, []);
-  useEffect(() => { if (active && status) loadResumable(); }, [active, status, newAgentOpen, loadResumable]);
+  // Also when the Sessions grant changes, wherever it was given
+  useEffect(() => { if (active && status) loadResumable(); }, [active, status, newAgentOpen, sessionAccess, loadResumable]);
   const previouslyRunning = useRef(new Set<string>());
   useEffect(() => {
     if (hosted.some(h => h.exit && previouslyRunning.current.has(h.id))) loadResumable();
@@ -999,6 +1004,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
         {supervisor && <RowMenu label="Actions for the supervisor" actions={actions(supervisor)}/>}
       </div>
       <Welcome consent={gate ?? (status ? 'allowed' : null)} sessions={listed ? hosted.length > 0 : null} status={status} starting={starting} onAllowed={connect} onFolder={addFolder} onStart={(p, dir) => void start(p, dir)}/>
+      {status && <EarlierOffer refused={resumableRefused} granted={sessionAccess} error={earlierError} onGranted={loadResumable}/>}
       {/* Memory is a service's: no card while the background is not allowed or the service cannot be asked */}
       {!gate && status && <MemoryCard/>}
       <ul className="hs-dirs">

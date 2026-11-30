@@ -1168,6 +1168,40 @@ describe('Live workspace', () => {
     expect(useStore.getState().liveList.welcome).toBe('done');
   });
 
+  it('offers earlier sessions when their read is refused, and says any other failure (MCR-251 S4)', async () => {
+    vi.mocked(harnessApi.resumable).mockRejectedValue('Turn on the Sessions workspace to resume earlier sessions');
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    // This install answered the background question before: the first session is behind it
+    expect(host.querySelector('[aria-label="Earlier sessions"]')).not.toBeNull();
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    vi.mocked(harnessApi.resumable).mockRejectedValue('The harness service did not answer');
+    await act(async () => { window.dispatchEvent(new Event('focus')); }); await flush();
+    expect(host.querySelector('[role="alert"]')!.textContent).toBe('Earlier sessions could not be read: The harness service did not answer');
+    // A read that works again clears both
+    vi.mocked(harnessApi.resumable).mockResolvedValue([]);
+    await act(async () => { window.dispatchEvent(new Event('focus')); }); await flush();
+    expect(host.querySelector('[aria-label="Earlier sessions"]')).toBeNull();
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it('never offers earlier sessions where the grant is on', async () => {
+    vi.mocked(harnessApi.resumable).mockRejectedValue('Turn on the Sessions workspace to resume earlier sessions');
+    await act(async () => root.render(<LiveWorkspace active sessionAccess recentDirectories={[]}/>)); await flush();
+    expect(host.querySelector('[aria-label="Earlier sessions"]')).toBeNull();
+    expect(useStore.getState().liveList.earlierOffer).toBe('granted');
+  });
+
+  it('reads the earlier sessions again when the grant is given elsewhere, as in the Journal', async () => {
+    vi.mocked(harnessApi.resumable).mockRejectedValue('Turn on the Sessions workspace to resume earlier sessions');
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    const reads = vi.mocked(harnessApi.resumable).mock.calls.length;
+    vi.mocked(harnessApi.resumable).mockResolvedValue([{ agent: 'claude', id: 'old-1', cwd: '/work/repo', modified: 5, title: 'First try' }]);
+    await act(async () => root.render(<LiveWorkspace active sessionAccess recentDirectories={[]}/>)); await flush();
+    expect(vi.mocked(harnessApi.resumable).mock.calls.length).toBe(reads + 1);
+    expect(host.querySelector('[aria-label="Earlier sessions"]')).toBeNull();
+    expect(host.textContent).toContain('Earlier · 1');
+  });
+
   it('keeps the stopped gate after the person stopped everything', async () => {
     vi.mocked(harnessApi.status).mockRejectedValueOnce(new Error('Background processes are not allowed'));
     vi.mocked(harnessApi.background).mockResolvedValue({ consent: 'stopped', units: [], sessions: 0 });

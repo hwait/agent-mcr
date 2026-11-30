@@ -192,6 +192,8 @@ export interface AgentCheck {
 }
 /** The backend's answer while the background processes are not allowed (`runner::NOT_ALLOWED`). */
 export const notAllowed = (e: unknown) => String(e instanceof Error ? e.message : e).includes('Background processes are not allowed');
+/** `harness_resumable`'s refusal while the Sessions grant is off (harness_commands.rs): Live offers the grant instead of the earlier sessions (MCR-251 S4) */
+export const sessionsOff = (e: unknown) => String(e instanceof Error ? e.message : e).includes('Turn on the Sessions workspace');
 
 /** What an agent told the person with its `report` tool. */
 /** An executor in a status report, as the service knew it when the report was made. */
