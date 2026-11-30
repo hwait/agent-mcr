@@ -4,7 +4,7 @@
 //! and how it reports. The harness service asks the adapter and never names
 //! an agent itself, so another agent is another adapter.
 
-use crate::harness::{claude_mcp, claude_plugin, claude_settings, Resumable, Subagent, AGENT_SERVER, PEER_NOTE};
+use crate::harness::{claude_file_names, claude_mcp, claude_plugin, claude_settings, Resumable, Subagent, AGENT_SERVER, PEER_NOTE};
 use serde::Serialize;
 #[cfg(any(unix, test))]
 use serde_json::json;
@@ -292,6 +292,10 @@ pub struct Launch<'a> {
     /// and showed no network (review 17287 P1). Otherwise Codex's managed
     /// policy decides, as for any plain line, and `effectiveMode` says so
     pub network_off_checked: bool,
+    /// Memory is turned on (MCR-246): the launch gets the `mcr-memory`
+    /// server and its allow rule. Off, it gets neither, so a person's own
+    /// server of that name is never pre-approved (MCR-80)
+    pub memory: bool,
 }
 
 // The root override promotes acceptEdits and manual. Plan keeps its mode (MCR-160).
@@ -454,7 +458,8 @@ pub trait Adapter: Sync {
     fn command_line(&self, base: &str, l: &Launch) -> Result<String, String>;
     /// Files the launch reads, as paths under the config dir. Written before
     /// every launch, so a restart picks up what a new build wants in them.
-    fn files(&self, _exe: &str, _supervisor: bool) -> Vec<(String, String)> {
+    /// `memory`: whether memory is turned on (MCR-246).
+    fn files(&self, _exe: &str, _supervisor: bool, _memory: bool) -> Vec<(String, String)> {
         Vec::new()
     }
     /// Takes prompts and ends turns (a shell does neither)
@@ -713,12 +718,10 @@ impl Adapter for Claude {
         }
         Ok(cmd)
     }
-    fn files(&self, exe: &str, supervisor: bool) -> Vec<(String, String)> {
+    fn files(&self, exe: &str, supervisor: bool, memory: bool) -> Vec<(String, String)> {
         let pretty = |v: serde_json::Value| serde_json::to_string_pretty(&v).unwrap_or_default();
-        let mut files = vec![
-            (if supervisor { "claude-supervisor-hooks.json" } else { "claude-hooks.json" }.to_string(), pretty(claude_settings(exe, supervisor))),
-            (if supervisor { "claude-supervisor-mcp.json" } else { "claude-mcp.json" }.to_string(), pretty(claude_mcp(exe, supervisor))),
-        ];
+        let (hooks, mcp) = claude_file_names(supervisor, memory);
+        let mut files = vec![(hooks.to_string(), pretty(claude_settings(exe, supervisor, memory))), (mcp.to_string(), pretty(claude_mcp(exe, supervisor, memory)))];
         files.extend(claude_plugin().into_iter().map(|(name, content)| (format!("claude-plugin/{name}"), content)));
         files
     }
@@ -869,7 +872,12 @@ impl Claude {
             if !l.agent.is_some_and(crate::profiles::AgentProfile::delivers) {
                 words.push("--allowedTools".into());
             }
-            words.extend(["mcp__teob-memory", "mcp__teob-harness", "mcp__mcr-memory", "mcp__atlassian"].map(String::from));
+            words.extend(["mcp__teob-memory", "mcp__teob-harness"].map(String::from));
+            // Our memory server only while it is passed (MCR-246)
+            if l.memory {
+                words.push(format!("mcp__{}", crate::memory::SERVER));
+            }
+            words.push("mcp__atlassian".into());
         }
         words
     }
@@ -890,15 +898,13 @@ impl Adapter for Codex {
             flags
         };
         let notify = format!("notify={}", json!([l.exe, "--harness-hook", "codex-notify"]));
-        // The harness tools and the memory server, for this launch only (values are TOML; a JSON string is one)
+        // The harness tools and, while memory is on (MCR-246), the memory server, for this
+        // launch only (values are TOML; a JSON string is one)
         let memory = crate::memory::SERVER;
-        let tools = format!(
-            "-c {} -c {} -c {} -c {}",
-            sh(&format!("mcp_servers.{AGENT_SERVER}.command={}", json!(l.exe))),
-            sh(&format!("mcp_servers.{AGENT_SERVER}.args=[\"--harness-mcp\"]")),
-            sh(&format!("mcp_servers.{memory}.command={}", json!(l.exe))),
-            sh(&format!("mcp_servers.{memory}.args=[\"--memory-mcp\"]"))
-        );
+        let mut tools = format!("-c {} -c {}", sh(&format!("mcp_servers.{AGENT_SERVER}.command={}", json!(l.exe))), sh(&format!("mcp_servers.{AGENT_SERVER}.args=[\"--harness-mcp\"]")));
+        if l.memory {
+            tools += &format!(" -c {} -c {}", sh(&format!("mcp_servers.{memory}.command={}", json!(l.exe))), sh(&format!("mcp_servers.{memory}.args=[\"--memory-mcp\"]")));
+        }
         let mut cmd = format!("exec {head}");
         if l.resume.is_some() {
             cmd += " resume";
@@ -1332,10 +1338,12 @@ pub fn windows_args(l: &Launch) -> Result<Vec<String>, String> {
             args.extend(["-c".into(), "tui.notifications=true".into()]);
             args.extend(["-c".into(), format!("mcp_servers.{AGENT_SERVER}.command={exe_lit}")]);
             args.extend(["-c".into(), format!("mcp_servers.{AGENT_SERVER}.args=['--harness-mcp']")]);
-            // The memory server, as on the other systems: a program and one flag, no credential
-            let memory = crate::memory::SERVER;
-            args.extend(["-c".into(), format!("mcp_servers.{memory}.command={exe_lit}")]);
-            args.extend(["-c".into(), format!("mcp_servers.{memory}.args=['--memory-mcp']")]);
+            // The memory server while memory is on, as on the other systems: a program and one flag, no credential
+            if l.memory {
+                let memory = crate::memory::SERVER;
+                args.extend(["-c".into(), format!("mcp_servers.{memory}.command={exe_lit}")]);
+                args.extend(["-c".into(), format!("mcp_servers.{memory}.args=['--memory-mcp']")]);
+            }
             if l.supervisor {
                 args.extend(["-c".into(), format!("mcp_servers.supervisor.command={exe_lit}")]);
                 args.extend(["-c".into(), "mcp_servers.supervisor.args=['--supervise']".into()]);
@@ -1586,11 +1594,17 @@ mod tests {
 
     #[test]
     fn claude_launch_files_are_written_under_the_config_dir() {
-        let names: Vec<String> = Claude.files("/x/agent-mcr", false).into_iter().map(|(name, _)| name).collect();
+        let names: Vec<String> = Claude.files("/x/agent-mcr", false, true).into_iter().map(|(name, _)| name).collect();
         assert!(names.starts_with(&["claude-hooks.json".to_string(), "claude-mcp.json".to_string()]));
         assert!(names.iter().skip(2).all(|n| n.starts_with("claude-plugin/")));
-        assert!(Claude.files("/x/agent-mcr", true)[0].0.contains("supervisor"));
-        assert!(Codex.files("/x/agent-mcr", false).is_empty() && Shell.files("/x", false).is_empty());
+        assert!(Claude.files("/x/agent-mcr", true, true)[0].0.contains("supervisor"));
+        assert!(Codex.files("/x/agent-mcr", false, true).is_empty() && Shell.files("/x", false, true).is_empty());
+        // Without memory (MCR-246) the files have names of their own, and no memory server in them
+        let off = Claude.files("/x/agent-mcr", false, false);
+        assert_eq!((off[0].0.as_str(), off[1].0.as_str()), ("claude-hooks-no-memory.json", "claude-mcp-no-memory.json"));
+        assert!(off.iter().all(|(_, content)| !content.contains("mcr-memory")));
+        let off = Claude.files("/x/agent-mcr", true, false);
+        assert_eq!((off[0].0.as_str(), off[1].0.as_str()), ("claude-supervisor-hooks-no-memory.json", "claude-supervisor-mcp-no-memory.json"));
     }
 
     #[test]
@@ -1669,15 +1683,18 @@ mod tests {
             note: true,
             resume: Some(id),
             task: Some("never in argv"),
+            memory: true,
             ..Default::default()
         }).unwrap();
         assert_eq!(&codex[..2], &["codex", "resume"]);
         assert!(codex.contains(&"notify=['C:\\Program Files\\Agent MCR\\agent-mcr.exe','--harness-hook','codex-notify']".to_string()));
         assert!(codex.contains(&"mcp_servers.supervisor.command='C:\\Program Files\\Agent MCR\\agent-mcr.exe'".to_string()));
         assert!(codex.contains(&"mcp_servers.supervisor.args=['--supervise']".to_string()));
-        // The memory server comes with a Windows launch too
+        // While memory is on the memory server comes with a Windows launch too, and not while it is off (MCR-246)
         assert!(codex.contains(&"mcp_servers.mcr-memory.command='C:\\Program Files\\Agent MCR\\agent-mcr.exe'".to_string()));
         assert!(codex.contains(&"mcp_servers.mcr-memory.args=['--memory-mcp']".to_string()));
+        let off = windows_args(&Launch { profile: "codex", exe: "C:\\Program Files\\Agent MCR\\agent-mcr.exe", ..Default::default() }).unwrap();
+        assert!(off.contains(&"mcp_servers.mcr.args=['--harness-mcp']".to_string()) && !off.iter().any(|a| a.contains("mcr-memory")), "{off:?}");
         assert!(codex.iter().any(|a| a.starts_with("developer_instructions='You run in a terminal hosted by Agent MCR")));
         assert!(!codex.iter().any(|a| a.contains("never in argv")));
         assert!(cmd_line(&codex).is_ok());

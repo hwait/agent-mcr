@@ -83,8 +83,11 @@ async function change(work: () => Promise<MemoryStatus>): Promise<void> {
   }
 }
 
-/** Asks in a native dialog, then the browser takes over. `name`: the person's part of the client name. */
-export const connectMemory = (name?: string) => change(() => memoryApi.connect(name));
+/** Asks in a native dialog, then the browser takes over. `name`: the person's part of the client name;
+ *  `address`: the memory service's address the person entered (MCR-246). */
+export const connectMemory = (name?: string, address?: string) => change(() => memoryApi.connect(name, address));
+/** Memory on or off (MCR-246): off asks in a native dialog while signed in, and ends the sign-in. */
+export const switchMemory = (on: boolean) => change(() => memoryApi.switch(on));
 /** Asks in a native dialog unless a sign-in is only under way. */
 export const disconnectMemory = () => change(() => memoryApi.disconnect());
 

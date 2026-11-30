@@ -369,7 +369,7 @@ mod tests {
         ] {
             let matched = matching_root(&home, &home, cwd, "claude", false).unwrap();
             assert_eq!(matched.root.is_some(), cwd == &worktree);
-            let launch = Launch { profile: "claude", agent: profile, auto_root: matched.root.as_deref(), settings: "claude-hooks.json", ..Default::default() };
+            let launch = Launch { profile: "claude", agent: profile, auto_root: matched.root.as_deref(), settings: "claude-hooks.json", memory: true, ..Default::default() };
             let args = windows_args(&launch).unwrap();
             assert_eq!(&args[1..3], ["--permission-mode", mode]);
             let reason = match mode {
@@ -393,6 +393,9 @@ mod tests {
             if let Some(profile) = profile {
                 assert!(profile.tools.deny.iter().all(|rule| args.contains(rule)));
             }
+            // While memory is off its server is not allowed either (MCR-246)
+            let off = windows_args(&Launch { memory: false, ..launch }).unwrap();
+            assert!(!off.iter().any(|a| a.contains("mcr-memory")), "{off:?}");
         }
     }
 

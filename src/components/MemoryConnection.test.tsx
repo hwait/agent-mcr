@@ -8,12 +8,14 @@ import { resetMemoryConnection } from '../memoryConnection';
 
 vi.mock('../utils/harness', async importOriginal => ({
   ...await importOriginal<object>(),
-  memoryApi: { status: vi.fn(), connect: vi.fn(), disconnect: vi.fn() },
+  memoryApi: { status: vi.fn(), connect: vi.fn(), disconnect: vi.fn(), switch: vi.fn() },
   vaultApi: { unlock: vi.fn() },
 }));
 // The keyring the app can unlock is Linux's
 vi.mock('../utils/platform', async importOriginal => ({ ...await importOriginal<object>(), PLATFORM: 'linux' }));
-const base: MemoryStatus = { state: 'disconnected', endpoint: 'https://mcp.memory.teob.cc/mcp', since: 0, defaultMemory: 'mcr-agents', problem: null };
+// Memory turned on, at an address entered before (MCR-246)
+const ADDRESS = 'https://memory.example.com/mcp';
+const base: MemoryStatus = { state: 'disconnected', on: true, address: ADDRESS, endpoint: ADDRESS, since: 0, defaultMemory: 'mcr-agents', problem: null };
 let root: Root; let host: HTMLDivElement;
 const flush = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); }); };
 /** A Connect that the service answers with `status`, and says from then on */
@@ -87,7 +89,7 @@ it('says in the headline that a locked keyring leaves memory unusable while stil
   const locked = { kind: 'vault_unavailable', text: "Memory's sign-in could not be read from the secret store: the keyring is locked.", at: 7 };
   vi.mocked(memoryApi.status).mockResolvedValue({ ...base, state: 'connected', since: 5, problem: locked });
   await act(async () => root.render(<MemoryConnection/>)); await flush();
-  expect(host.textContent).toContain('Signed in to https://mcp.memory.teob.cc/mcp; no new sign-in is needed. Memory cannot be used now: the sign-in cannot be read from the secret store.');
+  expect(host.textContent).toContain('Signed in to https://memory.example.com/mcp; no new sign-in is needed. Memory cannot be used now: the sign-in cannot be read from the secret store.');
   expect(host.textContent).not.toContain('New and restarted sessions have the memory tools');
   expect(host.querySelector('[role="status"]')).toBeNull();
 });
@@ -111,8 +113,8 @@ it('offers no unlock for a problem that is not the keyring', async () => {
 });
 
 it('says in one line where the connection stands', () => {
-  expect(memoryStateLine({ ...base, state: 'connected' })).toBe('Connected to https://mcp.memory.teob.cc/mcp. New and restarted sessions have the memory tools; a call that names no memory goes to mcr-agents.');
-  expect(memoryStateLine(base)).toContain('tells them so');
+  expect(memoryStateLine({ ...base, state: 'connected' })).toBe('Connected to https://memory.example.com/mcp. New and restarted sessions have the memory tools; a call that names no memory goes to mcr-agents.');
+  expect(memoryStateLine(base)).toBe('Not connected. New and restarted sessions have a memory server that says so.');
 });
 
 it('does not claim the memory tools while a problem leaves memory unusable', () => {
@@ -120,12 +122,12 @@ it('does not claim the memory tools while a problem leaves memory unusable', () 
   const why = { vault_unavailable: 'the sign-in cannot be read from the secret store', unreachable: 'the memory service cannot be reached', refused: 'the memory service refuses its calls' };
   for (const [kind, reason] of Object.entries(why)) {
     const line = memoryStateLine({ ...connected, problem: { kind, text: 'in the service words', at: 3 } });
-    expect(line).toBe(`Signed in to https://mcp.memory.teob.cc/mcp; no new sign-in is needed. Memory cannot be used now: ${reason}. Sessions started meanwhile have no memory tools until they are restarted or reconnected (in Claude Code, /mcp and then reconnect mcr-memory).`);
+    expect(line).toBe(`Signed in to https://memory.example.com/mcp; no new sign-in is needed. Memory cannot be used now: ${reason}. Sessions started meanwhile have no memory tools until they are restarted or reconnected (in Claude Code, /mcp and then reconnect mcr-memory).`);
     expect(line).not.toContain('have the memory tools;');
   }
   // An unlock is about the keyring only
   expect(memoryStateLine({ ...connected, problem: { kind: 'unreachable', text: '', at: 3 } }, true)).toContain('Memory cannot be used now: the memory service cannot be reached.');
-  expect(memoryStateLine({ ...connected, problem: { kind: 'vault_unavailable', text: '', at: 3 } }, true)).toBe('Signed in to https://mcp.memory.teob.cc/mcp. The keyring is unlocked: memory is used again at its next call. Sessions started while it was locked have no memory tools until they are restarted or reconnected (in Claude Code, /mcp and then reconnect mcr-memory).');
+  expect(memoryStateLine({ ...connected, problem: { kind: 'vault_unavailable', text: '', at: 3 } }, true)).toBe('Signed in to https://memory.example.com/mcp. The keyring is unlocked: memory is used again at its next call. Sessions started while it was locked have no memory tools until they are restarted or reconnected (in Claude Code, /mcp and then reconnect mcr-memory).');
   // No model key: the tools are listed and calls without a model work, so the headline stays; the Last problem row says the rest
   expect(memoryStateLine({ ...connected, problem: { kind: 'no_model_key', text: '', at: 3 } })).toContain('New and restarted sessions have the memory tools');
   // A token the store did not save leaves memory usable
@@ -141,13 +143,13 @@ it('does not claim the memory tools while a problem leaves memory unusable', () 
 it('says who and where the sign-in is, as far as the service says it', () => {
   const connected = { ...base, state: 'connected' as const, since: 5 };
   const rest = ' New and restarted sessions have the memory tools; a call that names no memory goes to mcr-agents.';
-  expect(memoryStateLine({ ...connected, organisation: 'Acme', person: 'Ada' })).toBe(`Connected to Acme as Ada at https://mcp.memory.teob.cc/mcp.${rest}`);
-  expect(memoryStateLine({ ...connected, organisation: 'Acme', person: null })).toBe(`Connected to Acme at https://mcp.memory.teob.cc/mcp.${rest}`);
-  expect(memoryStateLine({ ...connected, person: 'Ada' })).toBe(`Connected to https://mcp.memory.teob.cc/mcp as Ada.${rest}`);
-  expect(memoryStateLine({ ...connected, organisation: '', person: null })).toBe(`Connected to https://mcp.memory.teob.cc/mcp.${rest}`);
+  expect(memoryStateLine({ ...connected, organisation: 'Acme', person: 'Ada' })).toBe(`Connected to Acme as Ada at https://memory.example.com/mcp.${rest}`);
+  expect(memoryStateLine({ ...connected, organisation: 'Acme', person: null })).toBe(`Connected to Acme at https://memory.example.com/mcp.${rest}`);
+  expect(memoryStateLine({ ...connected, person: 'Ada' })).toBe(`Connected to https://memory.example.com/mcp as Ada.${rest}`);
+  expect(memoryStateLine({ ...connected, organisation: '', person: null })).toBe(`Connected to https://memory.example.com/mcp.${rest}`);
   // Without the default memory, a call that names none goes nowhere
-  expect(memoryStateLine({ ...connected, organisation: 'Acme', defaultMemoryMissing: true })).toBe('Connected to Acme at https://mcp.memory.teob.cc/mcp. New and restarted sessions have the memory tools.');
-  expect(memoryStateLine({ ...connected, organisation: 'Acme', problem: { kind: 'vault_unsaved', text: '', at: 3 } })).toContain('Connected to Acme at https://mcp.memory.teob.cc/mcp. Memory works');
+  expect(memoryStateLine({ ...connected, organisation: 'Acme', defaultMemoryMissing: true })).toBe('Connected to Acme at https://memory.example.com/mcp. New and restarted sessions have the memory tools.');
+  expect(memoryStateLine({ ...connected, organisation: 'Acme', problem: { kind: 'vault_unsaved', text: '', at: 3 } })).toContain('Connected to Acme at https://memory.example.com/mcp. Memory works');
 });
 
 it('asks for the name to register under, and sends the one typed', async () => {
@@ -160,7 +162,7 @@ it('asks for the name to register under, and sends the one typed', async () => {
   const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
   await act(async () => { setter.call(field, 'Tim E'); field.dispatchEvent(new Event('input', { bubbles: true })); });
   await act(async () => button().click()); await flush();
-  expect(memoryApi.connect).toHaveBeenCalledWith('Tim E');
+  expect(memoryApi.connect).toHaveBeenCalledWith('Tim E', ADDRESS);
   // While the sign-in is under way the name is not asked
   expect(host.querySelector('input[aria-label="Your name on the memory service"]')).toBeNull();
 });
@@ -169,9 +171,9 @@ it('takes no name from a service that suggests none', async () => {
   vi.mocked(memoryApi.status).mockResolvedValue(base);
   vi.mocked(memoryApi.connect).mockResolvedValue({ ...base, state: 'connecting' });
   await act(async () => root.render(<MemoryConnection/>)); await flush();
-  expect(host.querySelector('input')).toBeNull();
+  expect(host.querySelector('input[aria-label="Your name on the memory service"]')).toBeNull();
   await act(async () => button().click()); await flush();
-  expect(memoryApi.connect).toHaveBeenCalledWith(undefined);
+  expect(memoryApi.connect).toHaveBeenCalledWith(undefined, ADDRESS);
 });
 
 it('names the registered client, and how a connection made before names gets one', async () => {
@@ -194,7 +196,8 @@ it('looks for the default memory when a connection is first seen, and says what 
   expect(vi.mocked(memoryApi.status).mock.calls.map(c => c[0])).toEqual([false, true]);
   const notice = host.querySelector('.ui-notice');
   expect(notice?.textContent).toContain('No default memory');
-  expect(notice?.textContent).toContain('An owner of the organisation creates the class mcr-agents in the memory console');
+  expect(notice?.textContent).toContain('Someone who manages the memory service can create mcr-agents there. Agent MCR looks again when this page is opened.');
+  expect(notice?.textContent).not.toContain('memory console');
   expect(host.textContent).not.toContain('a call that names no memory goes to mcr-agents');
   // Focus looks again; the service keeps it to once a minute
   await act(async () => { window.dispatchEvent(new Event('focus')); }); await flush();
@@ -205,4 +208,76 @@ it('says nothing of the default memory while the service has not said it is miss
   vi.mocked(memoryApi.status).mockResolvedValue({ ...base, state: 'connected', since: 5 });
   await act(async () => root.render(<MemoryConnection/>)); await flush();
   expect(host.querySelector('.ui-notice')).toBeNull();
+});
+
+const toggle = () => host.querySelector('input[aria-label="Use memory"]') as HTMLInputElement;
+const addressField = () => host.querySelector('input[aria-label="Memory service address"]') as HTMLInputElement | null;
+const typeInto = async (input: HTMLInputElement, text: string) => {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+  await act(async () => { setter.call(input, text); input.dispatchEvent(new Event('input', { bubbles: true })); });
+};
+
+it('shows only the switch on a fresh install, where memory is a preview that is off (MCR-246)', async () => {
+  const fresh = { ...base, on: false, address: null, endpoint: '' };
+  vi.mocked(memoryApi.status).mockResolvedValue(fresh);
+  vi.mocked(memoryApi.switch).mockResolvedValue({ ...fresh, on: true });
+  await act(async () => root.render(<MemoryConnection/>)); await flush();
+  expect(host.textContent).toContain('One shared memory for every agent session Agent MCR starts, kept by a memory service you choose. While this is off, sessions get no memory server and Agent MCR connects to nothing.');
+  expect(host.querySelector('.hs-preview')?.textContent).toBe('Preview');
+  expect(toggle().checked).toBe(false);
+  expect(addressField()).toBeNull();
+  expect(host.querySelectorAll('button')).toHaveLength(0);
+  expect(host.textContent).not.toContain('memory.teob.cc');
+  // On: asks nothing more here, and shows the empty address field
+  await act(async () => toggle().click()); await flush();
+  expect(memoryApi.switch).toHaveBeenCalledWith(true);
+  expect(toggle().checked).toBe(true);
+  expect(addressField()!.value).toBe('');
+  expect(addressField()!.placeholder).toBe(ADDRESS);
+  expect(button().textContent).toBe('Connect…');
+  expect(button().disabled).toBe(true);
+});
+
+it('takes the address the person enters, says what it cannot take, and signs in there', async () => {
+  vi.mocked(memoryApi.status).mockResolvedValue({ ...base, address: null, endpoint: '' });
+  connectsTo({ ...base, state: 'connecting' });
+  await act(async () => root.render(<MemoryConnection/>)); await flush();
+  expect(host.textContent).toContain('The MCP address your memory service gives you. Agent MCR signs in there in your browser.');
+  for (const wrong of ['memory.example.com/mcp', 'http://memory.example.com/mcp', 'https://me@memory.example.com/mcp', 'https://memory.example.com/mcp#x',
+    // Nothing the Connect dialog would show otherwise than it is used (review 17767 P3-5)
+    'https://memory.example.com/mcp\u202E', 'https://memory\u200B.example.com/mcp', 'https://memory.ex\u00E4mple.com/mcp', 'https://memory.examp\u0435.com/mcp']) {
+    await typeInto(addressField()!, wrong);
+    expect(host.textContent).toContain(`Enter an https address, such as ${ADDRESS}.`);
+    expect(button().disabled).toBe(true);
+  }
+  await typeInto(addressField()!, `${ADDRESS} `);
+  expect(host.textContent).not.toContain('Enter an https address');
+  await act(async () => button().click()); await flush();
+  expect(memoryApi.connect).toHaveBeenCalledWith(undefined, ADDRESS);
+  // While the sign-in is under way, and once connected, the address is the sign-in's
+  expect(addressField()!.readOnly).toBe(true);
+  expect(host.textContent).toContain(`${ADDRESS}. To use another address, disconnect first.`);
+});
+
+it('turns memory off from the switch while connected; the app asks first', async () => {
+  vi.mocked(memoryApi.status).mockResolvedValue({ ...base, state: 'connected', since: 5 });
+  vi.mocked(memoryApi.switch).mockResolvedValue({ ...base, on: false });
+  await act(async () => root.render(<MemoryConnection/>)); await flush();
+  expect(toggle().checked).toBe(true);
+  expect(addressField()!.value).toBe(ADDRESS);
+  expect(addressField()!.readOnly).toBe(true);
+  await act(async () => toggle().click()); await flush();
+  expect(memoryApi.switch).toHaveBeenCalledWith(false);
+  expect(toggle().checked).toBe(false);
+  expect(addressField()).toBeNull();
+});
+
+it('says that a service of an earlier build takes no address, and offers neither the switch nor a Connect', async () => {
+  const { on: _, address: __, ...earlier } = base;
+  vi.mocked(memoryApi.status).mockResolvedValue(earlier);
+  await act(async () => root.render(<MemoryConnection/>)); await flush();
+  expect(host.querySelector('.ui-notice')?.textContent).toContain('The background service is of an earlier build and does not take a memory address. It takes one after it restarts.');
+  expect(toggle().disabled).toBe(true);
+  expect(button().textContent).toBe('Connect…');
+  expect(button().disabled).toBe(true);
 });

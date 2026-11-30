@@ -1307,17 +1307,17 @@ describe('Live workspace', () => {
     vi.mocked(harnessApi.agentCheck).mockResolvedValue({ checked: 'timeout', shell: 'zsh', posix: true, agents: [] });
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
     expect(host.querySelector('[aria-label="Welcome"]')).not.toBeNull();
-    expect(host.querySelector('[aria-label="Team memory"]')).toBeNull();
+    expect(host.querySelector('[aria-label="Memory"]')).toBeNull();
     vi.mocked(harnessApi.status).mockResolvedValue(status);
     await act(async () => byText('Allow and continue…').click()); await flush();
     expect(host.querySelector('[aria-label="Welcome"]')).toBeNull();
     // Memory is a preview: a fresh install is offered no sign-in
-    expect(host.querySelector('[aria-label="Team memory"]')).toBeNull();
+    expect(host.querySelector('[aria-label="Memory"]')).toBeNull();
     // A sign-in that lapsed is still said, right after the gate's place, above the folders
     vi.mocked(memoryApi.status).mockResolvedValue({ state: 'signed_out', endpoint: 'https://mcp.memory.teob.cc/mcp', since: 0, defaultMemory: 'mcr-agents', suggestedName: 'me' });
     await act(async () => { window.dispatchEvent(new Event('focus')); }); await flush();
-    const card = host.querySelector('[aria-label="Team memory"]') as HTMLElement;
-    expect(card.textContent).toContain('Sign in to team memory again');
+    const card = host.querySelector('[aria-label="Memory"]') as HTMLElement;
+    expect(card.textContent).toContain('Sign in to memory again');
     expect(card.compareDocumentPosition(host.querySelector('.hs-dirs')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 });
