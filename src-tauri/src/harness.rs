@@ -3361,6 +3361,8 @@ pub struct Harness {
     store: Mutex<Store>,
     changed: Condvar,
     connections: AtomicUsize,
+    /// A runner restart of the person's is under way (MCR-251 S3)
+    runner_restarting: std::sync::atomic::AtomicBool,
     /// The process table, read at most every two seconds
     processes: Mutex<(Option<Instant>, Arc<Vec<Process>>)>,
     /// Per running shell: its processor time and when that last moved
@@ -3425,11 +3427,42 @@ pub fn live_sessions(dir: &Path) -> Vec<String> {
 
 /// The background units and the person's decision about them. Starts nothing.
 pub fn background(dir: &Path) -> Value {
+    // Another build than this program's, and a runner this program cannot use (MCR-251 S3)
+    let units = [runner::unit_status(&runner_socket(dir), &runner::RUNNER), runner::unit_status(&socket(dir), &SERVICE)].map(|mut unit| {
+        if unit["running"] == true {
+            unit["differs"] = json!(crate::upgrade::differs(&unit));
+            unit["tooOld"] = json!(unit["protocol"].as_u64().is_some_and(|p| !runner::protocol_fits(p, runner::PROTOCOL) && p < runner::PROTOCOL as u64));
+        }
+        unit
+    });
     json!({
         "consent": match runner::consent(dir) { Some(true) => "allowed", Some(false) => "stopped", None => "new" },
-        "units": [runner::unit_status(&runner_socket(dir), &runner::RUNNER), runner::unit_status(&socket(dir), &SERVICE)],
+        "units": units,
         "sessions": live_sessions(dir).len(),
+        "app": {"version": crate::upgrade::version(), "build": crate::upgrade::build()},
+        "serviceUpdate": crate::upgrade::service_record(),
     })
+}
+
+/// End every hosted session: a hang-up, which is what closing a terminal
+/// sends and on which agents save and leave, then a kill for what is left.
+fn end_sessions(dir: &Path) {
+    let runner_socket = runner_socket(dir);
+    let signal = |name: &str| {
+        for id in live_sessions(dir) {
+            let _ = Client::connect(&runner_socket).and_then(|mut c| c.call(json!({"op": "signal", "id": id, "signal": name})));
+        }
+    };
+    signal("HUP");
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !live_sessions(dir).is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    signal("KILL");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !live_sessions(dir).is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// The person's off switch: end every hosted session, then the service and
@@ -3442,22 +3475,7 @@ pub fn stop_background(dir: &Path, stay_stopped: bool, uninstall: bool) -> Resul
         runner::set_consent(dir, false)?;
     }
     let runner_socket = runner_socket(dir);
-    let signal = |name: &str| {
-        for id in live_sessions(dir) {
-            let _ = Client::connect(&runner_socket).and_then(|mut c| c.call(json!({"op": "signal", "id": id, "signal": name})));
-        }
-    };
-    // Hang-up is what closing a terminal sends: agents save and leave on it
-    signal("HUP");
-    let deadline = Instant::now() + Duration::from_secs(4);
-    while !live_sessions(dir).is_empty() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    signal("KILL");
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !live_sessions(dir).is_empty() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    end_sessions(dir);
     // The service first: it would start the runner again
     let service = runner::stop_unit(&socket(dir), &SERVICE, uninstall);
     let runner = runner::stop_unit(&runner_socket, &runner::RUNNER, uninstall);
@@ -3477,6 +3495,50 @@ pub fn call(dir: &Path, req: Value) -> Result<Value, String> {
 /// A macOS banner under the app's own name; a click on it opens `session` (MCR-180).
 fn notify_user(title: &str, text: &str, session: Option<&str>) {
     crate::banner::post(title, text, session);
+}
+
+/// What a restart starts in place of a session, recorded before it ends.
+pub struct Resume {
+    id: String,
+    req: Value,
+    supervisor: bool,
+    launch: Option<crate::profiles::Launchable>,
+    resumed: bool,
+}
+
+/// The runner restart's parts for this service (`upgrade::restart_runner`).
+impl crate::upgrade::RunnerRestart for Harness {
+    type Plan = Resume;
+    fn plan(&self) -> Vec<crate::upgrade::Planned<Resume>> {
+        let _lifecycle = lock(&self.worktree_lifecycle);
+        live_sessions(&self.dir)
+            .into_iter()
+            .map(|id| {
+                // Only a conversation that can be found again is resumed: else it would start afresh
+                let plan = self.restart_plan(&id, true, false).ok().filter(|p| p.resumed).filter(|_| self.update(|s| s.restarting.insert(id.clone())));
+                crate::upgrade::Planned { id, plan }
+            })
+            .collect()
+    }
+    fn end_sessions(&self) {
+        end_sessions(&self.dir);
+    }
+    fn stop_runner(&self) -> Result<(), String> {
+        runner::stop_unit(&runner_socket(&self.dir), &runner::RUNNER, false)
+    }
+    fn start_runner(&self) -> Result<(), String> {
+        runner::ensure(&runner_socket(&self.dir)).map(drop)
+    }
+    fn resume(&self, plan: Resume) -> Result<String, String> {
+        let _lifecycle = lock(&self.worktree_lifecycle);
+        self.restart_launch(plan).map(|new| new["id"].as_str().unwrap_or("").to_string())
+    }
+    fn give_up(&self, id: &str) {
+        // As if it had ended now: its queue fails and its askers are told
+        if self.update(|s| s.restarting.remove(id)) {
+            self.runner_event(&json!({"id": id, "event": "exited"}));
+        }
+    }
 }
 
 impl Harness {
@@ -3509,7 +3571,7 @@ impl Harness {
         }
         // No bridge is connected to a service that just started; they come back on their own
         store.sessions.values_mut().for_each(|t| t.tools = false);
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), screens: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new() };
+        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), screens: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new() };
         if noticed {
             // Once the file is kept, the store goes to disk with the notice
             // and without the parts left out: the next start finds a file it
@@ -3697,9 +3759,12 @@ impl Harness {
             _ => Vec::new(),
         };
         let ids: BTreeSet<&str> = infos.iter().filter_map(|i| i["id"].as_str()).collect();
+        // A session being restarted keeps its record while the runner has none
+        // for it: a runner restart resumes it under a new id (MCR-251 S3)
         if lock(&self.store).sessions.keys().any(|k| !ids.contains(k.as_str())) {
             self.update(|s| {
-                s.sessions.retain(|k, _| ids.contains(k.as_str()));
+                let restarting = &s.restarting;
+                s.sessions.retain(|k, _| ids.contains(k.as_str()) || restarting.contains(k));
                 // What a forgotten session published for the cockpit goes with it
                 s.cockpit.keep(|id| ids.contains(id));
             });
@@ -3854,6 +3919,16 @@ impl Harness {
     /// old process is ended.
     fn restart(&self, id: &str, force: bool, refresh: bool) -> Result<Value, String> {
         let _lifecycle = lock(&self.worktree_lifecycle);
+        let plan = self.restart_plan(id, force, refresh)?;
+        if !self.update(|s| s.restarting.insert(id.to_string())) {
+            return Err("That session is already being restarted".into());
+        }
+        self.restart_launch(plan)
+    }
+
+    /// What a restart of `id` starts: read while the session still runs, so
+    /// a runner restart can resume it after its runner is gone.
+    fn restart_plan(&self, id: &str, force: bool, refresh: bool) -> Result<Resume, String> {
         let old = self.session(id)?;
         let recorded = lock(&self.store).sessions.get(id).and_then(|t| t.agent_profile.clone());
         let launch = match recorded {
@@ -3893,10 +3968,15 @@ impl Harness {
             Some(conversation) => req["resume"] = json!(conversation),
             None => req["profile"] = json!(profile),
         }
-        if !self.update(|s| s.restarting.insert(id.to_string())) {
-            return Err("That session is already being restarted".into());
-        }
-        let started = self.launch_as(&req, old["meta"]["role"] == "supervisor", launch, Some(id), Origin::Agent);
+        Ok(Resume { id: id.to_string(), req, supervisor: old["meta"]["role"] == "supervisor", launch, resumed: resume.is_some() })
+    }
+
+    /// Start what `restart_plan` recorded, in place of the session, which
+    /// is marked `restarting` by the caller, and move its records over.
+    fn restart_launch(&self, plan: Resume) -> Result<Value, String> {
+        let Resume { id, req, supervisor, launch, resumed } = plan;
+        let id = id.as_str();
+        let started = self.launch_as(&req, supervisor, launch, Some(id), Origin::Agent);
         let new = match started {
             Ok(new) => new,
             Err(e) => {
@@ -3957,8 +4037,35 @@ impl Harness {
         let _ = self.runner(json!({"op": "forget", "id": id}));
         let mut out = self.session(&new_id)?;
         out["replaced"] = json!(id);
-        out["resumed"] = json!(resume.is_some());
+        out["resumed"] = json!(resumed);
         Ok(out)
+    }
+
+    /// The person's runner restart (MCR-251 S3, owner's answer 4 of Jira
+    /// 17782), asked by the app after its native dialog. What to resume is
+    /// recorded first, then every session is ended, the runner is stopped
+    /// and started again, and each recorded Claude Code or Codex
+    /// conversation is resumed in the new runner. A terminal, and a session
+    /// whose resume fails, simply ends and is listed under Earlier. With
+    /// `dry_run` it only says how many sessions run. It takes longer than
+    /// the control client's ten seconds: the app waits for it longer.
+    fn runner_restart(&self, dry_run: bool) -> Result<Value, String> {
+        let live = live_sessions(&self.dir).len();
+        if dry_run {
+            return Ok(json!({"sessions": live}));
+        }
+        if self.runner_restarting.swap(true, Ordering::SeqCst) {
+            return Err("The runner is already being restarted".into());
+        }
+        let outcome = crate::upgrade::restart_runner(self);
+        self.runner_restarting.store(false, Ordering::SeqCst);
+        let resumed = outcome.iter().filter(|(_, r)| r.is_ok()).count();
+        for (id, result) in &outcome {
+            if let Err(why) = result {
+                eprintln!("runner restart: session {id} was not resumed: {why}");
+            }
+        }
+        Ok(json!({"sessions": live, "resumed": resumed}))
     }
 
     fn stop_for_restart(&self, id: &str) -> Result<(), String> {
@@ -6223,6 +6330,8 @@ impl Harness {
                 "protocol": PROTOCOL,
                 "pid": std::process::id(),
                 "version": env!("CARGO_PKG_VERSION"),
+                // Which program file it runs: the app restarts another build (MCR-251 S3)
+                "build": crate::upgrade::build(),
                 "exe": std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
             })),
             "sessions" => Ok(json!({ "sessions": self.sessions()? })),
@@ -6231,6 +6340,8 @@ impl Harness {
             "bind" => self.bind(id()?, req["supervisor"].as_str().filter(|s| !s.is_empty())),
             "supervisor" => self.supervisor(req),
             "restart" => self.restart(req["id"].as_str().unwrap_or(""), req["force"] == true, req["refreshProfile"] == true),
+            // The person's runner restart, after the app's native dialog (MCR-251 S3)
+            "runner_restart" => self.runner_restart(req["dryRun"] == true),
             "forget_ended" => self.forget_ended(id()?),
             "settings" => {
                 if let Some(on) = req["outsideSupervisors"].as_bool() {
@@ -7559,6 +7670,21 @@ fn trim_hook(event: &str, payload: &mut Value) {
     }
 }
 
+/// How long a hook tries to reach the service: about as long as the app's
+/// restart of the service takes (MCR-251 S3), so no turn end is lost to it.
+const HOOK_RETRY: Duration = Duration::from_secs(2);
+
+fn connect_for_hook(path: &Path, within: Duration) -> Option<Stream> {
+    let until = Instant::now() + within;
+    loop {
+        match Stream::connect(path) {
+            Ok(stream) => return Some(stream),
+            Err(_) if Instant::now() >= until => return None,
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+}
+
 /// `--harness-hook <event> [json]`: report an agent's hook to the service.
 /// Always quiet and successful: a hook must never change what the agent does.
 pub fn hook_bridge(event: &str, argument: Option<String>) {
@@ -7570,7 +7696,7 @@ pub fn hook_bridge(event: &str, argument: Option<String>) {
     });
     let mut payload: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
     trim_hook(event, &mut payload);
-    let Ok(mut stream) = Stream::connect(path) else { return };
+    let Some(mut stream) = connect_for_hook(Path::new(&path), HOOK_RETRY) else { return };
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     if writeln!(stream, "{}", json!({"op": "hook", "session": session, "event": event, "payload": payload})).is_ok() {
@@ -7586,6 +7712,26 @@ mod tests {
     /// the macOS temp folder would make the path too long for `sun_path`.
     fn socket_test_dir(prefix: &str) -> PathBuf {
         crate::ipc::test_socket_dir(&format!("{prefix}{}", runner::random_id()))
+    }
+
+    /// MCR-251 S3: a hook made while the app restarts the service waits for
+    /// the new one a little, and gives up quietly when none comes.
+    #[test]
+    fn a_hook_waits_briefly_for_a_restarting_service() {
+        let dir = socket_test_dir("hook");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("h.sock");
+        let started = Instant::now();
+        assert!(connect_for_hook(&path, Duration::from_millis(500)).is_none());
+        assert!(started.elapsed() < Duration::from_millis(900), "{:?}", started.elapsed());
+        let later = path.clone();
+        let binder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            crate::ipc::Listener::bind(&later).unwrap()
+        });
+        assert!(connect_for_hook(&path, Duration::from_secs(3)).is_some(), "the new service is reached");
+        drop(binder.join());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// MCR-129: a bridge that connected while the service could not tell who

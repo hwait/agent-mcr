@@ -246,20 +246,32 @@ fn with_window_generation(mut req: Value) -> Value {
 pub fn window_opened() {
     let req = with_window_generation(json!({"op": "window_opened"}));
     std::thread::spawn(move || {
+        // A service of another build is restarted before the page asks it anything (MCR-251 S3)
+        settle_service();
         if let Ok(mut client) = config_dir().and_then(|dir| Client::connect(&harness::socket(&dir))) {
             let _ = client.call(req);
         }
     });
 }
 
+/// The app's one look per process at the running service's build: another
+/// build of this app's own is restarted (MCR-251 S3, D7 a). Calls wait for it.
+fn settle_service() {
+    if let Ok(dir) = config_dir() {
+        crate::upgrade::settle(&crate::upgrade::Real { dir: &dir });
+    }
+}
+
 /// Sessions, their state and resuming go through the harness service.
 fn service(req: Value) -> Result<Value, String> {
+    settle_service();
     harness::call(&config_dir()?, with_window_generation(req))
 }
 
 #[tauri::command]
 pub async fn harness_status() -> Result<Value, String> {
     blocking(|| {
+        settle_service();
         let supervision = crate::previews::supervision(&config_dir()?);
         let hello = runner::ensure(&socket()?)?;
         let service_info = harness::ensure(&config_dir()?)?;
@@ -390,6 +402,28 @@ pub async fn harness_background_stop(app: tauri::AppHandle, uninstall: bool) -> 
             return Ok(false);
         }
         harness::stop_background(&dir, true, uninstall)?;
+        Ok(true)
+    })
+    .await
+}
+
+/// Restart the runner after the person's native dialog (MCR-251 S3, Jira
+/// 17780 and the owner's answer 4 of 17782): the service records what to
+/// resume, ends the sessions, restarts the runner and resumes the Claude Code
+/// and Codex conversations. Nothing else restarts the runner.
+#[tauri::command]
+pub async fn harness_runner_restart(app: tauri::AppHandle) -> Result<bool, String> {
+    blocking(move || {
+        let dir = config_dir()?;
+        // Read again here, not taken from the page
+        let sessions = service(json!({"op": "runner_restart", "dryRun": true}))?["sessions"].as_u64().unwrap_or(0) as usize;
+        if !confirmed(&app, "Restart the runner?", crate::upgrade::runner_question(sessions, crate::upgrade::version()), "Restart Runner", true) {
+            return Ok(false);
+        }
+        settle_service();
+        harness::ensure(&dir)?;
+        // Ending, restarting and resuming take longer than an ordinary call
+        Client::connect_with_timeout(&harness::socket(&dir), std::time::Duration::from_secs(120))?.call(with_window_generation(json!({"op": "runner_restart"})))?;
         Ok(true)
     })
     .await

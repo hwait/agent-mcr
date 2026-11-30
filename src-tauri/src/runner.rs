@@ -908,6 +908,8 @@ impl Runner {
                 "protocol": PROTOCOL,
                 "pid": std::process::id(),
                 "version": env!("CARGO_PKG_VERSION"),
+                // Which program file it runs (MCR-251 S3): another build of the same version differs
+                "build": crate::upgrade::build(),
                 "exe": std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
             })),
             "spawn" => {
@@ -1374,6 +1376,8 @@ pub fn unit_status(socket: &Path, unit: &Unit) -> Value {
         "pid": pid,
         "since": since,
         "version": hello.as_ref().map(|h| h["version"].clone()),
+        "build": hello.as_ref().map(|h| h["build"].clone()),
+        "protocol": hello.as_ref().map(|h| h["protocol"].clone()),
         "exe": hello.as_ref().map(|h| h["exe"].clone()),
     })
 }
@@ -1427,6 +1431,29 @@ pub fn stop_unit(socket: &Path, unit: &Unit, remove: bool) -> Result<(), String>
     Ok(())
 }
 
+/// Whether the unit that answers on `socket` as `pid` is this app's own to
+/// stop and start again: launchd runs that very process under the label, and
+/// the LaunchAgent file is the one this program would write. False for any
+/// folder but the app's own, and so in every test, before launchd is asked.
+pub fn unit_is_ours(socket: &Path, unit: &Unit, pid: Option<i32>) -> bool {
+    if !may_manage(socket) {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let (Ok(exe), Some(plist)) = (std::env::current_exe(), plist_path(unit)) else { return false };
+        let content = launch_agent_plist(unit, &exe, &socket.with_extension("log"));
+        // SAFETY: getuid has no preconditions
+        let service = format!("gui/{}/{}", unsafe { libc::getuid() }, unit.label);
+        std::fs::read_to_string(plist).ok().as_deref() == Some(content.as_str()) && pid.is_some() && launchd_pid(&service) == Some(pid)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (unit, pid);
+        true
+    }
+}
+
 /// A test must fail before it can execute any launchctl command.
 #[cfg(target_os = "macos")]
 fn launchctl() -> std::process::Command {
@@ -1476,9 +1503,20 @@ pub fn ensure_unit(socket: &Path, unit: &Unit, protocol: u32) -> Result<Value, S
     }
 }
 
+/// Whether a unit that speaks `p` can be used by a program of `protocol`:
+/// the same, or one behind.
+pub fn protocol_fits(p: u64, protocol: u32) -> bool {
+    p == protocol as u64 || p + 1 == protocol as u64
+}
+
+/// What a runner too old to use is told (MCR-251 S3, Jira 17780): its
+/// sessions keep running, and the way out is the Background panel.
+pub const RUNNER_TOO_OLD: &str = "The runner is too old for this version of Agent MCR. Its sessions keep running. Restart it in Settings \u{2192} Harnesses \u{2192} Background processes; they restart with it.";
+
 fn check_protocol(hello: Value, unit: &Unit, protocol: u32) -> Result<Value, String> {
     match hello["protocol"].as_u64() {
-        Some(p) if p == protocol as u64 || p + 1 == protocol as u64 => Ok(hello),
+        Some(p) if protocol_fits(p, protocol) => Ok(hello),
+        Some(p) if unit.label == LAUNCH_LABEL && p < protocol as u64 => Err(RUNNER_TOO_OLD.into()),
         Some(p) => Err(format!("The running {} speaks protocol {p}, this app {protocol}. Stop it, then start again.", unit.name)),
         None => Err(format!("The {} did not identify itself", unit.name)),
     }
