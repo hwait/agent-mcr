@@ -233,15 +233,13 @@ export function earlierOfferShown(welcome: Progress, offer: LiveListPrefs['earli
  * apart from the background consent, MCR-43). It also says when the earlier
  * sessions could not be read for any other reason, instead of an empty list.
  */
-export function EarlierOffer({ refused, granted, error, onGranted }: {
-  /** The last read of the earlier sessions was refused: the grant is off */
+export function EarlierOffer({ refused, granted, error }: {
+  /** The last read of the earlier sessions failed, and the Sessions grant was off when asked */
   refused: boolean;
   /** The Sessions grant is on, as the journal knows it */
   granted: boolean;
-  /** The last read failed for another reason */
+  /** The last read failed while the grant was on (never together with `refused`) */
   error: string;
-  /** Read the earlier sessions again, once the grant is on */
-  onGranted: () => void;
 }) {
   const welcome = useStore(s => s.liveList.welcome);
   const offer = useStore(s => s.liveList.earlierOffer);
@@ -255,10 +253,11 @@ export function EarlierOffer({ refused, granted, error, onGranted }: {
   const grant = async () => {
     setBusy(true); setFailed('');
     try {
-      // The same dialog and the same store as the Journal's own button, so every view learns of it
+      // The same dialog and the same store as the Journal's own button, so every view learns of it; Live reads
+      // the earlier sessions again on that change, once
       const on = await sessionApi.enable();
       journal.store.getState().setEnabled(on);
-      if (on) { setLiveList(prefs => ({ ...prefs, earlierOffer: 'granted' })); onGranted(); }
+      if (on) setLiveList(prefs => ({ ...prefs, earlierOffer: 'granted' }));
     } catch (e) { setFailed(err(e)); }
     finally { setBusy(false); }
   };

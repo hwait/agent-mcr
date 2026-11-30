@@ -2,10 +2,11 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import LiveWorkspace from './LiveWorkspace';
+import LiveWorkspace, { EARLIER_RETRY_MS } from './LiveWorkspace';
 import { HARNESS_PREFERENCES_CHANGED, harnessApi, memoryApi, type Hosted } from '../utils/harness';
 import { resetMemoryConnection } from '../memoryConnection';
 import { pickDirectory } from '../utils/tauri';
+import { sessionApi } from '../utils/sessions';
 import { useStore } from '../store';
 import { DEFAULT_LIVE_LIST } from '../utils/harness';
 import { liveNav } from '../utils/liveNav';
@@ -19,6 +20,8 @@ vi.mock('./SessionRow', async importOriginal => {
   return { ...original, hostedDetail: vi.fn(original.hostedDetail) };
 });
 vi.mock('../utils/tauri', () => ({ isTauri: () => true, pickDirectory: vi.fn() }));
+// The Sessions grant as `session_access` says it: asked when a read of the earlier sessions fails (MCR-251 S4)
+vi.mock('../utils/sessions', async importOriginal => { const real = await importOriginal<typeof import('../utils/sessions')>(); return { ...real, sessionApi: { ...real.sessionApi, access: vi.fn() } }; });
 // The panes beside a terminal: which session each was shown for (MCR-176)
 const sidePanes = vi.hoisted(() => [] as string[]);
 vi.mock('./ChangesPane', () => ({ default: ({ session, active }: { session: { id: string }; active: boolean }) => { sidePanes.push(`changes:${session.id}:${active}`); return <aside data-changes={session.id}/>; } }));
@@ -103,6 +106,7 @@ beforeEach(() => {
     return { stamp, sessions: stamp === held ? null : sessions };
   });
   vi.mocked(harnessApi.resumable).mockResolvedValue([]);
+  vi.mocked(sessionApi.access).mockResolvedValue(true);
   vi.mocked(harnessApi.ack).mockResolvedValue();
   // Memory is connected unless a test says otherwise: no connect card in the list
   resetMemoryConnection();
@@ -1168,38 +1172,112 @@ describe('Live workspace', () => {
     expect(useStore.getState().liveList.welcome).toBe('done');
   });
 
-  it('offers earlier sessions when their read is refused, and says any other failure (MCR-251 S4)', async () => {
-    vi.mocked(harnessApi.resumable).mockRejectedValue('Turn on the Sessions workspace to resume earlier sessions');
+  // The earlier sessions (MCR-251 S4): a failed read asks the grant itself, never the refusal's wording
+  const offerRow = () => host.querySelector('[aria-label="Earlier sessions"]');
+  const alert = () => host.querySelector('[role="alert"]');
+  const refuse = () => { vi.mocked(harnessApi.resumable).mockRejectedValue('Some refusal in any words'); vi.mocked(sessionApi.access).mockResolvedValue(false); };
+  const failWithGrant = (why: string) => { vi.mocked(harnessApi.resumable).mockRejectedValue(why); vi.mocked(sessionApi.access).mockResolvedValue(true); };
+  const focus = async () => { await act(async () => { window.dispatchEvent(new Event('focus')); }); await flush(); };
+
+  it('offers earlier sessions when the grant is off, whatever the refusal says, and says any other failure', async () => {
+    refuse();
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
     // This install answered the background question before: the first session is behind it
-    expect(host.querySelector('[aria-label="Earlier sessions"]')).not.toBeNull();
-    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(offerRow()).not.toBeNull();
+    expect(alert()).toBeNull();
+    // The grant is on, so a failure is the line, never the row too
+    failWithGrant('Turn on the Sessions workspace to resume earlier sessions');
+    await focus();
+    expect(offerRow()).toBeNull();
+    expect(alert()!.textContent).toBe('Earlier sessions could not be read: Turn on the Sessions workspace to resume earlier sessions');
+    // A grant that cannot be asked counts as on: the failure is said
     vi.mocked(harnessApi.resumable).mockRejectedValue('The harness service did not answer');
-    await act(async () => { window.dispatchEvent(new Event('focus')); }); await flush();
-    expect(host.querySelector('[role="alert"]')!.textContent).toBe('Earlier sessions could not be read: The harness service did not answer');
+    vi.mocked(sessionApi.access).mockRejectedValue('no answer');
+    await focus();
+    expect(offerRow()).toBeNull();
+    expect(alert()!.textContent).toBe('Earlier sessions could not be read: The harness service did not answer');
     // A read that works again clears both
     vi.mocked(harnessApi.resumable).mockResolvedValue([]);
-    await act(async () => { window.dispatchEvent(new Event('focus')); }); await flush();
-    expect(host.querySelector('[aria-label="Earlier sessions"]')).toBeNull();
-    expect(host.querySelector('[role="alert"]')).toBeNull();
+    await focus();
+    expect(offerRow()).toBeNull();
+    expect(alert()).toBeNull();
+  });
+
+  it('a revoke hides the earlier sessions at once', async () => {
+    vi.mocked(harnessApi.resumable).mockResolvedValue([{ agent: 'claude', id: 'old-1', cwd: '/work/repo', modified: 5, title: 'First try' }]);
+    await act(async () => root.render(<LiveWorkspace active sessionAccess recentDirectories={[]}/>)); await flush();
+    expect(host.textContent).toContain('Earlier · 1');
+    // Revoked in Settings → Session access: the read on that change is refused, and the list goes with it
+    refuse();
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    expect(host.textContent).not.toContain('Earlier · 1');
+    expect(host.textContent).not.toContain('First try');
+    // This window saw the grant on: no row either
+    expect(offerRow()).toBeNull();
+    expect(alert()).toBeNull();
   });
 
   it('never offers earlier sessions where the grant is on', async () => {
-    vi.mocked(harnessApi.resumable).mockRejectedValue('Turn on the Sessions workspace to resume earlier sessions');
+    refuse();
     await act(async () => root.render(<LiveWorkspace active sessionAccess recentDirectories={[]}/>)); await flush();
-    expect(host.querySelector('[aria-label="Earlier sessions"]')).toBeNull();
+    expect(offerRow()).toBeNull();
     expect(useStore.getState().liveList.earlierOffer).toBe('granted');
   });
 
-  it('reads the earlier sessions again when the grant is given elsewhere, as in the Journal', async () => {
-    vi.mocked(harnessApi.resumable).mockRejectedValue('Turn on the Sessions workspace to resume earlier sessions');
+  it('reads the earlier sessions again, once, when the grant is given, here or in the Journal', async () => {
+    refuse();
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
     const reads = vi.mocked(harnessApi.resumable).mock.calls.length;
     vi.mocked(harnessApi.resumable).mockResolvedValue([{ agent: 'claude', id: 'old-1', cwd: '/work/repo', modified: 5, title: 'First try' }]);
+    vi.mocked(sessionApi.access).mockResolvedValue(true);
     await act(async () => root.render(<LiveWorkspace active sessionAccess recentDirectories={[]}/>)); await flush();
     expect(vi.mocked(harnessApi.resumable).mock.calls.length).toBe(reads + 1);
-    expect(host.querySelector('[aria-label="Earlier sessions"]')).toBeNull();
+    expect(offerRow()).toBeNull();
     expect(host.textContent).toContain('Earlier · 1');
+  });
+
+  it('tries a failed read once more a little later', async () => {
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      failWithGrant('The harness service did not answer');
+      await act(async () => { window.dispatchEvent(new Event('focus')); }); await tick(0);
+      expect(alert()!.textContent).toBe('Earlier sessions could not be read: The harness service did not answer');
+      const reads = vi.mocked(harnessApi.resumable).mock.calls.length;
+      // Still failing at the retry: the line stays, and there is no third try
+      await tick(EARLIER_RETRY_MS);
+      expect(vi.mocked(harnessApi.resumable).mock.calls.length).toBe(reads + 1);
+      await tick(EARLIER_RETRY_MS * 3);
+      expect(vi.mocked(harnessApi.resumable).mock.calls.length).toBe(reads + 1);
+      expect(alert()).not.toBeNull();
+      // A new failure gets its own retry, which works and clears the line
+      await act(async () => { window.dispatchEvent(new Event('focus')); }); await tick(0);
+      vi.mocked(harnessApi.resumable).mockResolvedValue([]);
+      await tick(EARLIER_RETRY_MS);
+      expect(alert()).toBeNull();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('reads the earlier sessions again when the list comes back after a failure', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+      // The service restarts: the list's poll and the earlier sessions both fail
+      const listSince = vi.mocked(harnessApi.listSince).getMockImplementation()!;
+      vi.mocked(harnessApi.listSince).mockRejectedValue('The harness service did not answer');
+      failWithGrant('The harness service did not answer');
+      await act(async () => { window.dispatchEvent(new Event('focus')); }); await flush();
+      await act(async () => { vi.advanceTimersByTime(2000); }); await flush();
+      expect([...host.querySelectorAll('[role="alert"]')].map(a => a.textContent)).toContain('Earlier sessions could not be read: The harness service did not answer');
+      // It is back: the next poll works, and the earlier sessions are read again at once
+      vi.mocked(harnessApi.listSince).mockImplementation(listSince);
+      vi.mocked(harnessApi.resumable).mockResolvedValue([]);
+      const reads = vi.mocked(harnessApi.resumable).mock.calls.length;
+      await act(async () => { vi.advanceTimersByTime(2000); }); await flush();
+      expect(vi.mocked(harnessApi.resumable).mock.calls.length).toBeGreaterThan(reads);
+      expect([...host.querySelectorAll('[role="alert"]')].map(a => a.textContent)).toEqual([]);
+    } finally { vi.useRealTimers(); }
   });
 
   it('keeps the stopped gate after the person stopped everything', async () => {

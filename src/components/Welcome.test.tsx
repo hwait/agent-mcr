@@ -266,9 +266,8 @@ describe('the card', () => {
 
 describe('the earlier sessions row (MCR-251 S4)', () => {
   const offer = () => host.querySelector('[aria-label="Earlier sessions"]') as HTMLElement | null;
-  const onGranted = vi.fn();
   const showOffer = async (refused: boolean, granted = false, error = '') => {
-    await act(async () => root.render(<EarlierOffer refused={refused} granted={granted} error={error} onGranted={onGranted}/>));
+    await act(async () => root.render(<EarlierOffer refused={refused} granted={granted} error={error}/>));
     await flush();
   };
   const done = (more: Partial<typeof DEFAULT_LIVE_LIST> = {}) => useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, welcome: 'done', ...more } });
@@ -314,23 +313,30 @@ describe('the earlier sessions row (MCR-251 S4)', () => {
     expect(useStore.getState().liveList.earlierOffer).toBe('dismissed');
     await showOffer(true);
     expect(offer()).toBeNull();
+    // Also after a restart: what the store wrote is read back
+    const written = localStorage.getItem('mdviewer-storage')!;
+    done();
+    localStorage.setItem('mdviewer-storage', written);
+    await act(async () => { await useStore.persist.rehydrate(); });
+    expect(useStore.getState().liveList.earlierOffer).toBe('dismissed');
+    await showOffer(true);
+    expect(offer()).toBeNull();
   });
 
-  it('Show earlier sessions asks in the Sessions dialog, tells the journal, and reads them again', async () => {
+  it('Show earlier sessions asks in the Sessions dialog and tells the journal, which Live reads again on', async () => {
     done();
     journal.store.getState().setEnabled(false);
     await showOffer(true);
     vi.mocked(sessionApi.enable).mockResolvedValue(false);
     await act(async () => button('Show earlier sessions…')!.click()); await flush();
-    // Cancelled: the row stays, nothing is read again
+    // Cancelled: the row stays, the journal still says off
     expect(sessionApi.enable).toHaveBeenCalledTimes(1);
-    expect(onGranted).not.toHaveBeenCalled();
+    expect(journal.store.getState().enabled).toBe(false);
     expect(offer()).not.toBeNull();
     vi.mocked(sessionApi.enable).mockResolvedValue(true);
     await act(async () => button('Show earlier sessions…')!.click()); await flush();
     expect(journal.store.getState().enabled).toBe(true);
     expect(useStore.getState().liveList.earlierOffer).toBe('granted');
-    expect(onGranted).toHaveBeenCalledTimes(1);
     expect(offer()).toBeNull();
   });
 
