@@ -4,8 +4,11 @@ name: Windows installer
 # with packaging/windows/build-and-smoke.ps1, the very script the release
 # workflow's build-windows job runs on a tag, so a mistake there shows here
 # and not in the middle of a release (MCR-278). It runs on a pull request
-# that touches the release workflow, this file, packaging, the version script
-# or the Tauri configuration, and by hand (workflow_dispatch).
+# that touches the release workflow, this file, packaging, the version script,
+# the Tauri configuration, or an input that decides the installer (MCR-279),
+# and by hand (workflow_dispatch). Source code is not in the list: ci.yml's
+# windows job builds and tests the frontend and the Rust code on Windows on
+# every pull request.
 #
 # It never publishes, attests or touches the tap: its token can only read the
 # repository, it uses no secret and no environment, and its only output is a
@@ -22,7 +25,17 @@ on:
       - packaging/**
       - scripts/release-version.sh
       - src-tauri/tauri*.json
+      # They pin @tauri-apps/cli, whose NSIS template decides the install
+      # folder, the uninstall key and uninstall.exe that the smoke test checks,
+      # and the build script tauri.conf.json's beforeBuildCommand runs
+      - package.json
+      - package-lock.json
+      # tauri-build, which writes ProductVersion, and the build script that runs it
       - src-tauri/Cargo.toml
+      - src-tauri/Cargo.lock
+      - src-tauri/build.rs
+      # icon.ico goes into the exe and the installer
+      - src-tauri/icons/**
   workflow_dispatch:
 
 permissions: {}

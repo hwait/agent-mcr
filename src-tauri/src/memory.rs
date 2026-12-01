@@ -248,7 +248,7 @@ impl Fail {
             Fail::SignedOut => "Memory's sign-in is no longer valid. The operator signs in again in Agent MCR (Settings, Memory).".into(),
             Fail::NoModelKey => "The memory service has no model key for this tenant, so it cannot answer this call. Calls that need no model, such as lists and reads, still work. Tell the operator.".into(),
             Fail::Unreachable(e) => format!("The memory service could not be reached: {e}"),
-            Fail::KeychainQuestion => "macOS is asking whether Agent MCR may use its stored sign-in. Answer the question on screen; memory works again once you allow it. After each update of a preview build it asks once more.".into(),
+            Fail::KeychainQuestion => "macOS is asking whether Agent MCR may use its stored sign-in. Answer the question on screen; memory works again once you allow it. After an update of a preview build it may ask again, once for each Keychain item it reads.".into(),
             Fail::Vault(vault::KEYCHAIN_REFUSED) => "macOS did not let Agent MCR read its stored sign-in. If you chose Deny, it asks again the next time memory is used.".into(),
             Fail::Vault(why) => format!("Memory's sign-in could not be read from the secret store: {}. The sign-in is kept, and calls work again once the store can be read. Tell the operator if this lasts.", why.0),
             Fail::Unusable => "Memory's sign-in is in the secret store, but the authorization server's description kept with it cannot be read or would send a token elsewhere, so no token is sent with it. The sign-in is kept and nothing was removed. The operator disconnects and connects memory again in Agent MCR (Settings, Memory).".into(),
@@ -3434,7 +3434,7 @@ pub(crate) mod tests {
             assert!(text.ends_with(&format!("It did not answer when this session started: {}", Fail::KeychainQuestion.text())), "{text}");
             assert_eq!(
                 Fail::KeychainQuestion.text(),
-                "macOS is asking whether Agent MCR may use its stored sign-in. Answer the question on screen; memory works again once you allow it. After each update of a preview build it asks once more."
+                "macOS is asking whether Agent MCR may use its stored sign-in. Answer the question on screen; memory works again once you allow it. After an update of a preview build it may ask again, once for each Keychain item it reads."
             );
             let problem = &memory.status()["problem"];
             assert_eq!(problem["kind"], "keychain_question");
