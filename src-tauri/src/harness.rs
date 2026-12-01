@@ -3902,6 +3902,8 @@ impl Harness {
                     state: "unknown".into(),
                     ..Tracked::default()
                 });
+                // An agent whose program was not found (MCR-281): the app's install panel, a supervisor's reason
+                let missing = if info["exit"].is_null() { None } else { crate::agent_check::missing_agent(&tracked.profile, info["started"].as_u64().unwrap_or(0), &info["exit"]) };
                 if !info["exit"].is_null() {
                     tracked.state = "exited".into();
                     tracked.attention = tracked.attention.filter(|a| a.report.is_some());
@@ -3918,6 +3920,9 @@ impl Harness {
                     out["cwdGone"] = json!(true);
                 }
                 out["harness"] = json!(tracked);
+                if let Some(agent) = missing {
+                    out["missingAgent"] = json!(agent);
+                }
                 out["openTasks"] = json!(open);
                 out["unread"] = json!(store.unread(id));
                 out["waits"] = json!(store.open_waits(id).iter().map(|w| w.shown()).collect::<Vec<_>>());
@@ -4232,6 +4237,9 @@ impl Harness {
             None => None,
         };
         let asked = req["profile"].as_str().unwrap_or("");
+        // An agent's install (MCR-281): an id of the fixed table, from the app
+        // only, in a plain terminal of its own; the table gives what runs
+        let install = install_request(req, origin, supervisor, pinned.is_some() || replacing.is_some())?;
         let mut chosen = match pinned {
             Some(l) => Some(l),
             None if crate::profiles::is_profile_id(asked) => Some(crate::profiles::choose(&self.dir, asked)?),
@@ -4429,7 +4437,10 @@ impl Harness {
             network_off_checked,
             memory,
         };
-        let (argv, mut spawn_env) = launch_for(&launch)?;
+        let (argv, mut spawn_env) = match install {
+            Some(id) => crate::agent_install::launch(id)?,
+            None => launch_for(&launch)?,
+        };
         // The text launched is kept, so a restart starts the same version (L5)
         if let Some(c) = &chosen {
             crate::profiles::pin(&self.dir, c)?;
@@ -4461,6 +4472,9 @@ impl Harness {
         }
         if supervisor {
             meta["role"] = json!("supervisor");
+        }
+        if let Some(id) = install {
+            meta["install"] = json!(id);
         }
         if launch.claude_uses_auto() {
             #[cfg(not(test))]
@@ -7079,6 +7093,29 @@ enum Origin {
     Agent,
 }
 
+/// The install a create request asks for (MCR-281), checked before anything
+/// starts: only the operator's request from the app, for a new plain
+/// terminal with nothing else asked of it, and only an id of the fixed table
+/// that runs on this system. An agent's tools never start one.
+fn install_request(req: &Value, origin: Origin, supervisor: bool, relaunch: bool) -> Result<Option<&'static str>, String> {
+    let asked = match &req["install"] {
+        Value::Null => return Ok(None),
+        Value::String(id) => id.as_str(),
+        _ => return Err("install must be the id of an install command".into()),
+    };
+    if origin != Origin::Operator || supervisor || relaunch {
+        return Err("An install starts only from the app".into());
+    }
+    if req["profile"] != "shell" {
+        return Err("An install runs in a plain terminal".into());
+    }
+    let extra = ["resume", "task", "worktree", "supervisor", "by"].iter().any(|k| req[*k].as_str().map_or(!req[*k].is_null(), |v| !v.is_empty()));
+    if extra {
+        return Err("An install takes no task, resume, worktree or supervisor".into());
+    }
+    crate::agent_install::runnable(asked, crate::agent_install::System::here()).map(|i| Some(i.id))
+}
+
 fn without_assigner(req: &Value) -> Value {
     let mut req = req.clone();
     if let Some(fields) = req.as_object_mut() {
@@ -8816,6 +8853,106 @@ mod tests {
         assert_eq!(mine["sessions"].as_array().unwrap().len(), 1);
         assert_eq!(mine["sessions"][0], *child);
         assert!(s.overview(&sessions, Some("unknown"), 10000)["sessions"].as_array().unwrap().is_empty());
+    }
+
+    /// MCR-281: an install is an id of the fixed table, asked by the app for
+    /// a plain terminal and nothing else
+    #[test]
+    fn an_install_request_is_a_table_id_from_the_app_only() {
+        let ok = json!({"profile": "shell", "cwd": "/tmp", "install": "codex-npm", "supervisor": null, "role": ""});
+        let id = if cfg!(windows) { "codex-npm-windows" } else { "codex-npm" };
+        let ok = { let mut ok = ok; ok["install"] = json!(id); ok };
+        assert_eq!(install_request(&ok, Origin::Operator, false, false), Ok(Some(id)));
+        assert_eq!(install_request(&json!({"profile": "claude", "cwd": "/tmp"}), Origin::Agent, false, false), Ok(None));
+        let refused = |req: &Value, origin: Origin, supervisor: bool, relaunch: bool| install_request(req, origin, supervisor, relaunch).unwrap_err();
+        // From an agent's tools, for the Supervisor, or in a restart: never
+        assert!(refused(&ok, Origin::Agent, false, false).contains("only from the app"));
+        assert!(refused(&ok, Origin::Operator, true, false).contains("only from the app"));
+        assert!(refused(&ok, Origin::Operator, false, true).contains("only from the app"));
+        // Only in a plain terminal with nothing else asked of it
+        for (key, value) in [("profile", json!("claude")), ("task", json!("ls")), ("resume", json!("0b5c1d2e-0000-4000-a000-000000000000")), ("worktree", json!({"repo": "/r", "branch": "b", "base": "main"})), ("supervisor", json!("abc")), ("by", json!("abc"))] {
+            let mut req = ok.clone();
+            req[key] = value;
+            assert!(install_request(&req, Origin::Operator, false, false).is_err(), "{key}");
+        }
+        // Only an id of the table: never a command line
+        for asked in [json!("curl -fsSL https://claude.ai/install.sh | bash"), json!("codex-script"), json!(""), json!(["npm", "install"]), json!(1)] {
+            let mut req = ok.clone();
+            req["install"] = asked.clone();
+            assert!(install_request(&req, Origin::Operator, false, false).is_err(), "{asked}");
+        }
+    }
+
+    /// MCR-281 through the service: the install runs the table's line in the
+    /// login shell and says which it is; an agent's `session_create` cannot
+    /// ask for one; an agent session that ended at once with "not found"
+    /// names its missing agent
+    #[test]
+    #[cfg(unix)]
+    fn an_install_runs_the_tables_line_and_a_missing_agent_is_named() {
+        let dir = socket_test_dir("mcr-281-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dunce::canonicalize(&dir).unwrap().display().to_string();
+        let listener = Listener::bind(dir.join("runner.sock")).unwrap();
+        let spawned: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let seen = spawned.clone();
+        let folder = cwd.clone();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let out = match req["op"].as_str().unwrap() {
+                    "stop-test" => break,
+                    "hello" => json!({"protocol": runner::PROTOCOL}),
+                    "spawn" => {
+                        seen.lock().unwrap().push(req.clone());
+                        json!({})
+                    }
+                    "list" => {
+                        let ended = |id: &str, profile: &str, code: u32, after: u64, signal: Value| json!({"id": id, "cwd": folder, "started": 1_000_000, "meta": {"profile": profile}, "exit": {"code": code, "signal": signal, "at": 1_000_000 + after}});
+                        let mut sessions = vec![
+                            ended("gone", "claude", 127, 800, Value::Null),
+                            ended("late", "claude", 127, 60_000, Value::Null),
+                            ended("cmd", "codex", 9009, 1_500, Value::Null),
+                            ended("fine", "codex", 0, 900, Value::Null),
+                            ended("killed", "claude", 127, 900, json!("SIGHUP")),
+                            ended("plain", "shell", 127, 900, Value::Null),
+                        ];
+                        sessions.extend(seen.lock().unwrap().iter().map(|r| json!({"id": r["id"], "cwd": r["cwd"], "meta": r["meta"]})));
+                        json!({ "sessions": sessions })
+                    }
+                    other => panic!("unexpected runner call {other}"),
+                };
+                writeln!(stream, "{out}").unwrap();
+            }
+        });
+        let h = Harness::open(&dir);
+        let started = h.control(&json!({"op": "create", "profile": "shell", "cwd": cwd, "install": "codex-npm"})).unwrap();
+        let req = spawned.lock().unwrap()[0].clone();
+        let argv: Vec<&str> = req["argv"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
+        assert_eq!(argv[1..], ["-l", "-i", "-c", "npm install -g @openai/codex"]);
+        assert_eq!(req["meta"]["install"], "codex-npm");
+        assert_eq!(started["meta"]["install"], "codex-npm");
+        // Refused before anything starts: not from an agent, never a free command line
+        let tool = h.tool("session_create", &json!({"profile": "shell", "cwd": cwd, "install": "codex-npm"}));
+        assert!(tool.unwrap_err().contains("only from the app"));
+        assert!(h.control(&json!({"op": "create", "profile": "shell", "cwd": cwd, "install": "npm install -g evil"})).is_err());
+        assert!(h.control(&json!({"op": "create", "profile": "claude", "cwd": cwd, "install": "claude-native"})).is_err());
+        assert_eq!(spawned.lock().unwrap().len(), 1);
+        // The backstop: 127 or 9009 within seconds of the start, from an agent, ended by itself
+        let all = h.control(&json!({"op": "sessions"})).unwrap();
+        let missing = |id: &str| all["sessions"].as_array().unwrap().iter().find(|s| s["id"] == id).unwrap()["missingAgent"].clone();
+        assert_eq!(missing("gone"), "claude");
+        assert_eq!(missing("cmd"), "codex");
+        for id in ["late", "fine", "killed", "plain"] {
+            assert!(missing(id).is_null(), "{id}");
+        }
+        let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
+        writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
+        server.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// MCR-126 P2 through the service, with a runner that records what it is

@@ -38,6 +38,7 @@ mod codex_sockets;
 #[cfg(unix)]
 mod bounded;
 mod agent_check;
+mod agent_install;
 mod harness_preferences;
 mod profiles;
 mod previews;
@@ -1355,6 +1356,7 @@ fn main() {
             harness_commands::harness_background,
             harness_commands::harness_background_allow,
             harness_commands::harness_agent_check,
+            harness_commands::harness_agent_ready,
             harness_commands::harness_notifications_ask,
             harness_commands::harness_background_stop,
             harness_commands::harness_runner_restart,

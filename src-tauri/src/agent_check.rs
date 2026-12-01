@@ -17,12 +17,23 @@
 //! It reads no project folder: every run starts in `/`, PATH entries that
 //! are empty or relative (the working folder) are skipped, and nothing but
 //! the programs' file metadata is looked at.
+//!
+//! MCR-281 asks it before a Claude Code or Codex session starts too
+//! (`ready`, from the app, cached briefly), and adds what the install panel
+//! needs: whether `brew`, `npm` and `curl` are on that PATH (which install
+//! commands of `agent_install` can run), and an agent that is installed in a
+//! known place that PATH misses, with the line to add to the shell profile.
+//! On Windows the lookup is cmd.exe's: PATH and PATHEXT, without a shell.
+//! `missing_agent` reads an agent session that ended at once with "command
+//! not found" (127) or cmd.exe's "is not recognized" (9009).
 
 #![cfg_attr(not(unix), allow(dead_code))]
 
+use crate::agent_install::{Install, Needs, System};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// The agents the card names, by their launch profile ids and commands
 pub const AGENTS: [&str; 2] = ["claude", "codex"];
@@ -38,6 +49,13 @@ const MAX_VERSION: usize = 32;
 const MAX_OUTPUT: usize = 64 * 1024;
 /// What is read of a `--version`
 const MAX_VERSION_OUTPUT: usize = 4096;
+/// How long an answer that found the agent lets a start go without asking again
+pub const READY_FOR: Duration = Duration::from_secs(300);
+/// An agent session that ends within this long after its start with
+/// `NOT_FOUND` was never started: its program is missing
+pub const MISSING_WITHIN_MS: u64 = 10_000;
+/// The exit codes of "not found": POSIX shells' 127, cmd.exe's 9009
+pub const NOT_FOUND: [i64; 2] = [127, 9009];
 const PATH_TAG: &str = "AMCR-PATH";
 const FUNCTION_TAG: &str = "AMCR-FN";
 
@@ -56,6 +74,16 @@ pub enum Checked {
     NotHere,
 }
 
+/// An agent installed in a known place that the PATH misses
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Elsewhere {
+    /// The program found
+    pub path: String,
+    /// What puts its folder on PATH: a line for the shell profile, or on
+    /// Windows a PowerShell line for the user PATH. Shown, never run
+    pub line: String,
+}
+
 /// One agent as the check found it
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Found {
@@ -66,12 +94,26 @@ pub struct Found {
     pub function: bool,
     /// Only the version number its `--version` printed, if one was found
     pub version: Option<String>,
+    /// Not on PATH, but installed in a known place (MCR-281)
+    pub elsewhere: Option<Elsewhere>,
 }
 
 impl Found {
     fn none(id: &'static str) -> Found {
-        Found { id, path: None, function: false, version: None }
+        Found { id, path: None, function: false, version: None, elsewhere: None }
     }
+    /// A session's line would find it
+    pub fn here(&self) -> bool {
+        self.path.is_some() || self.function
+    }
+}
+
+/// An install command of the fixed table, and whether what it needs was found
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Offer {
+    #[serde(flatten)]
+    pub install: &'static Install,
+    pub ready: bool,
 }
 
 /// The check's answer to the page
@@ -83,6 +125,67 @@ pub struct Check {
     /// Whether the login shell is POSIX; if not, agents start through zsh
     pub posix: bool,
     pub agents: Vec<Found>,
+    /// The shell profile where an `Elsewhere` line goes (`~/.zshrc`); empty on Windows
+    pub profile: String,
+    /// This system's install commands, in the table's order
+    pub installs: Vec<Offer>,
+}
+
+impl Check {
+    fn unchecked(checked: Checked, shell: String, posix: bool) -> Check {
+        Check { checked, shell, posix, agents: AGENTS.iter().map(|&id| Found::none(id)).collect(), profile: String::new(), installs: offers(System::here(), |_| false) }
+    }
+    /// Whether a session of `agent` should start: not when the check ran
+    /// and found it nowhere a session's line looks. A check that did not
+    /// finish never stops a start (the 127 backstop still catches it)
+    pub fn ready(&self, agent: &str) -> bool {
+        self.checked != Checked::Done || self.agents.iter().any(|f| f.id == agent && f.here())
+    }
+}
+
+/// The install offers of a system, `found` telling which programs are on PATH
+pub fn offers(system: System, found: impl Fn(Needs) -> bool) -> Vec<Offer> {
+    crate::agent_install::for_system(system).map(|install| Offer { install, ready: install.needs.is_none_or(&found) }).collect()
+}
+
+/// The known places an agent's installers put it (sources in `agent_install`):
+/// Claude Code's native installer `~/.local/bin`, Homebrew's `bin` folders,
+/// and Codex's standalone installer `~/.local/bin`
+pub fn known_places(agent: &str, home: Option<&Path>) -> Vec<PathBuf> {
+    let mut places: Vec<PathBuf> = Vec::new();
+    if let Some(home) = home.filter(|h| h.is_absolute()) {
+        places.push(home.join(".local/bin"));
+    }
+    places.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    places.into_iter().map(|dir| dir.join(agent)).collect()
+}
+
+/// The shell profile a session's line reads, by that line's shell: zsh
+/// reads `~/.zshrc` with `-i` (Claude Code's own advice for zsh), bash as a
+/// login shell `~/.bash_profile`, others `~/.profile`
+pub fn profile_file(line_shell: &str) -> &'static str {
+    match line_shell {
+        "zsh" => "~/.zshrc",
+        "bash" => "~/.bash_profile",
+        _ => "~/.profile",
+    }
+}
+
+/// The profile line that puts `folder` on PATH: below HOME as `$HOME/…`
+pub fn path_line(folder: &Path, home: Option<&Path>) -> String {
+    let shown = match home.filter(|h| h.is_absolute()).and_then(|h| folder.strip_prefix(h).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "$HOME".to_owned(),
+        Some(rest) => format!("$HOME/{}", rest.display()),
+        None => folder.display().to_string(),
+    };
+    format!("export PATH=\"{shown}:$PATH\"")
+}
+
+/// The agents a session's line would not find, but that a known place holds
+fn find_elsewhere(agents: &mut [Found], place: impl Fn(&str) -> Option<(PathBuf, String)>) {
+    for found in agents.iter_mut().filter(|f| !f.here()) {
+        found.elsewhere = place(found.id).map(|(path, line)| Elsewhere { path: path.display().to_string(), line });
+    }
 }
 
 /// The line the shell runs: its PATH after the nonce, then which agent
@@ -196,12 +299,11 @@ pub fn version_of(out: &str) -> Option<String> {
 /// shell's path, as the account names it, and `home` the HOME the shell
 /// inherits
 #[cfg(unix)]
-pub fn check_with(argv: &[String], nonce: &str, shell: &str, home: Option<&Path>, shell_deadline: Duration, version_deadline: Duration) -> Check {
+pub fn check_with(argv: &[String], nonce: &str, shell: &str, home: Option<&Path>, shell_deadline: Duration, version_deadline: Option<Duration>) -> Check {
     use crate::bounded::{run, Fault};
-    use std::time::Instant;
     let name = Path::new(shell).file_name().and_then(|n| n.to_str()).unwrap_or("").to_owned();
     let posix = crate::harness::posix_shell(shell);
-    let mut answer = Check { checked: Checked::NoAnswer, shell: name, posix, agents: AGENTS.iter().map(|&id| Found::none(id)).collect() };
+    let mut answer = Check::unchecked(Checked::NoAnswer, name, posix);
     let env: Vec<(String, String)> = crate::runner::pty_env().into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
     let said = match run(argv, Some(Path::new("/")), &env, Instant::now() + shell_deadline, MAX_OUTPUT) {
         Ok(ran) => parse(&ran.out, nonce),
@@ -222,8 +324,12 @@ pub fn check_with(argv: &[String], nonce: &str, shell: &str, home: Option<&Path>
     // the agent line's shell, not the account's
     let line_shell = argv.first().and_then(|a| Path::new(a).file_name()).and_then(|n| n.to_str()).unwrap_or("");
     let zsh = line_shell == "zsh";
+    // Known places are looked at with the real HOME; PATH's `~` only where bash reads it
+    let real_home = home;
     let home = home.filter(|_| line_shell == "bash");
-    let until = Instant::now() + version_deadline;
+    answer.profile = profile_file(line_shell).to_owned();
+    answer.installs = offers(System::Unix, |needs| search(&path, needs.program(), home).is_some());
+    let until = version_deadline.map(|d| Instant::now() + d);
     let functions = &functions;
     std::thread::scope(|scope| {
         let runs: Vec<_> = answer
@@ -237,7 +343,9 @@ pub fn check_with(argv: &[String], nonce: &str, shell: &str, home: Option<&Path>
                     if let Some(program) = program {
                         let argv = [program.display().to_string(), "--version".to_owned()];
                         let env = [("PATH".to_owned(), path.clone()), ("NO_COLOR".to_owned(), "1".to_owned())];
-                        found.version = run(&argv, Some(Path::new("/")), &env, until, MAX_VERSION_OUTPUT).ok().and_then(|ran| version_of(&ran.out));
+                        if let Some(until) = until {
+                            found.version = run(&argv, Some(Path::new("/")), &env, until, MAX_VERSION_OUTPUT).ok().and_then(|ran| version_of(&ran.out));
+                        }
                         found.path = Some(argv[0].clone());
                     }
                 })
@@ -247,24 +355,134 @@ pub fn check_with(argv: &[String], nonce: &str, shell: &str, home: Option<&Path>
             let _ = run.join();
         }
     });
+    find_elsewhere(&mut answer.agents, |agent| {
+        let program = known_places(agent, real_home).into_iter().find(|p| executable(p))?;
+        let line = path_line(program.parent()?, real_home);
+        Some((program, line))
+    });
     answer
 }
 
-/// The check as the welcome card asks it
-#[cfg(unix)]
+/// The check as the welcome card and the install panel ask it, with each
+/// agent's version
 pub fn check() -> Check {
+    remember(fresh(true))
+}
+
+#[cfg(unix)]
+fn fresh(versions: bool) -> Check {
     let nonce = crate::runner::random_id();
     let shell = crate::harness::login_shell();
     let argv = crate::harness::login_argv(script(&nonce));
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    check_with(&argv, &nonce, &shell, home.as_deref(), SHELL_DEADLINE, VERSION_DEADLINE)
+    check_with(&argv, &nonce, &shell, home.as_deref(), SHELL_DEADLINE, versions.then_some(VERSION_DEADLINE))
 }
 
-/// Not checked outside Unix: Windows launches through cmd.exe, and its
-/// first run is not part of this slice
+/// On Windows an agent's launch is `cmd.exe /c claude …`: the lookup is
+/// cmd.exe's, through this process's PATH and PATHEXT (the runner, which
+/// starts sessions, was started by this app and has the same), without a shell
 #[cfg(not(unix))]
-pub fn check() -> Check {
-    Check { checked: Checked::NotHere, shell: String::new(), posix: true, agents: AGENTS.iter().map(|&id| Found::none(id)).collect() }
+fn fresh(_versions: bool) -> Check {
+    let var = |name: &str| std::env::var(name).unwrap_or_default();
+    windows_check(&var("PATH"), &var("PATHEXT"), |name| {
+        let base = |var_name: &str| std::env::var_os(var_name).map(PathBuf::from).filter(|p| p.is_absolute());
+        windows_places(name, base("USERPROFILE").as_deref(), base("APPDATA").as_deref(), base("LOCALAPPDATA").as_deref())
+    }, |file| file.is_file())
+}
+
+/// The Windows check, its environment and file system given
+#[cfg(any(windows, test))]
+pub fn windows_check(path: &str, pathext: &str, places: impl Fn(&str) -> Vec<PathBuf>, is_file: impl Fn(&Path) -> bool + Copy) -> Check {
+    let mut answer = Check::unchecked(Checked::Done, "cmd".to_owned(), true);
+    for found in &mut answer.agents {
+        found.path = windows_search(path, pathext, found.id, is_file).map(|p| p.display().to_string());
+    }
+    answer.installs = offers(System::Windows, |needs| windows_search(path, pathext, needs.program(), is_file).is_some());
+    find_elsewhere(&mut answer.agents, |agent| {
+        let program = places(agent).into_iter().find(|p| is_file(p))?;
+        let folder = program.parent()?.display().to_string().replace('\'', "''");
+        Some((program, format!("[Environment]::SetEnvironmentVariable('PATH', [Environment]::GetEnvironmentVariable('PATH', 'User') + ';{folder}', 'User')")))
+    });
+    answer
+}
+
+/// The known places on Windows: Claude Code's native installer
+/// `%USERPROFILE%\.local\bin\claude.exe`; Codex's npm shim in
+/// `%APPDATA%\npm` and its standalone installer's
+/// `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe`
+#[cfg(any(windows, test))]
+pub fn windows_places(agent: &str, profile: Option<&Path>, appdata: Option<&Path>, local: Option<&Path>) -> Vec<PathBuf> {
+    let mut places = Vec::new();
+    match agent {
+        "claude" => places.extend(profile.map(|p| p.join(".local").join("bin").join("claude.exe"))),
+        "codex" => {
+            places.extend(appdata.map(|p| p.join("npm").join("codex.cmd")));
+            places.extend(local.map(|p| p.join("Programs").join("OpenAI").join("Codex").join("bin").join("codex.exe")));
+        }
+        _ => {}
+    }
+    places
+}
+
+/// cmd.exe's lookup of a bare name: each absolute PATH entry (`;`
+/// separated, quotes around an entry removed) in order, and in each the
+/// name with each PATHEXT extension in order (`.COM;.EXE;.BAT;.CMD` when
+/// PATHEXT is empty). Relative entries and the working folder, which cmd.exe
+/// would also look in, are not: the check reads no project folder
+#[cfg(any(windows, test))]
+pub fn windows_search(path: &str, pathext: &str, name: &str, is_file: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let exts: Vec<&str> = if pathext.trim().is_empty() { vec![".COM", ".EXE", ".BAT", ".CMD"] } else { pathext.split(';').map(str::trim).filter(|e| e.starts_with('.') && e.len() > 1).collect() };
+    path.split(';')
+        .take(MAX_ENTRIES)
+        .map(|dir| dir.trim().trim_matches('"'))
+        .filter(|dir| windows_absolute(dir))
+        // Windows' file names ignore case; the lower-case name is the one shown
+        .flat_map(|dir| exts.iter().map(move |ext| Path::new(dir).join(format!("{name}{}", ext.to_ascii_lowercase()))))
+        .find(|file| is_file(file))
+}
+
+/// `C:\…` or `\\server\…`: the forms an absolute Windows folder has
+#[cfg(any(windows, test))]
+fn windows_absolute(dir: &str) -> bool {
+    let b = dir.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')) || dir.starts_with("\\\\")
+}
+
+/// The last answer, kept for `ready`
+static LAST: Mutex<Option<(Instant, Check)>> = Mutex::new(None);
+
+fn remember(check: Check) -> Check {
+    if let Ok(mut last) = LAST.lock() {
+        *last = Some((Instant::now(), check.clone()));
+    }
+    check
+}
+
+/// Whether a session of `agent` may start, and the answer it rests on. An
+/// answer that found it, younger than `READY_FOR`, is used again; any other
+/// case asks again (without versions), so an install the person just made
+/// is seen at once
+pub fn ready(agent: &str) -> (bool, Check) {
+    let kept = LAST.lock().ok().and_then(|last| last.clone());
+    if let Some((at, check)) = kept {
+        if at.elapsed() < READY_FOR && check.checked == Checked::Done && check.agents.iter().any(|f| f.id == agent && f.here()) {
+            return (true, check);
+        }
+    }
+    let check = remember(fresh(false));
+    (check.ready(agent), check)
+}
+
+/// The agent whose program was missing, for a session of `profile` (its
+/// adapter) that started at `started` and ended as `exit` says (the
+/// runner's `{code, signal, at}`): ended by itself with "not found" within
+/// `MISSING_WITHIN_MS`
+pub fn missing_agent(profile: &str, started: u64, exit: &serde_json::Value) -> Option<&'static str> {
+    let agent = AGENTS.iter().copied().find(|a| *a == profile)?;
+    let code = exit["code"].as_i64()?;
+    let at = exit["at"].as_u64()?;
+    let quick = at >= started && at - started <= MISSING_WITHIN_MS;
+    (exit["signal"].is_null() && NOT_FOUND.contains(&code) && quick).then_some(agent)
 }
 
 #[cfg(test)]
@@ -321,6 +539,90 @@ mod tests {
         assert_eq!(version_of(&format!("1.2.3-{}\n", "a".repeat(40))), None);
     }
 
+    #[test]
+    fn windows_finds_an_agent_as_cmd_exe_would() {
+        use std::collections::BTreeSet;
+        let files: BTreeSet<PathBuf> = [
+            Path::new("C:\\Tools").join("claude.cmd"),
+            Path::new("C:\\Late").join("claude.exe"),
+            Path::new("D:\\Node").join("npm.cmd"),
+            Path::new("C:\\Here").join("codex.bat"),
+        ].into_iter().collect();
+        let is_file = |p: &Path| files.contains(p);
+        // PATH order first, then PATHEXT order within a folder; quotes around an entry are removed
+        let path = "relative;;\"C:\\Tools\";C:\\Late;D:\\Node";
+        assert_eq!(windows_search(path, ".COM;.EXE;.BAT;.CMD", "claude", is_file), Some(Path::new("C:\\Tools").join("claude.cmd")));
+        assert_eq!(windows_search("C:\\Late;C:\\Tools", ".CMD;.EXE", "claude", is_file), Some(Path::new("C:\\Late").join("claude.exe")));
+        // An extension PATHEXT does not list does not run
+        assert_eq!(windows_search("C:\\Here", ".EXE;.CMD", "codex", is_file), None);
+        assert_eq!(windows_search("C:\\Here", "", "codex", is_file), Some(Path::new("C:\\Here").join("codex.bat")));
+        // Relative entries (the working folder) are never looked in
+        assert_eq!(windows_search("Here;.\\Here", ".BAT", "codex", is_file), None);
+        assert!(windows_absolute("\\\\server\\share") && windows_absolute("c:/x") && !windows_absolute("C:") && !windows_absolute("/usr/bin"));
+
+        let profile = Path::new("C:\\Users\\Ann O'Neil");
+        let native = profile.join(".local").join("bin").join("claude.exe");
+        let with_native: BTreeSet<PathBuf> = files.iter().cloned().chain([native.clone()]).collect();
+        let places = |agent: &str| windows_places(agent, Some(profile), None, None);
+        let check = windows_check("D:\\Node", ".EXE;.CMD", places, |p: &Path| with_native.contains(p));
+        assert_eq!((check.checked, check.shell.as_str(), check.posix, check.profile.as_str()), (Checked::Done, "cmd", true, ""));
+        assert!(check.agents.iter().all(|f| f.path.is_none()));
+        // Installed by the native installer, not on PATH: the user PATH line, quoted for PowerShell
+        let elsewhere = check.agents[0].elsewhere.clone().unwrap();
+        assert_eq!(elsewhere.path, native.display().to_string());
+        assert!(elsewhere.line.contains("+ ';C:\\Users\\Ann O''Neil"), "{}", elsewhere.line);
+        assert!(check.agents[1].elsewhere.is_none());
+        assert!(!check.ready("claude") && !check.ready("codex"));
+        // npm is on PATH: its install can run; the script is offered to copy only
+        let offer = |id: &str| check.installs.iter().find(|o| o.install.id == id).map(|o| (o.ready, o.install.runs));
+        assert_eq!(offer("codex-npm-windows"), Some((true, true)));
+        assert_eq!(offer("claude-windows"), Some((true, true)));
+        assert_eq!(offer("codex-windows-script"), Some((true, false)));
+        assert_eq!(offer("claude-native"), None);
+        let none = windows_check("", "", |_| Vec::new(), |_: &Path| false);
+        assert_eq!(none.installs.iter().find(|o| o.install.id == "codex-npm-windows").map(|o| o.ready), Some(false));
+        assert_eq!(windows_places("codex", None, Some(Path::new("C:\\A")), Some(Path::new("C:\\L"))), [Path::new("C:\\A").join("npm").join("codex.cmd"), Path::new("C:\\L").join("Programs").join("OpenAI").join("Codex").join("bin").join("codex.exe")]);
+    }
+
+    #[test]
+    fn a_quick_not_found_from_an_agent_is_a_missing_agent() {
+        let exit = |code: i64, at: u64, signal: serde_json::Value| serde_json::json!({"code": code, "signal": signal, "at": at});
+        let none = serde_json::Value::Null;
+        assert_eq!(missing_agent("claude", 1_000, &exit(127, 1_400, none.clone())), Some("claude"));
+        assert_eq!(missing_agent("codex", 1_000, &exit(9009, 1_000 + MISSING_WITHIN_MS, none.clone())), Some("codex"));
+        // Later, another code, a signal, another profile, or no exit: not this
+        assert_eq!(missing_agent("claude", 1_000, &exit(127, 1_001 + MISSING_WITHIN_MS, none.clone())), None);
+        assert_eq!(missing_agent("claude", 1_000, &exit(1, 1_400, none.clone())), None);
+        assert_eq!(missing_agent("claude", 1_000, &exit(127, 1_400, serde_json::json!("SIGHUP"))), None);
+        assert_eq!(missing_agent("shell", 1_000, &exit(127, 1_400, none.clone())), None);
+        assert_eq!(missing_agent("implementer@claude-opus", 1_000, &exit(127, 1_400, none.clone())), None);
+        assert_eq!(missing_agent("claude", 1_000, &none), None);
+        // A clock that went back is not "at once"
+        assert_eq!(missing_agent("claude", 5_000, &exit(127, 1_000, none)), None);
+    }
+
+    #[test]
+    fn a_check_that_did_not_finish_never_stops_a_start() {
+        for checked in [Checked::Timeout, Checked::NoAnswer, Checked::NotHere] {
+            assert!(Check::unchecked(checked, "zsh".into(), true).ready("claude"));
+        }
+        let mut done = Check::unchecked(Checked::Done, "zsh".into(), true);
+        assert!(!done.ready("claude"));
+        done.agents[0].function = true;
+        assert!(done.ready("claude") && !done.ready("codex"));
+    }
+
+    #[test]
+    fn the_path_line_names_home_as_home() {
+        let home = Path::new("/Users/ann");
+        assert_eq!(path_line(&home.join(".local/bin"), Some(home)), "export PATH=\"$HOME/.local/bin:$PATH\"");
+        assert_eq!(path_line(Path::new("/opt/homebrew/bin"), Some(home)), "export PATH=\"/opt/homebrew/bin:$PATH\"");
+        assert_eq!(path_line(home, Some(home)), "export PATH=\"$HOME:$PATH\"");
+        assert_eq!((profile_file("zsh"), profile_file("bash"), profile_file("sh")), ("~/.zshrc", "~/.bash_profile", "~/.profile"));
+        assert_eq!(known_places("claude", Some(home))[0], home.join(".local/bin/claude"));
+        assert_eq!(known_places("codex", None), [PathBuf::from("/opt/homebrew/bin/codex"), PathBuf::from("/usr/local/bin/codex")]);
+    }
+
     #[cfg(unix)]
     mod runs {
         use super::super::*;
@@ -359,7 +661,7 @@ mod tests {
             std::fs::create_dir(&bin).unwrap();
             script_file(&bin, "claude", "echo '2.1.326 (Claude Code)'");
             let argv = fake_shell(dir.path(), &format!("relative:{}:/usr/bin:/bin", bin.display()), "");
-            let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_secs(4), Duration::from_secs(3));
+            let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_secs(4), Some(Duration::from_secs(3)));
             assert_eq!(check.checked, Checked::Done);
             assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", false, None)]);
             assert_eq!(check.agents[0].path.as_deref(), Some(bin.join("claude").display().to_string().as_str()));
@@ -387,10 +689,10 @@ mod tests {
         fn a_shell_that_prints_no_path_gives_no_answer() {
             let dir = tempfile::tempdir().unwrap();
             let argv = fake_shell(dir.path(), "/usr/bin", "exit 0");
-            let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_secs(4), Duration::from_secs(3));
+            let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_secs(4), Some(Duration::from_secs(3)));
             assert_eq!(check.checked, Checked::NoAnswer);
             assert_eq!(ids(&check), [("claude", false, None), ("codex", false, None)]);
-            let gone = check_with(&["/nonexistent/shell".to_owned()], "n0nce", "/bin/zsh", None, Duration::from_secs(1), Duration::from_secs(1));
+            let gone = check_with(&["/nonexistent/shell".to_owned()], "n0nce", "/bin/zsh", None, Duration::from_secs(1), Some(Duration::from_secs(1)));
             assert_eq!(gone.checked, Checked::NoAnswer);
         }
 
@@ -401,7 +703,7 @@ mod tests {
             let pid_file = dir.path().join("pid");
             let argv = fake_shell(dir.path(), "/usr/bin", &format!("echo $$ > '{}'\nsleep 30 &\nsleep 30", pid_file.display()));
             let started = Instant::now();
-            let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_millis(400), Duration::from_secs(1));
+            let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_millis(400), Some(Duration::from_secs(1)));
             assert_eq!(check.checked, Checked::Timeout);
             assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
             // Its whole process group is gone: the shell was the group's leader (its pid is the group's id)
@@ -430,7 +732,7 @@ mod tests {
             script_file(&bin, "claude", "echo 2.1.326");
             // The script ran and printed its line, then something keeps the shell from ending
             let argv = fake_shell_named(dir.path(), "zsh", &bin.display().to_string(), "", "/bin/sleep 30");
-            let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_millis(600), Duration::from_secs(3));
+            let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_millis(600), Some(Duration::from_secs(3)));
             assert_eq!(check.checked, Checked::Done);
             assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", false, None)]);
         }
@@ -449,11 +751,11 @@ mod tests {
             assert_eq!(search("~/.local/bin", "claude", Some(Path::new("relative"))), None);
             let path = "~/.local/bin:~:/usr/bin";
             let bash = fake_shell_named(dir.path(), "bash", path, "", "");
-            let check = check_with(&bash, "n0nce", "/bin/bash", Some(&home), Duration::from_secs(4), Duration::from_secs(3));
+            let check = check_with(&bash, "n0nce", "/bin/bash", Some(&home), Duration::from_secs(4), Some(Duration::from_secs(3)));
             assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", true, Some("0.172.0"))]);
             // zsh's exec reads "~" in PATH as a folder named "~": nothing is found there
             let zsh = fake_shell_named(dir.path(), "zsh", path, "", "");
-            let check = check_with(&zsh, "n0nce", "/bin/zsh", Some(&home), Duration::from_secs(4), Duration::from_secs(3));
+            let check = check_with(&zsh, "n0nce", "/bin/zsh", Some(&home), Duration::from_secs(4), Some(Duration::from_secs(3)));
             assert_eq!(ids(&check), [("claude", false, None), ("codex", false, None)]);
         }
 
@@ -466,7 +768,7 @@ mod tests {
             script_file(&bin, "claude", "echo 'Claude Code, no number'");
             let argv = fake_shell(dir.path(), &bin.display().to_string(), "");
             let started = Instant::now();
-            let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_secs(4), Duration::from_millis(500));
+            let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_secs(4), Some(Duration::from_millis(500)));
             assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
             assert_eq!(ids(&check), [("claude", true, None), ("codex", true, None)]);
         }
@@ -476,15 +778,46 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             // The fake shell prints the function line itself: /bin/sh has no typeset -f
             let argv = fake_shell(dir.path(), "/usr/bin", "printf '\\nAMCR-FN n0nce claude\\n'");
-            let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_secs(4), Duration::from_secs(1));
+            let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_secs(4), Some(Duration::from_secs(1)));
             assert!(check.agents[0].function && check.agents[0].path.is_none());
             // The same answer from a shell that is not zsh: bash's exec runs no function
             let bash = dir.path().join("bash");
             std::fs::copy(dir.path().join("zsh"), &bash).unwrap();
             let mut argv = argv;
             argv[0] = bash.display().to_string();
-            let check = check_with(&argv, "n0nce", "/bin/bash", None, Duration::from_secs(4), Duration::from_secs(1));
+            let check = check_with(&argv, "n0nce", "/bin/bash", None, Duration::from_secs(4), Some(Duration::from_secs(1)));
             assert!(!check.agents[0].function);
+        }
+
+        #[test]
+        fn an_agent_in_a_known_place_off_path_is_named_with_its_line() {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("home");
+            let bin = dir.path().join("bin");
+            std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+            std::fs::create_dir(&bin).unwrap();
+            script_file(&home.join(".local/bin"), "claude", "echo 2.1.326");
+            script_file(&bin, "brew", "exit 0");
+            let argv = fake_shell(dir.path(), &format!("{}:/usr/bin:/bin", bin.display()), "");
+            let check = check_with(&argv, "n0nce", "/bin/zsh", Some(&home), Duration::from_secs(4), None);
+            assert_eq!(check.checked, Checked::Done);
+            let claude = &check.agents[0];
+            assert!(claude.path.is_none() && claude.version.is_none());
+            let elsewhere = claude.elsewhere.clone().unwrap();
+            assert_eq!(elsewhere.path, home.join(".local/bin/claude").display().to_string());
+            assert_eq!(elsewhere.line, "export PATH=\"$HOME/.local/bin:$PATH\"");
+            assert_eq!(check.profile, "~/.zshrc");
+            assert!(!check.ready("claude"));
+            // brew is on PATH, npm is not: what Install for me may run follows
+            let ready = |id: &str| check.installs.iter().find(|o| o.install.id == id).unwrap().ready;
+            assert!(ready("claude-brew") && ready("codex-brew") && !ready("codex-npm"));
+            assert!(check.installs.iter().all(|o| o.install.system == System::Unix));
+            // On PATH it is found there, and nothing is said of elsewhere
+            let argv = fake_shell(dir.path(), &format!("{}:/usr/bin", home.join(".local/bin").display()), "");
+            let check = check_with(&argv, "n0nce", "/bin/zsh", Some(&home), Duration::from_secs(4), None);
+            assert!(check.agents[0].path.is_some() && check.agents[0].elsewhere.is_none() && check.ready("claude"));
+            // Without versions none is asked for
+            assert!(check.agents[0].version.is_none());
         }
 
         /// The real check on this machine, by hand: it runs the account's
@@ -502,7 +835,7 @@ mod tests {
         fn a_login_shell_that_is_not_posix_is_named_for_the_card() {
             let dir = tempfile::tempdir().unwrap();
             let argv = fake_shell(dir.path(), "/usr/bin", "");
-            let check = check_with(&argv, "n0nce", "/opt/homebrew/bin/fish", None, Duration::from_secs(4), Duration::from_secs(1));
+            let check = check_with(&argv, "n0nce", "/opt/homebrew/bin/fish", None, Duration::from_secs(4), Some(Duration::from_secs(1)));
             assert_eq!((check.shell.as_str(), check.posix), ("fish", false));
             // Its agent lines go to zsh, as a session's do
             assert!(!crate::harness::posix_shell("/usr/local/bin/fish") && crate::harness::posix_shell("/bin/zsh") && crate::harness::posix_shell("/bin/bash"));

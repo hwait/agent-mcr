@@ -330,6 +330,23 @@ pub async fn harness_agent_check() -> Result<crate::agent_check::Check, String> 
     blocking(|| Ok(crate::agent_check::check())).await
 }
 
+/// Whether a Claude Code or Codex session may start (MCR-281): asked by the
+/// app before it starts one. An answer that found the agent is kept a few
+/// minutes; otherwise the login shell is asked again. `ready` is false only
+/// when the check ran and found the agent nowhere; the check comes along for
+/// the install panel.
+#[tauri::command]
+pub async fn harness_agent_ready(agent: String) -> Result<Value, String> {
+    if !crate::agent_check::AGENTS.contains(&agent.as_str()) {
+        return Err(format!("Unknown agent {agent:?}"));
+    }
+    blocking(move || {
+        let (ready, check) = crate::agent_check::ready(&agent);
+        Ok(json!({ "ready": ready, "check": check }))
+    })
+    .await
+}
+
 /// macOS's notification question, asked by the app right after the person
 /// allowed the background processes (MCR-251 S2) instead of at the service's
 /// first banner. Returns at once; the answer goes to the log only.
@@ -850,9 +867,19 @@ pub async fn harness_spawn(
     rows: u16,
     resume: Option<String>,
     supervisor: Option<String>,
+    install: Option<String>,
     access: State<'_, AccessState>,
     sessions: State<'_, SessionState>,
 ) -> Result<Value, String> {
+    // An agent's install (MCR-281): only an id of the fixed table, in a plain
+    // terminal; the service checks it again and the table gives what runs
+    let install = install.filter(|i| !i.is_empty());
+    if let Some(id) = &install {
+        crate::agent_install::runnable(id, crate::agent_install::System::here())?;
+        if profile != "shell" || resume.as_deref().is_some_and(|r| !r.is_empty()) || supervisor.as_deref().is_some_and(|s| !s.is_empty()) {
+            return Err("An install runs in a plain terminal of its own".into());
+        }
+    }
     // The session the new one works for (MCR-41): an id the service checks
     let supervisor = supervisor.filter(|s| !s.is_empty());
     if let Some(id) = &supervisor {
@@ -876,7 +903,7 @@ pub async fn harness_spawn(
     if !known {
         return Err("Start sessions in a folder you opened, your home folder, or a folder an agent worked in".into());
     }
-    blocking(move || service(json!({"op": "create", "profile": profile, "cwd": dir.display().to_string(), "cols": cols, "rows": rows, "supervisor": supervisor, "role": if supervisor.is_some() { "executor" } else { "" }}))).await
+    blocking(move || service(json!({"op": "create", "profile": profile, "cwd": dir.display().to_string(), "cols": cols, "rows": rows, "supervisor": supervisor, "role": if supervisor.is_some() { "executor" } else { "" }, "install": install}))).await
 }
 
 /// Connect a running session to a supervising one, or detach it (`supervisor` empty).
