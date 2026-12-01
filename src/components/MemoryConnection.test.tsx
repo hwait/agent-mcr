@@ -142,7 +142,7 @@ it('does not claim the memory tools while a problem leaves memory unusable', () 
 
 it('says that macOS is asking, and offers neither a reconnect nor an unlock for it (MCR-257)', async () => {
   const connected = { ...base, state: 'connected' as const, since: 5 };
-  const asking = { kind: 'keychain_question', text: 'macOS is asking whether Agent MCR may use its stored sign-in. Answer the question on screen; memory works again once you allow it. After each update of a preview build it asks once more.', at: 3 };
+  const asking = { kind: 'keychain_question', text: 'macOS is asking whether Agent MCR may use its stored sign-in. Answer the question on screen; memory works again once you allow it. After an update of a preview build it may ask again, once for each Keychain item it reads.', at: 3 };
   const line = 'Signed in to https://memory.example.com/mcp; no new sign-in is needed. Memory cannot be used now: macOS is asking whether Agent MCR may use its stored sign-in. Answer the question on screen; memory works again once you allow it. Sessions started meanwhile have no memory tools until they are restarted or reconnected (in Claude Code, /mcp and then reconnect mcr-memory).';
   expect(memoryStateLine({ ...connected, problem: asking })).toBe(line);
   // An unlock was for the keyring, never for this question
