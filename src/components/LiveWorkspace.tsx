@@ -14,12 +14,12 @@ import { EarlierOffer, Welcome } from './Welcome';
 import { MemoryCard } from './MemoryCard';
 import { cacheClass, indexedSession, useSessionMetrics } from './SessionMetrics';
 import { EarlierRow, HostedRow, hostedDetail, needsYou, ProgramLine } from './SessionRow';
-import { agentProfileTitle, canRestart, directorySections, ENDED_ROW_GRACE_MS, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, harnessApi, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type HarnessStatus, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
+import { agentProfileTitle, canRestart, directorySections, ENDED_ROW_GRACE_MS, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, harnessApi, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type HarnessStatus, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
 import { useStore } from '../store';
 import { EMPTY_HISTORY, renamed, step, visit } from '../utils/liveHistory';
 import { liveNav } from '../utils/liveNav';
 import { PLATFORM } from '../utils/platform';
-import { CUSTOM_PANE, SESSION_PANE, addSlot, clearItems, findLeafByItem, isSlot, itemOf, newPaneId, paneOf, presetLayout, removeSessionFromLayout, replaceSessionInLayout, setLeafItem, slotsOf, type LayoutPreset, type PaneItem } from '../utils/paneLayout';
+import { CUSTOM_PANE, SESSION_PANE, addSlot, clearItems, findLeafByItem, isSlot, itemOf, newPaneId, paneOf, presetLayout, moveSessionsInLayout, removeSessionFromLayout, setLeafItem, slotsOf, type LayoutPreset, type PaneItem } from '../utils/paneLayout';
 import { EMPTY_PANE, LIST_MIN_WIDTH, LIVE_LIST, useSessionsLayout } from '../sessionsLayout';
 import { PanelChoices } from './PanesView';
 import { pickDirectory, isTauri } from '../utils/tauri';
@@ -753,19 +753,44 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const copyReference = (h: Hosted) => {
     navigator.clipboard.writeText(sessionReference(h, titles)).then(() => { setReferenced(h.id); setTimeout(() => setReferenced(r => r === h.id ? '' : r), 1500); }).catch(e => setError(err(e)));
   };
+  /**
+   * Restarted sessions continue under new ids (`moved`, old to new): each takes the old one's panes, its
+   * place among the opened (a pane that shows it without being the selected one needs its terminal),
+   * its places in Back and Forward, and the selection. One for a session's own restart; every resumed
+   * one for the runner restart (MCR-271). The list is read first, so the new ids are known.
+   */
+  const moveSessions = (moved: ReadonlyMap<string, string>) => {
+    if (!moved.size) return;
+    setOpened(o => [...new Set(o.map(x => moved.get(x) ?? x))]);
+    setLayout(l => moveSessionsInLayout(l, moved));
+    setHistory(hist => renamed(hist, moved));
+    const to = moved.get(selected);
+    if (to) select(to);
+  };
   /** The agent is ended and continues its conversation in a new process, with today's settings and tools. */
   const restart = (h: Hosted) => {
     setError('');
     harnessApi.restart(h.id).then(async fresh => {
       await refresh();
-      // The new id takes the old one's place among the opened too: a pane that shows it without being the selected one needs its terminal
-      setOpened(o => o.map(x => x === h.id ? fresh.id : x));
-      setLayout(l => replaceSessionInLayout(l, h.id, fresh.id));
-      setHistory(hist => renamed(hist, h.id, fresh.id));
-      if (selected === h.id) select(fresh.id);
+      moveSessions(new Map([[h.id, fresh.id]]));
       if (!fresh.resumed) setError(`${sessionLabel(h)} had no saved conversation to continue: it started fresh in the same folder.`);
     }).catch(e => { setError(err(e)); void refresh(); });
   };
+  // The runner restart from Settings (MCR-271): read the list, then move what it resumed, and read the
+  // earlier sessions again. A session it did not resume (a shell, no transcript, a failed resume) is not
+  // in the map: the new runner does not list it, so its pane shows the empty pane, as before
+  const moveAfterRefresh = useRef(moveSessions);
+  moveAfterRefresh.current = moveSessions;
+  useEffect(() => {
+    const moved = (e: Event) => {
+      const detail: unknown = (e as CustomEvent).detail;
+      const pairs = Object.entries(detail && typeof detail === 'object' ? detail : {}).filter((p): p is [string, string] => typeof p[1] === 'string' && !!p[0] && !!p[1]);
+      void refresh().then(() => moveAfterRefresh.current(new Map(pairs)));
+      loadResumable();
+    };
+    window.addEventListener(SESSIONS_MOVED, moved);
+    return () => window.removeEventListener(SESSIONS_MOVED, moved);
+  }, [refresh, loadResumable]);
   /** A new session that works for `h`, in its folder */
   const startExecutor = async (h: Hosted, profile: string) => {
     setStarting(true); setError('');

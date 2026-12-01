@@ -3,7 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import LiveWorkspace, { EARLIER_RETRY_MS } from './LiveWorkspace';
-import { HARNESS_PREFERENCES_CHANGED, harnessApi, memoryApi, type Hosted } from '../utils/harness';
+import { HARNESS_PREFERENCES_CHANGED, SESSIONS_MOVED, harnessApi, memoryApi, type Hosted } from '../utils/harness';
 import { resetMemoryConnection } from '../memoryConnection';
 import { pickDirectory } from '../utils/tauri';
 import { sessionApi } from '../utils/sessions';
@@ -631,6 +631,44 @@ describe('Live workspace', () => {
     await act(async () => item('Restart').click()); await flush();
     expect(host.querySelector('[data-terminal="r1"]')).toBeNull();
     expect([...host.querySelectorAll('.hs-layout-root [data-terminal]')].map(t => t.getAttribute('data-terminal'))).toEqual(['s1', 'r2']);
+  });
+
+  it('moves every pane, the selection and Back and Forward to the ids the runner restart resumed under (MCR-271)', async () => {
+    const shell: Hosted = { ...ended, id: 's1', started: 3, exit: null };
+    const other: Hosted = { ...running, id: 't1', title: 'Third one', started: 4 };
+    vi.mocked(harnessApi.list).mockResolvedValue([shell, running, other]);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    const row = (name: string) => [...host.querySelectorAll('.hs-item')].find(b => b.textContent?.includes(name)) as HTMLButtonElement;
+    const shown = () => [...host.querySelectorAll('.hs-layout-root [data-terminal]')].map(t => t.getAttribute('data-terminal'));
+    // Two panes, one each; r1 is shown last, so it is selected and Back leads to t1
+    await act(async () => row('Third one').click()); await flush();
+    await act(async () => row('Fixing tests').click()); await flush();
+    await act(async () => button('Two columns').click()); await flush();
+    await act(async () => row('Third one').click()); await flush();
+    await act(async () => row('Fixing tests').click()); await flush();
+    expect(shown()).toEqual(['r1', 't1']);
+    const focusedLeaf = useSessionsLayout.getState().focused.live;
+    expect(host.querySelector('.hs-dir li.selected')?.textContent).toContain('Fixing tests');
+    // The restart resumed both agents under new ids; the shell ended and the new runner does not list it
+    const r2: Hosted = { ...running, id: 'r2' }; const t2: Hosted = { ...other, id: 't2' };
+    vi.mocked(harnessApi.list).mockResolvedValue([r2, t2]);
+    const reads = vi.mocked(harnessApi.resumable).mock.calls.length;
+    await act(async () => { window.dispatchEvent(new CustomEvent(SESSIONS_MOVED, { detail: { r1: 'r2', t1: 't2' } })); }); await flush();
+    expect(shown()).toEqual(['r2', 't2']);
+    // The same pane keeps the focus, and the selection followed it
+    expect(useSessionsLayout.getState().focused.live).toBe(focusedLeaf);
+    expect(host.querySelector('.hs-dir li.selected')?.textContent).toContain('Fixing tests');
+    // The earlier sessions are read again: one taken in the restart's gap is not kept (MCR-277)
+    expect(vi.mocked(harnessApi.resumable).mock.calls.length).toBeGreaterThan(reads);
+    // Back leads to t1's new id
+    expect(button('Back').title).toBe('Back to Third one (Alt+Left)');
+    await act(async () => button('Back').click()); await flush();
+    expect(host.querySelector('.hs-dir li.selected')?.textContent).toContain('Third one');
+    // Nothing moved, or something that is no map: nothing changes
+    for (const detail of [{}, null, 'r2', { r2: 5 }]) {
+      await act(async () => { window.dispatchEvent(new CustomEvent(SESSIONS_MOVED, { detail })); }); await flush();
+      expect(shown()).toEqual(['r2', 't2']);
+    }
   });
 
   it('goes Back and Forward between the sessions shown, like a browser, and never types (MCR-108)', async () => {

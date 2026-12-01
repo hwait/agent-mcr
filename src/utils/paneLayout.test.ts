@@ -6,10 +6,10 @@ import {
   findLeafByItem,
   isSlot,
   itemOf,
+  moveSessionsInLayout,
   paneOf,
   presetLayout,
   removeSessionFromLayout,
-  replaceSessionInLayout,
   setLeafItem,
   slotsOf,
   type PaneItem,
@@ -39,13 +39,30 @@ describe('Live’s panes', () => {
 
   it('gives a restarted session its old pane, and empties the panes of sessions that went', () => {
     let tree = setLeafItem(defaultLayout('live'), 'p1', s('s1'));
-    tree = replaceSessionInLayout(tree, 's1', 's1-new');
+    tree = moveSessionsInLayout(tree, new Map([['s1', 's1-new']]));
     expect(findLeafByItem(tree, s('s1-new'))?.id).toBe('p1');
     expect(findLeafByItem(tree, s('s1'))).toBeUndefined();
     tree = removeSessionFromLayout(tree, 's1-new');
     expect(shows(tree)).toEqual(['live-sessions', 'empty']);
     tree = clearItems(setLeafItem(tree, 'p1', d('/a.md')), item => item.kind === 'custom');
     expect(shows(tree)).toEqual(['live-sessions', 'empty']);
+  });
+
+  it('moves every pane of the sessions a runner restart resumed to their new ids, and leaves the rest (MCR-271)', () => {
+    let tree = setLeafItem(defaultLayout('live'), 'p1', s('a'));
+    tree = splitLeaf(tree, 'p1', 'row', 'after', { kind: 'leaf', id: 'p2', pane: paneOf(s('b')) }, 'sp1');
+    tree = splitLeaf(tree, 'p2', 'col', 'after', { kind: 'leaf', id: 'p3', pane: paneOf(s('shell')) }, 'sp2');
+    tree = splitLeaf(tree, 'p3', 'col', 'after', { kind: 'leaf', id: 'p4', pane: paneOf(d('a')) }, 'sp3');
+    const moved = moveSessionsInLayout(tree, new Map([['a', 'a2'], ['b', 'b2'], ['gone', 'gone2']]));
+    // A session it did not resume (the shell) keeps its pane as it was
+    expect(shows(moved)).toEqual(['live-sessions', s('a2'), s('b2'), s('shell'), d('a')]);
+    // The panes keep their ids and places: the focus, a pane id, stays on the same pane
+    expect(leaves(moved).map(l => l.id)).toEqual(leaves(tree).map(l => l.id));
+    // A custom pane whose key is an old id is no session: it stays
+    expect(findLeafByItem(moved, d('a'))?.id).toBe('p4');
+    // Nothing moved: the same tree
+    expect(moveSessionsInLayout(tree, new Map([['x', 'y']]))).toBe(tree);
+    expect(moveSessionsInLayout(tree, new Map())).toBe(tree);
   });
 
   it('adds a pane beside the list when none can take a session', () => {

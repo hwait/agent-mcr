@@ -39,7 +39,7 @@ export function step(history: LiveHistory, direction: -1 | 1, running: (id: stri
   return null;
 }
 
-/** A restarted session got a new id: it keeps its places under that id. */
-export function renamed(history: LiveHistory, from: string, to: string): LiveHistory {
-  return history.entries.includes(from) ? { ...history, entries: history.entries.map(id => id === from ? to : id) } : history;
+/** Restarted sessions got new ids (`moved`, old to new): they keep their places under them (MCR-271). */
+export function renamed(history: LiveHistory, moved: ReadonlyMap<string, string>): LiveHistory {
+  return history.entries.some(id => moved.has(id)) ? { ...history, entries: history.entries.map(id => moved.get(id) ?? id) } : history;
 }

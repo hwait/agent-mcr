@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { PLATFORM } from '../utils/platform';
-import { harnessApi, type Background, type BackgroundUnit, type ServiceUpdate } from '../utils/harness';
+import { SESSIONS_MOVED, harnessApi, type Background, type BackgroundUnit, type ServiceUpdate } from '../utils/harness';
 import { Button, keepSame } from '@lambda-house/ui';
 
 const err = (e: unknown) => e instanceof Error ? e.message : String(e);
@@ -79,7 +79,12 @@ export function BackgroundPanel({ onStopped }: { onStopped: () => void }) {
   }, []);
   const restart = () => {
     setBusy(true);
-    harnessApi.restartRunner().then(done => { if (done) return harnessApi.background().then(setBackground); }).catch(e => setError(err(e))).finally(() => setBusy(false));
+    harnessApi.restartRunner().then(done => {
+      if (!done) return;
+      // Live's panes follow the resumed sessions to their new ids (MCR-271)
+      window.dispatchEvent(new CustomEvent(SESSIONS_MOVED, { detail: done.moved }));
+      return harnessApi.background().then(setBackground);
+    }).catch(e => setError(err(e))).finally(() => setBusy(false));
   };
   const stop = (uninstall: boolean) => {
     setBusy(true);

@@ -41,8 +41,18 @@ describe('the Live view\'s history (MCR-108)', () => {
   });
 
   it('follows a restarted session to its new id', () => {
-    expect(renamed(go('a', 'b', 'a'), 'a', 'a2')).toEqual({ entries: ['a2', 'b', 'a2'], index: 2 });
+    expect(renamed(go('a', 'b', 'a'), new Map([['a', 'a2']]))).toEqual({ entries: ['a2', 'b', 'a2'], index: 2 });
     const h = go('a');
-    expect(renamed(h, 'x', 'y')).toBe(h);
+    expect(renamed(h, new Map([['x', 'y']]))).toBe(h);
+  });
+
+  it('follows every session a runner restart resumed, in place, and keeps the one it did not (MCR-271)', () => {
+    const h = { ...go('a', 'shell', 'b', 'a', 'c'), index: 3 };
+    const moved = renamed(h, new Map([['a', 'a2'], ['b', 'b2'], ['c', 'c2']]));
+    expect(moved).toEqual({ entries: ['a2', 'shell', 'b2', 'a2', 'c2'], index: 3 });
+    // Back passes over the shell, which no longer runs, to b's new id; Forward leads to c's
+    const running = (id: string) => ['a2', 'b2', 'c2'].includes(id);
+    expect(step(moved, -1, running)).toBe(2);
+    expect(step(moved, 1, running)).toBe(4);
   });
 });

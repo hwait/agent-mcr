@@ -1618,6 +1618,21 @@ impl Store {
         }
     }
 
+    /// The conversations the Earlier list leaves out: those of the running
+    /// sessions in `sessions` (the runner's list as `sessions()` gives it),
+    /// and the one each session being restarted runs, which its restart
+    /// resumes (MCR-277). A restart ends the
+    /// old process before the new one claims the conversation, and a runner
+    /// restart (MCR-251 S3) ends every session and stops the runner first.
+    /// A read in that gap would list the conversation as earlier, and the
+    /// app keeps that answer until it reads again. Once a resume fails the
+    /// session leaves `restarting` and its conversation is earlier again.
+    fn taken_conversations(&self, sessions: &[Value]) -> BTreeSet<String> {
+        let running = sessions.iter().filter(|s| s["exit"].is_null()).filter_map(|s| s["harness"]["agentSession"].as_str().map(str::to_owned));
+        let restarting = self.restarting.iter().filter_map(|id| self.sessions.get(id)).filter_map(|t| t.agent_session.clone());
+        running.chain(restarting).collect()
+    }
+
     /// Keep what the runner still lists: a session's record and its cockpit
     /// part go with it, except while it is being restarted, when the new
     /// runner does not list it yet (MCR-251 S3). Whether anything went.
@@ -6572,8 +6587,8 @@ impl Harness {
             "resumable" => {
                 let home = dirs::home_dir().ok_or("Home directory unavailable")?;
                 let days = req["days"].as_u64().unwrap_or(3).clamp(1, 90);
-                let running: BTreeSet<String> =
-                    self.sessions()?.iter().filter(|s| s["exit"].is_null()).filter_map(|s| s["harness"]["agentSession"].as_str().map(str::to_owned)).collect();
+                let listed = self.sessions()?;
+                let running = lock(&self.store).taken_conversations(&listed);
                 let prefs = crate::harness_preferences::HarnessPreferences::load(&self.dir)?;
                 let allowed = has_session_workspace(&self.dir);
                 let list: Vec<Resumable> = resumable(&home, now_ms().saturating_sub(days * 86_400_000), 200)
@@ -7837,6 +7852,32 @@ mod tests {
         s.restarting.remove("lead");
         assert!(s.keep_listed(&none));
         assert!(!s.sessions.contains_key("lead") && !s.cockpit.parts.contains_key("lead"));
+    }
+
+    /// MCR-277: the Earlier list leaves out the conversation a running
+    /// session runs, and also the one a session being restarted runs, while
+    /// its old process has ended and the new one is not started yet (the
+    /// gap a runner restart has). Once the restart gives up it is earlier.
+    #[test]
+    fn a_conversation_being_resumed_is_not_listed_as_earlier() {
+        let mut s = Store::default();
+        s.sessions.insert("old".into(), Tracked { profile: "claude".into(), agent_session: Some("C1".into()), launch_conversation: Some("C0".into()), ..Tracked::default() });
+        s.sessions.insert("other".into(), Tracked { profile: "claude".into(), agent_session: Some("C2".into()), ..Tracked::default() });
+        let session = |id: &str, conversation: &str, exit: Value| json!({"id": id, "exit": exit, "harness": {"agentSession": conversation}});
+        let ended = json!({"code": 0, "signal": "HUP", "at": 1});
+        // Before the restart: what runs is taken, an ended session's conversation is not
+        let listed = [session("old", "C1", Value::Null), session("other", "C2", ended.clone())];
+        assert_eq!(s.taken_conversations(&listed), BTreeSet::from(["C1".to_string()]));
+        // The old process ended for the restart and the runner lists it ended, or not at all
+        s.restarting.insert("old".into());
+        for listed in [vec![session("old", "C1", ended.clone())], vec![]] {
+            assert_eq!(s.taken_conversations(&listed), BTreeSet::from(["C1".to_string()]), "{listed:?}");
+        }
+        // The resumed session runs it under its new id
+        s.restarting.remove("old");
+        assert_eq!(s.taken_conversations(&[session("new", "C1", Value::Null)]), BTreeSet::from(["C1".to_string()]));
+        // A resume that failed: nothing runs it, and it is earlier again
+        assert!(s.taken_conversations(&[session("old", "C1", ended)]).is_empty());
     }
 
     /// MCR-251 S3: a hook made while the app restarts the service waits for
