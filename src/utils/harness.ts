@@ -7,6 +7,12 @@ import type { Platform } from './platform';
 export interface Profile { id: string; label: string; command: string; optional: boolean; canSupervise: boolean; taskTracking: boolean }
 export interface HarnessPreferences { profiles: Profile[]; enabledProfiles: string[]; supervisorProfile: string | null }
 export const HARNESS_PREFERENCES_CHANGED = 'harness-preferences-changed';
+/**
+ * The runner restart resumed sessions under new ids (MCR-271): a window event whose `detail` is
+ * the map old id → new id, sent by Settings (`BackgroundPanel`) for Live, which moves its panes,
+ * selection and Back/Forward places to the new ids.
+ */
+export const SESSIONS_MOVED = 'harness-sessions-moved';
 export interface HostedExit { code: number; signal: string | null; at: number }
 /** Why a session needs the person: a prompt only they may answer, or a notification. */
 /** `assessment` and `report` come from the agent's own `report` tool: it needs the person, or finished a piece of work. */
@@ -595,8 +601,11 @@ export const harnessApi = {
   allowBackground: () => invoke<boolean>('harness_background_allow'),
   /** Ends every session and both processes after a native dialog; resolves to whether it was done */
   stopBackground: (uninstall: boolean) => invoke<boolean>('harness_background_stop', { uninstall }),
-  /** The runner restart, asked in a native dialog; its Claude Code and Codex sessions resume (MCR-251 S3) */
-  restartRunner: () => invoke<boolean>('harness_runner_restart'),
+  /**
+   * The runner restart, asked in a native dialog; its Claude Code and Codex sessions resume (MCR-251 S3).
+   * Null when the person cancelled; else `moved`, each resumed session's old id to its new one (MCR-271)
+   */
+  restartRunner: () => invoke<{ moved: Record<string, string> } | null>('harness_runner_restart'),
   /** The welcome card's "On this Mac" line: the login shell's PATH searched for the agents, at most about 7 s */
   agentCheck: () => invoke<AgentCheck>('harness_agent_check'),
   /** macOS's notification question, asked right after consent; returns at once */

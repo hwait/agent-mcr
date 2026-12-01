@@ -410,24 +410,37 @@ pub async fn harness_background_stop(app: tauri::AppHandle, uninstall: bool) -> 
 /// Restart the runner after the person's native dialog (MCR-251 S3, Jira
 /// 17780 and the owner's answer 4 of 17782): the service records what to
 /// resume, ends the sessions, restarts the runner and resumes the Claude Code
-/// and Codex conversations. Nothing else restarts the runner.
+/// and Codex conversations. Nothing else restarts the runner. `None` when
+/// the person cancelled; else the resumed sessions' ids, old to new, which
+/// Live's panes, focus and history follow (MCR-271).
 #[tauri::command]
-pub async fn harness_runner_restart(app: tauri::AppHandle) -> Result<bool, String> {
+pub async fn harness_runner_restart(app: tauri::AppHandle) -> Result<Option<Value>, String> {
     blocking(move || {
         let dir = config_dir()?;
         // Read again here, not taken from the page
         let counts = service(json!({"op": "runner_restart", "dryRun": true}))?;
         let count = |k: &str| counts[k].as_u64().unwrap_or(0) as usize;
         if !confirmed(&app, "Restart the runner?", crate::upgrade::runner_question(count("sessions"), count("resuming"), crate::upgrade::version()), "Restart Runner", true) {
-            return Ok(false);
+            return Ok(None);
         }
         settle_service();
         harness::ensure(&dir)?;
         // Ending, restarting and resuming take longer than an ordinary call
-        Client::connect_with_timeout(&harness::socket(&dir), std::time::Duration::from_secs(120))?.call(with_window_generation(json!({"op": "runner_restart"})))?;
-        Ok(true)
+        let done = Client::connect_with_timeout(&harness::socket(&dir), std::time::Duration::from_secs(120))?.call(with_window_generation(json!({"op": "runner_restart"})))?;
+        Ok(Some(json!({"moved": moved_ids(&done["moved"])})))
     })
     .await
+}
+
+/// The service's `moved` answer as the page takes it: each resumed
+/// session's old id to its new one, both non-empty strings, nothing else.
+fn moved_ids(moved: &Value) -> BTreeMap<String, String> {
+    moved
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(old, new)| new.as_str().filter(|new| !old.is_empty() && !new.is_empty()).map(|new| (old.clone(), new.to_string())))
+        .collect()
 }
 
 /// Quit from the menu. Sessions keep running by design: say so when there are
@@ -1509,6 +1522,15 @@ mod tests {
         assert!(memory_address(&json!({"on": false, "address": "https://kept.example.com/mcp"}), None).unwrap_err().contains("turned off"));
         let earlier = json!({"state": "disconnected", "endpoint": "https://memory.example.com/mcp"});
         assert_eq!(memory_address(&earlier, Some("https://new.example.com/mcp".into())).unwrap_err(), EARLIER_MEMORY);
+    }
+
+    /// MCR-271: the runner restart's answer gives the page each resumed
+    /// session's old and new id; anything else in `moved` is left out
+    #[test]
+    fn the_runner_restart_answer_gives_the_page_the_moved_ids() {
+        let moved = moved_ids(&json!({"a": "a2", "b": "", "": "c2", "d": 4, "e": null}));
+        assert_eq!(moved, BTreeMap::from([("a".to_string(), "a2".to_string())]));
+        assert!(moved_ids(&Value::Null).is_empty());
     }
 
     #[test]

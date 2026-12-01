@@ -73,10 +73,17 @@ export function clearItems(root: LayoutNode, predicate: (item: PaneItem) => bool
 export const removeSessionFromLayout = (root: LayoutNode, sessionId: string): LayoutNode =>
   clearItems(root, item => item.kind === 'session' && item.id === sessionId);
 
-/** A restarted session (a new id) takes its old pane. */
-export function replaceSessionInLayout(root: LayoutNode, oldId: string, newId: string): LayoutNode {
-  const leaf = findLeafByItem(root, { kind: 'session', id: oldId });
-  return leaf ? setPane(root, leaf.id, paneOf({ kind: 'session', id: newId })) : root;
+/**
+ * Restarted sessions (MCR-271): each pane that shows one of `moved`'s old
+ * ids shows its new id instead. A single restart moves one; the runner
+ * restart moves every session it resumed.
+ */
+export function moveSessionsInLayout(root: LayoutNode, moved: ReadonlyMap<string, string>): LayoutNode {
+  return leaves(root).reduce((tree, leaf) => {
+    const item = itemOf(leaf.pane);
+    const to = item?.kind === 'session' ? moved.get(item.id) : undefined;
+    return to ? setPane(tree, leaf.id, paneOf({ kind: 'session', id: to })) : tree;
+  }, root);
 }
 
 /** Where no pane can take a session (all are panels): a new one beside the list, or beside the first pane. */
