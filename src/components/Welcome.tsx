@@ -7,6 +7,7 @@ import { sessionApi } from '../utils/sessions';
 import { journal } from '../journal';
 import { useStore } from '../store';
 import { BackgroundGate } from './Background';
+import { primaryInstall } from './AgentInstall';
 
 const err = (e: unknown) => e instanceof Error ? e.message : String(e);
 
@@ -14,7 +15,7 @@ const err = (e: unknown) => e instanceof Error ? e.message : String(e);
 export type Consent = 'new' | 'stopped' | 'allowed' | null;
 type Progress = LiveListPrefs['welcome'];
 
-/** The vendors' own install commands (17705 [C1, C2]); copied, never run */
+/** The vendors' own install commands (17705 [C1, C2]), to copy when the check gave none (MCR-281: the table is in Rust) */
 export const INSTALL = {
   claude: 'curl -fsSL https://claude.ai/install.sh | bash',
   claudeBrew: 'brew install --cask claude-code',
@@ -82,9 +83,10 @@ function OnThisMac({ check }: { check: AgentCheck | null }) {
  * background gate: what an agent session is, which agents are installed, the
  * background question (asked in a native dialog; this page only opens it),
  * then macOS's notification question, then a folder and a first session.
- * Nothing here runs an install command: those are copied.
+ * Install for me (MCR-281) runs a command of the fixed table in a terminal
+ * pane on the person's click; the others are copied.
  */
-export function Welcome({ consent, sessions, status, starting, onAllowed, onFolder, onStart }: {
+export function Welcome({ consent, sessions, status, starting, onAllowed, onFolder, onStart, installing = false, installed = 0, onInstall }: {
   consent: Consent;
   /** Whether the last list read shows any hosted session; null before the first read */
   sessions: boolean | null;
@@ -94,6 +96,12 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
   /** A folder the person chose: it joins the list as with Add project */
   onFolder: (dir: string) => void;
   onStart: (profile: string, dir: string) => void;
+  /** An install is being started */
+  installing?: boolean;
+  /** Counts installs that ended with their agent found: the card checks again */
+  installed?: number;
+  /** Install for me: an install command's id, run in a terminal of its own */
+  onInstall?: (id: string) => void;
 }) {
   const progress = useStore(s => s.liveList.welcome);
   const setLiveList = useStore(s => s.setLiveList);
@@ -121,6 +129,8 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
   useEffect(() => {
     if (showing && !asked.current) { asked.current = true; runCheck(); }
   }, [showing, runCheck]);
+  // An install from here ended with its agent found: check again
+  useEffect(() => { if (installed > 0 && asked.current) runCheck(true); }, [installed, runCheck]);
 
   const [error, setError] = useState('');
   const [asking, setAsking] = useState(false);
@@ -180,11 +190,28 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
     return <div className="hs-gate hs-welcome" role="region" aria-label="Welcome" aria-busy={checking}>
       {notifications}
       <strong>No Claude Code or Codex found</strong>
-      <p>Agent MCR runs the coding agents you install yourself. Install one in Terminal, then click Check again:</p>
-      <ul className="hs-welcome-install">
-        <li>Claude Code: <code>{INSTALL.claude}</code> <Button variant="ghost" size="xs" onClick={() => copy(INSTALL.claude)}>{copied === INSTALL.claude ? 'Copied' : 'Copy'}</Button> (or <code>{INSTALL.claudeBrew}</code>)</li>
-        <li>Codex: <code>{INSTALL.codex}</code> <Button variant="ghost" size="xs" onClick={() => copy(INSTALL.codex)}>{copied === INSTALL.codex ? 'Copied' : 'Copy'}</Button></li>
-      </ul>
+      {result.installs?.length
+        ? <>
+          <p>Agent MCR runs the coding agents you install. Install for me runs the command shown in a terminal here; or copy one into {PLATFORM === 'windows' ? 'PowerShell' : 'Terminal'}, then click Check again.</p>
+          <ul className="hs-welcome-install">
+            {CHECKED.map(id => {
+              const primary = primaryInstall(result, id);
+              const others = result.installs!.filter(o => o.agent === id && o.id !== primary?.id);
+              return <li key={id}>{AGENT_NAMES[id]}: {primary
+                ? <><code>{primary.line}</code> {onInstall && <Button variant="secondary" size="xs" disabled={installing} onClick={() => onInstall(primary.id)}>Install for me</Button>} <Button variant="ghost" size="xs" onClick={() => copy(primary.line)}>{copied === primary.line ? 'Copied' : 'Copy'}</Button></>
+                : null}
+                {others.map(o => <span key={o.id}> {primary ? 'or ' : ''}<code>{o.line}</code> <Button variant="ghost" size="xs" onClick={() => copy(o.line)}>{copied === o.line ? 'Copied' : 'Copy'}</Button></span>)}
+              </li>;
+            })}
+          </ul>
+        </>
+        : <>
+          <p>Agent MCR runs the coding agents you install yourself. Install one in Terminal, then click Check again:</p>
+          <ul className="hs-welcome-install">
+            <li>Claude Code: <code>{INSTALL.claude}</code> <Button variant="ghost" size="xs" onClick={() => copy(INSTALL.claude)}>{copied === INSTALL.claude ? 'Copied' : 'Copy'}</Button> (or <code>{INSTALL.claudeBrew}</code>)</li>
+            <li>Codex: <code>{INSTALL.codex}</code> <Button variant="ghost" size="xs" onClick={() => copy(INSTALL.codex)}>{copied === INSTALL.codex ? 'Copied' : 'Copy'}</Button></li>
+          </ul>
+        </>}
       <p>Using Claude Desktop? It does not add the <code>claude</code> command. Install Claude Code and sign in with the same Claude account.</p>
       {!result.posix && <p className="hs-welcome-shell">Your login shell is {shell}. Agent MCR starts agents through zsh, so a PATH set only in {shell}'s configuration is not seen. Add the folder to ~/.zprofile as well.</p>}
       <div className="hs-welcome-go">

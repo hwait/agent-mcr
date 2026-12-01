@@ -3,7 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import LiveWorkspace, { EARLIER_RETRY_MS } from './LiveWorkspace';
-import { HARNESS_PREFERENCES_CHANGED, SESSIONS_MOVED, harnessApi, memoryApi, type Hosted } from '../utils/harness';
+import { HARNESS_PREFERENCES_CHANGED, SESSIONS_MOVED, harnessApi, memoryApi, type AgentCheck, type Hosted } from '../utils/harness';
 import { resetMemoryConnection } from '../memoryConnection';
 import { pickDirectory } from '../utils/tauri';
 import { sessionApi } from '../utils/sessions';
@@ -14,7 +14,7 @@ import { hostedDetail } from './SessionRow';
 import { useSessionsLayout } from '../sessionsLayout';
 import { leaves } from '@lambda-house/workbench';
 
-vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), spawn: vi.fn(), signal: vi.fn(), forget: vi.fn(), restart: vi.fn(), resumable: vi.fn(), storeNoticeSeen: vi.fn(), ack: vi.fn(), supervisor: vi.fn(), cockpit: vi.fn(), cockpitAct: vi.fn(), background: vi.fn(), allowBackground: vi.fn(), stopBackground: vi.fn(), agentCheck: vi.fn(), askNotifications: vi.fn(), copyText: vi.fn() }, memoryApi: { status: vi.fn(), connect: vi.fn(), disconnect: vi.fn() } }));
+vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), spawn: vi.fn(), signal: vi.fn(), forget: vi.fn(), restart: vi.fn(), resumable: vi.fn(), storeNoticeSeen: vi.fn(), ack: vi.fn(), supervisor: vi.fn(), cockpit: vi.fn(), cockpitAct: vi.fn(), background: vi.fn(), allowBackground: vi.fn(), stopBackground: vi.fn(), agentCheck: vi.fn(), agentReady: vi.fn(), install: vi.fn(), askNotifications: vi.fn(), copyText: vi.fn() }, memoryApi: { status: vi.fn(), connect: vi.fn(), disconnect: vi.fn() } }));
 vi.mock('./SessionRow', async importOriginal => {
   const original = await importOriginal<typeof import('./SessionRow')>();
   return { ...original, hostedDetail: vi.fn(original.hostedDetail) };
@@ -1517,5 +1517,96 @@ describe('panes on the workbench layout', () => {
     expect(shown()).toEqual(['r1']);
     // Its session is the selected one again, without a click
     expect(host.querySelector('.hs-dir li.selected')?.textContent).toContain('Fixing tests');
+  });
+});
+
+describe('a missing agent (MCR-281)', () => {
+  const offers = [
+    { id: 'claude-native', agent: 'claude', line: 'curl -fsSL https://claude.ai/install.sh | bash', needs: 'curl' as const, runs: true, note: '', docs: 'https://code.claude.com/docs/en/setup', ready: true },
+    { id: 'claude-brew', agent: 'claude', line: 'brew install --cask claude-code', needs: 'brew' as const, runs: true, note: '', docs: 'https://code.claude.com/docs/en/setup', ready: false },
+  ];
+  const without: AgentCheck = { checked: 'done', shell: 'zsh', posix: true, profile: '~/.zshrc', installs: offers, agents: [{ id: 'claude', path: null, function: false, version: null }, { id: 'codex', path: null, function: false, version: null }] };
+  const withClaude: AgentCheck = { ...without, agents: [{ id: 'claude', path: '/Users/me/.local/bin/claude', function: false, version: '2.1.326' }, { id: 'codex', path: null, function: false, version: null }] };
+  const installer: Hosted = { ...running, id: 'i1', argv: ['/bin/zsh', '-l', '-i', '-c', offers[0].line], title: '', meta: { label: 'Terminal', profile: 'shell', install: 'claude-native' } };
+  const panel = () => host.querySelector('[aria-label="Install Claude Code"]') as HTMLElement | null;
+  const startHere = async () => {
+    await act(async () => button('Start a session in /work/repo').click());
+    await act(async () => ([...host.querySelectorAll('[role="menuitem"]')].find(b => b.textContent === 'Claude Code') as HTMLButtonElement).click()); await flush();
+  };
+  const focus = async () => { await act(async () => { window.dispatchEvent(new Event('focus')); }); await flush(); };
+
+  it('opens the install panel in place of a doomed start, installs on the click, checks again and starts', async () => {
+    vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: false, check: without });
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    await startHere();
+    expect(harnessApi.agentReady).toHaveBeenCalledWith('claude');
+    expect(harnessApi.spawn).not.toHaveBeenCalled();
+    expect(panel()!.textContent).toContain('Claude Code is not installed');
+    expect(panel()!.textContent).toContain('Agent MCR did not start Claude Code in /work/repo');
+    // The exact command, shown before anything runs; the other one is to copy, and says what it needs
+    expect(panel()!.querySelector('.hs-install-run')!.textContent).toBe(offers[0].line);
+    expect(panel()!.textContent).toContain('brew install --cask claude-code Copy Needs Homebrew.');
+    expect(harnessApi.install).not.toHaveBeenCalled();
+    vi.mocked(harnessApi.install).mockResolvedValue(installer);
+    vi.mocked(harnessApi.list).mockResolvedValue([ended, running, installer]);
+    await act(async () => byText('Install for me').click()); await flush();
+    expect(harnessApi.install).toHaveBeenCalledWith('claude-native', '/work/repo', 120, 32);
+    expect(panel()?.classList.contains('hs-install-run-strip')).toBe(true);
+    expect(panel()!.textContent).toContain('Installing Claude Code.');
+    expect(host.querySelector('[data-terminal="i1"]')).not.toBeNull();
+    // The install ends with 0: the check runs again and offers the start it was for
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(withClaude);
+    vi.mocked(harnessApi.list).mockResolvedValue([ended, running, { ...installer, exit: { code: 0, signal: null, at: 9 } }]);
+    await focus();
+    expect(harnessApi.agentCheck).toHaveBeenCalledTimes(1);
+    expect(panel()!.textContent).toContain('Claude Code 2.1.326 is installed.');
+    vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: true, check: withClaude });
+    vi.mocked(harnessApi.spawn).mockResolvedValue(running);
+    await act(async () => byText('Start Claude Code here').click()); await flush();
+    expect(harnessApi.spawn).toHaveBeenCalledWith('claude', '/work/repo', 120, 32);
+  });
+
+  it('says the exit code of an install that failed, and Close leaves the pane as it was', async () => {
+    vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: false, check: without });
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    await startHere();
+    await act(async () => byText('Close').click());
+    expect(panel()).toBeNull();
+    await startHere();
+    vi.mocked(harnessApi.install).mockResolvedValue(installer);
+    vi.mocked(harnessApi.list).mockResolvedValue([ended, running, { ...installer, exit: { code: 1, signal: null, at: 9 } }]);
+    await act(async () => byText('Install for me').click()); await flush();
+    expect(panel()!.textContent).toContain('The install ended with code 1. The terminal below shows why.');
+    expect(harnessApi.agentCheck).not.toHaveBeenCalled();
+  });
+
+  it('starts as before when the agent is found, or when the check cannot be asked', async () => {
+    vi.mocked(harnessApi.agentReady).mockRejectedValue('no answer');
+    vi.mocked(harnessApi.spawn).mockResolvedValue(running);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    await startHere();
+    expect(harnessApi.spawn).toHaveBeenCalledWith('claude', '/work/repo', 120, 32);
+    expect(panel()).toBeNull();
+    // A terminal is never checked
+    vi.mocked(harnessApi.agentReady).mockClear();
+    await act(async () => button('Start a session in /work/repo').click());
+    await act(async () => ([...host.querySelectorAll('[role="menuitem"]')].find(b => b.textContent === 'Terminal') as HTMLButtonElement).click()); await flush();
+    expect(harnessApi.agentReady).not.toHaveBeenCalled();
+  });
+
+  it('shows the panel in the pane of an agent session that ended at once with "not found"', async () => {
+    vi.mocked(harnessApi.list).mockResolvedValue([running]);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    await act(async () => rows().find(r => r.textContent?.includes('Fixing tests'))!.querySelector('button')!.click()); await flush();
+    expect(panel()).toBeNull();
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(without);
+    vi.mocked(harnessApi.list).mockResolvedValue([{ ...running, exit: { code: 127, signal: null, at: 900 }, missingAgent: 'claude' }]);
+    await focus();
+    expect(panel()!.textContent).toContain('The session ended at once');
+    expect(harnessApi.agentCheck).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('[data-terminal="r1"]')).not.toBeNull();
+    vi.mocked(harnessApi.install).mockResolvedValue(installer);
+    await act(async () => byText('Install for me').click()); await flush();
+    expect(harnessApi.install).toHaveBeenCalledWith('claude-native', '/work/repo', 120, 32);
   });
 });

@@ -177,6 +177,34 @@ describe('the card', () => {
     expect(calls.start).toHaveBeenLastCalledWith('shell', '/Users/me/work/app');
   });
 
+  it('no agent found, with the table: Install for me runs its command by id, the rest are copied, and a finished install checks again (MCR-281)', async () => {
+    const offer = (id: string, agent: string, line: string, needs: 'brew' | 'npm' | 'curl' | null, ready: boolean, runs = true) => ({ id, agent, line, needs, runs, note: '', docs: 'https://example.invalid', ready });
+    const installs = [
+      offer('claude-native', 'claude', 'curl -fsSL https://claude.ai/install.sh | bash', 'curl', true),
+      offer('claude-brew', 'claude', 'brew install --cask claude-code', 'brew', false),
+      offer('codex-brew', 'codex', 'brew install --cask codex', 'brew', false),
+      offer('codex-npm', 'codex', 'npm install -g @openai/codex', 'npm', true),
+      offer('codex-script', 'codex', 'curl -fsSL https://chatgpt.com/codex/install.sh | sh', 'curl', true, false),
+    ];
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(false, false, { installs }));
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, welcome: 'shown' } });
+    const install = vi.fn();
+    const render = (installed: number) => root.render(<Welcome consent="allowed" sessions={false} status={status} starting={false} onAllowed={calls.allowed} onFolder={calls.folder} onStart={calls.start} installed={installed} onInstall={install}/>);
+    await act(async () => render(0)); await flush();
+    const items = [...card()!.querySelectorAll('.hs-welcome-install li')].map(li => li.textContent);
+    expect(items[0]).toBe('Claude Code: curl -fsSL https://claude.ai/install.sh | bash Install for me Copy or brew install --cask claude-code Copy');
+    // Codex: npm is there, brew is not; the standalone script is only copied
+    expect(items[1]).toBe('Codex: npm install -g @openai/codex Install for me Copy or brew install --cask codex Copy or curl -fsSL https://chatgpt.com/codex/install.sh | sh Copy');
+    const runs = [...card()!.querySelectorAll('.hs-welcome-install button')].filter(b => b.textContent === 'Install for me') as HTMLButtonElement[];
+    await act(async () => runs[1].click());
+    expect(install).toHaveBeenCalledWith('codex-npm');
+    expect(harnessApi.agentCheck).toHaveBeenCalledTimes(1);
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(false, true, { installs }));
+    await act(async () => render(1)); await flush();
+    expect(harnessApi.agentCheck).toHaveBeenCalledTimes(2);
+    expect(card()!.querySelector('strong')!.textContent).toBe('Start your first session');
+  });
+
   it('no agent found: copies the vendors\' commands, checks again, and can open a terminal instead', async () => {
     vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(false, false));
     vi.mocked(pickDirectory).mockResolvedValue('/Users/me/work/app');
