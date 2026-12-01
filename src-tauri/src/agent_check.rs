@@ -154,7 +154,11 @@ pub fn offers(system: System, found: impl Fn(Needs) -> bool) -> Vec<Offer> {
 
 /// The known places an agent's installers put it (sources in `agent_install`):
 /// Claude Code's native installer `~/.local/bin`, Homebrew's `bin` folders,
-/// and Codex's standalone installer `~/.local/bin`
+/// and Codex's standalone installer `~/.local/bin`. Unix only, like the
+/// two below: they build a POSIX shell profile line, which Windows never
+/// shows (its line is PowerShell's, from `windows_check_in`), and their
+/// paths are Unix paths (a `\` join or a drive-less HOME would spoil them)
+#[cfg(unix)]
 pub fn known_places(agent: &str, home: Option<&Path>) -> Vec<PathBuf> {
     let mut places: Vec<PathBuf> = Vec::new();
     if let Some(home) = home.filter(|h| h.is_absolute()) {
@@ -167,6 +171,7 @@ pub fn known_places(agent: &str, home: Option<&Path>) -> Vec<PathBuf> {
 /// The shell profile a session's line reads, by that line's shell: zsh
 /// reads `~/.zshrc` with `-i` (Claude Code's own advice for zsh), bash as a
 /// login shell `~/.bash_profile`, others `~/.profile`
+#[cfg(unix)]
 pub fn profile_file(line_shell: &str) -> &'static str {
     match line_shell {
         "zsh" => "~/.zshrc",
@@ -176,6 +181,7 @@ pub fn profile_file(line_shell: &str) -> &'static str {
 }
 
 /// The profile line that puts `folder` on PATH: below HOME as `$HOME/…`
+#[cfg(unix)]
 pub fn path_line(folder: &Path, home: Option<&Path>) -> String {
     let shown = match home.filter(|h| h.is_absolute()).and_then(|h| folder.strip_prefix(h).ok()) {
         Some(rest) if rest.as_os_str().is_empty() => "$HOME".to_owned(),
@@ -701,11 +707,15 @@ mod tests {
         assert!(!reusable(&kept(Some("/work/other")), "claude", Some(folder)));
         assert!(reusable(&kept(None), "claude", Some(folder)));
         assert!(!reusable(&kept(None), "codex", Some(folder)));
-        let old = (Instant::now() - READY_FOR - Duration::from_secs(1), None, found.clone());
-        assert!(!reusable(&old, "claude", None));
+        // An Instant that far back may not exist on a machine booted minutes ago (a fresh CI runner)
+        if let Some(then) = Instant::now().checked_sub(READY_FOR + Duration::from_secs(1)) {
+            assert!(!reusable(&(then, None, found.clone()), "claude", None));
+        }
     }
 
+    /// Unix only: on Windows these are never built (CI run 46640113150)
     #[test]
+    #[cfg(unix)]
     fn the_path_line_names_home_as_home() {
         let home = Path::new("/Users/ann");
         assert_eq!(path_line(&home.join(".local/bin"), Some(home)), "export PATH=\"$HOME/.local/bin:$PATH\"");
