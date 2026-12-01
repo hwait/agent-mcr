@@ -64,13 +64,17 @@ function PathHint({ agent, found, profile, copied, onCopy }: { agent: string; fo
       : <p>{name} is installed at <code>{at.path}</code>, but your login shell's PATH does not include its folder. Add this line to <code>{profile || '~/.zshrc'}</code>, then click Check again:</p>}
     <Copyable text={at.line} copied={copied} onCopy={onCopy}/>
     {windows()
-      ? <p>Windows gives the new PATH to programs started after the change. Stop the background processes in Settings → Harnesses → Background processes, then start the session again.</p>
+      ? <p>Windows gives the new PATH only to programs started after the change, and Agent MCR and its background processes started before it. Stop the background processes in Settings → Harnesses → Background processes, quit Agent MCR and open it again, then start the session.</p>
       : <p>Agent MCR does not change your shell profile.</p>}
   </div>;
 }
 
-/** Copy and Check again, kept on screen while a new answer comes */
-function useCheck(initial: AgentCheck | null) {
+/**
+ * Copy and Check again, kept on screen while a new answer comes. With an
+ * agent and its session's folder, Check again asks as the start does, in
+ * that folder; without, as the welcome card does
+ */
+function useCheck(initial: AgentCheck | null, agent = '', cwd = '') {
   const [check, setCheck] = useState<AgentCheck | null>(initial);
   const [checking, setChecking] = useState(false);
   const mounted = useRef(true);
@@ -78,11 +82,11 @@ function useCheck(initial: AgentCheck | null) {
   const [error, setError] = useState('');
   const run = useCallback(() => {
     setChecking(true); setError('');
-    Promise.resolve().then(() => harnessApi.agentCheck())
+    Promise.resolve().then(() => agent && cwd ? harnessApi.agentReady(agent, cwd).then(r => r?.check) : harnessApi.agentCheck())
       .then(c => { if (mounted.current && c) setCheck(c); })
       .catch(e => { if (mounted.current) setError(err(e)); })
       .finally(() => { if (mounted.current) setChecking(false); });
-  }, []);
+  }, [agent, cwd]);
   const [copied, setCopied] = useState('');
   const copy = useCallback((text: string) => {
     harnessApi.copyText(text).then(() => { if (mounted.current) setCopied(text); }).catch(e => { if (mounted.current) setError(err(e)); });
@@ -96,12 +100,16 @@ function useCheck(initial: AgentCheck | null) {
  * commands to copy with the vendor's guide, the PATH line when it is
  * installed elsewhere, and Check again. Found again, it offers the start.
  */
-export function AgentInstall({ agent, why, folder, initial, installing, onInstall, onStart, onClose }: {
+export function AgentInstall({ agent, why, code, folder, cwd, initial, installing, onInstall, onStart, onStartAnyway, onClose }: {
   agent: string;
   /** Before a start (`before`), or after a session ended at once with "not found" (`ended`) */
   why: 'before' | 'ended';
+  /** The exit code of an `ended` session: 127, or cmd.exe's 9009 */
+  code?: number | null;
   /** The folder it was to start in, as shown */
   folder?: string;
+  /** That folder's path: Check again looks there, as the start does */
+  cwd?: string;
   /** The answer the start rested on; without one the panel asks */
   initial?: AgentCheck | null;
   /** An install is being started */
@@ -109,9 +117,14 @@ export function AgentInstall({ agent, why, folder, initial, installing, onInstal
   onInstall: (id: string) => void;
   /** Starts the session it was asked for; shown once the agent is found */
   onStart?: () => void;
+  /**
+   * Starts it as asked without the check (review 17904 P2-1): a PATH this
+   * check does not see can still find the agent; if not, it ends at once
+   */
+  onStartAnyway?: () => void;
   onClose?: () => void;
 }) {
-  const { check, checking, run, error, copied, copy } = useCheck(initial ?? null);
+  const { check, checking, run, error, copied, copy } = useCheck(initial ?? null, agent, cwd);
   // Without an answer to show, the panel asks once
   const asked = useRef(false);
   useEffect(() => { if (!initial && !asked.current) { asked.current = true; run(); } }, [initial, run]);
@@ -124,13 +137,18 @@ export function AgentInstall({ agent, why, folder, initial, installing, onInstal
   const command = <code>{agent}</code>;
   const title = ok ? `${name} is installed` : found?.elsewhere ? `${name} is not on your PATH` : `${name} is not installed`;
   const where = folder ? <> in <b title={folder}>{folder}</b></> : null;
+  const exit = code ?? 127;
+  const finder = windows() ? 'Windows' : 'your login shell';
   return <div className="hs-install" role="region" aria-label={`Install ${name}`} aria-busy={checking}>
     <strong>{title}</strong>
     {ok
-      ? <p>{name}{found?.version ? ` ${found.version}` : ''} was found. {onStart ? 'Start it now; the first time it asks you to sign in, in its terminal.' : ''}</p>
+      ? why === 'ended'
+        // Found, and still "not found": some other command was missing (review 17904 P3-4)
+        ? <p>{name}{found?.version ? ` ${found.version}` : ''} was found, but the session ended at once with exit {exit}: a command was not found, possibly one {name} needs (for example <code>node</code> for an npm install). The terminal below shows which.</p>
+        : <p>{name}{found?.version ? ` ${found.version}` : ''} was found. {onStart ? 'Start it now; the first time it asks you to sign in, in its terminal.' : ''}</p>
       : why === 'before'
-        ? <p>Agent MCR did not start {name}{where}: {windows() ? 'Windows does not find' : 'your login shell does not find'} the {command} command.</p>
-        : <p>The session ended at once: {windows() ? 'Windows did not find' : 'your login shell did not find'} the {command} command.</p>}
+        ? <p>Agent MCR did not start {name}{where}: {finder} does not find the {command} command there.</p>
+        : <p>The session ended at once with exit {exit}: a command was not found, most likely {command}, which {finder} does not find either. The terminal below shows which command it was.</p>}
     {!ok && check && check.checked !== 'done' && <p>Agent MCR could not check which agents are installed{check.checked === 'timeout' ? ': your shell did not answer within 4 seconds' : ''}.</p>}
     {!ok && found && <PathHint agent={agent} found={found} profile={check?.profile ?? ''} copied={copied} onCopy={copy}/>}
     {!ok && <>
@@ -148,9 +166,11 @@ export function AgentInstall({ agent, why, folder, initial, installing, onInstal
       </ul>}
       <p>Run one in {windows() ? 'PowerShell' : 'Terminal'}, then click Check again.{docs ? <> The <a href={docs} onClick={e => { e.preventDefault(); void openExternal(docs).catch(() => {}); }}>install guide</a> has more ways.</> : null}</p>
     </>}
+    {!ok && onStartAnyway && <p className="hs-install-anyway">Installed in a way this check does not see, such as a version manager? Start anyway starts {name} as asked. If it is missing, the session ends at once and says so.</p>}
     <div className="hs-welcome-go">
       {ok && onStart && <Button variant="primary" size="sm" onClick={onStart}>Start {name} here</Button>}
       <Button variant="secondary" size="sm" disabled={checking} onClick={run}>{checking ? 'Checking…' : 'Check again'}</Button>
+      {!ok && onStartAnyway && <Button variant="ghost" size="sm" onClick={onStartAnyway}>Start anyway</Button>}
       {onClose && <Button variant="ghost" size="sm" onClick={onClose}>Close</Button>}
     </div>
     {error && <div className="hs-error" role="alert">{error}</div>}

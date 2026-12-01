@@ -632,9 +632,12 @@ export const harnessApi = {
   restartRunner: () => invoke<{ moved: Record<string, string> } | null>('harness_runner_restart'),
   /** The welcome card's "On this Mac" line: the login shell's PATH searched for the agents, at most about 7 s */
   agentCheck: () => invoke<AgentCheck>('harness_agent_check'),
-  /** Whether a Claude Code or Codex session may start: false only when the check ran and found the agent nowhere (MCR-281) */
-  agentReady: (agent: string) => invoke<{ ready: boolean; check: AgentCheck }>('harness_agent_ready', { agent }),
-  /** Runs an install command of the fixed table, by its id, in a plain terminal of its own in `cwd` (MCR-281) */
+  /**
+   * Whether a Claude Code or Codex session may start in `folder`: false only when the check ran there and found the
+   * agent nowhere (MCR-281). The login shell runs in that folder, as the session's line will
+   */
+  agentReady: (agent: string, folder: string) => invoke<{ ready: boolean; check: AgentCheck }>('harness_agent_ready', { agent, folder: folder || null }),
+  /** Runs an install command of the fixed table, by its id, in a plain terminal of its own in `cwd`, the home folder (MCR-281) */
   install: (id: string, cwd: string, cols: number, rows: number) => invoke<Hosted>('harness_spawn', { profile: 'shell', cwd, cols, rows, resume: null, supervisor: null, install: id }),
   /** macOS's notification question, asked right after consent; returns at once */
   askNotifications: () => invoke<void>('harness_notifications_ask'),

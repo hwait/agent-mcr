@@ -6,6 +6,8 @@ import LiveWorkspace, { EARLIER_RETRY_MS } from './LiveWorkspace';
 import { HARNESS_PREFERENCES_CHANGED, SESSIONS_MOVED, harnessApi, memoryApi, type AgentCheck, type Hosted } from '../utils/harness';
 import { resetMemoryConnection } from '../memoryConnection';
 import { pickDirectory } from '../utils/tauri';
+import { createPlugin, pluginRegistry, type LiveControllerContext } from '../plugins';
+import { useSessionsView } from '../sessionsView';
 import { sessionApi } from '../utils/sessions';
 import { useStore } from '../store';
 import { DEFAULT_LIVE_LIST } from '../utils/harness';
@@ -1539,7 +1541,7 @@ describe('a missing agent (MCR-281)', () => {
     vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: false, check: without });
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
     await startHere();
-    expect(harnessApi.agentReady).toHaveBeenCalledWith('claude');
+    expect(harnessApi.agentReady).toHaveBeenCalledWith('claude', '/work/repo');
     expect(harnessApi.spawn).not.toHaveBeenCalled();
     expect(panel()!.textContent).toContain('Claude Code is not installed');
     expect(panel()!.textContent).toContain('Agent MCR did not start Claude Code in /work/repo');
@@ -1550,7 +1552,7 @@ describe('a missing agent (MCR-281)', () => {
     vi.mocked(harnessApi.install).mockResolvedValue(installer);
     vi.mocked(harnessApi.list).mockResolvedValue([ended, running, installer]);
     await act(async () => byText('Install for me').click()); await flush();
-    expect(harnessApi.install).toHaveBeenCalledWith('claude-native', '/work/repo', 120, 32);
+    expect(harnessApi.install).toHaveBeenCalledWith('claude-native', '/Users/me', 120, 32);
     expect(panel()?.classList.contains('hs-install-run-strip')).toBe(true);
     expect(panel()!.textContent).toContain('Installing Claude Code.');
     expect(host.querySelector('[data-terminal="i1"]')).not.toBeNull();
@@ -1594,19 +1596,106 @@ describe('a missing agent (MCR-281)', () => {
     expect(harnessApi.agentReady).not.toHaveBeenCalled();
   });
 
+  it('Start anyway starts the session as asked, without asking again (review 17904 P2-1)', async () => {
+    vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: false, check: without });
+    vi.mocked(harnessApi.spawn).mockResolvedValue(running);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    await startHere();
+    expect(harnessApi.spawn).not.toHaveBeenCalled();
+    await act(async () => byText('Start anyway').click()); await flush();
+    expect(harnessApi.agentReady).toHaveBeenCalledTimes(1);
+    expect(harnessApi.spawn).toHaveBeenCalledWith('claude', '/work/repo', 120, 32);
+    expect(panel()).toBeNull();
+  });
+
+  it('New executor checks its agent in the folder first, and its panel starts the executor (review 17904 P3-1)', async () => {
+    vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: false, check: without });
+    vi.mocked(harnessApi.spawn).mockResolvedValue({ ...running, id: 'x1' });
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    await act(async () => button('Actions for Fixing tests').click());
+    await act(async () => ([...host.querySelectorAll('[role="menuitem"]')].find(b => b.textContent?.includes('New executor (Claude Code)')) as HTMLButtonElement).click()); await flush();
+    expect(harnessApi.agentReady).toHaveBeenCalledWith('claude', '/work/repo');
+    expect(harnessApi.spawn).not.toHaveBeenCalled();
+    expect(panel()!.textContent).toContain('Claude Code is not installed');
+    await act(async () => byText('Start anyway').click()); await flush();
+    expect(harnessApi.spawn).toHaveBeenCalledWith('claude', '/work/repo', 120, 32, undefined, 'r1');
+    expect(harnessApi.agentReady).toHaveBeenCalledTimes(1);
+  });
+
+  it('a continue from the Journal whose agent is missing opens its panel in Live (review 17904 P3-1)', async () => {
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    expect(panel()).toBeNull();
+    await act(async () => useSessionsView.getState().openMissing({ agent: 'claude', cwd: '/work/repo', resume: 'c-1', check: without })); await flush();
+    expect(panel()!.textContent).toContain('Agent MCR did not start Claude Code in /work/repo');
+    vi.mocked(harnessApi.spawn).mockResolvedValue(running);
+    await act(async () => byText('Start anyway').click()); await flush();
+    expect(harnessApi.spawn).toHaveBeenCalledWith('', '', 120, 32, 'c-1');
+  });
+
+  it('a plugin\'s start gets an error that names the missing agent, not a panel (review 17904 P3-5)', async () => {
+    let controller: LiveControllerContext | undefined;
+    pluginRegistry.register(createPlugin({ id: 'mcr-281-start', name: 'Start', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
+    try {
+      vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: false, check: without });
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+      let failure: unknown;
+      await act(async () => { await controller!.sidebarState!.startSession('claude', '/work/repo').catch(e => { failure = e; }); }); await flush();
+      expect((failure as Error).message).toBe('Claude Code is not installed: the claude command was not found. Install it, then start the session again.');
+      expect(harnessApi.agentReady).toHaveBeenCalledWith('claude', '/work/repo');
+      expect(harnessApi.spawn).not.toHaveBeenCalled();
+      expect(panel()).toBeNull();
+    } finally { pluginRegistry.unregister('mcr-281-start'); }
+  });
+
+  it('Install for me on the welcome card keeps the card: its terminal is not a first session (review 17904 P2-2)', async () => {
+    const status = await harnessApi.status();
+    vi.mocked(harnessApi.status).mockRejectedValueOnce(new Error('Background processes are not allowed'));
+    vi.mocked(harnessApi.background).mockResolvedValue({ consent: 'new', units: [], sessions: 0 });
+    vi.mocked(harnessApi.allowBackground).mockResolvedValue(true);
+    vi.mocked(harnessApi.askNotifications).mockResolvedValue();
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(without);
+    vi.mocked(harnessApi.list).mockResolvedValue([]);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    vi.mocked(harnessApi.status).mockResolvedValue(status);
+    await act(async () => byText('Allow and continue…').click()); await flush();
+    const card = () => host.querySelector('[aria-label="Welcome"]') as HTMLElement | null;
+    expect(card()!.querySelector('strong')!.textContent).toBe('No Claude Code or Codex found');
+    vi.mocked(harnessApi.install).mockResolvedValue(installer);
+    vi.mocked(harnessApi.list).mockResolvedValue([installer]);
+    await act(async () => byText('Install for me').click()); await flush();
+    expect(harnessApi.install).toHaveBeenCalledWith('claude-native', '/Users/me', 120, 32);
+    expect(card()).not.toBeNull();
+    expect(useStore.getState().liveList.welcome).toBe('shown');
+    // The install ends with 0 and finds the agent: the card goes on to step 2 and its start
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(withClaude);
+    vi.mocked(harnessApi.list).mockResolvedValue([{ ...installer, exit: { code: 0, signal: null, at: 9 } }]);
+    await focus();
+    expect(card()!.querySelector('strong')!.textContent).toBe('Start your first session');
+    expect(useStore.getState().liveList.welcome).toBe('shown');
+    vi.mocked(pickDirectory).mockResolvedValue('/Users/me/work/app');
+    await act(async () => byText('Choose folder…').click()); await flush();
+    vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: true, check: withClaude });
+    vi.mocked(harnessApi.spawn).mockResolvedValue({ ...running, cwd: '/Users/me/work/app' });
+    await act(async () => byText('Start Claude Code').click()); await flush();
+    expect(harnessApi.spawn).toHaveBeenCalledWith('claude', '/Users/me/work/app', 120, 32);
+  });
+
   it('shows the panel in the pane of an agent session that ended at once with "not found"', async () => {
     vi.mocked(harnessApi.list).mockResolvedValue([running]);
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
     await act(async () => rows().find(r => r.textContent?.includes('Fixing tests'))!.querySelector('button')!.click()); await flush();
     expect(panel()).toBeNull();
-    vi.mocked(harnessApi.agentCheck).mockResolvedValue(without);
+    vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: false, check: without });
     vi.mocked(harnessApi.list).mockResolvedValue([{ ...running, exit: { code: 127, signal: null, at: 900 }, missingAgent: 'claude' }]);
     await focus();
-    expect(panel()!.textContent).toContain('The session ended at once');
-    expect(harnessApi.agentCheck).toHaveBeenCalledTimes(1);
+    expect(panel()!.textContent).toContain('The session ended at once with exit 127');
+    // Asked once, in the session's folder, as a start asks
+    expect(harnessApi.agentReady).toHaveBeenCalledTimes(1);
+    expect(harnessApi.agentReady).toHaveBeenCalledWith('claude', '/work/repo');
+    expect(harnessApi.agentCheck).not.toHaveBeenCalled();
     expect(host.querySelector('[data-terminal="r1"]')).not.toBeNull();
     vi.mocked(harnessApi.install).mockResolvedValue(installer);
     await act(async () => byText('Install for me').click()); await flush();
-    expect(harnessApi.install).toHaveBeenCalledWith('claude-native', '/work/repo', 120, 32);
+    expect(harnessApi.install).toHaveBeenCalledWith('claude-native', '/Users/me', 120, 32);
   });
 });

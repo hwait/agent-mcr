@@ -11,7 +11,8 @@ import { DocumentsPane } from './SessionDocuments';
 import CockpitPanel, { useCockpit } from './CockpitPanel';
 import { ROOT_PART } from '../utils/cockpit';
 import { EarlierOffer, Welcome } from './Welcome';
-import { AGENT_NAMES, AgentInstall, InstallRun, agentToCheck } from './AgentInstall';
+import { AGENT_NAMES, AGENTS, AgentInstall, InstallRun, agentToCheck } from './AgentInstall';
+import { useSessionsView } from '../sessionsView';
 import { MemoryCard } from './MemoryCard';
 import { cacheClass, indexedSession, useSessionMetrics } from './SessionMetrics';
 import { EarlierRow, HostedRow, hostedDetail, needsYou, ProgramLine } from './SessionRow';
@@ -33,8 +34,11 @@ import { formatSessionTitle, sessionApi, type Session } from '../utils/sessions'
 /** A plugin's start of an agent that is not installed (MCR-281): the plugin gets the error */
 class AgentMissing extends Error {}
 
-/** A start that found its agent missing (MCR-281): what to start once it is installed */
-interface MissingStart { agent: string; profile: string; cwd: string; resume: string; check?: AgentCheck }
+/** A start that found its agent missing (MCR-281): what to start once it is installed; `supervisor` for a new executor */
+interface MissingStart { agent: string; profile: string; cwd: string; resume: string; supervisor?: string; check?: AgentCheck }
+
+/** Whether `agent` may start in `folder` (MCR-281); null when the check could not be asked, which never stops a start */
+const askAgent = (agent: string, folder: string) => Promise.resolve().then(() => harnessApi.agentReady(agent, folder)).catch(() => null);
 
 const err = (e: unknown) => e instanceof Error ? e.message : String(e);
 const PINNED_KEY = 'hs-dirs';
@@ -673,22 +677,25 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
    * program is there (MCR-281): if the check found it nowhere, the install
    * panel opens in the focused pane in place of a session that would die
    * with 127. A plugin's start gets an error that names the agent instead.
+   * The check runs in the folder the session is for; `check` false (Start
+   * anyway) starts without it, and the backstop after the exit stays.
    */
-  const start = async (overrideProfile?: string, overrideCwd?: string, overrideResume?: string, from: 'app' | 'plugin' = 'app') => {
+  const start = async (overrideProfile?: string, overrideCwd?: string, overrideResume?: string, from: 'app' | 'plugin' = 'app', check = true) => {
     const p = overrideProfile ?? profile;
     const dir = overrideCwd ?? cwd;
     const res = overrideResume ?? resume;
     if (!status || (!dir && !res) || starting) return;
     setStarting(true); setError('');
     try {
-      const agent = agentToCheck(p, res, status.agentProfiles ?? [], resumable);
+      const agent = check ? agentToCheck(p, res, status.agentProfiles ?? [], resumable) : null;
       if (agent) {
+        // In the folder the session runs in: a resumed one's own
+        const folder = (res && resumable.find(r => r.id === res)?.cwd) || dir || '';
         // A check that cannot be asked never stops a start: the backstop after the exit still shows the panel
-        const asked = await Promise.resolve().then(() => harnessApi.agentReady(agent)).catch(() => null);
+        const asked = await askAgent(agent, folder);
         if (asked && !asked.ready) {
           const name = AGENT_NAMES[agent] ?? agent;
           if (from === 'plugin') throw new AgentMissing(`${name} is not installed: the ${agent} command was not found. Install it, then start the session again.`);
-          const folder = dir || resumable.find(r => r.id === res)?.cwd || '';
           setMissing({ agent, profile: p, cwd: folder, resume: res, check: asked.check });
           setNewAgentOpen(false);
           return;
@@ -703,14 +710,24 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   };
   // The install panel of a start that found its agent missing (MCR-281), over the focused pane
   const [missing, setMissing] = useState<MissingStart | null>(null);
+  // A continue from the Journal whose agent is missing: its panel here, taken once
+  const missingAsked = useSessionsView(s => s.missing);
+  useEffect(() => {
+    if (!missingAsked) return;
+    setMissing({ agent: missingAsked.agent, profile: '', cwd: missingAsked.cwd, resume: missingAsked.resume, check: missingAsked.check });
+    useSessionsView.setState({ missing: undefined });
+  }, [missingAsked]);
   // The start each install was for, by the install's session id; none for the welcome card's
   const [installFor, setInstallFor] = useState<Record<string, MissingStart | null>>({});
   const [installing, setInstalling] = useState(false);
   // Counts installs that ended with the agent found: the welcome card checks again
   const [installed, setInstalled] = useState(0);
+  // Every install runs in the home folder, never a project's (review 17904 P3-3): a project could put a
+  // `curl`, `npm` or `powershell.exe` on a relative PATH entry, or in the folder cmd.exe looks in first
   const runInstall = async (id: string, target: MissingStart | null) => {
-    const dir = target?.cwd || status?.home || '';
-    if (!dir || installing) return;
+    const dir = status?.home || '';
+    if (installing) return;
+    if (!dir) { setError('Agent MCR does not know your home folder, where an install runs.'); return; }
     setInstalling(true); setError('');
     try {
       const h = await harnessApi.install(id, dir, 120, 32);
@@ -721,9 +738,11 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     catch (e) { setError(err(e)); }
     finally { setInstalling(false); }
   };
-  const startAgain = (target: MissingStart) => {
+  /** The start the panel was for; `check` false is Start anyway */
+  const startAgain = (target: MissingStart, check = true) => {
     setMissing(null);
-    void start(target.profile, target.cwd, target.resume);
+    if (target.supervisor) void startExecutor(target.cwd, target.supervisor, target.profile, check);
+    else void start(target.profile, target.cwd, target.resume, 'app', check);
   };
   const supervisor = hosted.find(h => !h.exit && isSupervisor(h));
   // The one read of the cockpit (MCR-219): its panel over the Supervisor's terminal, and the need links in every terminal
@@ -841,17 +860,25 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     window.addEventListener(SESSIONS_MOVED, moved);
     return () => window.removeEventListener(SESSIONS_MOVED, moved);
   }, [refresh, loadResumable]);
-  /** A new session that works for `h`, in its folder */
-  const startExecutor = async (h: Hosted, profile: string) => {
+  /** A new session that works for `supervisorId`, in `dir`; its agent is checked first as in `start` (MCR-281) */
+  const startExecutor = async (dir: string, supervisorId: string, profile: string, check = true) => {
     setStarting(true); setError('');
-    try { const x = await harnessApi.spawn(profile, h.cwd, 120, 32, undefined, h.id); await refresh(); select(x.id); loadResumable(); }
+    try {
+      const agent = check && AGENTS.includes(profile) ? profile : null;
+      const asked = agent ? await askAgent(agent, dir) : null;
+      if (agent && asked && !asked.ready) {
+        setMissing({ agent, profile, cwd: dir, resume: '', supervisor: supervisorId, check: asked.check });
+        return;
+      }
+      const x = await harnessApi.spawn(profile, dir, 120, 32, undefined, supervisorId); setMissing(null); await refresh(); select(x.id); loadResumable();
+    }
     catch (e) { setError(err(e)); }
     finally { setStarting(false); }
   };
   const connect_to = (id: string, supervisorId: string | null) => { setBinding(''); act(async () => { await harnessApi.bind(id, supervisorId); }); };
   const actions = (h: Hosted): Action[] => [
     // Any agent session can have executors; the Supervisor sees everything already
-    ...(isAgent(h) && !isSupervisor(h) ? START.map(([profile, what]) => ({ label: `New executor (${what}) · Preview`, icon: <CornerDownRight size={13}/>, run: () => void startExecutor(h, profile) })) : []),
+    ...(isAgent(h) && !isSupervisor(h) ? START.map(([profile, what]) => ({ label: `New executor (${what}) · Preview`, icon: <CornerDownRight size={13}/>, run: () => void startExecutor(h.cwd, h.id, profile) })) : []),
     ...(!h.exit && !isSupervisor(h) && !h.harness?.supervisor ? [{ label: 'Connect to supervisor…', icon: <Link2 size={13}/>, run: () => setBinding(h.id) }] : []),
     ...(!h.exit && h.harness?.supervisor ? [{ label: 'Detach from supervisor', icon: <Unlink size={13}/>, run: () => connect_to(h.id, null) }] : []),
     { label: 'Copy reference', icon: <Copy size={13}/>, run: () => copyReference(h) },
@@ -1100,7 +1127,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
         </button>
         {supervisor && <RowMenu label="Actions for the supervisor" actions={actions(supervisor)}/>}
       </div>
-      <Welcome consent={gate ?? (status ? 'allowed' : null)} sessions={listed ? hosted.length > 0 : null} status={status} starting={starting} onAllowed={connect} onFolder={addFolder} onStart={(p, dir) => void start(p, dir)} installing={installing} installed={installed} onInstall={id => void runInstall(id, null)}/>
+      {/* An install's own terminal is not a first session: the card goes on to step 2 after it (review 17904 P2-2) */}
+      <Welcome consent={gate ?? (status ? 'allowed' : null)} sessions={listed ? hosted.some(h => !h.meta.install) : null} status={status} starting={starting} onAllowed={connect} onFolder={addFolder} onStart={(p, dir) => void start(p, dir)} installing={installing} installed={installed} onInstall={id => void runInstall(id, null)}/>
       {status && <EarlierOffer refused={resumableRefused} granted={sessionAccess} error={earlierError}/>}
       {/* Memory is a service's: no card while the background is not allowed or the service cannot be asked */}
       {!gate && status && <MemoryCard/>}
@@ -1344,8 +1372,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
           // A start whose agent is missing (MCR-281): its install panel covers the focused pane (else the first) until closed
           const missingHere = !parked && missing && node.id === (slots.some(l => l.id === focusedPane) ? focusedPane : slots[0]?.id)
             ? <div className="hs-install-over">
-              <AgentInstall agent={missing.agent} why="before" folder={tildePath(missing.cwd, status?.home ?? '')} initial={missing.check} installing={installing}
-                onInstall={id => void runInstall(id, missing)} onStart={() => startAgain(missing)} onClose={() => setMissing(null)}/>
+              <AgentInstall agent={missing.agent} why="before" folder={tildePath(missing.cwd, status?.home ?? '')} cwd={missing.cwd} initial={missing.check} installing={installing}
+                onInstall={id => void runInstall(id, missing)} onStart={() => startAgain(missing)} onStartAnyway={() => startAgain(missing, false)} onClose={() => setMissing(null)}/>
             </div>
             : null;
           return (
@@ -1375,10 +1403,10 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                   ? <InstallRun session={h} onStart={target ? () => startAgain(target) : undefined} onInstalled={() => setInstalled(n => n + 1)}/>
                   : null;
                 // The backstop: an agent that ended at once because its program was not found
-                const ended = !parked && h.exit && h.missingAgent
-                  ? <AgentInstall agent={h.missingAgent} why="ended" folder={tildePath(h.cwd, status?.home ?? '')} installing={installing}
-                    onInstall={id => void runInstall(id, { agent: h.missingAgent!, profile: h.harness?.agentProfile?.id ?? h.missingAgent!, cwd: h.cwd, resume: '' })}
-                    onStart={() => startAgain({ agent: h.missingAgent!, profile: h.harness?.agentProfile?.id ?? h.missingAgent!, cwd: h.cwd, resume: '' })}/>
+                const again: MissingStart | null = h.missingAgent ? { agent: h.missingAgent, profile: h.harness?.agentProfile?.id ?? h.missingAgent, cwd: h.cwd, resume: '' } : null;
+                const ended = !parked && h.exit && again
+                  ? <AgentInstall agent={again.agent} why="ended" code={h.exit.code} folder={tildePath(h.cwd, status?.home ?? '')} cwd={h.cwd} installing={installing}
+                    onInstall={id => void runInstall(id, again)} onStart={() => startAgain(again)} onStartAnyway={() => startAgain(again, false)}/>
                   : null;
                 return (
                   <>

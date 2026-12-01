@@ -8,7 +8,7 @@ import { openExternal } from '../utils/tauri';
 
 const platform = vi.hoisted(() => ({ value: 'macos' }));
 vi.mock('../utils/platform', async importOriginal => ({ ...await importOriginal<object>(), get PLATFORM() { return platform.value; } }));
-vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { agentCheck: vi.fn(), copyText: vi.fn() } }));
+vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { agentCheck: vi.fn(), agentReady: vi.fn(), copyText: vi.fn() } }));
 vi.mock('../utils/tauri', () => ({ openExternal: vi.fn() }));
 
 const offer = (id: string, agent: string, line: string, needs: InstallOffer['needs'], ready: boolean, runs = true, note = ''): InstallOffer => ({ id, agent, line, needs, runs, note, docs: `https://docs.example/${agent}`, ready });
@@ -67,7 +67,7 @@ describe('the panel', () => {
     await act(async () => root.render(<AgentInstall agent="claude" why="before" folder="~/work/app" initial={check(null)} onInstall={onInstall} onStart={onStart} onClose={onClose}/>)); await flush();
     const panel = host.querySelector('[aria-label="Install Claude Code"]')!;
     expect(panel.querySelector('strong')!.textContent).toBe('Claude Code is not installed');
-    expect(panel.textContent).toContain('Agent MCR did not start Claude Code in ~/work/app: your login shell does not find the claude command.');
+    expect(panel.textContent).toContain('Agent MCR did not start Claude Code in ~/work/app: your login shell does not find the claude command there.');
     expect(panel.querySelector('.hs-install-run')!.textContent).toBe('curl -fsSL https://claude.ai/install.sh | bash');
     expect(harnessApi.agentCheck).not.toHaveBeenCalled();
     await act(async () => byText('Install for me')!.click());
@@ -92,7 +92,7 @@ describe('the panel', () => {
   it('says what Install for me needs when nothing can run, and offers the script to copy only', async () => {
     await act(async () => root.render(<AgentInstall agent="codex" why="ended" initial={check(null)} onInstall={vi.fn()}/>)); await flush();
     const panel = host.querySelector('[aria-label="Install Codex"]')!;
-    expect(panel.textContent).toContain('The session ended at once: your login shell did not find the codex command.');
+    expect(panel.textContent).toContain('The session ended at once with exit 127: a command was not found, most likely codex, which your login shell does not find either. The terminal below shows which command it was.');
     expect(panel.textContent).toContain('Install for me needs Homebrew or Node.js (npm) first. You can still install it yourself.');
     expect(byText('Install for me')).toBeUndefined();
     expect(panel.textContent).toContain('curl -fsSL https://chatgpt.com/codex/install.sh | sh Copy It adds a PATH line to your shell profile.');
@@ -115,9 +115,32 @@ describe('the panel', () => {
     const elsewhere = check(null, { shell: 'cmd', profile: '', agents: [{ id: 'claude', path: null, function: false, version: null, elsewhere: { path: 'C:\\Users\\me\\.local\\bin\\claude.exe', line } }, { id: 'codex', path: null, function: false, version: null }] });
     await act(async () => root.render(<AgentInstall agent="claude" why="before" initial={elsewhere} onInstall={vi.fn()}/>)); await flush();
     const panel = host.querySelector('[aria-label="Install Claude Code"]')!;
-    expect(panel.textContent).toContain('Windows does not find the claude command.');
+    expect(panel.textContent).toContain('Windows does not find the claude command there.');
     expect(panel.querySelector('.hs-install-path')!.textContent).toContain('Run this in PowerShell to add it to your user PATH:' + line);
-    expect(panel.textContent).toContain('Stop the background processes in Settings → Harnesses → Background processes, then start the session again.');
+    // Review 17904 P3-2: the app's own PATH is old too, so it must be opened again after the background stops
+    expect(panel.textContent).toContain('Stop the background processes in Settings → Harnesses → Background processes, quit Agent MCR and open it again, then start the session.');
+  });
+
+  it('offers Start anyway while the agent is not found, and Check again looks in the session\'s folder (review 17904 P2-1)', async () => {
+    const onStart = vi.fn(); const onStartAnyway = vi.fn();
+    await act(async () => root.render(<AgentInstall agent="claude" why="before" folder="~/work/app" cwd="/Users/me/work/app" initial={check(null)} onInstall={vi.fn()} onStart={onStart} onStartAnyway={onStartAnyway}/>)); await flush();
+    expect(host.querySelector('.hs-install-anyway')!.textContent).toContain('Start anyway starts Claude Code as asked.');
+    await act(async () => byText('Start anyway')!.click());
+    expect(onStartAnyway).toHaveBeenCalledTimes(1);
+    expect(onStart).not.toHaveBeenCalled();
+    vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: true, check: check('/Users/me/work/app/node_modules/.bin/claude') });
+    await act(async () => byText('Check again')!.click()); await flush();
+    expect(harnessApi.agentReady).toHaveBeenCalledWith('claude', '/Users/me/work/app');
+    expect(harnessApi.agentCheck).not.toHaveBeenCalled();
+    // Found: the start, and no Start anyway
+    expect(byText('Start anyway')).toBeUndefined();
+    expect(byText('Start Claude Code here')).toBeDefined();
+  });
+
+  it('a 127 from an agent that is found says another command was missing (review 17904 P3-4)', async () => {
+    await act(async () => root.render(<AgentInstall agent="claude" why="ended" code={127} initial={check('/opt/homebrew/bin/claude')} onInstall={vi.fn()} onStart={vi.fn()}/>)); await flush();
+    expect(host.textContent).toContain('Claude Code 2.1.326 was found, but the session ended at once with exit 127: a command was not found, possibly one Claude Code needs (for example node for an npm install). The terminal below shows which.');
+    expect(host.textContent).not.toContain('did not find the claude command');
   });
 
   it('asks the check itself when it has no answer', async () => {
