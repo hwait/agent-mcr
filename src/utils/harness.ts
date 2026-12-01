@@ -23,6 +23,8 @@ export interface Attention { kind: 'permission' | 'assessment' | 'notification';
 export interface Tracked {
   name: string; profile: string; state: 'starting' | 'working' | 'idle' | 'waiting' | 'unknown' | 'exited';
   since: number; precise: boolean; agentSession: string | null;
+  /** The agent profile it was launched with (MCR-126); absent for a bare launch */
+  agentProfile?: { id: string } | null;
   /** The agent has reported through a hook: with `precise`, the state is the hooks' word */
   hooked?: boolean; attention: Attention | null; lastMessage: string | null;
   /** When its last turn ended with `lastMessage` */
@@ -75,6 +77,8 @@ export interface Hosted {
   program?: ProgramStatus;
   /** From the service: the session ended and its folder is no longer on disk (MCR-107) */
   cwdGone?: boolean;
+  /** From the service: an agent session that ended at once because its program was not found (MCR-281) */
+  missingAgent?: string;
   harness?: Tracked; openTasks?: number;
   /** Messages from other sessions it hasn't read yet */
   unread?: number;
@@ -201,6 +205,22 @@ export interface AgentFound {
   function: boolean;
   /** Only the version number its `--version` printed */
   version: string | null;
+  /** Not on the login shell's PATH, but installed in a known place: the line that adds its folder (MCR-281) */
+  elsewhere?: { path: string; line: string } | null;
+}
+/** One install command of the fixed table in Rust (`agent_install.rs`), named by its id (MCR-281) */
+export interface InstallOffer {
+  id: string;
+  agent: string;
+  /** Shown in full, and copied; Install for me runs exactly this */
+  line: string;
+  needs: 'brew' | 'npm' | 'curl' | null;
+  /** Install for me may run it; otherwise it is to copy only */
+  runs: boolean;
+  note: string;
+  docs: string;
+  /** What it needs is on the login shell's PATH */
+  ready: boolean;
 }
 /** Which agents a session could start here, from the login shell as a session runs it; reads no project folder */
 export interface AgentCheck {
@@ -209,6 +229,10 @@ export interface AgentCheck {
   shell: string;
   posix: boolean;
   agents: AgentFound[];
+  /** The shell profile an `elsewhere` line goes in (`~/.zshrc`); empty on Windows */
+  profile?: string;
+  /** This system's install commands, in the table's order */
+  installs?: InstallOffer[];
 }
 /** The backend's answer while the background processes are not allowed (`runner::NOT_ALLOWED`). */
 export const notAllowed = (e: unknown) => String(e instanceof Error ? e.message : e).includes('Background processes are not allowed');
@@ -608,6 +632,13 @@ export const harnessApi = {
   restartRunner: () => invoke<{ moved: Record<string, string> } | null>('harness_runner_restart'),
   /** The welcome card's "On this Mac" line: the login shell's PATH searched for the agents, at most about 7 s */
   agentCheck: () => invoke<AgentCheck>('harness_agent_check'),
+  /**
+   * Whether a Claude Code or Codex session may start in `folder`: false only when the check ran there and found the
+   * agent nowhere (MCR-281). The login shell runs in that folder, as the session's line will
+   */
+  agentReady: (agent: string, folder: string) => invoke<{ ready: boolean; check: AgentCheck }>('harness_agent_ready', { agent, folder: folder || null }),
+  /** Runs an install command of the fixed table, by its id, in a plain terminal of its own in `cwd`, the home folder (MCR-281) */
+  install: (id: string, cwd: string, cols: number, rows: number) => invoke<Hosted>('harness_spawn', { profile: 'shell', cwd, cols, rows, resume: null, supervisor: null, install: id }),
   /** macOS's notification question, asked right after consent; returns at once */
   askNotifications: () => invoke<void>('harness_notifications_ask'),
   list: () => invoke<{ sessions: Hosted[] }>('harness_list').then(r => r.sessions),

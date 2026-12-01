@@ -12,7 +12,7 @@ vi.mock('../utils/sessions', async importOriginal => ({ ...await importOriginal<
 vi.mock('../utils/tauri', () => ({ isTauri: () => true }));
 vi.mock('../utils/agent', () => ({ formatAge: () => 'just now' }));
 // The Live view connects to the runner; these tests are about History.
-vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(() => new Promise(() => {})), listSince: vi.fn(), spawn: vi.fn() } }));
+vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(() => new Promise(() => {})), listSince: vi.fn(), spawn: vi.fn(), agentReady: vi.fn() } }));
 const session: Session = { id:'a',provider:'codex',parentId:null,name:'root',cwd:'/work/demo',title:'Fix CORE-123',model:'model-a',effort:'high',started:'2026-01-01T00:00:00Z',updated:'2026-01-01T00:00:00Z',modified:Date.now(),status:'working',usage:{input:100,cached:70,cacheWrite:0,output:20,reasoning:5},usageKnown:true,models:{},tools:{shell:2},tickets:['CORE-123'],memoryRefs:[],events:[{seq:1,at:'2026-01-01T00:00:00Z',kind:'assistant',text:'<script>untrusted()</script>',tool:null}],eventCount:1,malformedLines:0,source:'/fake/session.jsonl',turnId:'turn'};
 // The journal's store is the app's one; each test starts from its first state
 const fresh = journal.store.getState();
@@ -153,6 +153,22 @@ describe('Sessions workspace', () => {
       expect(useSessionsView.getState().view).toBe('live');
       expect(selected).toHaveBeenCalledWith('session:selected', { id: 'resumed' });
     } finally { selected.mockRestore(); }
+  });
+  it('a continue whose agent is missing shows Live with its install panel instead (review 17904 P3-1)', async () => {
+    const ended: Hosted = { id: 'old', pid: 42, argv: ['codex'], cwd: session.cwd, started: 1, cols: 120, rows: 32, title: '',
+      exit: { code: 0, signal: null, at: 2 }, meta: { profile: 'codex' }, harness: { profile: 'codex', agentSession: session.id } as Hosted['harness'] };
+    vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: 'ended', sessions: [ended] });
+    const check = { checked: 'done' as const, shell: 'zsh', posix: true, agents: [] };
+    vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: false, check });
+    const openMissing = vi.spyOn(useSessionsView.getState(), 'openMissing');
+    try {
+      await act(async () => root.render(<SessionWorkspace/>)); await flush();
+      await act(async () => button('resume in live').click()); await flush();
+      expect(harnessApi.agentReady).toHaveBeenCalledWith(session.provider, session.cwd);
+      expect(harnessApi.spawn).not.toHaveBeenCalled();
+      expect(openMissing).toHaveBeenCalledWith({ agent: session.provider, cwd: session.cwd, resume: session.id, check });
+      expect(useSessionsView.getState().view).toBe('live');
+    } finally { openMissing.mockRestore(); }
   });
   it('mounts the global overlays only while Sessions is shown, so their keys stay free over Documents', async () => {
     const onKey = vi.fn();

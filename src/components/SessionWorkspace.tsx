@@ -89,7 +89,7 @@ export default function SessionWorkspace({ active = true }: { active?: boolean }
   const views = useViews(pluginRegistry.workbench, 'sessions');
   const globalOverlays = pluginRegistry.getGlobalOverlays();
   const view = useSessionsView(s => s.view);
-  const { show, openLive } = useSessionsView.getState();
+  const { show, openLive, openMissing } = useSessionsView.getState();
   // Posts that wait for the person's approval: shown on the Integrations tab from every view; Slack's panes read them while shown
   const showingSlack = view === 'slack';
   useEffect(() => {
@@ -106,11 +106,20 @@ export default function SessionWorkspace({ active = true }: { active?: boolean }
   const sessions = useZustand(store, s => s.snapshot.sessions);
   const directory = useZustand(store, s => s.lists[s.lastList]?.directory ?? '');
   const setDirectory = (path: string) => store.getState().setFilters(store.getState().lastList, { directory: path });
-  /** Continue an earlier session in a hosted terminal, in its own folder, and show that one in Live. */
+  /**
+   * Continue an earlier session in a hosted terminal, in its own folder, and
+   * show that one in Live. Its agent is checked first, in that folder
+   * (MCR-281): if it is missing, Live shows the install panel instead.
+   */
   const withResume = useMemo<Journal>(() => ({
     store,
-    host: { ...journal.host, resume: async (s) => { const resumed = await harnessApi.spawn('', '', 120, 32, s.id); openLive(resumed.id); } },
-  }), [store, openLive]);
+    host: { ...journal.host, resume: async (s) => {
+      // A check that cannot be asked never stops a continue
+      const asked = await Promise.resolve().then(() => harnessApi.agentReady(s.provider, s.cwd)).catch(() => null);
+      if (asked && !asked.ready) { openMissing({ agent: s.provider, cwd: s.cwd, resume: s.id, check: asked.check }); return; }
+      const resumed = await harnessApi.spawn('', '', 120, 32, s.id); openLive(resumed.id);
+    } },
+  }), [store, openLive, openMissing]);
 
   // The same cleaned names in Live and the palette, joined by conversation id
   const titles = useMemo(() => Object.fromEntries(sessions.filter(s => !s.parentId).map(s => [s.id, formatSessionTitle(s)])), [sessions]);

@@ -302,6 +302,17 @@
 .hs-welcome-missing { color: var(--text-muted); }
 .hs-welcome-install { margin: 0; padding-left: 16px; display: flex; flex-direction: column; gap: 4px; color: var(--text-muted); }
 .hs-welcome-install code { overflow-wrap: anywhere; color: var(--text); }
+/* The install panel (MCR-281): over the focused pane before a start, above an agent's ended terminal, above an install's terminal */
+.hs-install { display: flex; flex-direction: column; gap: 8px; padding: 14px 16px; font-size: 13px; color: var(--text); border-bottom: 1px solid var(--line); background: var(--surface-1); max-width: 720px; }
+.hs-install p { margin: 0; color: var(--text-muted); }
+.hs-install h4 { margin: 4px 0 0; font-size: 12px; font-weight: 600; color: var(--text); }
+.hs-install code { overflow-wrap: anywhere; color: var(--text); }
+.hs-install-line { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.hs-install-path { display: flex; flex-direction: column; gap: 6px; }
+.hs-install-run { display: inline-block; padding: 4px 6px; border: 1px solid var(--line); border-radius: 4px; }
+.hs-install-run-strip { flex: 0 0 auto; padding: 8px 12px; max-width: none; }
+.hs-install-over { position: absolute; inset: 0; z-index: 5; overflow: auto; background: var(--surface-1); }
+.hs-install-over > .hs-install { border-bottom: 0; }
 .hs-welcome-folder { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .hs-welcome-folder b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* The quiet row offering earlier sessions after the first one (MCR-251 S4) */

@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import type { AgentCheck } from './utils/harness';
 
 // Which view of Sessions is shown, and the hosted session Live should bring
 // forward. A store of its own, so whatever navigates (the palette, a panel,
@@ -28,6 +29,10 @@ interface SessionsView {
   show: (view: string) => void;
   /** Show a hosted session in Live. */
   openLive: (id: string) => void;
+  /** A continue from another view whose agent is missing (MCR-281): Live shows its install panel; `at` makes a repeat count */
+  missing?: { agent: string; cwd: string; resume: string; check?: AgentCheck; at: number };
+  /** Show Live with the install panel for a start that found its agent missing */
+  openMissing: (missing: { agent: string; cwd: string; resume: string; check?: AgentCheck }) => void;
 }
 
 export const useSessionsView = create<SessionsView>()((set, get) => ({
@@ -38,6 +43,10 @@ export const useSessionsView = create<SessionsView>()((set, get) => ({
   },
   openLive: (id) => {
     set({ focus: { id, at: Date.now() } });
+    get().show('live');
+  },
+  openMissing: (missing) => {
+    set({ missing: { ...missing, at: Date.now() } });
     get().show('live');
   },
 }));
