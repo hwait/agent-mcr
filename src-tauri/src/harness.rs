@@ -6083,10 +6083,16 @@ impl Harness {
             Some("exited") => self.update(|s| {
                 // A restart keeps the queue and the open questions for the new process
                 let restarting = s.restarting.contains(id);
+                // An agent whose program was not found (MCR-281): its assigner is told which
+                let missing = s.sessions.get(id).and_then(|t| crate::agent_check::missing_agent(&t.profile, t.launched, &event["exit"])).map(|agent| crate::agent_check::missing_text(agent, &event["exit"]));
                 for task in s.tasks.values_mut().filter(|t| t.session == id && t.open() && (!restarting || t.state == "working")) {
                     task.state = "failed".into();
                     task.finished = now_ms();
-                    task.result = Some(if restarting { "The session was restarted" } else { "The session ended" }.into());
+                    task.result = Some(match (&missing, restarting) {
+                        (_, true) => "The session was restarted".into(),
+                        (Some(text), false) => text.clone(),
+                        (None, false) => "The session ended".into(),
+                    });
                 }
                 s.end(id);
                 if !restarting {
@@ -6769,7 +6775,7 @@ impl Harness {
 
     fn brief(session: &Value) -> Value {
         let h = &session["harness"];
-        let out = json!({
+        let mut out = json!({
             "id": session["id"], "name": h["name"], "profile": h["profile"], "cwd": session["cwd"],
             "state": h["state"], "stateSince": h["since"], "stateFromHooks": h["precise"] == true && h["hooked"] == true, "stateNote": Self::state_note(session),
             "held": held_info(h, now_ms()),
@@ -6777,6 +6783,11 @@ impl Harness {
             "pid": session["pid"], "exit": session["exit"], "title": session["title"], "lastOutput": session["lastOutput"],
             "status": h["status"], "role": h["role"], "unread": session["unread"], "subagents": session["subagents"],
         });
+        // An agent that ended at once because its program was not found (MCR-281): named, not only exit 127
+        if let Some(agent) = session["missingAgent"].as_str() {
+            out["missingAgent"] = json!(agent);
+            out["missingAgentNote"] = json!(crate::agent_check::missing_text(agent, &session["exit"]));
+        }
         with_profile(out, session)
     }
 
@@ -8949,6 +8960,28 @@ mod tests {
         for id in ["late", "fine", "killed", "plain"] {
             assert!(missing(id).is_null(), "{id}");
         }
+        // A supervisor's tools name it too, not only exit 127 (review 17904 P2-3)
+        let listed = h.tool("session_list", &json!({})).unwrap();
+        let brief = |id: &str| listed["sessions"].as_array().unwrap().iter().find(|s| s["id"] == id).unwrap().clone();
+        assert_eq!(brief("gone")["missingAgent"], "claude");
+        assert!(brief("gone")["missingAgentNote"].as_str().unwrap().contains("Claude Code is probably not installed"));
+        assert!(brief("fine").get("missingAgent").is_none() && brief("late").get("missingAgent").is_none());
+        let status = h.tool("session_status", &json!({"session": "cmd"})).unwrap();
+        assert_eq!(status["missingAgent"], "codex");
+        assert!(status["missingAgentNote"].as_str().unwrap().contains("exit 9009"));
+        // An executor's open task fails with the agent named, when its program was not found at once
+        h.update(|s| {
+            for (id, launched) in [("ex", now_ms() - 500), ("slow", now_ms() - 60_000)] {
+                s.sessions.insert(id.into(), Tracked { profile: "claude".into(), state: "starting".into(), launched, ..Tracked::default() });
+                s.tasks.insert(format!("t-{id}"), Task { id: format!("t-{id}"), session: id.into(), text: "do it".into(), state: "queued".into(), created: 1, started: 0, finished: 0, result: None, by: String::new(), told: false });
+            }
+        });
+        for id in ["ex", "slow"] {
+            h.runner_event(&json!({"event": "exited", "id": id, "exit": {"code": 127, "signal": null, "at": now_ms()}}));
+        }
+        let result = |id: &str| lock(&h.store).tasks[&format!("t-{id}")].result.clone().unwrap();
+        assert!(result("ex").contains("exit 127") && result("ex").contains("`claude`") && result("ex").contains("Claude Code"), "{}", result("ex"));
+        assert_eq!(result("slow"), "The session ended");
         let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
         writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
         server.join().unwrap();

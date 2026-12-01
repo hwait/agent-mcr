@@ -14,12 +14,16 @@
 //! shell function (tried on 30 Nov 2026 in scratch shells: zsh 5.9, bash
 //! 3.2, sh), so a function counts as found only when the shell is zsh.
 //!
-//! It reads no project folder: every run starts in `/`, PATH entries that
-//! are empty or relative (the working folder) are skipped, and nothing but
-//! the programs' file metadata is looked at.
+//! The welcome card's check reads no project folder: its run starts in `/`,
+//! PATH entries that are empty or relative (the working folder) are skipped,
+//! and nothing but the programs' file metadata is looked at.
 //!
 //! MCR-281 asks it before a Claude Code or Codex session starts too
-//! (`ready`, from the app, cached briefly), and adds what the install panel
+//! (`ready`, from the app, cached briefly). That check runs in the folder the
+//! session is for, as the session's own line will a moment later, and reads
+//! PATH's empty and relative entries against that folder as `exec` does
+//! (`node_modules/.bin`, a version manager's per-folder PATH); on Windows it
+//! looks in that folder first, as cmd.exe does. It adds what the install panel
 //! needs: whether `brew`, `npm` and `curl` are on that PATH (which install
 //! commands of `agent_install` can run), and an agent that is installed in a
 //! known place that PATH misses, with the line to add to the shell profile.
@@ -217,14 +221,23 @@ pub fn parse(out: &str, nonce: &str) -> Option<(String, Vec<&'static str>)> {
 /// do not, tried on 30 Nov 2026), an entry `~` or `~/…` is read below that
 /// folder; `~user` is skipped like any other relative entry.
 pub fn search(path: &str, name: &str, home: Option<&Path>) -> Option<PathBuf> {
+    search_in(path, name, home, None)
+}
+
+/// `search`, for a line that runs in `folder`: an empty entry (POSIX's
+/// "the working folder") and a relative one are read below it, as the
+/// shell's `exec` reads them there. A `~user` entry stays skipped.
+pub fn search_in(path: &str, name: &str, home: Option<&Path>, folder: Option<&Path>) -> Option<PathBuf> {
     let home = home.filter(|h| h.is_absolute());
+    let folder = folder.filter(|f| f.is_absolute());
     path.split(':')
         .take(MAX_ENTRIES)
         .filter_map(|dir| match (dir, home) {
             ("~", Some(home)) => Some(home.to_path_buf()),
             (_, Some(home)) if dir.starts_with("~/") => Some(home.join(&dir[2..])),
             _ if dir.starts_with('/') => Some(PathBuf::from(dir)),
-            _ => None,
+            _ if dir.starts_with('~') => None,
+            _ => folder.map(|f| if dir.is_empty() { f.to_path_buf() } else { f.join(dir) }),
         })
         .map(|dir| dir.join(name))
         .find(|file| executable(file))
@@ -298,14 +311,24 @@ pub fn version_of(out: &str) -> Option<String> {
 /// script (the login shell, or a fake in tests), `shell` is the login
 /// shell's path, as the account names it, and `home` the HOME the shell
 /// inherits
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 pub fn check_with(argv: &[String], nonce: &str, shell: &str, home: Option<&Path>, shell_deadline: Duration, version_deadline: Option<Duration>) -> Check {
+    check_in(argv, nonce, shell, home, None, shell_deadline, version_deadline)
+}
+
+/// `check_with` for a session's folder (MCR-281): the shell runs there and
+/// PATH's relative entries are read below it; without one, from `/` and
+/// absolute entries only. What Install for me needs is looked up on the
+/// absolute entries alone: an install runs in the home folder
+#[cfg(unix)]
+pub fn check_in(argv: &[String], nonce: &str, shell: &str, home: Option<&Path>, folder: Option<&Path>, shell_deadline: Duration, version_deadline: Option<Duration>) -> Check {
     use crate::bounded::{run, Fault};
+    let folder = folder.filter(|f| f.is_absolute());
     let name = Path::new(shell).file_name().and_then(|n| n.to_str()).unwrap_or("").to_owned();
     let posix = crate::harness::posix_shell(shell);
     let mut answer = Check::unchecked(Checked::NoAnswer, name, posix);
     let env: Vec<(String, String)> = crate::runner::pty_env().into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
-    let said = match run(argv, Some(Path::new("/")), &env, Instant::now() + shell_deadline, MAX_OUTPUT) {
+    let said = match run(argv, Some(folder.unwrap_or(Path::new("/"))), &env, Instant::now() + shell_deadline, MAX_OUTPUT) {
         Ok(ran) => parse(&ran.out, nonce),
         // The PATH line may have come before the deadline, from a shell whose
         // startup left a process holding stdout: a whole line with this nonce counts
@@ -336,7 +359,7 @@ pub fn check_with(argv: &[String], nonce: &str, shell: &str, home: Option<&Path>
             .agents
             .iter_mut()
             .map(|found| {
-                let program = search(&path, found.id, home);
+                let program = search_in(&path, found.id, home, folder);
                 let path = &path;
                 scope.spawn(move || {
                     found.function = zsh && functions.contains(&found.id);
@@ -366,25 +389,25 @@ pub fn check_with(argv: &[String], nonce: &str, shell: &str, home: Option<&Path>
 /// The check as the welcome card and the install panel ask it, with each
 /// agent's version
 pub fn check() -> Check {
-    remember(fresh(true))
+    remember(None, fresh(true, None))
 }
 
 #[cfg(unix)]
-fn fresh(versions: bool) -> Check {
+fn fresh(versions: bool, folder: Option<&Path>) -> Check {
     let nonce = crate::runner::random_id();
     let shell = crate::harness::login_shell();
     let argv = crate::harness::login_argv(script(&nonce));
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    check_with(&argv, &nonce, &shell, home.as_deref(), SHELL_DEADLINE, versions.then_some(VERSION_DEADLINE))
+    check_in(&argv, &nonce, &shell, home.as_deref(), folder, SHELL_DEADLINE, versions.then_some(VERSION_DEADLINE))
 }
 
 /// On Windows an agent's launch is `cmd.exe /c claude …`: the lookup is
 /// cmd.exe's, through this process's PATH and PATHEXT (the runner, which
 /// starts sessions, was started by this app and has the same), without a shell
 #[cfg(not(unix))]
-fn fresh(_versions: bool) -> Check {
+fn fresh(_versions: bool, folder: Option<&Path>) -> Check {
     let var = |name: &str| std::env::var(name).unwrap_or_default();
-    windows_check(&var("PATH"), &var("PATHEXT"), |name| {
+    windows_check_in(&var("PATH"), &var("PATHEXT"), folder, |name| {
         let base = |var_name: &str| std::env::var_os(var_name).map(PathBuf::from).filter(|p| p.is_absolute());
         windows_places(name, base("USERPROFILE").as_deref(), base("APPDATA").as_deref(), base("LOCALAPPDATA").as_deref())
     }, |file| file.is_file())
@@ -393,9 +416,17 @@ fn fresh(_versions: bool) -> Check {
 /// The Windows check, its environment and file system given
 #[cfg(any(windows, test))]
 pub fn windows_check(path: &str, pathext: &str, places: impl Fn(&str) -> Vec<PathBuf>, is_file: impl Fn(&Path) -> bool + Copy) -> Check {
+    windows_check_in(path, pathext, None, places, is_file)
+}
+
+/// `windows_check` for a session's folder: the agents are looked up there
+/// first, as cmd.exe does; what Install for me needs is not (an install runs
+/// in the home folder)
+#[cfg(any(windows, test))]
+pub fn windows_check_in(path: &str, pathext: &str, folder: Option<&Path>, places: impl Fn(&str) -> Vec<PathBuf>, is_file: impl Fn(&Path) -> bool + Copy) -> Check {
     let mut answer = Check::unchecked(Checked::Done, "cmd".to_owned(), true);
     for found in &mut answer.agents {
-        found.path = windows_search(path, pathext, found.id, is_file).map(|p| p.display().to_string());
+        found.path = windows_search_in(path, pathext, found.id, folder, is_file).map(|p| p.display().to_string());
     }
     answer.installs = offers(System::Windows, |needs| windows_search(path, pathext, needs.program(), is_file).is_some());
     find_elsewhere(&mut answer.agents, |agent| {
@@ -428,16 +459,28 @@ pub fn windows_places(agent: &str, profile: Option<&Path>, appdata: Option<&Path
 /// separated, quotes around an entry removed) in order, and in each the
 /// name with each PATHEXT extension in order (`.COM;.EXE;.BAT;.CMD` when
 /// PATHEXT is empty). Relative entries and the working folder, which cmd.exe
-/// would also look in, are not: the check reads no project folder
+/// would also look in, are not: the welcome card's check reads no project folder
 #[cfg(any(windows, test))]
 pub fn windows_search(path: &str, pathext: &str, name: &str, is_file: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    windows_search_in(path, pathext, name, None, is_file)
+}
+
+/// `windows_search` for a line that runs in `folder`: cmd.exe looks there
+/// first, then in PATH, a relative entry read below that folder
+#[cfg(any(windows, test))]
+pub fn windows_search_in(path: &str, pathext: &str, name: &str, folder: Option<&Path>, is_file: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     let exts: Vec<&str> = if pathext.trim().is_empty() { vec![".COM", ".EXE", ".BAT", ".CMD"] } else { pathext.split(';').map(str::trim).filter(|e| e.starts_with('.') && e.len() > 1).collect() };
-    path.split(';')
-        .take(MAX_ENTRIES)
-        .map(|dir| dir.trim().trim_matches('"'))
-        .filter(|dir| windows_absolute(dir))
+    let folder = folder.filter(|f| windows_absolute(&f.display().to_string()));
+    folder
+        .map(Path::to_path_buf)
+        .into_iter()
+        .chain(path.split(';').take(MAX_ENTRIES).map(|dir| dir.trim().trim_matches('"')).filter_map(|dir| match folder {
+            _ if windows_absolute(dir) => Some(PathBuf::from(dir)),
+            Some(f) if !dir.is_empty() => Some(f.join(dir)),
+            _ => None,
+        }))
         // Windows' file names ignore case; the lower-case name is the one shown
-        .flat_map(|dir| exts.iter().map(move |ext| Path::new(dir).join(format!("{name}{}", ext.to_ascii_lowercase()))))
+        .flat_map(|dir| exts.iter().map(move |ext| dir.join(format!("{name}{}", ext.to_ascii_lowercase()))))
         .find(|file| is_file(file))
 }
 
@@ -448,28 +491,37 @@ fn windows_absolute(dir: &str) -> bool {
     (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')) || dir.starts_with("\\\\")
 }
 
-/// The last answer, kept for `ready`
-static LAST: Mutex<Option<(Instant, Check)>> = Mutex::new(None);
+/// The last answer and the folder it was asked for (none: the welcome
+/// card's, from `/`), kept for `ready`
+type Kept = (Instant, Option<PathBuf>, Check);
+static LAST: Mutex<Option<Kept>> = Mutex::new(None);
 
-fn remember(check: Check) -> Check {
+fn remember(folder: Option<&Path>, check: Check) -> Check {
     if let Ok(mut last) = LAST.lock() {
-        *last = Some((Instant::now(), check.clone()));
+        *last = Some((Instant::now(), folder.map(Path::to_path_buf), check.clone()));
     }
     check
 }
 
-/// Whether a session of `agent` may start, and the answer it rests on. An
-/// answer that found it, younger than `READY_FOR`, is used again; any other
-/// case asks again (without versions), so an install the person just made
-/// is seen at once
-pub fn ready(agent: &str) -> (bool, Check) {
+/// Whether a kept answer lets a start of `agent` in `folder` go without
+/// asking again: it found the agent, is younger than `READY_FOR`, and was
+/// asked for that folder or for none (an absolute PATH entry)
+fn reusable(kept: &Kept, agent: &str, folder: Option<&Path>) -> bool {
+    let (at, asked, check) = kept;
+    at.elapsed() < READY_FOR && (asked.is_none() || asked.as_deref() == folder) && check.checked == Checked::Done && check.agents.iter().any(|f| f.id == agent && f.here())
+}
+
+/// Whether a session of `agent` may start in `folder`, and the answer it
+/// rests on. An answer that found it, younger than `READY_FOR`, is used
+/// again; any other case asks again in that folder (without versions), so an
+/// install the person just made is seen at once
+pub fn ready(agent: &str, folder: Option<&Path>) -> (bool, Check) {
+    let folder = folder.filter(|f| f.is_absolute());
     let kept = LAST.lock().ok().and_then(|last| last.clone());
-    if let Some((at, check)) = kept {
-        if at.elapsed() < READY_FOR && check.checked == Checked::Done && check.agents.iter().any(|f| f.id == agent && f.here()) {
-            return (true, check);
-        }
+    if let Some(kept) = kept.filter(|k| reusable(k, agent, folder)) {
+        return (true, kept.2);
     }
-    let check = remember(fresh(false));
+    let check = remember(folder, fresh(false, folder));
     (check.ready(agent), check)
 }
 
@@ -483,6 +535,19 @@ pub fn missing_agent(profile: &str, started: u64, exit: &serde_json::Value) -> O
     let at = exit["at"].as_u64()?;
     let quick = at >= started && at - started <= MISSING_WITHIN_MS;
     (exit["signal"].is_null() && NOT_FOUND.contains(&code) && quick).then_some(agent)
+}
+
+/// What a supervisor is told of a session that `missing_agent` names: the
+/// result of its failed task. 127 says only that a command was not found,
+/// most likely the agent itself; the terminal says which
+pub fn missing_text(agent: &str, exit: &serde_json::Value) -> String {
+    let name = match agent {
+        "claude" => "Claude Code",
+        "codex" => "Codex",
+        other => other,
+    };
+    let code = exit["code"].as_i64().unwrap_or_default();
+    format!("The session ended at once with exit {code}: a command was not found, most likely `{agent}` itself, so {name} is probably not installed or not on the login shell's PATH. The operator can install it from the session's pane in Agent MCR; its terminal shows which command was missing.")
 }
 
 #[cfg(test)]
@@ -610,6 +675,34 @@ mod tests {
         assert!(!done.ready("claude"));
         done.agents[0].function = true;
         assert!(done.ready("claude") && !done.ready("codex"));
+    }
+
+    /// Review 17904 P2-1: before a start, PATH is read as the session's
+    /// `exec` reads it in its folder
+    #[test]
+    fn a_relative_path_entry_is_read_below_the_sessions_folder() {
+        let folder = Path::new("/work/app");
+        let at = |want: &'static str| move |file: &Path| file == Path::new(want);
+        // Without a folder (the welcome card): absolute entries only
+        assert_eq!(windows_search("node_modules\\.bin", ".CMD", "claude", at("/work/app/node_modules\\.bin/claude.cmd")), None);
+        // cmd.exe looks in the working folder first, then PATH, a relative entry below that folder
+        let win = Path::new("C:\\Work");
+        let here = win.join("claude.cmd");
+        assert_eq!(windows_search_in("C:\\Tools", ".CMD", "claude", Some(win), |f: &Path| f == here || f == Path::new("C:\\Tools").join("claude.cmd")), Some(here.clone()));
+        let rel = win.join("node_modules\\.bin").join("claude.cmd");
+        assert_eq!(windows_search_in("node_modules\\.bin", ".CMD", "claude", Some(win), |f: &Path| f == rel), Some(rel.clone()));
+        assert_eq!(windows_search_in("node_modules\\.bin", ".CMD", "claude", Some(Path::new("Work")), |f: &Path| f == rel), None);
+        let check = windows_check_in("", ".CMD", Some(win), |_| Vec::new(), |f: &Path| f == here);
+        assert!(check.ready("claude") && !check.ready("codex"));
+        // The positive answer kept for one folder does not let another folder's start go; the welcome card's does
+        let found = { let mut c = Check::unchecked(Checked::Done, "zsh".into(), true); c.agents[0].path = Some("/x/claude".into()); c };
+        let kept = |asked: Option<&str>| (Instant::now(), asked.map(PathBuf::from), found.clone());
+        assert!(reusable(&kept(Some("/work/app")), "claude", Some(folder)));
+        assert!(!reusable(&kept(Some("/work/other")), "claude", Some(folder)));
+        assert!(reusable(&kept(None), "claude", Some(folder)));
+        assert!(!reusable(&kept(None), "codex", Some(folder)));
+        let old = (Instant::now() - READY_FOR - Duration::from_secs(1), None, found.clone());
+        assert!(!reusable(&old, "claude", None));
     }
 
     #[test]
@@ -818,6 +911,30 @@ mod tests {
             assert!(check.agents[0].path.is_some() && check.agents[0].elsewhere.is_none() && check.ready("claude"));
             // Without versions none is asked for
             assert!(check.agents[0].version.is_none());
+        }
+
+        /// Review 17904 P2-1: an agent found only through a relative PATH
+        /// entry (a project's `node_modules/.bin`) is found by a check in the
+        /// session's folder, which the shell runs in; not by the card's
+        #[test]
+        fn a_check_in_the_sessions_folder_finds_what_its_line_would() {
+            let dir = tempfile::tempdir().unwrap();
+            let project = dunce::canonicalize(dir.path()).unwrap().join("project");
+            std::fs::create_dir_all(project.join("node_modules/.bin")).unwrap();
+            script_file(&project.join("node_modules/.bin"), "claude", "echo 2.1.326");
+            // The fake shell says where it runs: the check's own folder
+            let argv = fake_shell_named(dir.path(), "zsh", "node_modules/.bin:/usr/bin:/bin", "pwd > \"$0.cwd\"", "");
+            let card = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_secs(4), None);
+            assert_eq!(card.checked, Checked::Done);
+            assert!(!card.ready("claude"));
+            assert_eq!(std::fs::read_to_string(format!("{}.cwd", argv[0])).unwrap().trim(), "/");
+            let here = check_in(&argv, "n0nce", "/bin/zsh", None, Some(&project), Duration::from_secs(4), None);
+            assert!(here.ready("claude"), "{here:?}");
+            assert_eq!(here.agents[0].path.as_deref(), Some(project.join("node_modules/.bin/claude").display().to_string().as_str()));
+            assert_eq!(std::fs::read_to_string(format!("{}.cwd", argv[0])).unwrap().trim(), project.display().to_string());
+            // A folder that is gone gives no answer, which never stops a start
+            let gone = check_in(&argv, "n0nce", "/bin/zsh", None, Some(&project.join("gone")), Duration::from_secs(4), None);
+            assert!(gone.checked != Checked::Done && gone.ready("claude"));
         }
 
         /// The real check on this machine, by hand: it runs the account's
