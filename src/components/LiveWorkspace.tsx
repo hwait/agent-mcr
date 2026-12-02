@@ -948,19 +948,13 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     const known = new Set(pastSessions.map(r => r.id));
     if (liveList.hiddenSessions.some(id => !known.has(id))) setLiveList(p => ({ ...p, hiddenSessions: p.hiddenSessions.filter(id => known.has(id)) }));
   }, [pastSessions, liveList.hiddenSessions, setLiveList]);
-  // A colour given before the agent reported its conversation follows the conversation. Once both lists
-  // are in, a colour whose conversation is neither running nor in the history is dropped
+  // A colour given before the agent reported its conversation follows the conversation. Colours are never
+  // dropped by what the lists show: a closed chat is missing from both until the history is read again, a
+  // harness turned off or a chat older than the history leaves it too, and the map stays a few bytes
   useEffect(() => {
-    if (!listed || !Object.keys(liveList.colours).length) return;
-    setLiveList(p => {
-      let colours = hosted.reduce(adoptColour, p.colours);
-      if (pastSessions.length) {
-        const known = new Set([...pastSessions.map(r => r.id), ...hosted.map(hostedColourKey)]);
-        if (Object.keys(colours).some(key => !known.has(key))) colours = Object.fromEntries(Object.entries(colours).filter(([key]) => known.has(key)));
-      }
-      return colours === p.colours ? p : { ...p, colours };
-    });
-  }, [listed, hosted, pastSessions, liveList.colours, setLiveList]);
+    if (!Object.keys(liveList.colours).some(key => key.startsWith('hosted:'))) return;
+    setLiveList(p => { const colours = hosted.reduce(adoptColour, p.colours); return colours === p.colours ? p : { ...p, colours }; });
+  }, [hosted, liveList.colours, setLiveList]);
 
   const projectResumables = useMemo(() => resumable.filter(r => r.cwd === cwd), [resumable, cwd]);
   const selectedResume = useMemo(() => projectResumables.find(r => r.id === resume) ?? null, [projectResumables, resume]);

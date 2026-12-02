@@ -1765,6 +1765,16 @@ describe('tile colours', () => {
     expect(earlier.style.getPropertyValue('--tile')).toBe('var(--tag-purple)');
   });
 
+  it('a closed chat keeps its colour while the history is still being read', async () => {
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, colours: { c1: 'red' } } });
+    vi.mocked(harnessApi.resumable).mockResolvedValue([{ agent: 'claude', id: 'other', cwd: '/work/repo', modified: 1 }]);
+    await render([chat]);
+    vi.mocked(harnessApi.resumable).mockReturnValue(new Promise(() => {}));
+    vi.mocked(harnessApi.list).mockResolvedValue([]);
+    await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
+    expect(useStore.getState().liveList.colours).toEqual({ c1: 'red' });
+  });
+
   it('a colour given before the conversation is known follows it', async () => {
     const early: Hosted = { ...chat, harness: { ...chat.harness!, agentSession: null } };
     await render([early]);
