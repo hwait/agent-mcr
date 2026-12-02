@@ -101,7 +101,7 @@ function ColourStrip({ label, value, onPick, onClose }: { label: string; value: 
 }
 
 /** A coloured tile's class and `--tile` variable, or nothing. */
-const tileStyle = (colour?: TileColour) => colour ? { ['--tile' as string]: `var(--tag-${colour})` } : undefined;
+const tileStyle = (colour?: TileColour) => colour ? { '--tile': `var(--tag-${colour})` } as React.CSSProperties : undefined;
 
 type RowHandlers = {
   select: (id: string) => void;
