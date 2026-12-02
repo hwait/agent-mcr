@@ -1,6 +1,6 @@
 import { basename as base, isAbsolutePath } from '../utils/paths';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, BarChart3, BellRing, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eye, EyeOff, FileText, Folder, FolderOpen, FolderPlus, GitCompare, History, Link2, ListTree, MoreHorizontal, Network, Play, Plus, Radar, RotateCw, Search, SquareDashed, Terminal, Unlink, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, BarChart3, BellRing, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eye, EyeOff, FileText, Folder, FolderOpen, FolderPlus, GitCompare, History, Link2, ListTree, MoreHorizontal, Network, Palette, Play, Plus, Radar, RotateCw, Search, SquareDashed, Terminal, Unlink, X } from 'lucide-react';
 import { Button, Dialog, Menu, keepSame } from '@lambda-house/ui';
 import { LayoutView, Pane, PaneMenu, PaneTitle, ShellTools, closeLeaf, findLeaf, leaves as leavesOf, splitLeaf, usePaneTypes, type Layout, type LayoutNode, type PaneContext, type PaneRef, type PaneType } from '@lambda-house/workbench';
 import TerminalPane, { keep } from './TerminalPane';
@@ -18,6 +18,7 @@ import { cacheClass, indexedSession, useSessionMetrics } from './SessionMetrics'
 import { EarlierRow, HostedRow, hostedDetail, needsYou, ProgramLine } from './SessionRow';
 import { agentProfileTitle, canRestart, directorySections, ENDED_ROW_GRACE_MS, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, harnessApi, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
 import { useStore } from '../store';
+import { adoptColour, hostedColourKey, setColour, TILE_COLOUR_LABEL, TILE_COLOURS, type TileColour } from '../utils/tileColours';
 import { EMPTY_HISTORY, renamed, step, visit } from '../utils/liveHistory';
 import { liveNav } from '../utils/liveNav';
 import { PLATFORM } from '../utils/platform';
@@ -87,12 +88,29 @@ function RowMenu({ label, actions, icon, title = 'Actions', className = 'hs-acti
   </span>;
 }
 
+/** The 8 choices of a tile's colour, shown under its row by "Colour…"; a pick or Escape closes it. */
+function ColourStrip({ label, value, onPick, onClose }: { label: string; value: TileColour | 'none'; onPick: (c: TileColour | 'none') => void; onClose: () => void }) {
+  const group = useRef<HTMLDivElement>(null);
+  useEffect(() => { group.current?.querySelector<HTMLButtonElement>('[aria-checked="true"]')?.focus(); }, []);
+  return <div ref={group} className="hs-tile-colours" role="radiogroup" aria-label={`Colour for ${label}`}
+    onKeyDown={e => { if (e.key === 'Escape') { e.stopPropagation(); onClose(); } }}>
+    {(['none', ...TILE_COLOURS] as const).map(c => <button key={c} type="button" role="radio" aria-checked={c === value} aria-label={TILE_COLOUR_LABEL[c]} title={TILE_COLOUR_LABEL[c]} onClick={() => onPick(c)}>
+      <span className="hs-swatch" data-colour={c}/>
+    </button>)}
+  </div>;
+}
+
+/** A coloured tile's class and `--tile` variable, or nothing. */
+const tileStyle = (colour?: TileColour) => colour ? { ['--tile' as string]: `var(--tag-${colour})` } : undefined;
+
 type RowHandlers = {
   select: (id: string) => void;
   reference: (h: Hosted) => string;
   actions: (h: Hosted) => Action[];
   connect: (id: string, supervisorId: string) => void;
   cancelBinding: () => void;
+  colour: (h: Hosted, colour: TileColour | 'none') => void;
+  stopColouring: () => void;
 };
 
 interface LiveSessionRowProps {
@@ -112,13 +130,16 @@ interface LiveSessionRowProps {
   /** A shared clock tick invalidates only rows with time-dependent indicators. */
   clock: number;
   choices: { here: [string, string][]; elsewhere: [string, string][] } | null;
+  /** The tile's colour, and whether its colour strip is open */
+  colour?: TileColour;
+  colouring: boolean;
   handlers: RowHandlers;
 }
 
 /** Row props describe one session so a selection only changes the old and new rows. */
 const LiveSessionRow = memo(function LiveSessionRow({
   h, depth, executors, section, elsewhereCwd, elsewhereLabel, home, label, selected, copied,
-  peerNames, supervisorName, session, choices, handlers,
+  peerNames, supervisorName, session, choices, colour, colouring, handlers,
 }: LiveSessionRowProps) {
   const now = Date.now();
   const choice = ([id, text]: [string, string]) => <option key={id} value={id}>{text}</option>;
@@ -129,8 +150,8 @@ const LiveSessionRow = memo(function LiveSessionRow({
   const detail = hostedDetail(h, copied ? 'reference copied' : '');
   const subs = (h.subagents ?? []).filter(a => !a.finished);
   const shells = h.exit ? [] : h.shells ?? [];
-  return <li key={h.id} style={depth ? { ['--level' as string]: Math.min(depth, 4) } : undefined} data-depth={depth || undefined}
-    className={[selected ? 'selected' : '', needsYou(h) ? 'needs-you' : '', !needsYou(h) && (state === 'idle' || h.exit) && !shells.length ? 'idle' : '', cacheClass(h, session, now), role, works, depth ? 'hs-nested' : ''].filter(Boolean).join(' ')}>
+  return <li key={h.id} style={depth || colour ? { ...(depth ? { ['--level' as string]: Math.min(depth, 4) } : {}), ...tileStyle(colour) } : undefined} data-depth={depth || undefined}
+    className={[selected ? 'selected' : '', colour ? 'tagged' : '', needsYou(h) ? 'needs-you' : '', !needsYou(h) && (state === 'idle' || h.exit) && !shells.length ? 'idle' : '', cacheClass(h, session, now), role, works, depth ? 'hs-nested' : ''].filter(Boolean).join(' ')}>
     <button className="hs-item" onClick={() => handlers.select(h.id)}
       draggable={!h.exit} onDragStart={e => { e.dataTransfer.setData(SESSION_DRAG_TYPE, h.id); e.dataTransfer.setData('text/plain', handlers.reference(h)); e.dataTransfer.effectAllowed = 'copy'; }}
       title={`${STATE_LABEL[state]} · pid ${h.pid ?? '?'}\n${h.argv.join(' ')}\n${h.cwd}${h.peers?.length ? `\nIn contact with: ${peerNames}` : ''}${h.exit ? '' : '\nDrag into a terminal to point its agent at this session'}`}>
@@ -152,6 +173,7 @@ const LiveSessionRow = memo(function LiveSessionRow({
       </select>
       <Button variant="secondary" size="xs" onClick={() => handlers.cancelBinding()}>Cancel</Button>
     </form>}
+    {colouring && <ColourStrip label={label} value={colour ?? 'none'} onPick={c => handlers.colour(h, c)} onClose={() => handlers.stopColouring()}/>}
     {shells.length > 0 && <ul className="hs-subs hs-shells" aria-label={`Running shells of ${label}`}>
       {shells.map(sh => {
         const health = shellHealth(sh, now);
@@ -309,6 +331,12 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const [hiddenOpen, setHiddenOpen] = useState(false);
   // The session being connected to a supervisor: its row shows the chooser
   const [binding, setBinding] = useState('');
+  // The session whose colour strip is open
+  const [colouring, setColouring] = useState('');
+  const pickColour = (h: Hosted, colour: TileColour | 'none') => {
+    setColouring('');
+    setLiveList(p => { const colours = setColour(p.colours, hostedColourKey(h), colour); return colours === p.colours ? p : { ...p, colours }; });
+  };
   // The pane beside the terminal, usage, changes (MCR-176) or documents, or none: this viewer's preference.
   // 'hs-stats' is the older key, from when usage was the only one; 'hs-changes-tab' is from when
   // the documents were a tab of the Changes pane.
@@ -881,6 +909,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     ...(isAgent(h) && !isSupervisor(h) ? START.map(([profile, what]) => ({ label: `New executor (${what}) · Preview`, icon: <CornerDownRight size={13}/>, run: () => void startExecutor(h.cwd, h.id, profile) })) : []),
     ...(!h.exit && !isSupervisor(h) && !h.harness?.supervisor ? [{ label: 'Connect to supervisor…', icon: <Link2 size={13}/>, run: () => setBinding(h.id) }] : []),
     ...(!h.exit && h.harness?.supervisor ? [{ label: 'Detach from supervisor', icon: <Unlink size={13}/>, run: () => connect_to(h.id, null) }] : []),
+    { label: 'Colour…', icon: <Palette size={13}/>, run: () => setColouring(h.id) },
     { label: 'Copy reference', icon: <Copy size={13}/>, run: () => copyReference(h) },
     ...(canRestart(h) ? [{ label: 'Restart (reload settings)', icon: <RotateCw size={13}/>, run: () => restart(h) }] : []),
     ...(!h.exit ? [{ label: 'Close session', icon: <X size={13}/>, run: () => close(h) }] : []),
@@ -919,6 +948,19 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     const known = new Set(pastSessions.map(r => r.id));
     if (liveList.hiddenSessions.some(id => !known.has(id))) setLiveList(p => ({ ...p, hiddenSessions: p.hiddenSessions.filter(id => known.has(id)) }));
   }, [pastSessions, liveList.hiddenSessions, setLiveList]);
+  // A colour given before the agent reported its conversation follows the conversation. Once both lists
+  // are in, a colour whose conversation is neither running nor in the history is dropped
+  useEffect(() => {
+    if (!listed || !Object.keys(liveList.colours).length) return;
+    setLiveList(p => {
+      let colours = hosted.reduce(adoptColour, p.colours);
+      if (pastSessions.length) {
+        const known = new Set([...pastSessions.map(r => r.id), ...hosted.map(hostedColourKey)]);
+        if (Object.keys(colours).some(key => !known.has(key))) colours = Object.fromEntries(Object.entries(colours).filter(([key]) => known.has(key)));
+      }
+      return colours === p.colours ? p : { ...p, colours };
+    });
+  }, [listed, hosted, pastSessions, liveList.colours, setLiveList]);
 
   const projectResumables = useMemo(() => resumable.filter(r => r.cwd === cwd), [resumable, cwd]);
   const selectedResume = useMemo(() => projectResumables.find(r => r.id === resume) ?? null, [projectResumables, resume]);
@@ -943,6 +985,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     };
   };
   const supervisorSummary = supervisor ? sessionSummary(supervisor, Date.now()) : null;
+  const supervisorColour = supervisor ? liveList.colours[hostedColourKey(supervisor)] : undefined;
   const latestRowHandlers = useRef<RowHandlers | null>(null);
   useLayoutEffect(() => {
     latestRowHandlers.current = {
@@ -951,6 +994,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
       actions,
       connect: connect_to,
       cancelBinding: () => setBinding(''),
+      colour: pickColour,
+      stopColouring: () => setColouring(''),
     };
   });
   // The row can skip a render while a menu action still sees the latest Live state.
@@ -960,6 +1005,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     actions: h => latestRowHandlers.current?.actions(h) ?? [],
     connect: (id, supervisorId) => latestRowHandlers.current!.connect(id, supervisorId),
     cancelBinding: () => latestRowHandlers.current!.cancelBinding(),
+    colour: (h, c) => latestRowHandlers.current!.colour(h, c),
+    stopColouring: () => latestRowHandlers.current!.stopColouring(),
   }), []);
   const bindingChoices = useMemo(() => {
     const h = binding && hosted.find(row => row.id === binding);
@@ -994,7 +1041,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
       peerNames={h.peers?.map(id => names.get(id) ?? id).join(', ') ?? ''}
       supervisorName={names.get(h.harness?.supervisor ?? '') ?? 'a session'}
       session={session} clock={rowUsesClock(h, session) ? rowClock : 0}
-      choices={binding === h.id ? bindingChoices : null} handlers={rowHandlers}/>;
+      choices={binding === h.id ? bindingChoices : null} colour={liveList.colours[hostedColourKey(h)]} colouring={colouring === h.id} handlers={rowHandlers}/>;
   };
 
   const sidebarOverride = pluginRegistry.getOverride('live:sidebar');
@@ -1113,7 +1160,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
           {section.render(controller)}
         </div>
       ))}
-      <div className={`hs-supervisor${supervisor ? ' running' : ''}${supervisor && supervisor.id === selected ? ' selected' : ''}${supervisor && needsYou(supervisor) ? ' needs-you' : ''}`}>
+      <div className={`hs-supervisor${supervisor ? ' running' : ''}${supervisor && supervisor.id === selected ? ' selected' : ''}${supervisor && needsYou(supervisor) ? ' needs-you' : ''}${supervisorColour ? ' tagged' : ''}`} style={tileStyle(supervisorColour)}>
         <button type="button" className="hs-supervisor-open" disabled={!status || starting || (!supervisor && status.supervisorProfile === null)} onClick={() => void openSupervisor()}
           title={`Supervisor harness: ${supervisor?.meta.profile ?? status?.supervisorProfile ?? 'none'}. It sees and directs the other sessions. Only you can answer their permission prompts. Choose its harness in Settings → Harnesses.`}>
           <Radar size={15}/>
@@ -1126,6 +1173,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
           </span>
         </button>
         {supervisor && <RowMenu label="Actions for the supervisor" actions={actions(supervisor)}/>}
+        {supervisor && colouring === supervisor.id && <ColourStrip label="the supervisor" value={supervisorColour ?? 'none'} onPick={c => pickColour(supervisor, c)} onClose={() => setColouring('')}/>}
       </div>
       {/* An install's own terminal is not a first session: the card goes on to step 2 after it (review 17904 P2-2) */}
       <Welcome consent={gate ?? (status ? 'allowed' : null)} sessions={listed ? hosted.some(h => !h.meta.install) : null} status={status} starting={starting} onAllowed={connect} onFolder={addFolder} onStart={(p, dir) => void start(p, dir)} installing={installing} installed={installed} onInstall={id => void runInstall(id, null)}/>
@@ -1156,7 +1204,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                 {open ? <ChevronDown size={12}/> : <ChevronRight size={12}/>}<History size={11}/> Earlier · {d.earlier.length} · last {formatAge(d.earlier[0].modified)}
               </button>
               {open && <ul aria-label={`Earlier sessions in ${d.path}`}>
-                {d.earlier.slice(0, 12).map(r => { const sub = subfolderTag(d.path, r.cwd); return <li key={r.id} className="hs-earlier-row">
+                {d.earlier.slice(0, 12).map(r => { const sub = subfolderTag(d.path, r.cwd); return <li key={r.id} className={`hs-earlier-row${liveList.colours[r.id] ? ' tagged' : ''}`} style={tileStyle(liveList.colours[r.id])}>
                   <button type="button" className="hs-item hs-resume" disabled={!status || starting} title={`Continue this ${r.agent === 'claude' ? 'Claude' : 'Codex'} session ${sub ? `in ${r.cwd}` : 'here'}${maybeOpenElsewhere(r, Date.now()) ? '. It changed minutes ago: close it in its other terminal first' : ''}\n${r.id}`} onClick={() => void start(undefined, r.cwd, r.id)}>
                     <EarlierRow agent={r.agent} title={titles[r.id] || r.title || `${r.agent === 'claude' ? 'Claude' : 'Codex'} session`} modified={r.modified} note={maybeOpenElsewhere(r, Date.now()) ? ' · open elsewhere?' : ''}/>
                     {sub && <small className="hs-subdir-line"><span className="hs-rel subdir" title={`In ${sub.path}`}>{sub.tag}</span></small>}
