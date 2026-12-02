@@ -4,6 +4,7 @@ import { useReader } from '../reader';
 import { persist, createJSONStorage } from 'zustand/middleware';
 import type { ColorTheme } from '@lambda-house/reader';
 import { DEFAULT_LIVE_LIST, type LiveListPrefs } from '../utils/harness';
+import { isTileColour, type TileColour } from '../utils/tileColours';
 import { documentWindowPath, documentWindowStorage } from '../utils/documentWindow';
 import { stepPaneZoom, type LayoutNode } from '@lambda-house/workbench';
 import { defaultDocumentsLayout, documentsLayoutFrom, hidePane, isDocumentsLayout, isPaneShown, showPane, togglePane, type DocumentsPane } from './documentsLayout';
@@ -99,6 +100,9 @@ export function normalizeLiveList(stored: unknown): LiveListPrefs {
     ...(v.welcome === 'shown' || v.welcome === 'done' ? { welcome: v.welcome } : {}),
     supervisorStarted: v.supervisorStarted === true,
     ...(v.earlierOffer === 'granted' || v.earlierOffer === 'dismissed' ? { earlierOffer: v.earlierOffer } : {}),
+    colours: v.colours && typeof v.colours === 'object' && !Array.isArray(v.colours)
+      ? Object.fromEntries(Object.entries(v.colours).filter((e): e is [string, TileColour] => isTileColour(e[1])))
+      : {},
   };
 }
 
