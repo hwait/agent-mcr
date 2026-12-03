@@ -98,6 +98,8 @@ const MAX_LIST: usize = 32;
 const MAX_ITEM: usize = 200;
 const MAX_SUMMARY: usize = 200;
 const MAX_EXTRA_WORDS: usize = 8;
+const MAX_LABEL: usize = 32;
+const MAX_OFFERS: usize = 6;
 
 #[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
@@ -296,6 +298,29 @@ pub struct Limits {
     pub reservations: Vec<String>,
 }
 
+/// What the app's menus show of a profile: its short name, the profiles a
+/// session of it offers to start as its executors (its row menu), and
+/// whether a folder's start menu lists it. Data only: the app never chooses
+/// by a profile's id.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Menu {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Profile ids; `load` drops one that is not loaded, is this profile or the Supervisor's role
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offers: Vec<String>,
+    /// False: only offered from another profile's menu (default true)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<bool>,
+}
+
+impl Menu {
+    fn is_empty(&self) -> bool {
+        *self == Menu::default()
+    }
+}
+
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AgentProfile {
@@ -317,6 +342,8 @@ pub struct AgentProfile {
     pub contract: Contract,
     #[serde(default)]
     pub limits: Limits,
+    #[serde(default, skip_serializing_if = "Menu::is_empty")]
+    pub menu: Menu,
 }
 
 impl AgentProfile {
@@ -597,7 +624,32 @@ pub fn load(config_dir: &Path) -> Loaded {
         }
         loaded.profiles.push(Entry { profile, origin: Origin::Operator, file: Some(name.clone()), digest: hash, text: text.to_string() });
     }
+    resolve_offers(&mut loaded);
     loaded
+}
+
+/// Each profile offers only profiles that loaded, never itself or the
+/// Supervisor's role; a dropped offer is listed with its profile's file.
+fn resolve_offers(loaded: &mut Loaded) {
+    let known: BTreeMap<String, Role> = loaded.profiles.iter().map(|e| (e.profile.id.clone(), e.profile.role)).collect();
+    let mut dropped = Vec::new();
+    for e in &mut loaded.profiles {
+        let file = e.file.clone().unwrap_or_else(|| format!("built-in {}", e.profile.id));
+        let own = e.profile.id.clone();
+        e.profile.menu.offers.retain(|id| {
+            let why = match known.get(id) {
+                None => Some("is not a loaded profile"),
+                Some(_) if *id == own => Some("is this profile itself"),
+                Some(Role::Supervisor) => Some("is the Supervisor's role, never an executor"),
+                Some(_) => None,
+            };
+            if let Some(why) = why {
+                dropped.push(Invalid { file: file.clone(), error: format!("menu.offers: {id} {why}; not offered") });
+            }
+            why.is_none()
+        });
+    }
+    loaded.invalid.extend(dropped);
 }
 
 fn ident(s: &str, max: usize, extra: &str) -> bool {
@@ -781,6 +833,14 @@ pub fn check(p: &AgentProfile, origin: Origin) -> Result<(), String> {
         }
     }
     list("limits.reservations", &p.limits.reservations, 8, |s| ident(s, 32, "-"))?;
+
+    // Menu: a short label shown as written, and profile ids (checked against the loaded ones in `load`)
+    if let Some(l) = &p.menu.label {
+        if l.trim().is_empty() || l.chars().count() > MAX_LABEL || !shown(l) {
+            return Err(format!("menu.label: one line of 1 to {MAX_LABEL} characters"));
+        }
+    }
+    list("menu.offers", &p.menu.offers, MAX_OFFERS, |s| ident(s, 64, "@._-") && s.contains('@'))?;
     Ok(())
 }
 
@@ -993,6 +1053,7 @@ pub fn bare(adapter_id: &str) -> Option<Launchable> {
         context: Context::default(),
         contract: Contract::default(),
         limits: Limits::default(),
+        menu: Menu::default(),
     };
     let text = toml::to_string(&p).ok()?;
     let profile = parse(&text, Origin::Builtin).ok()?;
@@ -1239,7 +1300,7 @@ pub fn picker(config_dir: &Path, prefs: &crate::harness_preferences::HarnessPref
         .map(|e| {
             let p = &e.profile;
             let unasked = crate::agents::adapter(&p.adapter).delivers_unasked(p);
-            json!({ "id": p.id, "version": p.version, "role": p.role, "adapter": p.adapter, "summary": p.summary, "model": p.inference.model, "effort": p.inference.effort, "mode": p.permissions.mode, "deliversWithoutAsking": unasked })
+            json!({ "id": p.id, "version": p.version, "role": p.role, "adapter": p.adapter, "summary": p.summary, "model": p.inference.model, "effort": p.inference.effort, "mode": p.permissions.mode, "deliversWithoutAsking": unasked, "label": p.menu.label, "offers": p.menu.offers, "folder": p.menu.folder.unwrap_or(true) })
         })
         .collect()
 }
@@ -2322,6 +2383,60 @@ mod tests {
         assert!(write_tree(&dir.join("plugin"), &files).is_err());
         assert!(std::fs::read_dir(dir.join("elsewhere")).unwrap().next().is_none());
         assert!(write_tree(&dir.join("plugin"), &[("../x", String::new())]).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn menu_table_parses_and_round_trips() {
+        let text = format!("{}[menu]\nlabel = \"Planner\"\noffers = [\"validator@codex\"]\nfolder = false\n", base("claude", "custom", "acceptEdits"));
+        let p = parse(&text, Origin::Operator).unwrap();
+        assert_eq!((p.menu.label.as_deref(), p.menu.offers.clone(), p.menu.folder), (Some("Planner"), vec!["validator@codex".to_string()], Some(false)));
+        let again = parse(&toml::to_string(&p).unwrap(), Origin::Operator).unwrap();
+        assert_eq!(again, p);
+        // A profile without the table writes none
+        let plain = parse(&base("claude", "custom", "acceptEdits"), Origin::Operator).unwrap();
+        assert!(!toml::to_string(&plain).unwrap().contains("[menu]"));
+    }
+
+    #[test]
+    fn menu_refuses_unknown_fields_and_long_labels() {
+        let with = |menu: &str| format!("{}[menu]\n{menu}\n", base("claude", "custom", "acceptEdits"));
+        assert!(refused(&with("colour = \"red\"")).contains("colour"));
+        assert!(refused(&with(&format!("label = \"{}\"", "x".repeat(33)))).contains("menu.label"));
+        assert!(refused(&with("label = \"a\\u0007b\"")).contains("menu.label"));
+        assert!(refused(&with("label = \"\"")).contains("menu.label"));
+        assert!(refused(&with("offers = [\"a@1\", \"a@2\", \"a@3\", \"a@4\", \"a@5\", \"a@6\", \"a@7\"]")).contains("menu.offers"));
+        assert!(refused(&with("offers = [\"bad id\"]")).contains("menu.offers"));
+    }
+
+    #[test]
+    fn an_offer_of_an_unknown_own_or_supervisor_profile_is_dropped_with_a_reason() {
+        let dir = temp_dir("offers");
+        let text = format!("{}[menu]\noffers = [\"nope@x\", \"custom@x\", \"supervisor@claude-opus\", \"validator@codex\"]\n", base("claude", "custom", "acceptEdits"));
+        std::fs::write(dir.join("profiles").join("mine.toml"), text).unwrap();
+        approve(&dir, "mine.toml", 1).unwrap();
+        let loaded = load(&dir);
+        assert_eq!(loaded.get("custom@x").expect("loaded").profile.menu.offers, vec!["validator@codex".to_string()]);
+        let reasons: Vec<&str> = loaded.invalid.iter().filter(|i| i.file == "mine.toml").map(|i| i.error.as_str()).collect();
+        assert_eq!(reasons.len(), 3, "{reasons:?}");
+        for id in ["nope@x", "custom@x", "supervisor@claude-opus"] {
+            assert!(reasons.iter().any(|r| r.starts_with("menu.offers") && r.contains(id)), "{id}: {reasons:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn picker_carries_label_offers_and_folder() {
+        let dir = temp_dir("picker-menu");
+        let text = format!("{}[menu]\nlabel = \"Planner\"\noffers = [\"validator@codex\"]\nfolder = false\n", base("claude", "custom", "acceptEdits"));
+        std::fs::write(dir.join("profiles").join("mine.toml"), text).unwrap();
+        approve(&dir, "mine.toml", 1).unwrap();
+        let prefs = crate::harness_preferences::HarnessPreferences { enabled_profiles: vec!["claude".into(), "codex".into()], supervisor_profile: None };
+        let list = picker(&dir, &prefs);
+        let mine = list.iter().find(|p| p["id"] == "custom@x").expect("listed");
+        assert_eq!((&mine["label"], &mine["offers"], &mine["folder"]), (&json!("Planner"), &json!(["validator@codex"]), &json!(false)));
+        let other = list.iter().find(|p| p["id"] == "validator@codex").expect("listed");
+        assert_eq!((&other["label"], &other["offers"], &other["folder"]), (&Value::Null, &json!([]), &json!(true)));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
