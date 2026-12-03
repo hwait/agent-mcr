@@ -1,0 +1,21 @@
+# Ticket flow, Reviewer (Claude): model and effort only, no role rules (owner,
+# 2026-12-03); the owner sets the role by prompt.
+id = "custom@ticket-reviewer-claude"
+version = 1
+role = "custom"
+adapter = "claude"
+summary = "Reviews a plan or a pull request"
+
+[inference]
+model = "opus"
+effort = "xhigh"
+
+[permissions]
+mode = "acceptEdits"
+
+[limits]
+max_executors = 0
+
+[menu]
+label = "Reviewer (Claude)"
+folder = false

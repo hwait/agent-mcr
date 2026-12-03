@@ -1,0 +1,20 @@
+# Ticket flow, Reviewer (Codex): model and effort only, no role rules (owner,
+# 2026-12-03); the owner sets the role by prompt.
+id = "custom@ticket-reviewer-codex"
+version = 1
+role = "custom"
+adapter = "codex"
+summary = "Reviews a plan or a pull request from the other model's side"
+
+[inference]
+effort = "xhigh"
+
+[permissions]
+mode = "workspace-write"
+
+[limits]
+max_executors = 0
+
+[menu]
+label = "Reviewer (Codex)"
+folder = false

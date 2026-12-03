@@ -517,7 +517,7 @@ impl Loaded {
     }
 }
 
-const BUILT_INS: [(&str, &str); 9] = [
+const BUILT_INS: [(&str, &str); 15] = [
     ("supervisor-claude-opus.toml", include_str!("profiles/supervisor-claude-opus.toml")),
     ("lead-claude-opus.toml", include_str!("profiles/lead-claude-opus.toml")),
     ("lead-codex.toml", include_str!("profiles/lead-codex.toml")),
@@ -526,7 +526,12 @@ const BUILT_INS: [(&str, &str); 9] = [
     ("implementer-claude-opus.toml", include_str!("profiles/implementer-claude-opus.toml")),
     ("implementer-codex.toml", include_str!("profiles/implementer-codex.toml")),
     ("validator-codex.toml", include_str!("profiles/validator-codex.toml")),
-    ("validator-claude-opus.toml", include_str!("profiles/validator-claude-opus.toml")),
+    ("validator-claude-opus.toml", include_str!("profiles/validator-claude-opus.toml")),    ("custom-ticket-lead.toml", include_str!("profiles/custom-ticket-lead.toml")),
+    ("custom-ticket-planner.toml", include_str!("profiles/custom-ticket-planner.toml")),
+    ("custom-ticket-implementer.toml", include_str!("profiles/custom-ticket-implementer.toml")),
+    ("custom-ticket-tester.toml", include_str!("profiles/custom-ticket-tester.toml")),
+    ("custom-ticket-reviewer-claude.toml", include_str!("profiles/custom-ticket-reviewer-claude.toml")),
+    ("custom-ticket-reviewer-codex.toml", include_str!("profiles/custom-ticket-reviewer-codex.toml")),
 ];
 
 fn digest(bytes: &[u8]) -> String {
@@ -1651,9 +1656,9 @@ mod tests {
         assert_eq!(claude.tools.deny, FORCE_PUSH_DENIES.map(String::from).to_vec());
         assert!(NO_DELIVERY_DENIES.iter().all(|r| !claude.tools.deny.contains(&r.to_string())), "the lead may push and merge");
         assert!(loaded.get("lead@codex").unwrap().profile.tools.deny.is_empty(), "Codex takes no tool lists");
-        // The other seven: no push, every core owner word, the push and merge denies where they were
+        // The other seven and the six ticket profiles: no push, every core owner word, the push and merge denies where they were
         let others: Vec<&Entry> = loaded.profiles.iter().filter(|e| e.profile.role != Role::Lead).collect();
-        assert_eq!(others.len(), 7);
+        assert_eq!(others.len(), 13);
         for e in others {
             let p = &e.profile;
             assert_eq!((p.permissions.push, p.version), (Push::None, 1), "{}", p.id);
@@ -2438,5 +2443,41 @@ mod tests {
         let other = list.iter().find(|p| p["id"] == "validator@codex").expect("listed");
         assert_eq!((&other["label"], &other["offers"], &other["folder"]), (&Value::Null, &json!([]), &json!(true)));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ticket_profiles_load_with_their_offers() {
+        let loaded = load(Path::new("/nonexistent-config-dir"));
+        assert!(loaded.invalid.is_empty(), "{:?}", loaded.invalid);
+        let get = |id: &str| loaded.get(id).unwrap_or_else(|| panic!("{id}")).profile.clone();
+        let reviewers = vec!["custom@ticket-reviewer-claude".to_string(), "custom@ticket-reviewer-codex".to_string()];
+        let lead = get("custom@ticket-lead");
+        assert_eq!(lead.menu.offers, ["custom@ticket-planner", "custom@ticket-implementer", "custom@ticket-tester"]);
+        assert_eq!((lead.menu.label.as_deref(), lead.menu.folder), (Some("Lead (task chat)"), None));
+        for (id, label, model, effort, offers) in [
+            ("custom@ticket-lead", "Lead (task chat)", Some("opus"), "high", 3),
+            ("custom@ticket-planner", "Planner", Some("opus"), "xhigh", 2),
+            ("custom@ticket-implementer", "Implementer", Some("opus"), "high", 2),
+            ("custom@ticket-tester", "Tester", Some("opus"), "high", 0),
+            ("custom@ticket-reviewer-claude", "Reviewer (Claude)", Some("opus"), "xhigh", 0),
+            ("custom@ticket-reviewer-codex", "Reviewer (Codex)", None, "xhigh", 0),
+        ] {
+            let p = get(id);
+            assert_eq!((p.role, p.menu.label.as_deref(), p.inference.model.as_deref(), p.inference.effort.as_deref(), p.menu.offers.len()), (Role::Custom, Some(label), model, Some(effort), offers), "{id}");
+            assert_eq!(p.permissions.push, Push::None, "{id}");
+            assert!(p.tools.deny.is_empty() && p.tools.only.is_none() && p.permissions.worktree.is_none(), "{id}: settings only");
+            assert_eq!(p.permissions.mode.as_deref(), Some(if p.adapter == "codex" { "workspace-write" } else { "acceptEdits" }), "{id}");
+            if offers == 2 {
+                assert_eq!(p.menu.offers, reviewers, "{id}");
+            }
+            if id != "custom@ticket-lead" {
+                assert_eq!(p.menu.folder, Some(false), "{id}: offered only from another chat's menu");
+            }
+        }
+        // A lowered copy keeps its menu (the TOML round trip of lower_of)
+        let planner = loaded.get("custom@ticket-planner").unwrap();
+        let cap = loaded.get("custom@ticket-lead").unwrap();
+        let (lowered, _) = lower_of(&Launchable { profile: planner.profile.clone(), digest: planner.digest.clone(), text: planner.text.clone(), lowered: false, ceiling: None, undelivered: false }, &cap.profile).unwrap();
+        assert_eq!(lowered.profile.menu, planner.profile.menu);
     }
 }
