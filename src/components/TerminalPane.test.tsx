@@ -19,6 +19,7 @@ const screen = vi.hoisted(() => ({
   // What the pane set on the terminal: the handler of OSC 8 hyperlinks
   options: {} as { linkHandler?: { activate: (e: MouseEvent, uri: string, range: Link['range']) => void } },
   setRevealOnScroll: vi.fn(),
+  keyHandler: null as ((e: KeyboardEvent) => boolean) | null, inputs: [] as [string, boolean | undefined][],
   // MCR-139: terminals made, what each was written and how often it started over; the size a laid-out pane fits to
   made: 0, written: [] as string[][], resets: [] as number[], fitted: null as { cols: number; rows: number } | null,
 }));
@@ -51,7 +52,8 @@ vi.mock('@xterm/xterm', () => ({
     write(data: Uint8Array | string, parsed?: () => void) { const text = typeof data === 'string' ? data : new TextDecoder().decode(data); if (text) screen.written[this.made].push(text); parsed?.(); }
     reset() { screen.resets[this.made]++; screen.written[this.made] = []; }
     resize(cols: number, rows: number) { this.cols = cols; this.rows = rows; }
-    attachCustomKeyEventHandler() {} attachCustomWheelEventHandler() {}
+    attachCustomKeyEventHandler(f: (e: KeyboardEvent) => boolean) { screen.keyHandler = f; } attachCustomWheelEventHandler() {}
+    input(data: string, user?: boolean) { screen.inputs.push([data, user]); }
     focus() { screen.focused++; }
     hasSelection() { return screen.selected; }
     onKey() { return { dispose() {} }; } onData() { return { dispose() {} }; } onResize(f: (size: { cols: number; rows: number }) => void) { screen.resized.push(f); return { dispose() {} }; }
@@ -474,5 +476,37 @@ describe('a terminal is the view of one shown session (MCR-139)', () => {
     await act(async () => root.render(<TerminalPane id="a" active/>)); await frame();
     expect(screen.made).toBe(before + 6);
     expect(views[views.length - 1].since).toBeNull();
+  });
+});
+
+describe('Shift+Enter in an agent chat', () => {
+  const key = (type: string, init: KeyboardEventInit) => new KeyboardEvent(type, { key: 'Enter', ...init });
+  const show = async (newLine: boolean) => {
+    screen.keyHandler = null; screen.inputs = [];
+    await act(async () => root.render(<TerminalPane id="t1" active newLineOnShiftEnter={newLine}/>)); await frame();
+    return screen.keyHandler!;
+  };
+
+  it('types a new line (LF) instead of sending, once per press', async () => {
+    const handle = await show(true);
+    expect(handle(key('keydown', { shiftKey: true }))).toBe(false);
+    expect(handle(key('keypress', { shiftKey: true }))).toBe(false);
+    expect(handle(key('keyup', { shiftKey: true }))).toBe(false);
+    expect(screen.inputs).toEqual([['\n', true]]);
+  });
+
+  it('leaves Enter, and Shift+Enter with another modifier, to the terminal', async () => {
+    const handle = await show(true);
+    expect(handle(key('keydown', {}))).toBe(true);
+    expect(handle(key('keydown', { shiftKey: true, altKey: true }))).toBe(true);
+    expect(handle(key('keydown', { shiftKey: true, ctrlKey: true }))).toBe(true);
+    expect(handle(key('keydown', { shiftKey: true, metaKey: true }))).toBe(true);
+    expect(screen.inputs).toEqual([]);
+  });
+
+  it('is Enter in a terminal that is not an agent chat', async () => {
+    const handle = await show(false);
+    expect(handle(key('keydown', { shiftKey: true }))).toBe(true);
+    expect(screen.inputs).toEqual([]);
   });
 });

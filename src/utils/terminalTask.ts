@@ -31,3 +31,12 @@ export function isTaskKey(e: KeyboardEvent, platform: Platform = PLATFORM): bool
 export function isCopyKey(e: KeyboardEvent, platform: Platform = PLATFORM): boolean {
   return platform !== 'macos' && !e.altKey && e.shiftKey && e.ctrlKey && !e.metaKey && isC(e);
 }
+
+/**
+ * Shift+Enter alone (no Ctrl, Alt or Meta): a new line in an agent chat's
+ * input box, typed as LF (Ctrl+J), which Claude Code and Codex both read as a
+ * line break; xterm would send it as Enter (CR) and submit the line.
+ */
+export function isNewLineKey(e: KeyboardEvent): boolean {
+  return e.key === 'Enter' && e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey;
+}
