@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { adoptColour, hostedColourKey, isTileColour, setColour, TILE_COLOURS, type TileColour } from './tileColours';
+import { adoptColour, shownColour, hostedColourKey, isTileColour, setColour, TILE_COLOURS, type TileColour } from './tileColours';
 import { normalizeLiveList } from '../store';
 import type { Hosted } from './harness';
 
@@ -40,5 +40,32 @@ describe('tile colours', () => {
     expect(normalizeLiveList({ colours: null }).colours).toEqual({});
     expect(normalizeLiveList({ colours: ['red'] }).colours).toEqual({});
     expect(normalizeLiveList(undefined).colours).toEqual({});
+  });
+});
+
+describe('inherited colours', () => {
+  const chat = (id: string, supervisor?: string, role?: string): Hosted => ({ id, pid: 1, argv: [], cwd: '/w', started: 1, cols: 80, rows: 24, title: '', exit: null,
+    meta: { label: 'Claude Code', profile: 'claude', ...(role ? { role } : {}) }, harness: { name: '', profile: 'claude', state: 'idle', agentSession: `c-${id}`, supervisor: supervisor ?? null } as Hosted['harness'] });
+  const byId = (...list: Hosted[]) => new Map(list.map(h => [h.id, h]));
+
+  it("is the tile's own colour first, else its nearest ancestor's", () => {
+    const lead = chat('lead'), planner = chat('planner', 'lead'), reviewer = chat('reviewer', 'planner');
+    const all = byId(lead, planner, reviewer);
+    expect(shownColour(reviewer, all, { 'c-lead': 'blue' })).toBe('blue');
+    expect(shownColour(reviewer, all, { 'c-lead': 'blue', 'c-planner': 'green' })).toBe('green');
+    expect(shownColour(reviewer, all, { 'c-lead': 'blue', 'c-reviewer': 'red' })).toBe('red');
+    expect(shownColour(lead, all, {})).toBeUndefined();
+  });
+
+  it("never takes the root Supervisor's colour", () => {
+    const root = chat('root', undefined, 'supervisor'), track = chat('track', 'root');
+    expect(shownColour(track, byId(root, track), { 'c-root': 'purple' })).toBeUndefined();
+    expect(shownColour(root, byId(root, track), { 'c-root': 'purple' })).toBe('purple');
+  });
+
+  it('stops at a missing parent or a cycle', () => {
+    const a = chat('a', 'b'), b = chat('b', 'a'), orphan = chat('o', 'gone');
+    expect(shownColour(a, byId(a, b), {})).toBeUndefined();
+    expect(shownColour(orphan, byId(orphan), {})).toBeUndefined();
   });
 });

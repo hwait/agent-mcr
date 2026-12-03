@@ -656,3 +656,37 @@ textarea.hs-local-ids { resize: vertical; line-height: 1.4; }
 .hs-docs-group + .hs-docs-group { border-top: 1px solid var(--line); margin-top: 4px; }
 .hs-docs-group > h3 { margin: 0 0 6px; font-size: 11px; font-weight: 600; color: var(--text); }
 .hs-docs-off { margin-top: 8px; }
+
+/* Tile colours: the owner's mark for which ticket a chat belongs to (tileColours.ts). The stripe and
+   tint sit on the row, not on .hs-item, so idle fading and cold grey leave them in colour */
+.hs-list li.tagged { position: relative; background-color: color-mix(in srgb, var(--tile) 8%, transparent); }
+.hs-list li.tagged::before { content: ''; position: absolute; left: 0; top: 3px; bottom: 3px; width: 3px; border-radius: 2px; background: var(--tile); pointer-events: none; }
+.hs-list li.tagged:not(.hs-group):hover { background-color: color-mix(in srgb, var(--tile) 12%, transparent); }
+.hs-list li.tagged.selected { background-color: color-mix(in srgb, var(--tile) 18%, var(--input)); }
+.hs-list li.tagged.selected::before { width: 4px; }
+/* Something asks for the person: amber wins over the colour, the tint stays */
+.hs-list li.tagged.needs-you::before { background: var(--warn); }
+/* An executor's rail takes the colour at its indented edge */
+.hs-list li.tagged.hs-nested { border-left-color: var(--tile); }
+.hs-list li.tagged.hs-nested.needs-you { border-left-color: var(--warn); }
+.hs-list li.tagged.hs-nested::before { display: none; }
+.hs-supervisor.tagged { background: color-mix(in srgb, var(--tile) 8%, transparent); border-color: color-mix(in srgb, var(--tile) 55%, transparent); }
+.hs-supervisor.tagged:hover { background: color-mix(in srgb, var(--tile) 12%, transparent); }
+.hs-supervisor.tagged.selected { background: color-mix(in srgb, var(--tile) 18%, var(--input)); border-color: var(--accent); }
+.hs-supervisor.tagged.needs-you { border-color: var(--warn); }
+.hs-supervisor:has(.hs-tile-colours) { flex-wrap: wrap; }
+
+/* The colour picker under a row: none, then iTerm2's seven */
+.hs-tile-colours { flex: 0 0 100%; display: flex; gap: 6px; padding: 2px 6px 6px 22px; box-sizing: border-box; }
+.hs-tile-colours button { display: inline-flex; padding: 2px; border: 0; border-radius: 50%; background: transparent; cursor: pointer; }
+.hs-tile-colours button[aria-checked='true'] { box-shadow: 0 0 0 2px var(--accent); }
+.hs-tile-colours button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.hs-swatch { display: block; width: 14px; height: 14px; border-radius: 50%; background: var(--swatch, transparent); border: 1px solid color-mix(in srgb, var(--text) 18%, transparent); box-sizing: border-box; }
+.hs-swatch[data-colour='none'] { background: linear-gradient(135deg, transparent 45%, var(--text-muted) 45% 55%, transparent 55%); border-color: var(--text-muted); }
+.hs-swatch[data-colour='red'] { --swatch: var(--tag-red); }
+.hs-swatch[data-colour='orange'] { --swatch: var(--tag-orange); }
+.hs-swatch[data-colour='yellow'] { --swatch: var(--tag-yellow); }
+.hs-swatch[data-colour='green'] { --swatch: var(--tag-green); }
+.hs-swatch[data-colour='blue'] { --swatch: var(--tag-blue); }
+.hs-swatch[data-colour='purple'] { --swatch: var(--tag-purple); }
+.hs-swatch[data-colour='grey'] { --swatch: var(--tag-grey); }
