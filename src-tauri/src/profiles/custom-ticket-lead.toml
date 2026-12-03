@@ -1,0 +1,21 @@
+# Ticket flow, Lead (task chat): model and effort only, no role rules (owner,
+# 2026-12-03); the owner sets the role by prompt.
+id = "custom@ticket-lead"
+version = 1
+role = "custom"
+adapter = "claude"
+summary = "A ticket's task chat: starts its Planner, Implementer and Tester (owner's ticket flow, not for tracks: no role rules)"
+
+[inference]
+model = "opus"
+effort = "high"
+
+[permissions]
+mode = "acceptEdits"
+
+[limits]
+max_executors = 4
+
+[menu]
+label = "Lead (task chat)"
+offers = ["custom@ticket-planner", "custom@ticket-implementer", "custom@ticket-tester"]

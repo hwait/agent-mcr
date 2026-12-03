@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { normalizeLiveList } from '../store';
-import { agentProfileTitle, canUnlockStore, DEFAULT_LIVE_LIST, folderVisibility, temporaryFolder, type DirSection, gist, heldNote, hostedLabel, hostedState, pastedImage, needLinks, pointerMatcher, pointerSpans, programHint, runningFor, secretStoreName, sessionLinks, sessionReference, sessionSummary, shellQuote, showHostedRow, type Hosted, relationRows, executorsBelow, supervisorChoices, reportGroups, type Report, directorySections, pathBelow, subfolderTag, type Resumable, unframe } from './harness';
+import { agentProfileTitle, offeredProfiles, type AgentProfileChoice, canUnlockStore, DEFAULT_LIVE_LIST, folderVisibility, temporaryFolder, type DirSection, gist, heldNote, hostedLabel, hostedState, pastedImage, needLinks, pointerMatcher, pointerSpans, programHint, runningFor, secretStoreName, sessionLinks, sessionReference, sessionSummary, shellQuote, showHostedRow, type Hosted, relationRows, executorsBelow, supervisorChoices, reportGroups, type Report, directorySections, pathBelow, subfolderTag, type Resumable, unframe } from './harness';
 
 const hosted = (over: Partial<Hosted> = {}): Hosted => ({ id: 'a', pid: 1, argv: ['/bin/zsh', '-l', '-i', '-c', 'exec codex'], cwd: '/w', started: 0, cols: 80, rows: 24, title: '', lastOutput: 0, exit: null, meta: {}, ...over });
 
@@ -558,5 +558,22 @@ describe('terminal output frames (MCR-139)', () => {
     expect(unframe(new ArrayBuffer(2)).length).toBe(0);
     const lying = frame([1, 2, 3], 8); new DataView(lying).setUint32(0, 999, true);
     expect([...unframe(lying)]).toEqual([1, 2, 3, 0]);
+  });
+});
+
+describe('offered profiles', () => {
+  const p = (id: string, offers?: string[]): AgentProfileChoice => ({ id, version: 1, role: 'custom', adapter: 'claude', summary: id, offers });
+  const h = (profile?: string): Hosted => ({ id: 'a', pid: 1, argv: [], cwd: '/w', started: 1, cols: 80, rows: 24, title: '', exit: null, meta: { label: 'Claude Code', profile: 'claude' },
+    ...(profile ? { harness: { name: '', profile: 'claude', state: 'idle', agentProfile: { id: profile } } as Hosted['harness'] } : {}) });
+  const all = [p('lead', ['tester', 'gone', 'planner']), p('planner'), p('tester')];
+
+  it("is the parent profile's offers that are usable, in its order", () => {
+    expect(offeredProfiles(h('lead'), all).map(x => x.id)).toEqual(['tester', 'planner']);
+  });
+
+  it('is empty for a chat without a profile, or a profile without offers', () => {
+    expect(offeredProfiles(h(), all)).toEqual([]);
+    expect(offeredProfiles(h('planner'), all)).toEqual([]);
+    expect(offeredProfiles(h('unknown'), all)).toEqual([]);
   });
 });

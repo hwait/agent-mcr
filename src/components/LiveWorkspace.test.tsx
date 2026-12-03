@@ -1714,6 +1714,18 @@ describe('tile colours', () => {
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
   };
 
+  it("shows a sub-chat in its parent's colour, and its own strip says None", async () => {
+    const child: Hosted = { ...running, id: 'k1', title: 'Planning', harness: { profile: 'claude', state: 'idle', name: '', agentSession: 'c2', supervisor: 'r1' } as Hosted['harness'] };
+    useStore.getState().setLiveList(p => ({ ...p, colours: { c1: 'blue' } }));
+    await render([chat, child]);
+    const kid = rows().find(r => r.textContent?.includes('Planning')) as HTMLLIElement;
+    expect(kid.className).toContain('tagged');
+    expect(kid.style.getPropertyValue('--tile')).toBe('var(--tag-blue)');
+    await act(async () => button('Actions for Planning').click());
+    await act(async () => ([...host.querySelectorAll('[role="menuitem"]')].find(b => b.textContent?.includes('Colour…')) as HTMLButtonElement).click());
+    expect(host.querySelector('[role="radio"][aria-checked="true"]')?.getAttribute('aria-label')).toBe('None');
+  });
+
   it('colours a tile from its menu', async () => {
     await render();
     await openStrip();
@@ -1785,5 +1797,63 @@ describe('tile colours', () => {
     await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
     expect(useStore.getState().liveList.colours).toEqual({ c1: 'red' });
     expect(row().style.getPropertyValue('--tile')).toBe('var(--tag-red)');
+  });
+});
+
+describe('ticket roles', () => {
+  const choice = (id: string, label: string, adapter: string, effort: string, offers: string[] = [], folder = false) =>
+    ({ id, version: 1, role: 'custom', adapter, summary: label, model: adapter === 'claude' ? 'opus' : null, effort, mode: adapter === 'claude' ? 'acceptEdits' : 'workspace-write', label, offers, folder });
+  const reviewers = ['custom@ticket-reviewer-claude', 'custom@ticket-reviewer-codex'];
+  const ticket = [
+    choice('custom@ticket-lead', 'Lead (task chat)', 'claude', 'high', ['custom@ticket-planner', 'custom@ticket-implementer', 'custom@ticket-tester'], true),
+    choice('custom@ticket-planner', 'Planner', 'claude', 'xhigh', reviewers),
+    choice('custom@ticket-implementer', 'Implementer', 'claude', 'high', reviewers),
+    choice('custom@ticket-tester', 'Tester', 'claude', 'high'),
+    choice('custom@ticket-reviewer-claude', 'Reviewer (Claude)', 'claude', 'xhigh'),
+    choice('custom@ticket-reviewer-codex', 'Reviewer (Codex)', 'codex', 'xhigh'),
+  ];
+  const as = (profile: string): Hosted => ({ ...running, harness: { profile: 'claude', state: 'idle', name: '', agentSession: 'c1', agentProfile: { id: profile } } as Hosted['harness'] });
+  const items = () => [...host.querySelectorAll('[role="menuitem"]')].map(b => b.textContent?.trim());
+  const render = async (h: Hosted, profiles = ticket) => {
+    const status = await vi.mocked(harnessApi.status)();
+    vi.mocked(harnessApi.status).mockResolvedValue({ ...status, agentProfiles: profiles });
+    vi.mocked(harnessApi.list).mockResolvedValue([h]);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    await act(async () => button('Actions for Fixing tests').click());
+  };
+
+  it("offers a Lead's Planner, Implementer and Tester before the plain executors", async () => {
+    await render(as('custom@ticket-lead'));
+    expect(items().slice(0, 5)).toEqual(['New Planner', 'New Implementer', 'New Tester', 'New executor (Claude Code) · Preview', 'New executor (Codex) · Preview']);
+    const planner = [...host.querySelectorAll('[role="menuitem"]')].find(b => b.textContent?.trim() === 'New Planner') as HTMLButtonElement;
+    expect(planner.getAttribute('title')).toBe('Planner (v1; model opus, effort xhigh, mode acceptEdits)');
+    vi.mocked(harnessApi.spawn).mockResolvedValue({ ...running, id: 'p1' });
+    await act(async () => planner.click()); await flush();
+    expect(harnessApi.spawn).toHaveBeenCalledWith('custom@ticket-planner', '/work/repo', 120, 32, undefined, 'r1');
+  });
+
+  it("offers a Planner's two reviewers", async () => {
+    await render(as('custom@ticket-planner'));
+    expect(items().slice(0, 2)).toEqual(['New Reviewer (Claude)', 'New Reviewer (Codex)']);
+  });
+
+  it('offers nothing new on a plain chat', async () => {
+    await render(running);
+    expect(items()[0]).toBe('New executor (Claude Code) · Preview');
+  });
+
+  it('offers nothing whose profile is not usable (its agent turned off)', async () => {
+    await render(as('custom@ticket-planner'), ticket.filter(p => p.adapter !== 'codex'));
+    expect(items().slice(0, 2)).toEqual(['New Reviewer (Claude)', 'New executor (Claude Code) · Preview']);
+  });
+
+  it("lists the Lead by its label in a folder's start menu, and not the sub-chat profiles", async () => {
+    const status = await vi.mocked(harnessApi.status)();
+    vi.mocked(harnessApi.status).mockResolvedValue({ ...status, agentProfiles: ticket });
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    await act(async () => button('Start a session in /work/repo').click());
+    expect(items()).toContain('Lead (task chat)');
+    expect(items()).not.toContain('Planner');
+    expect(items()).not.toContain('custom@ticket-lead');
   });
 });
