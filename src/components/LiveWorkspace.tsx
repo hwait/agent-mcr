@@ -18,7 +18,7 @@ import { cacheClass, indexedSession, useSessionMetrics } from './SessionMetrics'
 import { EarlierRow, HostedRow, hostedDetail, needsYou, ProgramLine } from './SessionRow';
 import { agentProfileTitle, canRestart, offeredProfiles, directorySections, ENDED_ROW_GRACE_MS, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, harnessApi, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
 import { useStore } from '../store';
-import { adoptColour, hostedColourKey, setColour, TILE_COLOUR_LABEL, TILE_COLOURS, type TileColour } from '../utils/tileColours';
+import { adoptColour, shownColour, hostedColourKey, setColour, TILE_COLOUR_LABEL, TILE_COLOURS, type TileColour } from '../utils/tileColours';
 import { EMPTY_HISTORY, renamed, step, visit } from '../utils/liveHistory';
 import { liveNav } from '../utils/liveNav';
 import { PLATFORM } from '../utils/platform';
@@ -130,8 +130,9 @@ interface LiveSessionRowProps {
   /** A shared clock tick invalidates only rows with time-dependent indicators. */
   clock: number;
   choices: { here: [string, string][]; elsewhere: [string, string][] } | null;
-  /** The tile's colour, and whether its colour strip is open */
+  /** The tile's colour as shown (its own or inherited), its own colour, and whether its colour strip is open */
   colour?: TileColour;
+  ownColour?: TileColour;
   colouring: boolean;
   handlers: RowHandlers;
 }
@@ -139,7 +140,7 @@ interface LiveSessionRowProps {
 /** Row props describe one session so a selection only changes the old and new rows. */
 const LiveSessionRow = memo(function LiveSessionRow({
   h, depth, executors, section, elsewhereCwd, elsewhereLabel, home, label, selected, copied,
-  peerNames, supervisorName, session, choices, colour, colouring, handlers,
+  peerNames, supervisorName, session, choices, colour, ownColour, colouring, handlers,
 }: LiveSessionRowProps) {
   const now = Date.now();
   const choice = ([id, text]: [string, string]) => <option key={id} value={id}>{text}</option>;
@@ -173,7 +174,7 @@ const LiveSessionRow = memo(function LiveSessionRow({
       </select>
       <Button variant="secondary" size="xs" onClick={() => handlers.cancelBinding()}>Cancel</Button>
     </form>}
-    {colouring && <ColourStrip label={label} value={colour ?? 'none'} onPick={c => handlers.colour(h, c)} onClose={() => handlers.stopColouring()}/>}
+    {colouring && <ColourStrip label={label} value={ownColour ?? 'none'} onPick={c => handlers.colour(h, c)} onClose={() => handlers.stopColouring()}/>}
     {shells.length > 0 && <ul className="hs-subs hs-shells" aria-label={`Running shells of ${label}`}>
       {shells.map(sh => {
         const health = shellHealth(sh, now);
@@ -982,6 +983,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   };
   const supervisorSummary = supervisor ? sessionSummary(supervisor, Date.now()) : null;
   const supervisorColour = supervisor ? liveList.colours[hostedColourKey(supervisor)] : undefined;
+  const hostedById = useMemo(() => new Map(hosted.map(h => [h.id, h])), [hosted]);
   const latestRowHandlers = useRef<RowHandlers | null>(null);
   useLayoutEffect(() => {
     latestRowHandlers.current = {
@@ -1037,7 +1039,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
       peerNames={h.peers?.map(id => names.get(id) ?? id).join(', ') ?? ''}
       supervisorName={names.get(h.harness?.supervisor ?? '') ?? 'a session'}
       session={session} clock={rowUsesClock(h, session) ? rowClock : 0}
-      choices={binding === h.id ? bindingChoices : null} colour={liveList.colours[hostedColourKey(h)]} colouring={colouring === h.id} handlers={rowHandlers}/>;
+      choices={binding === h.id ? bindingChoices : null} colour={shownColour(h, hostedById, liveList.colours)} ownColour={liveList.colours[hostedColourKey(h)]} colouring={colouring === h.id} handlers={rowHandlers}/>;
   };
 
   const sidebarOverride = pluginRegistry.getOverride('live:sidebar');

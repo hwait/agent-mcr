@@ -1,4 +1,4 @@
-import type { Hosted } from './harness';
+import { isSupervisor, type Hosted } from './harness';
 
 /**
  * Colours a Live list tile may carry, as iTerm2 colours its tabs: the
@@ -37,4 +37,25 @@ export function adoptColour(colours: Record<string, TileColour>, h: Hosted): Rec
   if (!conversation || !(early in colours)) return colours;
   const { [early]: colour, ...rest } = colours;
   return { ...rest, [conversation]: rest[conversation] ?? colour };
+}
+
+/** Steps up the parent links before a walk gives up (the harness allows 5 levels) */
+const MAX_WALK = 8;
+
+/**
+ * The colour a tile shows: its own, else its nearest ancestor's along the
+ * parent link (`harness.supervisor`). The root Supervisor's colour is its own
+ * and never passed down; a missing parent or a cycle ends the walk.
+ */
+export function shownColour(h: Hosted, byId: Map<string, Hosted>, colours: Record<string, TileColour>): TileColour | undefined {
+  const seen = new Set<string>();
+  for (let at: Hosted | undefined = h, step = 0; at && step <= MAX_WALK && !seen.has(at.id); step++) {
+    if (at !== h && isSupervisor(at)) return undefined;
+    const own = colours[hostedColourKey(at)];
+    if (own) return own;
+    seen.add(at.id);
+    const up: string | null | undefined = at.harness?.supervisor;
+    at = up ? byId.get(up) : undefined;
+  }
+  return undefined;
 }

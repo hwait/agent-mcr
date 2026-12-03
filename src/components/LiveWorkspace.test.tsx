@@ -1714,6 +1714,18 @@ describe('tile colours', () => {
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
   };
 
+  it("shows a sub-chat in its parent's colour, and its own strip says None", async () => {
+    const child: Hosted = { ...running, id: 'k1', title: 'Planning', harness: { profile: 'claude', state: 'idle', name: '', agentSession: 'c2', supervisor: 'r1' } as Hosted['harness'] };
+    useStore.getState().setLiveList(p => ({ ...p, colours: { c1: 'blue' } }));
+    await render([chat, child]);
+    const kid = rows().find(r => r.textContent?.includes('Planning')) as HTMLLIElement;
+    expect(kid.className).toContain('tagged');
+    expect(kid.style.getPropertyValue('--tile')).toBe('var(--tag-blue)');
+    await act(async () => button('Actions for Planning').click());
+    await act(async () => ([...host.querySelectorAll('[role="menuitem"]')].find(b => b.textContent?.includes('Colour…')) as HTMLButtonElement).click());
+    expect(host.querySelector('[role="radio"][aria-checked="true"]')?.getAttribute('aria-label')).toBe('None');
+  });
+
   it('colours a tile from its menu', async () => {
     await render();
     await openStrip();
