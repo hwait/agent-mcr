@@ -11,12 +11,12 @@ import { DocumentsPane } from './SessionDocuments';
 import CockpitPanel, { useCockpit } from './CockpitPanel';
 import { ROOT_PART } from '../utils/cockpit';
 import { EarlierOffer, Welcome } from './Welcome';
-import { AGENT_NAMES, AGENTS, AgentInstall, InstallRun, agentToCheck } from './AgentInstall';
+import { AGENT_NAMES, AgentInstall, InstallRun, agentToCheck } from './AgentInstall';
 import { useSessionsView } from '../sessionsView';
 import { MemoryCard } from './MemoryCard';
 import { cacheClass, indexedSession, useSessionMetrics } from './SessionMetrics';
 import { EarlierRow, HostedRow, hostedDetail, needsYou, ProgramLine } from './SessionRow';
-import { agentProfileTitle, canRestart, directorySections, ENDED_ROW_GRACE_MS, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, harnessApi, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
+import { agentProfileTitle, canRestart, offeredProfiles, directorySections, ENDED_ROW_GRACE_MS, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, harnessApi, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
 import { useStore } from '../store';
 import { adoptColour, hostedColourKey, setColour, TILE_COLOUR_LABEL, TILE_COLOURS, type TileColour } from '../utils/tileColours';
 import { EMPTY_HISTORY, renamed, step, visit } from '../utils/liveHistory';
@@ -892,7 +892,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const startExecutor = async (dir: string, supervisorId: string, profile: string, check = true) => {
     setStarting(true); setError('');
     try {
-      const agent = check && AGENTS.includes(profile) ? profile : null;
+      const agent = check ? agentToCheck(profile, '', status?.agentProfiles ?? [], []) : null;
       const asked = agent ? await askAgent(agent, dir) : null;
       if (agent && asked && !asked.ready) {
         setMissing({ agent, profile, cwd: dir, resume: '', supervisor: supervisorId, check: asked.check });
@@ -906,6 +906,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const connect_to = (id: string, supervisorId: string | null) => { setBinding(''); act(async () => { await harnessApi.bind(id, supervisorId); }); };
   const actions = (h: Hosted): Action[] => [
     // Any agent session can have executors; the Supervisor sees everything already
+    // The sub-chats its profile offers (a ticket's Lead: Planner, Implementer, Tester), at their own model and effort
+    ...(isAgent(h) && !isSupervisor(h) ? offeredProfiles(h, status?.agentProfiles ?? []).map(p => ({ label: `New ${p.label || p.id}`, title: agentProfileTitle(p), icon: <CornerDownRight size={13}/>, run: () => void startExecutor(h.cwd, h.id, p.id) })) : []),
     ...(isAgent(h) && !isSupervisor(h) ? START.map(([profile, what]) => ({ label: `New executor (${what}) · Preview`, icon: <CornerDownRight size={13}/>, run: () => void startExecutor(h.cwd, h.id, profile) })) : []),
     ...(!h.exit && !isSupervisor(h) && !h.harness?.supervisor ? [{ label: 'Connect to supervisor…', icon: <Link2 size={13}/>, run: () => setBinding(h.id) }] : []),
     ...(!h.exit && h.harness?.supervisor ? [{ label: 'Detach from supervisor', icon: <Unlink size={13}/>, run: () => connect_to(h.id, null) }] : []),
@@ -1186,7 +1188,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                 actions={[
                   ...(status?.profiles ?? []).map(p => ({ label: p.id === 'shell' ? 'Terminal' : p.label, icon: <AgentMark profile={p.id} size={13}/>, run: () => void start(p.id, d.path) })),
                   // Agent profiles (MCR-126 P2): the id goes to the service, which starts the session from it
-                  ...(status?.agentProfiles ?? []).map(p => ({ label: p.id, title: agentProfileTitle(p), icon: <AgentMark profile={p.adapter} size={13}/>, run: () => void start(p.id, d.path) })),
+                  ...(status?.agentProfiles ?? []).filter(p => p.folder !== false).map(p => ({ label: p.label || p.id, title: agentProfileTitle(p), icon: <AgentMark profile={p.adapter} size={13}/>, run: () => void start(p.id, d.path) })),
                 ]}/>
               {onSearch && <button type="button" className="hs-dir-start" title={`Search the history of ${name}`} aria-label={`Search the history of ${d.path}`} onClick={() => onSearch(d.path)}><Search size={12}/></button>}
               {d.pinned && !d.sessions.length && <button type="button" className="hs-dir-start" title="Remove this folder from the list" aria-label={`Remove folder ${d.path}`} onClick={() => pin(pinned.filter(x => x !== d.path))}><X size={12}/></button>}

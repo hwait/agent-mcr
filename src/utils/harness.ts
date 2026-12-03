@@ -124,6 +124,18 @@ export interface AgentProfileChoice {
   id: string; version: number; role: string; adapter: string; summary: string; model?: string | null; effort?: string | null; mode?: string | null;
   /** Its launch pre-approves pushing and merging pull requests (a delivering profile on Claude Code); absent from an older build */
   deliversWithoutAsking?: boolean;
+  /** Its short name in menus (the profile's `[menu]` table); the id when absent */
+  label?: string | null;
+  /** Profile ids a chat of this profile offers to start as its executors */
+  offers?: string[];
+  /** False: not in a folder's start menu, only offered from another chat's menu */
+  folder?: boolean;
+}
+
+/** The profiles a chat's menu offers to start under it: its own profile's offers that are usable now, in their order. */
+export function offeredProfiles(h: Hosted, profiles: AgentProfileChoice[]): AgentProfileChoice[] {
+  const own = profiles.find(p => p.id === h.harness?.agentProfile?.id);
+  return (own?.offers ?? []).flatMap(id => profiles.filter(p => p.id === id));
 }
 
 /** What the tooltip says of a profile that pushes and merges without the operator's prompt (MCR-251, owner's decision 17755) */
