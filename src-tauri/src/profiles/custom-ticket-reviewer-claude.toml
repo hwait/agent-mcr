@@ -4,7 +4,7 @@ id = "custom@ticket-reviewer-claude"
 version = 1
 role = "custom"
 adapter = "claude"
-summary = "Reviews a plan or a pull request"
+summary = "Reviews a plan or a pull request (owner's ticket flow, not for tracks: no role rules)"
 
 [inference]
 model = "opus"

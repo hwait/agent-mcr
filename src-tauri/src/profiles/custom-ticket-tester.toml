@@ -4,7 +4,7 @@ id = "custom@ticket-tester"
 version = 1
 role = "custom"
 adapter = "claude"
-summary = "Runs a ticket's tests and reports"
+summary = "Runs a ticket's tests and reports (owner's ticket flow, not for tracks: no role rules)"
 
 [inference]
 model = "opus"

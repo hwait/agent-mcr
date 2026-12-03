@@ -4,7 +4,7 @@ id = "custom@ticket-lead"
 version = 1
 role = "custom"
 adapter = "claude"
-summary = "A ticket's task chat: starts its Planner, Implementer and Tester"
+summary = "A ticket's task chat: starts its Planner, Implementer and Tester (owner's ticket flow, not for tracks: no role rules)"
 
 [inference]
 model = "opus"

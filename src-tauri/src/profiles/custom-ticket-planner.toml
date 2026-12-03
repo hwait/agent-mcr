@@ -4,7 +4,7 @@ id = "custom@ticket-planner"
 version = 1
 role = "custom"
 adapter = "claude"
-summary = "Plans a ticket and iterates with its plan reviewers"
+summary = "Plans a ticket and iterates with its plan reviewers (owner's ticket flow, not for tracks: no role rules)"
 
 [inference]
 model = "opus"

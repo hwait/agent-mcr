@@ -4,7 +4,7 @@ id = "custom@ticket-reviewer-codex"
 version = 1
 role = "custom"
 adapter = "codex"
-summary = "Reviews a plan or a pull request from the other model's side"
+summary = "Reviews a plan or a pull request from the other model's side (owner's ticket flow, not for tracks: no role rules)"
 
 [inference]
 effort = "xhigh"

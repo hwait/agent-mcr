@@ -2465,6 +2465,8 @@ mod tests {
             let p = get(id);
             assert_eq!((p.role, p.menu.label.as_deref(), p.inference.model.as_deref(), p.inference.effort.as_deref(), p.menu.offers.len()), (Role::Custom, Some(label), model, Some(effort), offers), "{id}");
             assert_eq!(p.permissions.push, Push::None, "{id}");
+            // Agents choosing a profile for a track read the summary: these have no role rules
+            assert!(p.summary.contains("owner's ticket flow, not for tracks"), "{id}: {}", p.summary);
             assert!(p.tools.deny.is_empty() && p.tools.only.is_none() && p.permissions.worktree.is_none(), "{id}: settings only");
             assert_eq!(p.permissions.mode.as_deref(), Some(if p.adapter == "codex" { "workspace-write" } else { "acceptEdits" }), "{id}");
             if offers == 2 {
