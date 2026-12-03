@@ -9,7 +9,7 @@ import { isPaletteKey } from '../utils/platform';
 import { excerptFromSelection } from '../utils/taskCopy';
 import { openExternal } from '../utils/tauri';
 import { webLinks, webTarget, type WebTarget } from '../utils/terminalLinks';
-import { isCopyKey, isTaskKey, terminalTask, type TerminalTask } from '../utils/terminalTask';
+import { isCopyKey, isNewLineKey, isTaskKey, terminalTask, type TerminalTask } from '../utils/terminalTask';
 import TaskCopyDialog from './TaskCopyDialog';
 import { MAX_KEPT, TerminalKeep } from '../utils/terminalKeep';
 import { disableOutputScrollbarReveal, tryWebgl } from '../utils/terminalRenderer';
@@ -106,8 +106,10 @@ class TerminalView {
  * with no text is saved and its path typed. Ctrl-V reaches the agent as ^V
  * (Claude Code reads the clipboard image itself).
  */
-export default function TerminalPane({ id, name, active, focusOnMount = false, onQuit, isSession, onSession, needs, onNeed, focusAt, onFocused }: {
+export default function TerminalPane({ id, name, active, focusOnMount = false, onQuit, isSession, onSession, needs, onNeed, focusAt, onFocused, newLineOnShiftEnter = false }: {
   id: string; active: boolean;
+  /** An agent chat: Shift+Enter types a new line (LF) instead of sending the line */
+  newLineOnShiftEnter?: boolean;
   /** The selected pane may take the keyboard when it mounts. */
   focusOnMount?: boolean;
   /** Its name in the Live list, for the Copy as task dialog (MCR-125) */
@@ -179,6 +181,9 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
   // Only a terminal that is shown answers the app's command: never one left behind in another pane
   const shown = useRef(active);
   shown.current = active;
+  // The key handler is set once per terminal; it reads the current answer
+  const newLine = useRef(newLineOnShiftEnter);
+  newLine.current = newLineOnShiftEnter;
   const takeFocus = useRef(focusOnMount);
   takeFocus.current = focusOnMount;
   const copyText = (text: string) => { harnessApi.copyText(text).catch(e => setNotice(err(e))); };
@@ -231,6 +236,11 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
     // On Windows and Linux Ctrl+Shift+C copies the selection, as in other terminals, and is never the agent's
     t.attachCustomKeyEventHandler(e => {
       if (isPaletteKey(e) || isTaskKey(e)) return false;
+      // Shift+Enter in an agent chat: a new line, typed once on keydown; none of its events reach xterm
+      if (newLine.current && isNewLineKey(e)) {
+        if (e.type === 'keydown') t.input('\n', true);
+        return false;
+      }
       if (isCopyKey(e)) {
         if (e.type === 'keydown' && t.hasSelection()) copyText(t.getSelection());
         return false;

@@ -1968,6 +1968,10 @@ mod tests {
         assert!(!after(&["\x1b[200~\x1b[201~"]));
         assert!(after(&["a\rb"]));
         assert!(!after(&["\x1b[200~text\x1b[201~", "\r"]));
+        // Shift+Enter's new line (LF) is typing, never a send: the line stays held until Enter
+        assert!(after(&["h", "i", "\n"]));
+        assert!(after(&["\n"]));
+        assert!(!after(&["h", "\n", "i", "\r"]));
         // Keys that are not text start nothing: arrows aside, focus and mouse reports, Tab, Ctrl+U, Escape
         for key in ["\x1b[D", "\x1b[C", "\x1b[B", "\x1b[I", "\x1b[O", "\x1b[<0;10;5M", "\t", "\x15", "\x1b", "\x04"] {
             assert!(!after(&[key]), "{key:?}");
