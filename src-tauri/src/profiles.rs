@@ -1551,7 +1551,7 @@ mod tests {
         let codex = base("codex", "implementer", "workspace-write");
         assert!(refused(&format!("{codex}[tools]\ndeny = [\"Edit\"]\n")).contains("codex has no tool lists"));
         assert!(refused(&format!("{codex}[inference]\nfallback_model = \"o3\"\n")).contains("no fallback model"));
-        assert!(refused(&format!("{codex}[inference]\neffort = \"max\"\n")).contains("codex takes low, medium or high"));
+        assert!(refused(&format!("{codex}[inference]\neffort = \"max\"\n")).contains("codex takes low, medium, high or xhigh"));
         let claude = base("claude", "implementer", "acceptEdits");
         assert!(parse(&format!("{claude}[inference]\nmodel = \"opus[1m]\"\neffort = \"max\"\nfallback_model = \"sonnet\"\n"), Origin::Operator).is_ok());
         assert!(refused(&format!("{claude}[inference]\nmodel = \"opus --dangerously-skip-permissions\"\n")).contains("inference.model"));
