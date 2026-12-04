@@ -1295,6 +1295,77 @@ impl Qwen {
     }
 }
 
+/// The two texts Qwen Code 0.29.2 draws in an empty box (its bundle:
+/// `subscriptionActive ? "Type your request, or /usage" : "Type your message
+/// or @path/to/file"`). Exactly these, or the prompt alone, mean empty;
+/// any other text is the operator's line — or a follow-up suggestion, which
+/// the bundle draws as ghost text on the prompt line (`midInputGhostTextRef`,
+/// secondary colour), so the text alone cannot tell it from typed text and
+/// it counts as typed (MCR-288)
+const QWEN_PLACEHOLDERS: [&str; 2] = ["Type your message or @path/to/file", "Type your request, or /usage"];
+
+/// The text after the `>` of a proved Qwen Code input box (the empty string
+/// for the prompt alone); None when the screen is not exactly the box shape.
+/// Recorded from real 0.29.2 screens on 2026-12-04 (MCR-288): a rule of
+/// U+2500 across the whole width, the ASCII `>` prompt line, the same rule,
+/// then the status line (`➜ …`) and the mode line (`… (shift + tab to
+/// cycle)`, or `Enter to steer …` while a turn runs). What stands above the
+/// upper rule (output, a turn's spinner) neither makes nor breaks the match,
+/// as for Claude Code — but the session survey does: while it is up the next
+/// keypress goes to it (`FEEDBACK_DIALOG_KEYS` 1/2/3/0 answer it), so a
+/// screen showing its option keys is no input box. The labels are
+/// translated, the digit keys are not. A rule shorter than the width, a cut
+/// or narrow screen, a prompt without the rules: no proof
+fn qwen_box_text(screen: &str) -> Option<String> {
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    let last = lines.iter().rposition(|l| !l.is_empty())?;
+    let lines = &lines[..=last];
+    let n = lines.len();
+    if n < 5 {
+        return None;
+    }
+    // Below the box: the status line, then the mode line; nothing else
+    let mode = lines[n - 1].trim_start();
+    if !(mode.ends_with("(shift + tab to cycle)") || mode.starts_with("Enter to steer")) {
+        return None;
+    }
+    if !lines[n - 2].trim_start().starts_with('\u{279c}') {
+        return None;
+    }
+    // The rules span the whole width: the widest line of the screen
+    let width = lines.iter().map(|l| l.chars().count()).max()?;
+    if width < 20 {
+        return None;
+    }
+    let rule = |l: &str| l.chars().count() == width && l.chars().all(|c| c == '\u{2500}');
+    if !rule(lines[n - 3]) || !rule(lines[n - 5]) {
+        return None;
+    }
+    let prompt = lines[n - 4];
+    if !prompt.starts_with('>') {
+        return None;
+    }
+    if lines[..n - 5].iter().any(|l| ["1:", "2:", "3:", "0:"].iter().all(|k| l.contains(k))) {
+        return None;
+    }
+    Some(prompt[1..].trim().to_string())
+}
+
+/// Qwen Code's empty input box: the frame of `qwen_box_text`, the prompt
+/// alone or with exactly a placeholder. For a click (MCR-97) and for ending
+/// a hold whose line is gone (MCR-122), as Claude Code's mark alone
+fn qwen_input_box(screen: &str) -> bool {
+    qwen_box_text(screen).is_some_and(|t| t.is_empty() || QWEN_PLACEHOLDERS.contains(&t.as_str()))
+}
+
+/// Qwen Code's input box with text in it (MCR-154): the frame, and anything
+/// after the prompt that is not a placeholder — an unsent line or a
+/// suggestion drawn there. For the wording of a refusal only, never to allow
+/// a write
+fn qwen_input_box_with_text(screen: &str) -> bool {
+    qwen_box_text(screen).is_some_and(|t| !t.is_empty() && !QWEN_PLACEHOLDERS.contains(&t.as_str()))
+}
+
 /// Qwen Code 0.29.2 (MCR-285), read from its bundle and `--help`. It takes
 /// Claude Code's hooks under the same event and field names, an MCP config
 /// file and a conversation id, so it reports from its first moment and is
@@ -1347,6 +1418,29 @@ impl Adapter for Qwen {
     }
     fn reports_from_start(&self) -> bool {
         true
+    }
+    /// The box is on screen (MCR-288). Its hooks report from the start, as
+    /// Claude Code's, so the harness reads no screen for tasks or notices
+    /// (`sees_prompt` stays false); this answers for any caller that asks
+    fn at_prompt(&self, screen: &str) -> bool {
+        qwen_box_text(screen).is_some()
+    }
+    /// An empty box only, as Claude Code's mark alone: a box with text refuses
+    /// a click with the wording of `input_box_with_text`
+    fn input_box(&self, screen: &str) -> bool {
+        qwen_input_box(screen)
+    }
+    fn empty_input_box(&self, screen: &str) -> bool {
+        qwen_input_box(screen)
+    }
+    // shows_empty_input_box stays false (the trait's default, MCR-288 review):
+    // `answered` returns at once for an adapter that says true and leaves the
+    // draft a digit key made answering a prompt to `check_drafts`, which ends
+    // it only when `empty_input_box` proves an empty box — a proof the survey
+    // line (up for hours) or a suggestion drawn in the box often defeats. With
+    // false, `answered` clears that draft; a hold ends at Enter or Ctrl+C only
+    fn input_box_with_text(&self, screen: &str) -> bool {
+        qwen_input_box_with_text(screen)
     }
     /// Escape stops a turn only while the input box is empty, and with a
     /// line in it does nothing. Ctrl+C stops a running turn; at an idle
@@ -1678,6 +1772,82 @@ mod tests {
         assert!(!Claude.input_box_with_text("\u{276f} text\n") && !Claude.input_box_with_text(""));
         // Other programs cannot say
         assert!(!Codex.input_box_with_text("\u{203a} some text\n\n  ? for shortcuts\n") && !Shell.input_box_with_text(&boxed(&rule, "\u{276f} x")));
+    }
+
+    /// MCR-288: Qwen Code 0.29.2's box, from real screens read through the
+    /// harness on 2026-12-04 (the words here are synthetic). Every rule fails
+    /// closed: a screen that is not exactly a proved shape says no
+    #[test]
+    fn qwens_input_box_is_proved_by_its_frame_at_the_bottom_and_by_nothing_else() {
+        let rule = "\u{2500}".repeat(80);
+        let status = "  \u{279c} my-app \u{b7} git:(main) \u{b7} qwen4-max high \u{b7} 1.0m Context 36.6% used";
+        let mode = "  auto-accept edits (shift + tab to cycle)";
+        let placeholder = ">   Type your message or @path/to/file";
+        let idle = |above: &str, prompt: &str| format!("{above}{rule}\n{prompt}\n{rule}\n{status}\n{mode}\n");
+        // (a) idle, empty box: the prompt alone or with exactly a placeholder
+        for prompt in [">", placeholder, ">   Type your request, or /usage"] {
+            let screen = idle("(text)\n", prompt);
+            assert!(Qwen.input_box(&screen) && Qwen.empty_input_box(&screen) && Qwen.at_prompt(&screen), "{prompt}");
+            assert!(!Qwen.input_box_with_text(&screen));
+        }
+        assert!(Qwen.input_box(&idle("", placeholder)));
+        // The mode line varies; "Auto mode" was seen too
+        assert!(Qwen.input_box(&idle("", placeholder).replace(mode, "  Auto mode (shift + tab to cycle)")));
+        // (b) text in the box: the operator's line, or a suggestion drawn
+        // there as ghost text — the text alone cannot tell them apart
+        for inside in ["> review slice 2", "> run the gates again"] {
+            let screen = idle("", inside);
+            assert!(!Qwen.input_box(&screen) && !Qwen.empty_input_box(&screen));
+            assert!(Qwen.input_box_with_text(&screen) && Qwen.at_prompt(&screen));
+        }
+        // (c) a turn running: the spinner above changes nothing; the frame at
+        // the bottom proves the box, and the steering line is the mode line
+        let turning = format!("  \u{2826} (11s \u{b7} esc to cancel)\n{rule}\n{placeholder}\n{rule}\n{status}\n  Enter to steer \u{b7} Ctrl+Q to queue \u{b7} type to add context\n");
+        assert!(Qwen.input_box(&turning) && Qwen.empty_input_box(&turning));
+        // The survey takes the next keypress while it is up (digits answer
+        // it): no input box, in any wording. Its labels are translated, its
+        // digit keys are not
+        let survey = "  \u{25cf}\u{fe0e} How is Qwen doing this session? (optional)\n\n  1: Good 2: Bad 3: Fine 0: Dismiss\n\n";
+        for prompt in [placeholder, "> review slice 2"] {
+            let screen = idle(survey, prompt);
+            assert!(!Qwen.input_box(&screen) && !Qwen.empty_input_box(&screen) && !Qwen.input_box_with_text(&screen) && !Qwen.at_prompt(&screen));
+        }
+        // (d) a permission dialog: no box and no rules; an unsent line below
+        // it is plain text, not a box
+        let dialog = "   Allow execution of: 'grep'?\n\n   \u{203a} 1. Yes, allow once\n     2. Yes, allow always\n     3. No, suggest changes\n\n  \u{280f} Waiting for user confirmation...\n";
+        assert!(!Qwen.input_box(dialog) && !Qwen.empty_input_box(dialog) && !Qwen.input_box_with_text(dialog) && !Qwen.at_prompt(dialog));
+        let dialog_line = format!("{dialog}review slice 2\n");
+        assert!(!Qwen.input_box(&dialog_line) && !Qwen.input_box_with_text(&dialog_line));
+        // Anything below the box other than the status and mode lines: no
+        assert!(!Qwen.input_box(&format!("{rule}\n{placeholder}\n{rule}\n{status}\n{mode}\n extra\n")));
+        assert!(!Qwen.input_box(&format!("{rule}\n{placeholder}\n{rule}\n{mode}\n")));
+        assert!(!Qwen.input_box(&format!("{rule}\n{placeholder}\n{rule}\n{status}\n anything else\n")));
+        // A rule shorter than the width, a narrow screen, a cut screen
+        assert!(!Qwen.input_box(&idle("", placeholder).replace(&rule, &"\u{2500}".repeat(60))));
+        let narrow = format!("{}\n>\n{}\n  \u{279c} x\n  y (shift + tab to cycle)\n", "\u{2500}".repeat(15), "\u{2500}".repeat(15));
+        assert!(!Qwen.input_box(&narrow));
+        let cut: String = idle("", placeholder).lines().map(|l| l.chars().take(40).collect::<String>() + "\n").collect();
+        assert!(!Qwen.input_box(&cut));
+        // A prompt without rules, another agent's mark, an empty screen
+        assert!(!Qwen.input_box(">\n") && !Qwen.input_box(placeholder));
+        assert!(!Qwen.input_box(&idle("", placeholder).replace('>', "\u{276f}")));
+        assert!(!Qwen.input_box("") && !Qwen.input_box_with_text(""));
+        // Other adapters are unchanged: Claude by its own mark, Codex by its
+        // own, a shell and the optional terminals never
+        let claude_box = format!("{rule}\n\u{276f}\n{rule}\n{mode}\n");
+        assert!(Claude.input_box(&claude_box) && !Qwen.input_box(&claude_box));
+        assert!(!Claude.input_box(&idle("", placeholder)) && !Codex.input_box(&idle("", placeholder)));
+        assert!(!Shell.input_box(&idle("", placeholder)) && !Shell.empty_input_box(&idle("", placeholder)) && !Shell.shows_empty_input_box());
+        for p in ["agy", "opencode", "pi"] {
+            let a = adapter(p);
+            assert!(!a.input_box(&idle("", placeholder)) && !a.empty_input_box(&idle("", placeholder)) && !a.shows_empty_input_box() && !a.at_prompt(&idle("", placeholder)), "{p}");
+        }
+        // Qwen's hooks report from the start, as Claude Code's: no screen is
+        // read for tasks or notices. shows_empty_input_box stays false: the
+        // empty-box proof is often defeated (the survey line up for hours, a
+        // suggestion in the box), so `answered` must clear the draft a digit
+        // key made answering a prompt, not leave it to check_drafts
+        assert!(!Qwen.sees_prompt() && !Qwen.shows_empty_input_box());
     }
 
     #[test]
