@@ -1366,6 +1366,99 @@ fn qwen_input_box_with_text(screen: &str) -> bool {
     qwen_box_text(screen).is_some_and(|t| !t.is_empty() && !QWEN_PLACEHOLDERS.contains(&t.as_str()))
 }
 
+/// The tail of a Qwen Code chat a subagent lookup reads (MCR-287 slice 4):
+/// the lookup keeps no state between calls, so it reads at most this many
+/// bytes from the file's end, starting at the first whole line. A subagent
+/// whose lines all lie before the tail is not listed
+const QWEN_SUBAGENT_TAIL: u64 = 1024 * 1024;
+/// Mirrors `harness::MAX_SUBAGENTS` (private there; harness.rs is not this
+/// slice's to change)
+const MAX_QWEN_SUBAGENTS: usize = 20;
+
+/// The last whole lines of an opened chat, at most `QWEN_SUBAGENT_TAIL` bytes
+fn qwen_chat_tail(file: &mut std::fs::File) -> std::io::Result<String> {
+    use std::io::{Seek, SeekFrom};
+    let len = file.metadata()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(QWEN_SUBAGENT_TAIL)))?;
+    let mut buf = Vec::new();
+    file.take(QWEN_SUBAGENT_TAIL).read_to_end(&mut buf)?;
+    let text = String::from_utf8_lossy(&buf);
+    if len <= QWEN_SUBAGENT_TAIL {
+        return Ok(text.into_owned());
+    }
+    // The read began mid-line: start at the first whole line, or nothing
+    Ok(text.find('\n').map(|i| text[i + 1..].to_string()).unwrap_or_default())
+}
+
+/// A record's own timestamp in milliseconds; 0 when missing or malformed
+fn qwen_record_ms(at: &str) -> u64 {
+    chrono::DateTime::parse_from_rfc3339(at).map(|d| d.timestamp_millis().max(0) as u64).unwrap_or(0)
+}
+
+/// The subagent runs a Qwen Code chat's tail shows (MCR-287 slice 4), newest
+/// first, active since `since`. A run is identified by the `subagent_id` of
+/// its `qwen-code.api_response` telemetry: 0.29.2 writes no other subagent
+/// record to the chat file (`subagent_execution` goes to RUM/OTel only, and
+/// carries no id), so a run lists as running until its lines are older than
+/// `since` — finished is never claimed on a guess. An end record
+/// (`subagent_execution`, status completed or failed) marks a run finished
+/// only when it carries the run's own id; a name alone never pairs, two runs
+/// can share it. Only identifiers, names, the model and times are read: no
+/// result, summary or reason text
+fn qwen_subagents_in(tail: &str, since: u64) -> Vec<Subagent> {
+    use std::collections::BTreeMap;
+    let clean = |s: &str| s.chars().filter(|c| !c.is_control()).take(120).collect::<String>();
+    let mut runs: BTreeMap<String, Subagent> = BTreeMap::new();
+    for line in tail.lines() {
+        // Only lines that can matter are parsed
+        if !line.contains("api_response") && !line.contains("subagent_execution") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        if v["type"] != "system" || v["subtype"] != "ui_telemetry" {
+            continue;
+        }
+        let e = &v["systemPayload"]["uiEvent"];
+        let at = qwen_record_ms(v["timestamp"].as_str().unwrap_or(""));
+        match e["event.name"].as_str().unwrap_or("") {
+            "qwen-code.api_response" => {
+                let Some(id) = e["subagent_id"].as_str().filter(|s| !s.is_empty()) else { continue };
+                let id = clean(id);
+                let run = runs.entry(id.clone()).or_insert_with(|| Subagent { id, description: String::new(), agent_type: String::new(), model: String::new(), started: at, last_activity: at, finished: false });
+                run.started = run.started.min(at);
+                run.last_activity = run.last_activity.max(at);
+                for (field, key) in [("description", "subagent_name"), ("agent_type", "subagent_type"), ("model", "model")] {
+                    let value = clean(e[key].as_str().unwrap_or(""));
+                    if !value.is_empty() {
+                        match field {
+                            "description" => run.description = value,
+                            "agent_type" => run.agent_type = value,
+                            _ => run.model = value,
+                        }
+                    }
+                }
+            }
+            "qwen-code.subagent_execution" => {
+                if !["completed", "failed"].contains(&e["status"].as_str().unwrap_or("")) {
+                    continue;
+                }
+                // Only an end record carrying the run's own id pairs; a name
+                // alone is a guess when two runs share it, and is never one
+                let Some(id) = e["subagent_id"].as_str().filter(|s| !s.is_empty()) else { continue };
+                if let Some(run) = runs.get_mut(&clean(id)) {
+                    run.finished = true;
+                    run.last_activity = run.last_activity.max(at);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out: Vec<Subagent> = runs.into_values().filter(|r| r.last_activity >= since).collect();
+    out.sort_by_key(|a| std::cmp::Reverse(a.last_activity));
+    out.truncate(MAX_QWEN_SUBAGENTS);
+    out
+}
+
 /// Qwen Code 0.29.2 (MCR-285), read from its bundle and `--help`. It takes
 /// Claude Code's hooks under the same event and field names, an MCP config
 /// file and a conversation id, so it reports from its first moment and is
@@ -1457,6 +1550,30 @@ impl Adapter for Qwen {
     }
     fn records(&self) -> Option<Records> {
         Some(Records::Qwen)
+    }
+    /// The subagents its chat's telemetry names (MCR-287 slice 4): a bounded
+    /// tail of the session's own chat, no state between lookups. Only a path
+    /// that resolves under the real `~/.qwen/projects` and that
+    /// `qwen_conversation` accepts is read; anything else lists nothing
+    fn subagents(&self, home: &Path, transcript: Option<&str>, _conversation: Option<&str>, since: u64) -> Vec<Subagent> {
+        let Some(t) = transcript else { return Vec::new() };
+        let path = Path::new(t);
+        if path.extension().is_none_or(|e| e != "jsonl") || path.components().any(|c| c == std::path::Component::ParentDir) || !crate::transcripts::qwen_conversation(path) {
+            return Vec::new();
+        }
+        // An old chat is passed over without opening it, as Codex's look does
+        if modified_ms(path) < since {
+            return Vec::new();
+        }
+        let Some(root) = crate::transcript_stats::real_root(home, ".qwen/projects") else { return Vec::new() };
+        let Ok(canon) = dunce::canonicalize(path) else { return Vec::new() };
+        if !crate::transcripts::qwen_conversation(&canon) {
+            return Vec::new();
+        }
+        let Ok(rel) = canon.strip_prefix(&root) else { return Vec::new() };
+        let Ok(mut file) = crate::transcript_stats::open_confined(&root, rel) else { return Vec::new() };
+        let Ok(tail) = qwen_chat_tail(&mut file) else { return Vec::new() };
+        qwen_subagents_in(&tail, since)
     }
     /// Id, folder, time and the title of the person's first prompt, as the
     /// other agents' resumables give it (MCR-287). Only a UUID conversation
@@ -1848,6 +1965,132 @@ mod tests {
         // suggestion in the box), so `answered` must clear the draft a digit
         // key made answering a prompt, not leave it to check_drafts
         assert!(!Qwen.sees_prompt() && !Qwen.shows_empty_input_box());
+    }
+
+    /// MCR-287 slice 4: synthetic telemetry lines with the keys 0.29.2 writes
+    fn qsub_resp(id: &str, name: &str, at: &str) -> String {
+        format!("{{\"type\":\"system\",\"subtype\":\"ui_telemetry\",\"timestamp\":\"{at}\",\"systemPayload\":{{\"uiEvent\":{{\"event.name\":\"qwen-code.api_response\",\"subagent_id\":\"{id}\",\"subagent_name\":\"{name}\",\"subagent_type\":\"{name}\",\"model\":\"qwen4-max\",\"response_text\":\"words never kept\"}}}}}}\n")
+    }
+    fn qsub_end(id: Option<&str>, name: &str, status: &str, at: &str) -> String {
+        let idfield = id.map(|i| format!(",\"subagent_id\":\"{i}\"")).unwrap_or_default();
+        format!("{{\"type\":\"system\",\"subtype\":\"ui_telemetry\",\"timestamp\":\"{at}\",\"systemPayload\":{{\"uiEvent\":{{\"event.name\":\"qwen-code.subagent_execution\",\"subagent_name\":\"{name}\",\"status\":\"{status}\"{idfield},\"result\":\"words never kept\",\"execution_summary\":\"words never kept\",\"terminate_reason\":\"words never kept\"}}}}}}\n")
+    }
+
+    #[test]
+    fn qwen_subagents_come_from_the_chat_telemetry_by_id() {
+        // A running run, a finished one and a failed one (end records carrying
+        // the run's id); two runs share the name and stay apart by id
+        let tail = format!("{}{}{}{}{}{}",
+            qsub_resp("run-1", "worker", "2026-12-04T12:00:00Z"),
+            qsub_resp("run-1", "worker", "2026-12-04T12:01:00Z"),
+            qsub_end(Some("run-1"), "worker", "completed", "2026-12-04T12:02:00Z"),
+            qsub_resp("run-2", "worker", "2026-12-04T12:03:00Z"),
+            qsub_end(Some("run-2"), "worker", "failed", "2026-12-04T12:04:00Z"),
+            qsub_resp("run-3", "other", "2026-12-04T12:05:00Z"));
+        let list = qwen_subagents_in(&tail, 0);
+        assert_eq!(list.len(), 3);
+        // Newest first
+        assert_eq!(list.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["run-3", "run-2", "run-1"]);
+        assert!(!list[0].finished && list[1].finished && list[2].finished);
+        assert_eq!((list[2].description.as_str(), list[2].agent_type.as_str(), list[2].model.as_str()), ("worker", "worker", "qwen4-max"));
+        assert_eq!(list[2].started, qwen_record_ms("2026-12-04T12:00:00Z"));
+        assert_eq!(list[2].last_activity, qwen_record_ms("2026-12-04T12:02:00Z"));
+        // No text field reaches the result
+        let kept = serde_json::to_string(&list).unwrap();
+        assert!(!kept.contains("words never kept"), "{kept}");
+        // At most MAX_SUBAGENTS, the newest kept
+        let many: String = (0..25).map(|i| qsub_resp(&format!("r{i:02}"), "worker", &format!("2026-12-04T12:{i:02}:00Z"))).collect();
+        let capped = qwen_subagents_in(&many, 0);
+        assert_eq!(capped.len(), 20);
+        assert_eq!(capped[0].id, "r24");
+    }
+
+    #[test]
+    fn qwen_subagent_ends_without_an_id_never_guess() {
+        // 0.29.2's execution events carry no id (and reach no chat file): a
+        // name alone never marks a run finished, even the only run of that
+        // name; two runs sharing a name both stay running
+        let one = format!("{}{}", qsub_resp("run-1", "worker", "2026-12-04T12:00:00Z"), qsub_end(None, "worker", "completed", "2026-12-04T12:01:00Z"));
+        let list = qwen_subagents_in(&one, 0);
+        assert_eq!(list.len(), 1);
+        assert!(!list[0].finished, "a name-only end is a guess");
+        let two = format!("{}{}{}{}", qsub_resp("run-1", "worker", "2026-12-04T12:00:00Z"), qsub_resp("run-2", "worker", "2026-12-04T12:01:00Z"), qsub_end(None, "worker", "completed", "2026-12-04T12:02:00Z"), qsub_end(None, "worker", "failed", "2026-12-04T12:03:00Z"));
+        assert!(qwen_subagents_in(&two, 0).iter().all(|s| !s.finished));
+        // An end for an id the tail never saw names nothing
+        let unknown = format!("{}{}", qsub_resp("run-1", "worker", "2026-12-04T12:00:00Z"), qsub_end(Some("run-gone"), "worker", "completed", "2026-12-04T12:01:00Z"));
+        let list = qwen_subagents_in(&unknown, 0);
+        assert_eq!(list.len(), 1);
+        assert!(!list[0].finished);
+    }
+
+    #[test]
+    fn qwen_subagents_older_than_since_are_not_listed() {
+        let since = qwen_record_ms("2026-12-04T12:00:00Z");
+        let tail = format!("{}{}", qsub_resp("old", "worker", "2026-12-04T11:00:00Z"), qsub_resp("new", "worker", "2026-12-04T12:00:00Z"));
+        let list = qwen_subagents_in(&tail, since);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "new");
+        // A main-chain response (no subagent_id), other events, an empty tail: nothing
+        let main = "{\"type\":\"system\",\"subtype\":\"ui_telemetry\",\"timestamp\":\"2026-12-04T12:00:00Z\",\"systemPayload\":{\"uiEvent\":{\"event.name\":\"qwen-code.api_response\",\"model\":\"m\"}}}\n";
+        assert!(qwen_subagents_in(main, 0).is_empty());
+        assert!(qwen_subagents_in("{\"type\":\"assistant\",\"message\":{\"parts\":[{\"text\":\"api_response subagent_execution\"}]}}\n", 0).is_empty());
+        assert!(qwen_subagents_in("", 0).is_empty());
+    }
+
+    /// MCR-287 slice 4: the lookup reads only the session's own chat, confined
+    /// to the real `~/.qwen/projects`, and at most a bounded tail of it
+    #[cfg(unix)]
+    #[test]
+    fn qwen_subagents_read_only_the_session_own_chat_tail() {
+        let home = std::env::temp_dir().join(format!("amcr-qwen-subs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let chats = home.join(".qwen/projects/-w-app/chats");
+        std::fs::create_dir_all(&chats).unwrap();
+        let path = chats.join("3b8c9630-d8ae-4b6f-a765-44266a0929e0.jsonl");
+        std::fs::write(&path, qsub_resp("run-1", "worker", "2026-12-04T12:00:00Z")).unwrap();
+        assert_eq!(Qwen.subagents(&home, Some(path.to_str().unwrap()), None, 0).len(), 1);
+        assert!(Qwen.subagents(&home, None, None, 0).is_empty());
+        // Outside the agent's folder, a name qwen_conversation refuses, a deeper file
+        assert!(Qwen.subagents(&home, Some("/elsewhere/3b8c9630-d8ae-4b6f-a765-44266a0929e0.jsonl"), None, 0).is_empty());
+        std::fs::write(chats.join("notes.jsonl"), qsub_resp("run-x", "worker", "2026-12-04T12:00:00Z")).unwrap();
+        assert!(Qwen.subagents(&home, Some(chats.join("notes.jsonl").to_str().unwrap()), None, 0).is_empty());
+        let deep = chats.join("subagents/3b8c9630-d8ae-4b6f-a765-44266a0929e0");
+        std::fs::create_dir_all(&deep).unwrap();
+        let deep_file = deep.join("4b8c9630-d8ae-4b6f-a765-44266a0929e0.jsonl");
+        std::fs::write(&deep_file, qsub_resp("run-x", "worker", "2026-12-04T12:00:00Z")).unwrap();
+        assert!(Qwen.subagents(&home, Some(deep_file.to_str().unwrap()), None, 0).is_empty());
+        // A link out of the folder leads nowhere
+        let target = home.join("elsewhere.jsonl");
+        std::fs::write(&target, qsub_resp("run-x", "worker", "2026-12-04T12:00:00Z")).unwrap();
+        let link = chats.join("5b8c9630-d8ae-4b6f-a765-44266a0929e0.jsonl");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(Qwen.subagents(&home, Some(link.to_str().unwrap()), None, 0).is_empty());
+        // A file larger than the tail: the read stays bounded — a run whose
+        // lines all lie before the tail is not seen, the late one is
+        let filler = format!("{{\"type\":\"system\",\"subtype\":\"ui_telemetry\",\"padding\":\"{}\"}}\n", "x".repeat(999));
+        let big = chats.join("6b8c9630-d8ae-4b6f-a765-44266a0929e0.jsonl");
+        let mut content = qsub_resp("run-early", "worker", "2026-12-04T11:00:00Z");
+        while content.len() < 2 * 1024 * 1024 {
+            content.push_str(&filler);
+        }
+        content.push_str(&qsub_resp("run-late", "worker", "2026-12-04T12:00:00Z"));
+        std::fs::write(&big, content).unwrap();
+        let list = Qwen.subagents(&home, Some(big.to_str().unwrap()), None, 0);
+        assert_eq!(list.len(), 1, "the early run lies before the tail");
+        assert_eq!(list[0].id, "run-late");
+        // A start before the tail with later lines: listed, started is the
+        // first line the tail holds, not the true start
+        let big2 = chats.join("7b8c9630-d8ae-4b6f-a765-44266a0929e0.jsonl");
+        let mut content2 = qsub_resp("run-long", "worker", "2026-12-04T10:00:00Z");
+        while content2.len() < 2 * 1024 * 1024 {
+            content2.push_str(&filler);
+        }
+        content2.push_str(&qsub_resp("run-long", "worker", "2026-12-04T12:00:00Z"));
+        std::fs::write(&big2, content2).unwrap();
+        let list2 = Qwen.subagents(&home, Some(big2.to_str().unwrap()), None, 0);
+        assert_eq!(list2.len(), 1);
+        assert_eq!(list2[0].started, qwen_record_ms("2026-12-04T12:00:00Z"));
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
