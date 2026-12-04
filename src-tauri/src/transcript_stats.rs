@@ -130,12 +130,45 @@ impl Stats {
     /// whole output side (`thoughtsTokenCount` is part of it): neither part
     /// is added again. A response is deduplicated by its `uuid`. Subagent
     /// responses are not written to the chat file (only to its telemetry),
-    /// so every record here is the main conversation's. No cache lifetime
-    /// and no compaction record is read: the figures say so (the cache is
-    /// assumed, as Codex's; compactions stay 0). No input-token equivalents:
-    /// the ratios of MCR-149 are Claude's and Codex's, and no study of Qwen
-    /// Code's models has been made
+    /// so every record here is the main conversation's. A compression is a
+    /// `system`/`chat_compression` record in the same file (MCR-287 slice 3,
+    /// from the 0.29.2 writer): its `systemPayload.info` holds the token
+    /// counts before and after. No cache lifetime is recorded (the cache is
+    /// assumed, as Codex's). No input-token equivalents: the ratios of
+    /// MCR-149 are Claude's and Codex's, and no study of Qwen Code's models
+    /// has been made
     fn qwen_row(&mut self, r: &Value, kind: &str, at: u64) {
+        if kind == "system" && r["subtype"] == "chat_compression" {
+            // One compression per record: a uuid seen again counts once, and
+            // the telemetry event of the same compression is never read here
+            let key = key_of(r["uuid"].as_str().unwrap_or(""));
+            if self.keys.contains_key(&key) {
+                return;
+            }
+            self.keys.insert(key, [0; 5]);
+            self.order.push_back(key);
+            if self.order.len() > MAX_KEYS {
+                if let Some(old) = self.order.pop_front() {
+                    self.keys.remove(&old);
+                }
+            }
+            self.compactions += 1;
+            let payload = &r["systemPayload"];
+            let info = &payload["info"];
+            let post = info["newTokenCount"].as_u64().unwrap_or(0);
+            if post > 0 {
+                self.now = post;
+                self.now_estimated = info["newTokenCountIsEstimated"].as_bool().unwrap_or(false);
+            } else {
+                // No count: an estimate from the summary's length, as
+                // Claude's (4 characters a token); the text is not kept
+                let prefix = payload["summaryPrefixLength"].as_u64().unwrap_or(0) as usize;
+                let len: usize = payload["compressedHistory"].as_array().map(|h| h.iter().take(prefix).map(|c| text_len(&c["parts"])).sum()).unwrap_or(0);
+                self.now = len as u64 / 4;
+                self.now_estimated = true;
+            }
+            return;
+        }
         if kind != "assistant" {
             return;
         }
@@ -337,13 +370,15 @@ impl Follow {
             struct Kind {
                 #[serde(rename = "type")]
                 kind: String,
+                #[serde(default)]
+                subtype: String,
             }
             // Only the records each format's figures come from; Qwen Code's
-            // system snapshots and telemetry carry no figures of their own
+            // other system records (snapshots, telemetry) carry no figures
             let wanted = match self.stats.records {
                 crate::agents::Records::Claude => serde_json::from_slice::<Kind>(&line).is_ok_and(|k| matches!(k.kind.as_str(), "assistant" | "user" | "system")),
                 crate::agents::Records::Codex => true,
-                crate::agents::Records::Qwen => serde_json::from_slice::<Kind>(&line).is_ok_and(|k| k.kind == "assistant"),
+                crate::agents::Records::Qwen => serde_json::from_slice::<Kind>(&line).is_ok_and(|k| k.kind == "assistant" || (k.kind == "system" && k.subtype == "chat_compression")),
             };
             if wanted {
                 if let Ok(r) = serde_json::from_slice::<Value>(&line) {
@@ -958,6 +993,44 @@ mod tests {
         rewrite_in_place(&path, "\"promptTokenCount\":300", "\"promptTokenCount\":900");
         read_all(&mut f);
         assert_eq!((f.stats.now, f.stats.turn_count(), f.restarts), (900, 3, 1));
+    }
+
+    /// MCR-287 slice 3: a compression is a system/chat_compression record in
+    /// the same file (the 0.29.2 writer's literals). Its info.newTokenCount
+    /// is the context it left, flagged when estimated; without a count, the
+    /// summary's length estimates it (4 characters a token). One per uuid;
+    /// the telemetry event of the same compression never counts. Words are synthetic
+    #[test]
+    fn qwen_compactions_come_from_the_chat_compression_record() {
+        let (root, rel) = fixture("qwencompact");
+        let path = root.join(&rel);
+        let compression = |uuid: &str, at: &str, info: Value, history: Value| json!({
+            "type":"system","subtype":"chat_compression","uuid":uuid,"parentUuid":null,"sessionId":"0b8c9630-d8ae-4b6f-a765-44266a0929e0",
+            "timestamp":at,"cwd":"/secret/place","version":"0.29.2",
+            "systemPayload":{"info":info,"compressedHistory":history,"contextPrefixLength":1,"summaryPrefixLength":1,"completedToolCallIds":[]}});
+        let info = json!({"originalTokenCount":9_000,"newTokenCount":1_200,"originalTokenCountIsEstimated":false,"newTokenCountIsEstimated":true,"compressionStatus":1,"triggerReason":"manual","summaryPrefixLength":1});
+        let history = json!([{"role":"user","parts":[{"text":"the summary"}]}]);
+        append(&path, &[
+            qreply("r1", "2026-01-01T10:00:00Z", 9_000, 0, 100, 20),
+            compression("c1", "2026-01-01T10:05:00Z", info.clone(), history.clone()),
+            // the same record again: counts once
+            compression("c1", "2026-01-01T10:05:00Z", info.clone(), history.clone()),
+            // the telemetry event of a compression: never counts
+            json!({"type":"system","subtype":"ui_telemetry","timestamp":"2026-01-01T10:05:01Z","systemPayload":{"uiEvent":{"event.name":"chat_compression","tokens_before":9_000,"tokens_after":1_200}}}),
+        ]);
+        let mut f = Follow::new(&root, &rel, Records::Qwen);
+        read_all(&mut f);
+        assert_eq!((f.stats.compactions, f.stats.now, f.stats.now_estimated, f.stats.peak, f.stats.turn_count()), (1, 1_200, true, 9_000, 1));
+        // the next response is the real size again; peak and turns unchanged by the compression
+        append(&path, &[qreply("r2", "2026-01-01T10:06:00Z", 1_300, 1_100, 50, 10)]);
+        read_all(&mut f);
+        assert_eq!((f.stats.now, f.stats.now_estimated, f.stats.peak, f.stats.turn_count()), (1_300, false, 9_000, 2));
+        // a second compression, without counts: the summary's length estimates it
+        let no_counts = json!({"originalTokenCount":1_300,"compressionStatus":1,"summaryPrefixLength":1});
+        let long_summary = json!([{"role":"user","parts":[{"text":"x".repeat(400)}]}]);
+        append(&path, &[compression("c2", "2026-01-01T10:10:00Z", no_counts, long_summary)]);
+        read_all(&mut f);
+        assert_eq!((f.stats.compactions, f.stats.now, f.stats.now_estimated), (2, 100, true));
     }
 
     /// MCR-287: a Qwen Code transcript lies one folder deeper than Claude

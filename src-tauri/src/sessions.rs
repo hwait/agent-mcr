@@ -4,6 +4,10 @@ use crate::transcripts::{qwen_conversation, Records};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+/// Stays 8 through MCR-287: Qwen Code chats are first indexed by this
+/// branch, so no stored index holds a Qwen session whose figures a re-read
+/// would fix; Claude Code's and Codex's parsing is unchanged. Raising it
+/// would re-read every user's whole history once for no gain
 pub const PARSER_VERSION: u32 = 8;
 pub fn digest(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
@@ -847,6 +851,33 @@ impl Indexed {
                 }
             }
             "system" => {
+                // A compression is a chat_compression record in the same file
+                // (MCR-287 slice 3, from the 0.29.2 writer): counted once per
+                // uuid; the context it left is its recorded newTokenCount,
+                // else an estimate from the summary's length (4 characters a
+                // token), as Claude's boundary; the next response's cache miss
+                // says nothing of a pause (after_compaction, as Codex's)
+                if r["subtype"].as_str() == Some("chat_compression") {
+                    let key = format!("compression:{}", strv(r, "uuid"));
+                    if self.records.contains_key(&key) {
+                        return;
+                    }
+                    self.records.insert(key, Usage::default());
+                    let payload = &r["systemPayload"];
+                    let post = payload["info"]["newTokenCount"].as_u64().unwrap_or(0);
+                    let now = if post > 0 {
+                        post
+                    } else {
+                        let prefix = payload["summaryPrefixLength"].as_u64().unwrap_or(0) as usize;
+                        let len: usize = payload["compressedHistory"].as_array().map(|h| h.iter().take(prefix).map(|c| value_text(&c["parts"]).len()).sum()).unwrap_or(0);
+                        len as u64 / 4
+                    };
+                    let ctx = &mut self.session.context;
+                    ctx.compactions += 1;
+                    ctx.after_compaction = true;
+                    ctx.now = now;
+                    return;
+                }
                 // A subagent's model response is written only as telemetry
                 // (MCR-287 review): its usage belongs to the session's totals
                 // and per-model totals, never to its context, turns, events or
@@ -984,14 +1015,15 @@ impl Indexed {
                 "claude" => serde_json::from_slice::<RecordType>(&line)
                     .map(|r| r.kind == "assistant" || r.kind == "user" || r.kind == "summary")
                     .unwrap_or(true),
-                // Qwen Code's system snapshots carry no figures; its telemetry
-                // holds the subagents' usage (MCR-287 review)
+                // Qwen Code's other system records (snapshots) carry no
+                // figures; its telemetry holds the subagents' usage and its
+                // chat_compression record the compactions (MCR-287)
                 "qwen" => serde_json::from_slice::<RecordType>(&line)
                     .map(|r| {
                         r.kind == "assistant"
                             || r.kind == "user"
                             || r.kind == "tool_result"
-                            || (r.kind == "system" && r.subtype == "ui_telemetry")
+                            || (r.kind == "system" && (r.subtype == "ui_telemetry" || r.subtype == "chat_compression"))
                     })
                     .unwrap_or(true),
                 _ => true,
@@ -1917,6 +1949,38 @@ mod tests {
         assert_eq!(kinds, ["assistant"]);
         assert!(i.session.events.iter().all(|e| !e.text.contains("words that are never kept")));
     }
+    /// MCR-287 slice 3: a compression counts once per uuid, sets the context
+    /// it left (the recorded count, else the summary estimate) and marks the
+    /// next response's cache miss as no cold wakeup. The usage figures are
+    /// untouched. Words are synthetic
+    #[test]
+    fn qwen_compactions_set_the_context_and_count_once() {
+        let mut i = Indexed::new(Path::new("q.jsonl"), "qwen");
+        let reply = |uuid: &str, at: &str, prompt: u64, cached: u64| json!({"type":"assistant","uuid":uuid,"timestamp":at,"cwd":"/work","model":"qwen3-coder-plus","contextWindowSize":1_000_000,
+            "usageMetadata":{"promptTokenCount":prompt,"cachedContentTokenCount":cached,"candidatesTokenCount":5,"thoughtsTokenCount":2,"totalTokenCount":prompt+5},
+            "message":{"role":"model","parts":[{"text":"an answer"}]}});
+        let compression = |uuid: &str, at: &str, info: Value, history: Value| json!({"type":"system","subtype":"chat_compression","uuid":uuid,"timestamp":at,"cwd":"/work",
+            "systemPayload":{"info":info,"compressedHistory":history,"contextPrefixLength":1,"summaryPrefixLength":1,"completedToolCallIds":[]}});
+        i.row(reply("r1", "2026-01-01T10:00:00Z", 9_000, 0));
+        let info = json!({"originalTokenCount":9_000,"newTokenCount":1_200,"newTokenCountIsEstimated":true,"compressionStatus":1,"triggerReason":"manual","summaryPrefixLength":1});
+        let history = json!([{"role":"user","parts":[{"text":"the summary"}]}]);
+        i.row(compression("c1", "2026-01-01T10:05:00Z", info.clone(), history.clone()));
+        i.row(compression("c1", "2026-01-01T10:05:00Z", info, history));
+        let ctx = &i.session.context;
+        assert_eq!((ctx.compactions, ctx.now, ctx.peak, ctx.first, ctx.after_compaction), (1, 1_200, 9_000, 9_000, true));
+        // the response after the compression: its cache miss is no cold wakeup
+        i.row(reply("r2", "2026-01-01T19:00:00Z", 1_300, 100));
+        let ctx = &i.session.context;
+        assert_eq!((ctx.now, ctx.cold_wakeups, ctx.after_compaction, ctx.compactions), (1_300, 0, false, 1));
+        // a second compression without counts: the summary's length estimates it
+        let no_counts = json!({"originalTokenCount":1_300,"compressionStatus":1,"summaryPrefixLength":1});
+        i.row(compression("c2", "2026-01-01T19:05:00Z", no_counts, json!([{"role":"user","parts":[{"text":"x".repeat(400)}]}])));
+        let ctx = &i.session.context;
+        assert_eq!((ctx.compactions, ctx.now), (2, 100));
+        // No marker event: the record holds no message, and empty-text events are skipped
+        assert!(i.session.events.iter().all(|e| e.kind != "memory"));
+        assert_eq!(i.session.usage.input, 10_300);
+    }
     #[test]
     fn qwen_scan_indexes_only_the_chats_conversations() {
         let home = std::env::temp_dir().join(format!("mdviewer-qwen-scan-{}", std::process::id()));
@@ -1928,6 +1992,8 @@ mod tests {
         append(&chats.join(format!("{id}.jsonl")), row.clone());
         // The read path parses telemetry too: a subagent's usage reaches the totals
         append(&chats.join(format!("{id}.jsonl")), json!({"type":"system","subtype":"ui_telemetry","uuid":"t1","timestamp":"2026-01-01T10:00:01Z","systemPayload":{"uiEvent":{"event.name":"qwen-code.api_response","response_id":"resp-sub-1","subagent_id":"s1","model":"qwen4-max","input_token_count":500,"cached_content_token_count":0,"output_token_count":20,"thoughts_token_count":5}}}));
+        // The read path parses a compression too: the compaction reaches the figures
+        append(&chats.join(format!("{id}.jsonl")), json!({"type":"system","subtype":"chat_compression","uuid":"c1","timestamp":"2026-01-01T10:00:02Z","systemPayload":{"info":{"originalTokenCount":500,"newTokenCount":100,"compressionStatus":1},"compressedHistory":[],"summaryPrefixLength":0}}));
         append(&chats.join("notes.jsonl"), row.clone());
         append(&chats.join("subagents/0b8c9630-d8ae-4b6f-a765-44266a0929e0/2b8c9630-d8ae-4b6f-a765-44266a0929e0.jsonl"), row);
         let mut index = Index::default();
@@ -1936,6 +2002,7 @@ mod tests {
         assert_eq!(qwen.len(), 1, "only the conversation under chats, not a note or a subagent's file");
         assert_eq!((qwen[0].id.as_str(), qwen[0].origin.as_str(), qwen[0].title.as_str()), (id, "human", "Fix the login bug"));
         assert_eq!((qwen[0].usage.input, qwen[0].usage.output), (500, 20));
+        assert_eq!((qwen[0].context.compactions, qwen[0].context.now), (1, 100));
         let _ = fs::remove_dir_all(&home);
     }
     #[test]
