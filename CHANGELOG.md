@@ -8,7 +8,10 @@
 - A Qwen Code session reports its state through Qwen Code's own hooks (working, idle, waiting for you), takes tasks, and reaches the other sessions through the `mcr` tools. Agent MCR passes the hooks and the tools for each launch and writes nothing into your Qwen Code settings.
 - It starts with `--approval-mode auto-edit`: file edits pass, shell commands ask you. Auto-mode roots do not apply to it.
 - The welcome card looks for `qwen` too. When it is missing, the card offers `brew install qwen-code` or `npm install -g @qwen-code/qwen-code@latest` (Node.js 22 or newer).
-- Not yet: Qwen Code sessions in Past and in the Usage pane, `QWEN.md` in a session's Documents, cockpit clicks that place a line in a Qwen Code session, and Qwen Code as Supervisor.
+- The Usage pane of a Qwen Code session shows what it spends and what fills its context, read from its transcript like the other agents': tokens (cached input and reasoning counted as parts of input and output, never added again), the context window Qwen Code records, tool calls and the bytes each tool returned, and skills invoked. Its compactions stay 0: no compaction record is verified yet.
+- `whoami`, `session_status` and `overview` carry context figures for a Qwen Code session: tokens, window, turns and rounds, with the cache lifetime assumed (one hour, as Codex's) because Qwen Code records none. `inputEquivalent` is null for it: no list-price study of its models has been made.
+- Qwen Code conversations appear in Past (the Journal) with their titles, token figures and tool activity, and earlier Qwen Code conversations in the Live list show the title of the first prompt. The Session access dialog names Qwen Code beside Claude Code and Codex.
+- Not yet: `QWEN.md` in a session's Documents, cockpit clicks that place a line in a Qwen Code session, and Qwen Code as Supervisor. In the shared journal package (changed in its own repository first): a Qwen option in Past's provider filter and the assumed-cache display.
 - If you chose your harnesses in Settings → Harnesses before this version, your choice is kept: turn Qwen Code on there.
 
 ## Agent MCR 0.2.2 (2026-12-01)

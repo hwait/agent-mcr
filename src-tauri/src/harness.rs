@@ -2187,7 +2187,7 @@ fn short_text(text: &str, chars: usize) -> String {
 }
 
 /// What the context figures of a session say they are (MCR-149).
-const CONTEXT_NOTE: &str = "context: from the agent's transcript, its own usage records, deduplicated; times are what the files say, not a live process. cacheLikelyWarm is an estimate from the recorded cache lifetime (Codex records none: one hour is assumed); tokensEstimated means the size was estimated from a compaction summary. unattributedTurns are responses the harness cannot put in a round it knows (before a restart, or before the first task): the round figures and reasons leave them out. complete false: the transcript was not read to its end within this request: the figures are those of its last full read, readAgeSeconds ago, and freshRecommended is null; before any full read only rounds is given. freshRecommended applies comms contract rules 11 and 13 to executors (not leads) with fixed limits.";
+const CONTEXT_NOTE: &str = "context: from the agent's transcript, its own usage records, deduplicated; times are what the files say, not a live process. cacheLikelyWarm is an estimate from the recorded cache lifetime (Codex and Qwen Code record none: one hour is assumed); tokensEstimated means the size was estimated from a compaction summary. inputEquivalent is null for Qwen Code (no list-price study of its models), whose transcripts record no compactions (0). unattributedTurns are responses the harness cannot put in a round it knows (before a restart, or before the first task): the round figures and reasons leave them out. complete false: the transcript was not read to its end within this request: the figures are those of its last full read, readAgeSeconds ago, and freshRecommended is null; before any full read only rounds is given. freshRecommended applies comms contract rules 11 and 13 to executors (not leads) with fixed limits.";
 
 /// The limits of comms contract rules 11 and 13 that `freshRecommended`
 /// applies: reuse an executor only within 45 minutes of its last turn, for at
@@ -2234,7 +2234,8 @@ use crate::transcript_stats::real_root;
 /// the figures of the last read that was, `read_at` (ms), and say
 /// `complete: false` with no recommendation either way.
 fn context_figures(c: &crate::transcript_stats::Figures, rounds: &[(u64, u64)], executor: bool, now: u64, current: bool, read_at: u64) -> Value {
-    let claude = c.claude;
+    // Only Claude Code records a cache lifetime; Codex's and Qwen Code's is assumed
+    let claude = matches!(c.records, crate::agents::Records::Claude);
     // Responses go to the round whose task had started when they were recorded.
     // Earlier ones (before a restart, or typed by the operator before any task)
     // cannot be put in a round the harness knows: they are counted as such, never merged into the first
@@ -6760,8 +6761,8 @@ impl Harness {
             let (folder, depth) = adapter(&seat.profile).transcripts()?;
             let conversation = seat.conversation.clone().filter(|c| is_uuid(c))?;
             // Only an agent whose records the parser knows; never one format read as another's
-            let claude = adapter(&seat.profile).records()? == crate::agents::Records::Claude;
-            Some((id.clone(), crate::transcript_stats::Want { home: home.clone(), folder, depth, conversation, reported: seat.transcript.clone(), claude }))
+            let records = adapter(&seat.profile).records()?;
+            Some((id.clone(), crate::transcript_stats::Want { home: home.clone(), folder, depth, conversation, reported: seat.transcript.clone(), records }))
         }).collect();
         let mut answers = self.contexts.ask(wants, |id| known.contains(id), CONTEXT_BUDGET);
         let now = now_ms();
@@ -13409,6 +13410,39 @@ mod tests {
         assert_eq!((c["cacheTtlFrom"].as_str(), c["cacheLikelyWarm"].as_bool()), (Some("assumed"), Some(true)));
     }
 
+    /// MCR-287: Qwen Code's figures come from its chat record's
+    /// `usageMetadata`, one response per uuid; its window is recorded, its
+    /// cache lifetime assumed (as Codex's), and it reports no input
+    /// equivalents (no list-price study of its models). Words are synthetic
+    #[test]
+    fn qwen_context_figures_come_from_the_chats_record() {
+        let dir = state_dir(None);
+        let home = dir.join("home");
+        let conversation = "0b8c9630-d8ae-4b6f-a765-44266a0929e0";
+        let transcript = home.join(format!(".qwen/projects/-w/chats/{conversation}.jsonl"));
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(home.clone());
+        let at = now_ms() - 10 * 60 * 1000;
+        let qreply = |uuid: &str, ms: u64, prompt: u64, cached: u64, candidates: u64, thoughts: u64| json!({
+            "type": "assistant", "uuid": uuid, "parentUuid": null, "sessionId": conversation, "timestamp": rfc3339(ms),
+            "cwd": "/w", "version": "0.29.2", "provenance": "assistant_output", "model": "qwen3-coder-plus", "contextWindowSize": 1_000_000,
+            "usageMetadata": {"promptTokenCount": prompt, "cachedContentTokenCount": cached, "candidatesTokenCount": candidates, "thoughtsTokenCount": thoughts, "totalTokenCount": prompt + candidates},
+            "message": {"role": "model", "parts": [{"text": "a synthetic answer"}]}});
+        append_rows(&transcript, &[
+            json!({"type": "user", "uuid": "u1", "timestamp": rfc3339(at), "cwd": "/w", "provenance": "real_user", "message": {"role": "user", "parts": [{"text": "a synthetic task"}]}}),
+            qreply("r1", at + 1_000, 100, 0, 10, 4),
+            qreply("r1", at + 1_200, 100, 0, 10, 4),
+            qreply("r2", at + 60_000, 200, 90, 20, 8),
+        ]);
+        h.update(|s| {
+            s.sessions.insert("qx".into(), Tracked { profile: "qwen".into(), state: "idle".into(), supervisor: Some("lead".into()), transcript: Some(transcript.display().to_string()), agent_session: Some(conversation.into()), ..Tracked::default() });
+        });
+        let c = h.contexts(&["qx"]).remove("qx").unwrap();
+        assert_eq!((c["tokens"].as_u64(), c["window"].as_u64(), c["turns"].as_u64(), c["compactions"].as_u64(), c["complete"].as_bool()), (Some(200), Some(1_000_000), Some(2), Some(0), Some(true)));
+        assert_eq!(c["inputEquivalent"], Value::Null);
+        assert_eq!((c["cacheTtlSeconds"].as_u64(), c["cacheTtlFrom"].as_str(), c["cacheLikelyWarm"].as_bool()), (Some(3600), Some("assumed"), Some(true)));
+    }
+
     /// MCR-149 round 2: a lead is no executor for rules 11 and 13, by its
     /// profile or because it leads sessions itself; turns from before its
     /// first round (a restart, the operator typing) are in no round.
@@ -13459,7 +13493,7 @@ mod tests {
         let at = 1_800_000_000_000;
         append_rows(&transcript, &[claude_response("m1", at, 10, 0, 0, 1)]);
         let root = real_root(&home, ".claude/projects").unwrap();
-        let mut f = crate::transcript_stats::Follow::new(&root, Path::new(&format!("-w/{conversation}.jsonl")), true);
+        let mut f = crate::transcript_stats::Follow::new(&root, Path::new(&format!("-w/{conversation}.jsonl")), crate::agents::Records::Claude);
         assert!(f.read(Duration::from_secs(5)).unwrap());
         let figures = f.stats.figures();
         let idle = |ms: u64| context_figures(&figures, &[], true, at + ms, true, at + ms)["freshRecommended"].as_array().unwrap().len();
@@ -13569,7 +13603,7 @@ mod tests {
         let inside = root.join(format!("-w/{id}.jsonl"));
         append_rows(&inside, &[]);
         let at = Found::At(root.clone(), PathBuf::from(format!("-w/{id}.jsonl")));
-        let want = |home: &Path, reported: Option<&str>, conversation: &str| Want { home: home.to_path_buf(), folder: ".claude/projects", depth: 1, conversation: conversation.into(), reported: reported.map(str::to_owned), claude: true };
+        let want = |home: &Path, reported: Option<&str>, conversation: &str| Want { home: home.to_path_buf(), folder: ".claude/projects", depth: 1, conversation: conversation.into(), reported: reported.map(str::to_owned), records: crate::agents::Records::Claude };
         let found = |reported: Option<&str>, conversation: &str| locate(&want(&home, reported, conversation), soon());
         assert_eq!(found(Some(&inside.display().to_string()), id), at);
         // A reported path that does not name the conversation is not taken; the conversation's own file is
@@ -13594,7 +13628,7 @@ mod tests {
         append_rows(&real_sessions.join(format!("rollout-2026-11-25T10-00-00-{id}.jsonl")), &[]);
         std::fs::create_dir_all(codex_home.join(".codex")).unwrap();
         std::os::unix::fs::symlink(codex_home.join("real-sessions"), codex_home.join(".codex/sessions")).unwrap();
-        let codex = Want { folder: ".codex/sessions", depth: 3, claude: false, ..want(&codex_home, None, id) };
+        let codex = Want { folder: ".codex/sessions", depth: 3, records: crate::agents::Records::Codex, ..want(&codex_home, None, id) };
         assert_eq!(locate(&codex, soon()), Found::Nothing);
         // A walk past its deadline says so
         assert_eq!(locate(&want(&home, None, third), Instant::now()), Found::Unfinished);

@@ -29,7 +29,7 @@ export default function SessionStats({ session, active }: { session: Hosted; act
 
   useEffect(() => {
     setStats(null); setNote('');
-    if (!active || !id || (provider !== 'claude' && provider !== 'codex')) return;
+    if (!active || !id || (provider !== 'claude' && provider !== 'codex' && provider !== 'qwen')) return;
     let live = true;
     const load = () => sessionApi.stats(provider, id)
       .then(s => { if (live) { setStats(held => keepSame(held, s)); setNote(''); } })
@@ -40,9 +40,7 @@ export default function SessionStats({ session, active }: { session: Hosted; act
   }, [active, provider, id]);
 
   const body = () => {
-    // Qwen Code's transcripts are not indexed yet (MCR-287)
-    if (provider === 'qwen') return <p className="hs-stats-note">Usage is not read for Qwen Code sessions yet.</p>;
-    if (provider !== 'claude' && provider !== 'codex') return <p className="hs-stats-note">A shell has no usage to show.</p>;
+    if (provider !== 'claude' && provider !== 'codex' && provider !== 'qwen') return <p className="hs-stats-note">A shell has no usage to show.</p>;
     if (!id) return <p className="hs-stats-note">No conversation yet: figures appear after the first reply.</p>;
     if (!stats) {
       if (note.includes('Enable session access')) return <p className="hs-stats-note">Usage is read from the session's transcript. Turn on session access in the History view to see it.</p>;

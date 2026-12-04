@@ -54,6 +54,7 @@ mod session_db;
 mod session_memory;
 mod sessions;
 mod transcript_stats;
+mod transcripts;
 
 // ============================================================
 // Types

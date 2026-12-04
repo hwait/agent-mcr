@@ -5,6 +5,9 @@ mod session_db;
 #[allow(dead_code)]
 #[path = "../src/sessions.rs"]
 mod sessions;
+#[allow(dead_code)]
+#[path = "../src/transcripts.rs"]
+mod transcripts;
 fn main() {
     let home = std::env::args()
         .nth(3)

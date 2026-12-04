@@ -56,6 +56,21 @@ it('shows bare figures and explains them in one tooltip', async () => {
     expect(host.textContent).toBe('');
   } finally { await act(async () => root.unmount()); }
 });
+it('shows a Qwen Code conversation with its recorded window and no cost estimate (MCR-287)', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const host = document.createElement('div'); const root = createRoot(host);
+  const qwenSession = { id: 'q1', provider: 'qwen', modified: Date.now(), usageKnown: true, usage: { input: 300_000, cached: 90_000, cacheWrite: 0, output: 30_000, reasoning: 12_000 }, models: { 'qwen3-coder-plus': usage }, context: { now: 120_000, first: 30_000, peak: 150_000, window: 1_000_000, compactions: 0 } } as unknown as Session;
+  const qwenHosted = { meta: { profile: 'qwen' }, harness: { profile: 'qwen', agentSession: 'q1' } } as unknown as Hosted;
+  try {
+    await act(async () => root.render(<SessionMetrics hosted={qwenHosted} data={{ 'qwen:q1': qwenSession }}/>));
+    expect(host.textContent).toBe('12%120K');
+    const title = host.querySelector('.hs-metrics')?.getAttribute('title') ?? '';
+    expect(title).toContain('Context: 120K of 1M tokens (12%)');
+    expect(title).not.toContain('assumed');
+    expect(title).toContain('Cost: no estimate');
+    expect(estimatedCost(qwenSession)).toBeNull();
+  } finally { await act(async () => root.unmount()); }
+});
 it('does not overlap scans and clears values after access/read failure', async () => {
   vi.useFakeTimers();
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -103,6 +118,7 @@ it('asks the index for the listed conversations only, ended ones included, and f
   const shell = { meta: { profile: 'shell' }, harness: { agentSession: '' } } as unknown as Hosted;
   const ended = { meta: { profile: 'codex' }, harness: { agentSession: 'old' }, exit: { code: 0 } } as unknown as Hosted;
   const codex = { meta: { profile: 'codex' }, harness: { profile: 'codex', agentSession: 'c1' } } as unknown as Hosted;
+  const qwen = { meta: { profile: 'qwen' }, harness: { profile: 'qwen', agentSession: 'q1' } } as unknown as Hosted;
   function Probe({ list }: { list: Hosted[] }) { const data = useSessionMetrics(true, list, true); return <span>{Object.keys(data).join(',')}</span>; }
   vi.mocked(sessionApi.snapshot).mockReset();
   vi.mocked(sessionApi.pick).mockReset().mockImplementation(keys => Promise.resolve(keys.includes('claude:s1') ? [session] : []));
@@ -111,8 +127,8 @@ it('asks the index for the listed conversations only, ended ones included, and f
     // An ended row keeps its figures (it stays in the list until removed); a shell has none
     expect(vi.mocked(sessionApi.pick).mock.calls).toEqual([[['claude:s1', 'codex:old']]]);
     expect(host.textContent).toBe('claude:s1');
-    await act(async () => root.render(<Probe list={[shell, ended, hosted, codex]}/>));
-    expect(vi.mocked(sessionApi.pick).mock.lastCall).toEqual([['claude:s1', 'codex:c1', 'codex:old']]);
+    await act(async () => root.render(<Probe list={[shell, ended, hosted, codex, qwen]}/>));
+    expect(vi.mocked(sessionApi.pick).mock.lastCall).toEqual([['claude:s1', 'codex:c1', 'codex:old', 'qwen:q1']]);
     // Unchanged answers set nothing new; the whole index is never asked for
     await act(async () => vi.advanceTimersByTime(30_000));
     expect(sessionApi.snapshot).not.toHaveBeenCalled();

@@ -1,5 +1,6 @@
 //! Local transcript index. No credential/config files, symlinks, or transcript writes.
 use crate::session_db::Database;
+use crate::transcripts::{qwen_conversation, Records};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -25,8 +26,21 @@ pub struct Usage {
     pub reasoning: u64,
 }
 impl Usage {
-    fn from(v: &Value, claude: bool) -> Self {
+    fn from(v: &Value, records: Records) -> Self {
         let n = |k: &str| v[k].as_u64().unwrap_or(0);
+        // Qwen Code (MCR-287): the prompt count is the whole input side (the
+        // cached count is part of it), the candidates count the whole output
+        // side (the thoughts count is part of it): neither part is added again
+        if records == Records::Qwen {
+            return Self {
+                input: n("promptTokenCount"),
+                cached: n("cachedContentTokenCount"),
+                cache_write: 0,
+                output: n("candidatesTokenCount"),
+                reasoning: n("thoughtsTokenCount"),
+            };
+        }
+        let claude = records == Records::Claude;
         let cached = n(if claude {
             "cache_read_input_tokens"
         } else {
@@ -419,7 +433,9 @@ impl Indexed {
                 provider: provider.into(),
                 origin: if parent.is_some() {
                     "subagent"
-                } else if provider == "claude" {
+                } else if provider == "claude" || provider == "qwen" {
+                    // A Qwen Code chat under `chats` is the session's own
+                    // conversation (MCR-287); only those files are indexed
                     "human"
                 } else {
                     "unknown"
@@ -444,13 +460,17 @@ impl Indexed {
             parked: false,
         }
     }
-    fn usage(&mut self, key: String, usage: Usage, model: String) {
+    /// Adds the positive increments of a response's usage over what was
+    /// already counted for its id; true when the id was not seen before
+    fn usage(&mut self, key: String, usage: Usage, model: String) -> bool {
+        let new = !self.records.contains_key(&key);
         let previous = self.records.entry(key).or_default();
         let delta = usage.delta(previous);
         previous.add(&delta);
         self.session.usage.add(&delta);
         self.session.models.entry(model).or_default().add(&delta);
         self.session.usage_known = true;
+        new
     }
     fn called(&mut self, call: &str, name: &str, fact: &ToolFact) {
         if !call.is_empty() && self.calls.len() < 4096 {
@@ -549,14 +569,14 @@ impl Indexed {
                     }
                     self.usage(
                         strv(p, "response_id"),
-                        Usage::from(&p["usage"], false),
+                        Usage::from(&p["usage"], Records::Codex),
                         self.session.model.clone(),
                     );
                 }
                 "event_msg" => match p["type"].as_str().unwrap_or("") {
                     "token_count" if !self.has_records && self.session.parent_id.is_none() => {
                         if p["info"]["total_token_usage"].is_object() {
-                            let usage = Usage::from(&p["info"]["total_token_usage"], false);
+                            let usage = Usage::from(&p["info"]["total_token_usage"], Records::Codex);
                             let delta = if usage.input < self.cumulative.input {
                                 usage.clone()
                             } else {
@@ -634,6 +654,8 @@ impl Indexed {
                 },
                 _ => {}
             }
+        } else if self.session.provider == "qwen" {
+            self.qwen_row(&r);
         } else {
             if let Some(cwd) = r["cwd"].as_str() {
                 self.session.cwd = cwd.into();
@@ -659,7 +681,7 @@ impl Indexed {
                 if model != "<synthetic>" && !model.is_empty() {
                     self.session.model = model.clone();
                     if m["usage"].is_object() {
-                        let usage = Usage::from(&m["usage"], true);
+                        let usage = Usage::from(&m["usage"], Records::Claude);
                         if r["isSidechain"] != true {
                             self.session.context.response(usage.input);
                             let written = &m["usage"]["cache_creation"];
@@ -741,6 +763,90 @@ impl Indexed {
                     }
                 }
             }
+        }
+    }
+    /// Qwen Code records (0.29, MCR-287): Gemini-style `message.parts`,
+    /// `usageMetadata` on the assistant record, tool results as their own
+    /// record. One record per response, deduplicated by its uuid; subagent
+    /// responses are not written to the chat file (only to its telemetry),
+    /// so every response here is the main conversation's. No compaction
+    /// record is known, so none is counted; the cache lifetime is not
+    /// recorded, so a cold wakeup is a response after a pause (as Codex's)
+    fn qwen_row(&mut self, r: &Value) {
+        let at = r["timestamp"].as_str().unwrap_or("");
+        if let Some(cwd) = r["cwd"].as_str().filter(|c| !c.is_empty()) {
+            self.session.cwd = cwd.into();
+            self.session.directories.insert(cwd.into());
+        }
+        if self.session.parent_id.is_none() {
+            if let Some(id) = r["sessionId"].as_str() {
+                self.session.id = id.into();
+            }
+        }
+        match r["type"].as_str().unwrap_or("") {
+            "user" => {
+                let text = qwen_text(&r["message"]["parts"]);
+                self.session.title_from(&text);
+                self.session.event(at, "user", text, None);
+            }
+            "assistant" => {
+                let model = strv(r, "model");
+                if !model.is_empty() {
+                    self.session.model = model.clone();
+                }
+                let mut new = true;
+                if r["usageMetadata"].is_object() {
+                    let usage = Usage::from(&r["usageMetadata"], Records::Qwen);
+                    new = self.usage(strv(r, "uuid"), usage.clone(), model);
+                    if new {
+                        self.session.context.response(usage.input);
+                        self.session.context.paused_response(millis(at), usage.cached, usage.input.saturating_sub(usage.cached));
+                    }
+                    if let Some(window) = r["contextWindowSize"].as_u64() {
+                        self.session.context.window = window;
+                    }
+                }
+                // A record seen again says nothing new: no events, no calls
+                if new {
+                    let mut calls = false;
+                    for part in r["message"]["parts"].as_array().into_iter().flatten() {
+                        if let Some(call) = part.get("functionCall") {
+                            calls = true;
+                            let name = strv(call, "name");
+                            *self.session.tools.entry(name.clone()).or_default() += 1;
+                            let text = call["args"].to_string();
+                            let fact = tool_fact(call, &text, &name, self.offset);
+                            self.called(call["id"].as_str().unwrap_or(""), &name, &fact);
+                            self.session.tool_event(at, "tool", text, Some(name), fact);
+                        } else if part.get("thought").and_then(Value::as_bool) != Some(true) {
+                            if let Some(text) = part["text"].as_str() {
+                                self.session.event(at, "assistant", text.into(), None);
+                            }
+                        }
+                    }
+                    // A response that calls no tool ends the turn; one that
+                    // does is followed by more work (inferred from the records)
+                    self.session.status = if calls { "working" } else { "idle" }.into();
+                }
+            }
+            "tool_result" => {
+                let result = &r["toolCallResult"];
+                let error = match result["status"].as_str() {
+                    Some("success") => Some(false),
+                    Some("error") => Some(true),
+                    _ => None,
+                };
+                for part in r["message"]["parts"].as_array().into_iter().flatten() {
+                    let Some(response) = part.get("functionResponse") else { continue };
+                    let text = value_text(&response["response"]["output"]);
+                    let id = response["id"].as_str().or_else(|| result["callId"].as_str()).unwrap_or("");
+                    self.returned(id, text.len());
+                    let mut fact = tool_fact(response, &text, "", self.offset);
+                    fact.explicit_error = error;
+                    self.session.tool_event(at, "result", text, None, fact);
+                }
+            }
+            _ => {}
         }
     }
     fn park(&mut self) {
@@ -845,12 +951,15 @@ impl Indexed {
                 #[serde(rename = "type")]
                 kind: String,
             }
-            let relevant = if self.session.provider == "claude" {
-                serde_json::from_slice::<RecordType>(&line)
+            let relevant = match self.session.provider.as_str() {
+                "claude" => serde_json::from_slice::<RecordType>(&line)
                     .map(|r| r.kind == "assistant" || r.kind == "user" || r.kind == "summary")
-                    .unwrap_or(true)
-            } else {
-                true
+                    .unwrap_or(true),
+                // Qwen Code's system snapshots and telemetry carry no figures
+                "qwen" => serde_json::from_slice::<RecordType>(&line)
+                    .map(|r| r.kind == "assistant" || r.kind == "user" || r.kind == "tool_result")
+                    .unwrap_or(true),
+                _ => true,
             };
             if relevant {
                 match serde_json::from_slice(&line) {
@@ -961,6 +1070,20 @@ fn anchors(file: &mut File, offset: u64) -> Result<(u64, u64), String> {
 }
 fn strv(v: &Value, k: &str) -> String {
     v[k].as_str().unwrap_or("").into()
+}
+/// The text parts of a Qwen Code message, joined; a part marked `thought`
+/// is the model's reasoning, never the person's words (MCR-287)
+fn qwen_text(parts: &Value) -> String {
+    parts
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|p| p.get("thought").and_then(Value::as_bool) != Some(true))
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
 }
 fn value_text(v: &Value) -> String {
     if let Some(s) = v.as_str() {
@@ -1234,7 +1357,7 @@ impl Index {
         let mut paths = vec![];
         let began = std::time::Instant::now();
         let mut discovered = vec![];
-        for (relative, provider) in [(".codex/sessions", "codex"), (".claude/projects", "claude")] {
+        for (relative, provider) in [(".codex/sessions", "codex"), (".claude/projects", "claude"), (".qwen/projects", "qwen")] {
             let root = home.join(relative);
             let mut found = vec![];
             if fs::symlink_metadata(&root).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -1243,6 +1366,11 @@ impl Index {
             }
             walk(&root, 8, &mut found, &mut errors);
             for path in found {
+                // Qwen Code: only the person's conversations, the same rule
+                // its adapter resumes by (MCR-287)
+                if provider == "qwen" && !qwen_conversation(&path) {
+                    continue;
+                }
                 let modified = path.metadata().ok().and_then(|m| m.modified().ok());
                 discovered.push((path, provider, modified));
             }
@@ -1657,6 +1785,76 @@ mod tests {
         let ctx = &x.session.context;
         assert_eq!((ctx.now, ctx.window, ctx.compactions), (40_000, 272_000, 1));
         assert_eq!(ctx.tool_bytes.get("shell"), Some(&4));
+    }
+    /// Qwen Code (MCR-287): the keys of its records as 0.29 writes them; the
+    /// words are synthetic. The prompt count holds the cached part and the
+    /// candidates count the thoughts: neither is added again. A repeated
+    /// uuid counts once and says nothing new
+    #[test]
+    fn qwen_counts_responses_not_repeated_records() {
+        let mut i = Indexed::new(Path::new("0b8c9630-d8ae-4b6f-a765-44266a0929e0.jsonl"), "qwen");
+        let reply = |uuid: &str, at: &str, prompt: u64, cached: u64, candidates: u64, thoughts: u64, calls: bool| {
+            let mut parts = vec![json!({"text":"reasoning","thought":true}), json!({"text":"an answer"})];
+            if calls {
+                parts.push(json!({"functionCall":{"name":"read_file","args":{"file_path":"/x"},"id":format!("call-{uuid}")}}));
+            }
+            json!({"type":"assistant","uuid":uuid,"sessionId":"s","timestamp":at,"cwd":"/work","model":"qwen3-coder-plus","contextWindowSize":1_000_000,
+                "usageMetadata":{"promptTokenCount":prompt,"cachedContentTokenCount":cached,"candidatesTokenCount":candidates,"thoughtsTokenCount":thoughts,"totalTokenCount":prompt+candidates},
+                "message":{"role":"model","parts":parts}})
+        };
+        i.row(json!({"type":"user","uuid":"u1","timestamp":"2026-01-01T10:00:00Z","cwd":"/work","message":{"role":"user","parts":[{"text":"Fix the login bug"}]}}));
+        i.row(reply("r1", "2026-01-01T10:00:01Z", 100, 0, 10, 4, true));
+        assert_eq!(i.session.status, "working", "a response that calls a tool is followed by more work");
+        i.row(reply("r1", "2026-01-01T10:00:02Z", 100, 0, 10, 4, true));
+        i.row(reply("r2", "2026-01-01T10:00:03Z", 200, 90, 20, 8, false));
+        assert_eq!((i.session.usage.input, i.session.usage.cached, i.session.usage.output, i.session.usage.reasoning, i.session.usage.cache_write), (300, 90, 30, 12, 0));
+        assert_eq!(i.session.models.get("qwen3-coder-plus").map(|u| u.input), Some(300));
+        assert_eq!(i.session.title, "Fix the login bug");
+        assert_eq!(i.session.status, "idle", "a response that calls no tool ends the turn");
+        assert_eq!(i.session.tools.get("read_file"), Some(&1), "a repeated record calls no tool again");
+        let kinds: Vec<&str> = i.session.events.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, ["user", "assistant", "tool", "assistant"], "a thought part is not an event, a repeated record emits none");
+    }
+    #[test]
+    fn qwen_context_tool_output_and_skills_come_from_the_records() {
+        let mut i = Indexed::new(Path::new("q.jsonl"), "qwen");
+        let reply = |uuid: &str, at: &str, prompt: u64, cached: u64, name: &str, args: Value| json!({"type":"assistant","uuid":uuid,"timestamp":at,"cwd":"/work","model":"qwen3-coder-plus","contextWindowSize":1_000_000,
+            "usageMetadata":{"promptTokenCount":prompt,"cachedContentTokenCount":cached,"candidatesTokenCount":5,"thoughtsTokenCount":2,"totalTokenCount":prompt+5},
+            "message":{"role":"model","parts":[{"functionCall":{"name":name,"args":args,"id":format!("call-{uuid}")}}]}});
+        let result = |uuid: &str, call: &str, at: &str, status: &str, output: &str| json!({"type":"tool_result","uuid":uuid,"timestamp":at,"toolCallResult":{"callId":call,"status":status},
+            "message":{"role":"user","parts":[{"functionResponse":{"id":call,"name":"read_file","response":{"output":output}}}]}});
+        i.row(reply("r1", "2026-01-01T10:00:00Z", 1_000, 0, "read_file", json!({"file_path":"/x"})));
+        i.row(result("t1", "call-r1", "2026-01-01T10:00:01Z", "success", "0123456789"));
+        i.row(reply("r2", "2026-01-01T10:01:00Z", 9_000, 1_000, "skill", json!({"skill":"deploy"})));
+        // A pause the cache did not survive; the same response reported again counts once
+        i.row(reply("r3", "2026-01-01T19:00:00Z", 9_500, 500, "read_file", json!({"file_path":"/y"})));
+        i.row(reply("r3", "2026-01-01T19:00:01Z", 9_500, 500, "read_file", json!({"file_path":"/y"})));
+        i.row(result("t3", "call-r3", "2026-01-01T19:00:02Z", "error", "no such file"));
+        let ctx = &i.session.context;
+        assert_eq!((ctx.first, ctx.peak, ctx.now, ctx.window, ctx.compactions), (1_000, 9_500, 9_500, 1_000_000, 0));
+        assert_eq!(ctx.tool_bytes.get("read_file"), Some(&22), "bytes of what the tools returned, matched by call id");
+        assert_eq!(ctx.skills.get("deploy"), Some(&1));
+        assert_eq!((ctx.cold_wakeups, ctx.cold_tokens, ctx.cache_ttl), (1, 9_000, 0));
+        let err = i.session.events.iter().find(|e| e.kind == "result" && e.fact.as_ref().is_some_and(|f| f.call_id == "call-r3")).unwrap();
+        assert_eq!(err.fact.as_ref().unwrap().explicit_error, Some(true));
+    }
+    #[test]
+    fn qwen_scan_indexes_only_the_chats_conversations() {
+        let home = std::env::temp_dir().join(format!("mdviewer-qwen-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let chats = home.join(".qwen/projects/-work-app/chats");
+        fs::create_dir_all(chats.join("subagents/0b8c9630-d8ae-4b6f-a765-44266a0929e0")).unwrap();
+        let id = "1b8c9630-d8ae-4b6f-a765-44266a0929e0";
+        let row = json!({"type":"user","uuid":"u1","sessionId":id,"timestamp":"2026-01-01T10:00:00Z","cwd":"/work/app","message":{"role":"user","parts":[{"text":"Fix the login bug"}]}});
+        append(&chats.join(format!("{id}.jsonl")), row.clone());
+        append(&chats.join("notes.jsonl"), row.clone());
+        append(&chats.join("subagents/0b8c9630-d8ae-4b6f-a765-44266a0929e0/2b8c9630-d8ae-4b6f-a765-44266a0929e0.jsonl"), row);
+        let mut index = Index::default();
+        let s = drain(&mut index, &home);
+        let qwen: Vec<&Session> = s.sessions.iter().filter(|x| x.provider == "qwen").collect();
+        assert_eq!(qwen.len(), 1, "only the conversation under chats, not a note or a subagent's file");
+        assert_eq!((qwen[0].id.as_str(), qwen[0].origin.as_str(), qwen[0].title.as_str()), (id, "human", "Fix the login bug"));
+        let _ = fs::remove_dir_all(&home);
     }
     #[test]
     fn a_request_after_the_cache_expired_is_a_cold_wakeup() {

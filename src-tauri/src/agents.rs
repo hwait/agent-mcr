@@ -28,9 +28,7 @@ pub fn sh(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-pub fn is_uuid(s: &str) -> bool {
-    s.len() == 36 && s.bytes().enumerate().all(|(i, b)| if [8, 13, 18, 23].contains(&i) { b == b'-' } else { b.is_ascii_hexdigit() })
-}
+pub use crate::transcripts::{is_uuid, Records};
 
 pub fn modified_ms(path: &Path) -> u64 {
     std::fs::metadata(path)
@@ -85,6 +83,20 @@ fn extract_text(v: &serde_json::Value) -> Option<String> {
     None
 }
 
+/// The words a person's Qwen Code record holds: its text parts, joined. A
+/// part marked `thought` is the model's reasoning, never the person's words
+/// (Qwen Code 0.29, MCR-287: Gemini-style `message.parts`, no `type` field)
+fn qwen_text(v: &serde_json::Value) -> Option<String> {
+    let parts = v.get("message")?.get("parts")?.as_array()?;
+    let text = parts
+        .iter()
+        .filter(|p| p.get("thought").and_then(|t| t.as_bool()) != Some(true))
+        .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    clean_title(&text)
+}
+
 #[derive(Clone, Default)]
 struct TranscriptSummary {
     title: Option<String>,
@@ -92,7 +104,7 @@ struct TranscriptSummary {
     tags: Vec<String>,
 }
 
-fn transcript_summary(path: &Path, is_claude: bool) -> TranscriptSummary {
+fn transcript_summary(path: &Path, records: Records) -> TranscriptSummary {
     use std::collections::HashMap;
     use std::io::BufRead;
     use std::path::PathBuf;
@@ -133,7 +145,16 @@ fn transcript_summary(path: &Path, is_claude: bool) -> TranscriptSummary {
             break;
         }
         if line.len() <= 32 * 1024 {
-            if is_claude {
+            if records == Records::Qwen {
+                // No custom-title record: the title is the person's first prompt
+                if first_user.is_none() && line.contains("\"type\":\"user\"") {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                        if v.get("type").and_then(|t| t.as_str()) == Some("user") {
+                            first_user = qwen_text(&v);
+                        }
+                    }
+                }
+            } else if records == Records::Claude {
                 if line.contains("\"custom-title\"") || line.contains("\"customTitle\"") || line.contains("\"summary\"") {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
                         for k in ["customTitle", "summary", "title"] {
@@ -160,17 +181,18 @@ fn transcript_summary(path: &Path, is_claude: bool) -> TranscriptSummary {
             }
         }
 
-        // Activity & scope fingerprinting from tool calls (0 LLM tokens)
-        if line.contains("\"tool_use\"") || line.contains("\"function_call\"") || line.contains("\"apply_patch\"") {
-            if ["\"Read\"", "\"Grep\"", "\"Glob\"", "\"WebSearch\"", "\"WebFetch\"", "\"read_file\"", "\"grep_search\""]
+        // Activity & scope fingerprinting from tool calls (0 LLM tokens).
+        // Qwen Code names its calls `functionCall` (MCR-287)
+        if line.contains("\"tool_use\"") || line.contains("\"function_call\"") || line.contains("\"functionCall\"") || line.contains("\"apply_patch\"") {
+            if ["\"Read\"", "\"Grep\"", "\"Glob\"", "\"WebSearch\"", "\"WebFetch\"", "\"read_file\"", "\"grep_search\"", "\"glob\""]
                 .iter().any(|k| line.contains(k))
             {
                 reads += 1;
             }
-            if ["\"Edit\"", "\"Write\"", "\"MultiEdit\"", "\"apply_patch\""].iter().any(|k| line.contains(k)) {
+            if ["\"Edit\"", "\"Write\"", "\"MultiEdit\"", "\"apply_patch\"", "\"edit\"", "\"write_file\""].iter().any(|k| line.contains(k)) {
                 edits += 1;
             }
-            if line.contains("\"Bash\"") || line.contains("\"exec_command\"") {
+            if line.contains("\"Bash\"") || line.contains("\"exec_command\"") || line.contains("\"run_shell_command\"") {
                 shell += 1;
                 if ["cargo test", "vitest", "jest", "pytest", "npm test", "playwright"].iter().any(|k| line.contains(k)) {
                     tests += 1;
@@ -441,13 +463,6 @@ pub struct Expresses {
     pub modes: &'static [&'static str],
     /// Tool deny and only lists
     pub tools: bool,
-}
-
-/// The transcript format the context figures are read from (`transcript_stats`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Records {
-    Claude,
-    Codex,
 }
 
 /// How the current turn of an agent is stopped.
@@ -806,7 +821,7 @@ impl Adapter for Claude {
             return None;
         }
         let cwd = head_value(path, "cwd", 1024 * 1024)?;
-        let summary = transcript_summary(path, true);
+        let summary = transcript_summary(path, Records::Claude);
         Some(Resumable {
             agent: self.id(),
             id,
@@ -1059,7 +1074,7 @@ impl Adapter for Codex {
             return None;
         }
         let cwd = head_value(path, "cwd", 8192)?;
-        let summary = transcript_summary(path, false);
+        let summary = transcript_summary(path, Records::Codex);
         Some(Resumable {
             agent: self.id(),
             id,
@@ -1346,15 +1361,21 @@ impl Adapter for Qwen {
     fn transcripts(&self) -> Option<(&'static str, usize)> {
         Some((".qwen/projects", 2))
     }
-    /// Id, folder and time. No title: the summary reads Claude Code's and
-    /// Codex's records only
+    fn records(&self) -> Option<Records> {
+        Some(Records::Qwen)
+    }
+    /// Id, folder, time and the title of the person's first prompt, as the
+    /// other agents' resumables give it (MCR-287). Only a UUID conversation
+    /// directly under `chats` (`transcripts::qwen_conversation`, the rule the
+    /// app's index reads by too)
     fn resumable(&self, path: &Path) -> Option<Resumable> {
-        let id = path.file_stem()?.to_str()?.to_string();
-        if !is_uuid(&id) || path.parent()?.file_name()? != "chats" {
+        if !crate::transcripts::qwen_conversation(path) {
             return None;
         }
+        let id = path.file_stem()?.to_str()?.to_string();
         let cwd = head_value(path, "cwd", 64 * 1024)?;
-        Some(Resumable { agent: self.id(), id, cwd, modified: modified_ms(path), title: None, role: None, tags: Vec::new() })
+        let summary = transcript_summary(path, Records::Qwen);
+        Some(Resumable { agent: self.id(), id, cwd, modified: modified_ms(path), title: summary.title, role: summary.role, tags: summary.tags })
     }
     /// `--model`, `--fallback-model` and `--approval-mode` (Qwen Code
     /// 0.29.2). `auto`, where its classifier approves commands, and `yolo`
@@ -1669,15 +1690,27 @@ mod tests {
             "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Fix   the login bug\"}]}}\n",
             "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Edit\",\"input\":{\"file_path\":\"src/a.rs\"}}]}}\n",
         )).unwrap();
-        let s = transcript_summary(&claude, true);
+        let s = transcript_summary(&claude, Records::Claude);
         assert_eq!(s.title.as_deref(), Some("Fix the login bug"), "markup is skipped, spaces collapse");
         assert_eq!(s.role.as_deref(), Some("Backend"));
         assert_eq!(s.tags, vec!["Rust".to_string()]);
         let codex = dir.join("x.jsonl");
         std::fs::write(&codex, "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Write the docs\"}}\n").unwrap();
-        let s = transcript_summary(&codex, false);
+        let s = transcript_summary(&codex, Records::Codex);
         assert_eq!((s.title.as_deref(), s.role, s.tags.len()), (Some("Write the docs"), None, 0));
-        assert!(transcript_summary(&dir.join("missing.jsonl"), true).title.is_none());
+        assert!(transcript_summary(&dir.join("missing.jsonl"), Records::Claude).title.is_none());
+        // Qwen Code (MCR-287): the title is the person's first text part; a
+        // thought part is the model's reasoning, never the title. Words are synthetic
+        let qwen = dir.join("q.jsonl");
+        std::fs::write(&qwen, concat!(
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"parts\":[{\"text\":\"reasoning only\",\"thought\":true}]}}\n",
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"parts\":[{\"text\":\"Fix   the login bug\"}]}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"edit\",\"args\":{\"file_path\":\"src/a.rs\"},\"id\":\"c1\"}}]}}\n",
+        )).unwrap();
+        let s = transcript_summary(&qwen, Records::Qwen);
+        assert_eq!(s.title.as_deref(), Some("Fix the login bug"));
+        assert_eq!(s.role.as_deref(), Some("Backend"));
+        assert_eq!(s.tags, vec!["Rust".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1916,19 +1949,24 @@ mod tests {
         let home = std::env::temp_dir().join(format!("amcr-qwen-{}", crate::runner::random_id()));
         let chats = home.join(".qwen/projects/-w-app/chats");
         std::fs::create_dir_all(chats.join(format!("subagents/{QWEN_ID}"))).unwrap();
-        // The keys of a record as 0.29.2 writes them; no conversation text is read
+        // The keys of a record as 0.29.2 writes them; the words are synthetic
         let record = format!("{{\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"{QWEN_ID}\",\"timestamp\":\"2026-12-03T16:33:16.386Z\",\"type\":\"system\",\"subtype\":\"slash_command\",\"cwd\":\"/w/app\",\"version\":\"0.29.2\",\"gitBranch\":\"main\"}}\n");
+        let user = format!("{{\"uuid\":\"u2\",\"parentUuid\":\"u1\",\"sessionId\":\"{QWEN_ID}\",\"timestamp\":\"2026-12-03T16:34:00.000Z\",\"type\":\"user\",\"provenance\":\"real_user\",\"cwd\":\"/w/app\",\"version\":\"0.29.2\",\"message\":{{\"role\":\"user\",\"parts\":[{{\"text\":\"Fix the parser tests\"}}]}}}}\n");
         let path = chats.join(format!("{QWEN_ID}.jsonl"));
-        std::fs::write(&path, &record).unwrap();
+        std::fs::write(&path, format!("{record}{user}")).unwrap();
         std::fs::write(chats.join(format!("{QWEN_ID}.runtime.json")), "{\"work_dir\":\"/elsewhere\"}").unwrap();
         std::fs::write(chats.join("notes.jsonl"), &record).unwrap();
         let sub = chats.join(format!("subagents/{QWEN_ID}/22222222-2222-4333-8444-555555555555.jsonl"));
         std::fs::write(&sub, &record).unwrap();
 
         let found = Qwen.resumable(&path).unwrap();
-        assert_eq!((found.agent, found.id.as_str(), found.cwd.as_str(), found.title.as_deref()), ("qwen", QWEN_ID, "/w/app", None));
+        assert_eq!((found.agent, found.id.as_str(), found.cwd.as_str(), found.title.as_deref()), ("qwen", QWEN_ID, "/w/app", Some("Fix the parser tests")));
         assert!(Qwen.resumable(&chats.join("notes.jsonl")).is_none(), "a name that is no id");
         assert!(Qwen.resumable(&sub).is_none(), "a subagent's file is not the person's to resume");
+        // The index reads the same rule: a conversation under chats, nothing deeper or named otherwise
+        assert!(crate::transcripts::qwen_conversation(&path));
+        assert!(!crate::transcripts::qwen_conversation(&sub));
+        assert!(!crate::transcripts::qwen_conversation(&chats.join("notes.jsonl")));
         assert_eq!(crate::harness::find_resumable(&home, QWEN_ID).map(|r| r.agent), Some("qwen"));
         assert_eq!(crate::harness::resumable(&home, 0, 10).iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [QWEN_ID]);
         let _ = std::fs::remove_dir_all(&home);
@@ -1966,10 +2004,11 @@ mod tests {
         }
         assert!(matches!(adapter("claude").interrupt_in("working"), Interrupt::Key("\x1b")));
         assert!(matches!(adapter("codex").interrupt_in("working"), Interrupt::Signal("INT")));
-        // Context figures only from records the parser knows (MCR-149): Qwen Code's are not read as Claude Code's
+        // Context figures only from records the parser knows (MCR-149): each
+        // agent's format is read as its own, never as another's (MCR-287)
         assert_eq!(adapter("claude").records(), Some(Records::Claude));
         assert_eq!(adapter("codex").records(), Some(Records::Codex));
-        assert_eq!(qwen.records(), None);
+        assert_eq!(qwen.records(), Some(Records::Qwen));
         for a in adapters().filter(|a| a.records().is_some()) {
             assert!(a.transcripts().is_some(), "{}", a.id());
         }
