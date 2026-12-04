@@ -82,3 +82,10 @@ windows-sys = { version = "0.60", features = [
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+
+# MCR-289: tauri build sets the deployment target to bundle.macOS.minimumSystemVersion (26.0), and
+# dyld refuses a stripped proc-macro library built for it ("mis-aligned LINKEDIT string pool"), so
+# a release build with nothing cached fails. Build scripts and proc macros stay unstripped; the
+# app's own binary is stripped as before.
+[profile.release.build-override]
+strip = false
