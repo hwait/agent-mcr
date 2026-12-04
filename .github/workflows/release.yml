@@ -2,20 +2,23 @@ name: Release
 
 # A tag v<MAJOR.MINOR.PATCH> builds the macOS preview and the Windows
 # installer (MCR-278) and, once the owner approves it in the GitHub
-# environment `release`, publishes both as one GitHub pre-release and updates
-# the cask in lambda-house/homebrew-tap (MCR-251; design in Jira MCR-251
-# comments 17701, 17705 and 17707, review 17714). Nothing here runs on a
-# branch push or a pull request.
+# environment `release`, signs the macOS app with the Developer ID, has Apple
+# notarize it (MCR-9), publishes its disk image and the installer as one
+# GitHub pre-release and updates the cask in lambda-house/homebrew-tap
+# (MCR-251; design in Jira MCR-251 comments 17701, 17705 and 17707, review
+# 17714). Nothing here runs on a branch push or a pull request.
 #
 # The tag alone decides nothing: `check` refuses to go on unless `release`
 # exists with a required reviewer and accepts tags v* only (GitHub would
 # otherwise create it, unprotected, at the publish job's first use), neither
-# build holds a write token, `publish` needs both builds (a failed one
-# publishes nothing), and `publish`, which holds the write token, the
-# OIDC token and the tap's deploy key (a secret of that environment), waits
-# for the reviewer's approval and checks the environment again before it
-# does anything, because a re-run of `publish` alone skips `check` (review
-# 17716 P3-2).
+# build holds a write token or a certificate, `publish` needs both builds (a
+# failed one publishes nothing), and `publish`, which holds the write token,
+# the OIDC token and that environment's secrets (the Developer ID
+# certificate, the notary key and the tap's deploy key), waits for the
+# reviewer's approval and checks the environment again before it does
+# anything, because a re-run of `publish` alone skips `check` (review 17716
+# P3-2). It signs before it publishes: an app Apple does not notarize
+# publishes nothing.
 #
 # Every action is pinned by full commit SHA, its release in the comment.
 on:
@@ -70,7 +73,8 @@ jobs:
     # repository, where larger runners (-large, -xlarge) are billed (17707)
     runs-on: macos-26
     timeout-minutes: 90
-    # It compiles third-party code (npm, cargo): no write token, no OIDC
+    # It compiles third-party code (npm, cargo): no write token, no OIDC, no
+    # certificate
     permissions:
       contents: read
     env:
@@ -95,11 +99,13 @@ jobs:
       - run: npm ci
 
       # Ad-hoc signed by tauri.conf.json (bundle.macOS.signingIdentity "-"):
-      # no Apple secrets exist yet (MCR-8, MCR-9)
-      - name: Build the app and its disk image
-        run: npm run tauri -- build --bundles app,dmg --target aarch64-apple-darwin
+      # the Developer ID signs it in `publish`, after the approval, where no
+      # third-party code runs (MCR-9). The disk image is made there too, from
+      # the signed app.
+      - name: Build the app
+        run: npm run tauri -- build --bundles app --target aarch64-apple-darwin
 
-      - name: Check the app, name the disk image, write SHA256SUMS
+      - name: Check the app, archive it, write SHA256SUMS
         run: packaging/release/check-bundle.sh src-tauri/target/aarch64-apple-darwin/release/bundle "${TAG#v}" out
 
       # Kept 7 days: an approval or a re-run of `publish` later than that
@@ -163,9 +169,15 @@ jobs:
     # Both builds or nothing: a failed or cancelled one skips this job, and
     # the artifact check below wants both files
     needs: [build, build-windows]
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    # Waits here for the owner's approval; the deploy key is this environment's secret
+    # macOS, because codesign, notarytool and stapler exist nowhere else
+    # (MCR-9). The standard arm64 runner, never a larger, billed one (17707)
+    runs-on: macos-26
+    # Apple's notary service answers within minutes as a rule; sign-macos.sh
+    # waits 30 minutes for each of its two answers
+    timeout-minutes: 90
+    # Waits here for the owner's approval; the Developer ID certificate, the
+    # notary key and the deploy key are this environment's secrets, and each
+    # is given to the one step that uses it
     environment: release
     # One tap update at a time, in tag order (review 17714 P3-3)
     concurrency:
@@ -184,33 +196,66 @@ jobs:
           persist-credentials: false
           path: src
 
-      # First, before the artifact, the attestation, the release or the tap:
-      # a re-run of this job alone keeps `check`'s result from the first
-      # attempt, and an environment deleted since would be recreated here
-      # unprotected and pass without an approval (review 17716 P3-2)
+      # First, before the artifact, the certificate, the attestation, the
+      # release or the tap: a re-run of this job alone keeps `check`'s result
+      # from the first attempt, and an environment deleted since would be
+      # recreated here unprotected and pass without an approval (review 17716 P3-2)
       - name: The environment `release` is still protected
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: src/packaging/release/check-environment.sh "$GITHUB_REPOSITORY" release
 
+      # A re-run of this job finds the release already there. Signing again
+      # would make another disk image (a signature holds its time), so a
+      # re-run signs nothing: it goes on to the tap with the published files,
+      # when they are the ones this workflow attested at this tag's commit
+      # (review 17714 P3-4)
+      - name: Is the release already published?
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=${TAG#v}
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "published=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          other() {
+            echo "::error::The release $TAG exists, but $1. Delete the release first, then re-run this job."
+            exit 1
+          }
+          dmg="Agent-MCR_${version}_aarch64.dmg" setup="Agent-MCR_${version}_x64-setup.exe"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir out \
+            --pattern "$dmg" --pattern "$setup" --pattern SHA256SUMS || other "it does not hold $dmg, $setup and SHA256SUMS"
+          (cd out && shasum -a 256 --check --strict SHA256SUMS) || other "its files are not the ones its SHA256SUMS names"
+          for file in "$dmg" "$setup"; do
+            gh attestation verify "out/$file" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "refs/tags/$TAG" --source-digest "$GITHUB_SHA" > /dev/null || other "this workflow did not attest its $file at this tag's commit"
+          done
+          echo "::notice::The release $TAG is already published; nothing is signed again"
+          echo "published=true" >> "$GITHUB_OUTPUT"
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.release.outputs.published != 'true'
         with:
           name: release-macos
           path: builds/macos
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.release.outputs.published != 'true'
         with:
           name: release-windows
           path: builds/windows
 
-      # Each artifact holds its one file and a SHA256SUMS of one line naming
-      # it; the release gets both files and one SHA256SUMS, macOS first
-      - name: The artifacts are the disk image and the installer their SHA256SUMS name, and nothing else
+      # Each artifact holds its one file and a SHA256SUMS of one line naming it
+      - name: The artifacts are the app and the installer their SHA256SUMS name, and nothing else
+        if: steps.release.outputs.published != 'true'
         run: |
           version=${TAG#v}
           expect() {
             local dir=$1 file=$2 files
-            files=$(find "$dir" -mindepth 1 -maxdepth 1 -printf '%P\n' | sort | tr '\n' ' ')
+            files=$(find "$dir" -mindepth 1 -maxdepth 1 -exec basename {} \; | LC_ALL=C sort | tr '\n' ' ')
             if [ "$files" != "$file SHA256SUMS " ]; then
               echo "::error::The build's artifact $dir holds '$files', not $file and SHA256SUMS"
               exit 1
@@ -219,38 +264,107 @@ jobs:
               echo "::error::$dir/SHA256SUMS is not one line for $file"
               exit 1
             fi
-            (cd "$dir" && sha256sum --check --strict SHA256SUMS)
+            (cd "$dir" && shasum -a 256 --check --strict SHA256SUMS)
           }
-          expect builds/macos "Agent-MCR_${version}_aarch64.dmg"
+          expect builds/macos "Agent-MCR_${version}_aarch64.app.tar"
           expect builds/windows "Agent-MCR_${version}_x64-setup.exe"
+
+          # The archive holds the app and nothing beside it. tar refuses `..`
+          # and a path through a link by itself; the app has no links at all
+          archive="builds/macos/Agent-MCR_${version}_aarch64.app.tar"
+          # The whole listing first: a grep that stops at its match would end
+          # tar with SIGPIPE, and pipefail would hide the match (17714 P3-1)
+          listing=$(tar -tf "$archive")
+          if grep -q -v -E '^Agent MCR\.app(/|$)' <<<"$listing"; then
+            echo "::error::$archive holds more than Agent MCR.app"
+            exit 1
+          fi
+          mkdir app
+          tar -xf "$archive" -C app
+          if [ -n "$(find app -type l)" ]; then
+            echo "::error::Agent MCR.app holds a symbolic link"
+            exit 1
+          fi
+
+      # A keychain of this job's own, with the one identity that signs. The
+      # key may be used by codesign without a question (set-key-partition-list).
+      - name: Put the Developer ID certificate in a keychain of this job
+        id: certificate
+        if: steps.release.outputs.published != 'true'
+        env:
+          CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          if [ -z "$CERTIFICATE" ] || [ -z "$CERTIFICATE_PASSWORD" ]; then
+            echo "::error::Release refused: the environment release has no secret APPLE_CERTIFICATE or APPLE_CERTIFICATE_PASSWORD (see the README's Releases section). Nothing was published."
+            exit 1
+          fi
+          keychain=$RUNNER_TEMP/signing.keychain-db
+          password=$(openssl rand -hex 24)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          install -m 600 /dev/null "$RUNNER_TEMP/certificate.p12"
+          base64 --decode <<<"$CERTIFICATE" > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -f pkcs12 -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign > /dev/null
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain"
+          # -v lists an identity only when its chain ends at Apple's root
+          identities=$(security find-identity -v -p codesigning "$keychain" | sed -n 's/.*"\(Developer ID Application: .*\)"$/\1/p')
+          if [ "$(grep -c . <<<"$identities")" != 1 ]; then
+            echo "::error::Release refused: APPLE_CERTIFICATE must hold exactly one valid Developer ID Application identity (the certificate and its private key, as a base64 .p12). Nothing was published."
+            exit 1
+          fi
+          echo "identity=$identities" >> "$GITHUB_OUTPUT"
+
+      - name: Sign the app, have Apple notarize it, make the disk image
+        if: steps.release.outputs.published != 'true'
+        env:
+          SIGN_IDENTITY: ${{ steps.certificate.outputs.identity }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.APPLE_API_ISSUER_ID }}
+          API_KEY: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          if [ -z "$NOTARY_KEY_ID" ] || [ -z "$NOTARY_ISSUER" ] || [ -z "$API_KEY" ]; then
+            echo "::error::Release refused: the environment release has no secret APPLE_API_KEY_ID, APPLE_API_ISSUER_ID or APPLE_API_KEY_P8 (see the README's Releases section). Nothing was published."
+            exit 1
+          fi
+          install -m 600 /dev/null "$RUNNER_TEMP/notary.p8"
+          printf '%s\n' "$API_KEY" > "$RUNNER_TEMP/notary.p8"
+          SIGN_KEYCHAIN=$RUNNER_TEMP/signing.keychain-db NOTARY_KEY=$RUNNER_TEMP/notary.p8 \
+            src/packaging/release/sign-macos.sh "app/Agent MCR.app" "${TAG#v}" signed
+
+      - name: Remove the keychain and the notary key
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2> /dev/null || true
+          rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary.p8"
+
+      # The release gets both files and one SHA256SUMS, macOS first
+      - name: Put the disk image and the installer together
+        if: steps.release.outputs.published != 'true'
+        run: |
+          version=${TAG#v}
           mkdir out
-          mv "builds/macos/Agent-MCR_${version}_aarch64.dmg" "builds/windows/Agent-MCR_${version}_x64-setup.exe" out/
-          cat builds/macos/SHA256SUMS builds/windows/SHA256SUMS > out/SHA256SUMS
+          mv "signed/Agent-MCR_${version}_aarch64.dmg" "builds/windows/Agent-MCR_${version}_x64-setup.exe" out/
+          cat signed/SHA256SUMS builds/windows/SHA256SUMS > out/SHA256SUMS
           cd out || exit 1
-          sha256sum --check --strict SHA256SUMS
+          shasum -a 256 --check --strict SHA256SUMS
 
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: steps.release.outputs.published != 'true'
         with:
           subject-path: |
             out/Agent-MCR_*_aarch64.dmg
             out/Agent-MCR_*_x64-setup.exe
 
-      # A re-run of this job finds the release already there: it goes on to
-      # the tap when the release holds these very files (review 17714 P3-4)
       - name: Publish the pre-release
+        if: steps.release.outputs.published != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           version=${TAG#v}
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --dir published
-            if ! cmp -s published/SHA256SUMS out/SHA256SUMS; then
-              echo "::error::The release $TAG exists with other files than this run built. Use \"Re-run failed jobs\", which keeps the build, or delete the release first."
-              exit 1
-            fi
-            echo "::notice::The release $TAG is already published with these files"
-            exit 0
-          fi
           cat > notes.md <<EOF
           Agent MCR $version is a preview for Macs with Apple silicon and macOS 26 or later, and for 64-bit Windows 10 (1903 or later) and Windows 11.
 
@@ -262,7 +376,7 @@ jobs:
 
           or download \`Agent-MCR_${version}_aarch64.dmg\` below and drag Agent MCR to Applications.
 
-          The app is not signed with an Apple Developer ID and not notarized yet, so macOS refuses to open it at first, and may refuse again after an upgrade. Open it once, then allow it in System Settings → Privacy & Security → "Open Anyway" and enter your login password.
+          The app and the disk image are signed with an Apple Developer ID and notarized by Apple, so macOS opens them without the "Open Anyway" step the earlier previews needed.
 
           It does not update itself: \`brew upgrade --cask agent-mcr\` installs a newer preview.
 
