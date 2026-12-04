@@ -13,7 +13,8 @@
 - Session access that is already on now covers Qwen Code conversations too: the same grant, no new question. Turn it off in Settings → Session access, which also deletes the index.
 - `whoami`, `session_status` and `overview` carry context figures for a Qwen Code session: tokens, window, turns and rounds, with the cache lifetime assumed (one hour, as Codex's) because Qwen Code records none. `inputEquivalent` is null for it: no list-price study of its models has been made.
 - Qwen Code conversations appear in Past (the Journal) with their titles, token figures and tool activity, and earlier Qwen Code conversations in the Live list show the title of the first prompt. The Session access dialog names Qwen Code beside Claude Code and Codex.
-- Not yet: `QWEN.md` in a session's Documents, cockpit clicks that place a line in a Qwen Code session, and Qwen Code as Supervisor. In the shared journal package (changed in its own repository first): a Qwen option in Past's provider filter and the assumed-cache display.
+- A Qwen Code session's Documents tab shows what Qwen Code reads and writes: `QWEN.md` (in your home folder and in the project), the project's `.qwen/QWEN.local.md`, its skills, and its project memory under `~/.qwen/projects/<folder>/memory`, attributed to the project its chats name. A memory whose project cannot be told is shown nowhere. Settings, sign-in and history files are never read.
+- Not yet: cockpit clicks that place a line in a Qwen Code session, and Qwen Code as Supervisor. In the shared journal package (changed in its own repository first): a Qwen option in Past's provider filter and the assumed-cache display.
 - If you chose your harnesses in Settings → Harnesses before this version, your choice is kept: turn Qwen Code on there.
 
 ## Agent MCR 0.2.2 (2026-12-01)

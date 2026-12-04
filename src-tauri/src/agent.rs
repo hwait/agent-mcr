@@ -1,5 +1,6 @@
 // Agent workspace: the instructions, rules, memory, plans and skills that
-// coding agents (Claude Code, Codex, Gemini CLI, Cursor) keep as markdown files.
+// coding agents (Claude Code, Codex, Gemini CLI, Qwen Code, Cursor) keep as
+// markdown files.
 //
 // The user turns it on once, in a native dialog. After that, markdown files in
 // the agents' own folders (`~/.claude/skills`, `~/.claude/projects/*/memory`,
@@ -53,16 +54,18 @@ enum Tool {
     Claude,
     Codex,
     Gemini,
+    Qwen,
 }
 
 impl Tool {
-    const ALL: [Tool; 3] = [Tool::Claude, Tool::Codex, Tool::Gemini];
+    const ALL: [Tool; 4] = [Tool::Claude, Tool::Codex, Tool::Gemini, Tool::Qwen];
 
     fn dir_name(self) -> &'static str {
         match self {
             Tool::Claude => ".claude",
             Tool::Codex => ".codex",
             Tool::Gemini => ".gemini",
+            Tool::Qwen => ".qwen",
         }
     }
 
@@ -71,6 +74,7 @@ impl Tool {
             Tool::Claude => "Claude Code",
             Tool::Codex => "Codex",
             Tool::Gemini => "Gemini CLI",
+            Tool::Qwen => "Qwen Code",
         }
     }
 }
@@ -174,6 +178,14 @@ fn classify_rel(tool: Tool, parts: &[String]) -> Option<Kind> {
         (Tool::Codex, "AGENTS.md") if rest.is_empty() => Some(Kind::Instructions),
         (Tool::Codex, "prompts") if !rest.is_empty() => Some(Kind::Command),
         (Tool::Gemini, "GEMINI.md") if rest.is_empty() => Some(Kind::Instructions),
+        // Qwen Code 0.29 (MCR-287): QWEN.md, else AGENTS.md; project memory
+        // under projects/<project>/memory; skills. QWEN.local.md is read only
+        // at <project root>/.qwen/QWEN.local.md (the bundle's localContextPath),
+        // never here and never beside QWEN.md. Its settings, sign-in,
+        // output-language and history files are never here
+        (Tool::Qwen, "QWEN.md" | "AGENTS.md") if rest.is_empty() => Some(Kind::Instructions),
+        (Tool::Qwen, "projects") if rest.len() >= 3 && rest[1] == "memory" => Some(Kind::Memory),
+        (Tool::Qwen, "skills") if !rest.is_empty() => Some(Kind::Skill),
         _ => None,
     }
 }
@@ -413,9 +425,25 @@ fn encode_project_dir(path: &str) -> String {
     path.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
+/// How Qwen Code names a project's folder (`sanitizeCwd`, 0.29.2): on Windows
+/// the path is lowercased before every character other than a letter or digit
+/// becomes `-`; elsewhere it is Claude Code's encoding. Pure in the platform,
+/// so the Windows rule is tested on any machine (MCR-287 review).
+fn encode_qwen_project_dir(path: &str, windows: bool) -> String {
+    if windows { encode_project_dir(&path.to_lowercase()) } else { encode_project_dir(path) }
+}
+
+/// Whether a Qwen Code project folder name fits a folder: its own encoding,
+/// and on Windows the lowercased form too. Claude Code's match stays exact.
+fn qwen_project_name_fits(name: &str, path: &str, windows: bool) -> bool {
+    encode_project_dir(path) == name || encode_qwen_project_dir(path, windows) == name
+}
+
 /// The folder a project's own transcripts say they ran in. Nothing outside
-/// `~/.claude` is touched to find it, and the folder is not checked on disk.
-fn project_dir_from_transcripts(project: &Path, name: &str) -> Option<PathBuf> {
+/// the agent's project folder is touched to find it, and the folder is not
+/// checked on disk. `qwen`: the chats of Qwen Code, whose folder names are
+/// lowercased on Windows.
+fn project_dir_from_transcripts(project: &Path, name: &str, qwen: bool) -> Option<PathBuf> {
     use std::io::{BufRead, BufReader, Read};
     let mut transcripts: Vec<PathBuf> = fs::read_dir(project).ok()?.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "jsonl")).collect();
     transcripts.sort_by_key(|p| std::cmp::Reverse(modified_ms(p)));
@@ -425,7 +453,8 @@ fn project_dir_from_transcripts(project: &Path, name: &str) -> Option<PathBuf> {
         for line in BufReader::new(file.take(512 * 1024)).lines().map_while(Result::ok).take(40) {
             let cwd = serde_json::from_str::<serde_json::Value>(&line).ok().and_then(|v| v["cwd"].as_str().map(str::to_owned));
             // A session can move into a subfolder; only the folder the project is named after counts
-            if let Some(cwd) = cwd.filter(|cwd| encode_project_dir(cwd) == name) {
+            let fits = |cwd: &str| if qwen { qwen_project_name_fits(name, cwd, cfg!(windows)) } else { encode_project_dir(cwd) == name };
+            if let Some(cwd) = cwd.filter(|cwd| fits(cwd)) {
                 return Some(PathBuf::from(cwd));
             }
         }
@@ -447,12 +476,14 @@ pub(crate) fn guarded(dir: &Path, home: Option<&Path>) -> bool {
     ["Downloads", "Desktop", "Documents", "Pictures", "Movies", "Music", "Library/CloudStorage", "Library/Mobile Documents", "Library/Containers", "Library/Group Containers"].iter().any(|g| inside.starts_with(g))
 }
 
-/// Folder that a `~/.claude/projects/<name>` entry is about, for a project
-/// whose transcripts are gone. The name can't be reversed by string replacement
-/// alone, so the file system is walked and each folder's encoded name matched:
-/// only entries whose name fits are looked at, and guarded folders are never listed.
-fn decode_project_dir(name: &str, home: Option<&Path>) -> Option<PathBuf> {
-    fn walk(dir: &Path, rest: &str, budget: &mut usize, home: Option<&Path>) -> Option<PathBuf> {
+/// Folder that a `~/.claude/projects/<name>` (or `~/.qwen/projects/<name>`)
+/// entry is about, for a project whose transcripts are gone. The name can't be
+/// reversed by string replacement alone, so the file system is walked and each
+/// folder's encoded name matched: only entries whose name fits are looked at,
+/// and guarded folders are never listed. `qwen`: Qwen Code's names are
+/// lowercased on Windows, so there the lowercased encoding is tried too.
+fn decode_project_dir(name: &str, home: Option<&Path>, qwen: bool) -> Option<PathBuf> {
+    fn walk(dir: &Path, rest: &str, budget: &mut usize, home: Option<&Path>, qwen: bool) -> Option<PathBuf> {
         if rest.is_empty() {
             return Some(dir.to_path_buf());
         }
@@ -464,10 +495,21 @@ fn decode_project_dir(name: &str, home: Option<&Path>) -> Option<PathBuf> {
         let mut candidates: Vec<(String, PathBuf)> = entries
             .filter_map(|e| e.ok())
             // By name first: an entry that can't be on the way is never examined
-            .map(|e| (encode_project_dir(&e.file_name().to_string_lossy()), e))
+            .flat_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let path = e.path();
+                let enc = encode_project_dir(&name);
+                let mut encs = vec![enc];
+                if qwen {
+                    let lower = encode_qwen_project_dir(&name, cfg!(windows));
+                    if lower != encs[0] {
+                        encs.push(lower);
+                    }
+                }
+                encs.into_iter().map(move |enc| (enc, path.clone()))
+            })
             .filter(|(enc, _)| !enc.is_empty() && rest.starts_with(enc.as_str()))
-            .filter(|(_, e)| !guarded(&e.path(), home) && e.path().is_dir())
-            .map(|(enc, e)| (enc, e.path()))
+            .filter(|(_, path)| !guarded(path, home) && path.is_dir())
             .collect();
         // Longest match first: `mdviewer-mj` before `mdviewer`
         candidates.sort_by_key(|c| std::cmp::Reverse(c.0.len()));
@@ -477,7 +519,7 @@ fn decode_project_dir(name: &str, home: Option<&Path>) -> Option<PathBuf> {
                 return Some(path);
             }
             if let Some(next) = after.strip_prefix('-') {
-                if let Some(found) = walk(&path, next, budget, home) {
+                if let Some(found) = walk(&path, next, budget, home, qwen) {
                     return Some(found);
                 }
             }
@@ -486,12 +528,13 @@ fn decode_project_dir(name: &str, home: Option<&Path>) -> Option<PathBuf> {
     }
     let mut budget = 200;
     let (root, rest) = project_root(name, cfg!(windows))?;
-    walk(Path::new(&root), rest, &mut budget, home)
+    walk(Path::new(&root), rest, &mut budget, home, qwen)
 }
 
 /// Agent files under a folder the user opened: `CLAUDE.md`, `AGENTS.md`,
-/// `GEMINI.md`, `.claude/{skills,agents,commands,plans,rules}` and Cursor's
-/// `.cursor/rules` and `.cursorrules` at any level down to `MAX_PROJECT_DEPTH`.
+/// `GEMINI.md`, `QWEN.md`, `.claude/{skills,agents,commands,plans,rules}`,
+/// `.qwen/skills` and Cursor's `.cursor/rules` and `.cursorrules` at any
+/// level down to `MAX_PROJECT_DEPTH`.
 fn scan_project(root: &Path, out: &mut Vec<AgentEntry>, visited: &mut HashSet<PathBuf>, budget: &mut usize) {
     fn walk(dir: &Path, depth: usize, out: &mut Vec<AgentEntry>, visited: &mut HashSet<PathBuf>, budget: &mut usize) {
         if *budget == 0 || out.len() >= MAX_ENTRIES {
@@ -503,7 +546,7 @@ fn scan_project(root: &Path, out: &mut Vec<AgentEntry>, visited: &mut HashSet<Pa
             return;
         }
         let group = display_path(dir);
-        for name in ["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "GEMINI.md"] {
+        for name in ["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "GEMINI.md", "QWEN.md"] {
             let file = dir.join(name);
             if file.is_file() {
                 out.push(make_entry(&file, Kind::Instructions, group.clone(), "project"));
@@ -524,6 +567,16 @@ fn scan_project(root: &Path, out: &mut Vec<AgentEntry>, visited: &mut HashSet<Pa
         }
         let claude = dir.join(".claude");
         for file in skill_files(&claude.join("skills")) {
+            out.push(make_entry(&file, Kind::Skill, group.clone(), "project"));
+        }
+        let qwen = dir.join(".qwen");
+        // QWEN.local.md is read only here, under .qwen (the bundle's
+        // localContextPath: join(foundRoot, QWEN_DIR, LOCAL_CONTEXT_FILENAME))
+        let local = qwen.join("QWEN.local.md");
+        if local.is_file() {
+            out.push(make_entry(&local, Kind::Instructions, group.clone(), "project"));
+        }
+        for file in skill_files(&qwen.join("skills")) {
             out.push(make_entry(&file, Kind::Skill, group.clone(), "project"));
         }
         for (sub, kind) in [
@@ -574,7 +627,7 @@ fn scan_user(out: &mut Vec<AgentEntry>) {
                 continue;
             }
             let name = project.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let about = project_dir_from_transcripts(&project, &name).or_else(|| decode_project_dir(&name, dirs::home_dir().as_deref()));
+            let about = project_dir_from_transcripts(&project, &name, false).or_else(|| decode_project_dir(&name, dirs::home_dir().as_deref(), false));
             let label = about.as_deref().map(display_path).unwrap_or(name);
             for file in files {
                 let mut entry = make_entry(&file, Kind::Memory, label.clone(), "user");
@@ -639,6 +692,41 @@ fn scan_user(out: &mut Vec<AgentEntry>) {
     let gemini = home.join(".gemini").join("GEMINI.md");
     if gemini.is_file() {
         out.push(make_entry(&gemini, Kind::Instructions, Tool::Gemini.label().to_string(), "user"));
+    }
+
+    let qwen = home.join(".qwen");
+    if qwen.is_dir() {
+        let group = Tool::Qwen.label().to_string();
+        for name in ["QWEN.md", "AGENTS.md"] {
+            let file = qwen.join(name);
+            if file.is_file() {
+                out.push(make_entry(&file, Kind::Instructions, group.clone(), "user"));
+            }
+        }
+        for project in sub_dirs(&qwen.join("projects")) {
+            let memory = project.join("memory");
+            if !memory.is_dir() {
+                continue;
+            }
+            let mut files = Vec::new();
+            markdown_files(&memory, 2, &mut files);
+            if files.is_empty() {
+                continue;
+            }
+            let name = project.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            // Qwen Code's transcripts lie one level deeper than Claude Code's,
+            // under chats; the project's name encodes its path the same way
+            let about = project_dir_from_transcripts(&project.join("chats"), &name, true).or_else(|| decode_project_dir(&name, dirs::home_dir().as_deref(), true));
+            let label = about.as_deref().map(display_path).unwrap_or(name);
+            for file in files {
+                let mut entry = make_entry(&file, Kind::Memory, label.clone(), "user");
+                entry.folder = about.as_ref().map(|p| p.to_string_lossy().into_owned());
+                out.push(entry);
+            }
+        }
+        for file in skill_files(&qwen.join("skills")) {
+            out.push(make_entry(&file, Kind::Skill, group.clone(), "user"));
+        }
     }
 }
 
@@ -791,7 +879,7 @@ pub fn prune_read_state(entries: &[AgentEntry]) {
 // ============================================================
 
 /// Instructions files looked for in every folder of an opened project.
-const PROJECT_INSTRUCTIONS: &[&str] = &["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "GEMINI.md", ".cursorrules"];
+const PROJECT_INSTRUCTIONS: &[&str] = &["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "GEMINI.md", "QWEN.md", ".cursorrules"];
 
 /// Whether a path below a session folder is one `scan_project` lists.
 pub fn is_project_agent_file(rel: &Path) -> bool {
@@ -808,6 +896,7 @@ pub fn is_project_agent_file(rel: &Path) -> bool {
             matches!(
                 (w[0].as_str(), w[1].as_str()),
                 (".claude", "skills" | "agents" | "commands" | "plans" | "rules")
+                    | (".qwen", "skills" | "QWEN.local.md")
                     | (".cursor", "rules")
                     | (".github", "copilot-instructions.md")
             )
@@ -827,6 +916,7 @@ fn watch_roots(opened_dirs: &[PathBuf]) -> Vec<(PathBuf, RecursiveMode)> {
             Tool::Claude => &["projects", "plans", "skills", "agents", "commands", "rules", "plugins"],
             Tool::Codex => &["prompts", "skills"],
             Tool::Gemini => &[],
+            Tool::Qwen => &["projects", "skills"],
         };
         for sub in subs {
             roots.push((dir.join(sub), RecursiveMode::Recursive));
@@ -941,12 +1031,40 @@ mod tests {
         assert_eq!(classify_rel(Tool::Codex, &parts("auth.md")), None);
         assert_eq!(classify_rel(Tool::Gemini, &parts("GEMINI.md")), Some(Kind::Instructions));
 
+        // Qwen Code (MCR-287): the places its bundle reads, and nothing else
+        let qwen = |p: &str| classify_rel(Tool::Qwen, &parts(p));
+        assert_eq!(qwen("QWEN.md"), Some(Kind::Instructions));
+        assert_eq!(qwen("AGENTS.md"), Some(Kind::Instructions));
+        assert_eq!(qwen("projects/-Users-me-work/memory/MEMORY.md"), Some(Kind::Memory));
+        assert_eq!(qwen("projects/-Users-me-work/memory/project/note.md"), Some(Kind::Memory));
+        assert_eq!(qwen("skills/review/SKILL.md"), Some(Kind::Skill));
+        // Settings, sign-in, environment and history files stay out, even as
+        // markdown; so do transcripts, the user-wide memories and extensions
+        for refused in [
+            "settings.md", "subscription_credentials.md", "output-language.md", "installation_id.md",
+            "memories/MEMORY.md", "extensions/x/skills/y/SKILL.md", "tmp/note.md", "file-history/x.md",
+            "projects/-Users-me-work/chats/0b8c9630-d8ae-4b6f-a765-44266a0929e0.md",
+            "projects/-Users-me-work/memory", "projects/-Users-me-work/meta.md",
+            "skills", "QWEN.md/sub.md",
+            // QWEN.local.md is read only at <project root>/.qwen/QWEN.local.md,
+            // never in the agent's home folder
+            "QWEN.local.md",
+        ] {
+            assert_eq!(qwen(refused), None, "{refused}");
+        }
+
         let homes = vec![(Tool::Claude, PathBuf::from("/home/me/.claude"))];
         assert_eq!(classify_in(&homes, Path::new("/home/me/.claude/skills/a/SKILL.md")), Some(Kind::Skill));
         // Only markdown
         assert_eq!(classify_in(&homes, Path::new("/home/me/.claude/skills/a/run.sh")), None);
         assert_eq!(classify_in(&homes, Path::new("/home/me/.claude/projects/p/memory/x.json")), None);
         assert_eq!(classify_in(&homes, Path::new("/home/me/other/CLAUDE.md")), None);
+        let qhomes = vec![(Tool::Qwen, PathBuf::from("/home/me/.qwen"))];
+        assert_eq!(classify_in(&qhomes, Path::new("/home/me/.qwen/projects/p/memory/MEMORY.md")), Some(Kind::Memory));
+        assert_eq!(classify_in(&qhomes, Path::new("/home/me/.qwen/settings.json")), None);
+        assert_eq!(classify_in(&qhomes, Path::new("/home/me/.qwen/skills/a/run.sh")), None);
+        assert_eq!(classify_in(&qhomes, Path::new("/home/me/.qwen/projects/p/memory/x.json")), None);
+        assert_eq!(classify_in(&qhomes, Path::new("/home/me/other/QWEN.md")), None);
     }
 
     #[cfg(windows)]
@@ -969,11 +1087,25 @@ mod tests {
         assert!(yes(".claude/skills/review/SKILL.md"));
         assert!(yes(".claude/rules/api.md"));
         assert!(yes(".github/copilot-instructions.md"));
+        assert!(yes("QWEN.md"));
+        assert!(yes(".qwen/QWEN.local.md"));
+        assert!(yes("apps/web/.qwen/QWEN.local.md"));
+        assert!(yes(".qwen/skills/review/SKILL.md"));
         assert!(!yes("README.md"));
         assert!(!yes("docs/rules/style.md"));
         assert!(!yes(".claude/settings.json"));
         assert!(!yes(".cursor/rules/run.sh"));
         assert!(!yes("node_modules/pkg/CLAUDE.md"));
+        // Qwen Code's project settings, commands and workflows are not documents;
+        // QWEN.local.md only under .qwen, and no other Markdown directly there
+        assert!(!yes(".qwen/settings.json"));
+        assert!(!yes(".qwen/commands/ship.toml"));
+        assert!(!yes(".qwen/workflows/flow.js"));
+        assert!(!yes(".qwen/skills/review/run.sh"));
+        assert!(!yes(".qwen/memory/MEMORY.md"));
+        assert!(!yes("QWEN.local.md"));
+        assert!(!yes("apps/web/QWEN.local.md"));
+        assert!(!yes(".qwen/notes.md"));
     }
 
     #[test]
@@ -1009,8 +1141,8 @@ mod tests {
         let root = canonicalize(&root).unwrap();
         let encoded: String = root.join("my-app").join("web_ui").to_string_lossy()
             .chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-        assert_eq!(decode_project_dir(&encoded, None), Some(root.join("my-app").join("web_ui")));
-        assert_eq!(decode_project_dir(&format!("{}-nope", encoded), None), None);
+        assert_eq!(decode_project_dir(&encoded, None, false), Some(root.join("my-app").join("web_ui")));
+        assert_eq!(decode_project_dir(&format!("{}-nope", encoded), None, false), None);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1035,21 +1167,64 @@ mod tests {
         let claude = home.join(".claude/projects").join(encoded(&project));
         fs::create_dir_all(&claude).unwrap();
         fs::write(claude.join("a.jsonl"), format!("{{\"type\":\"summary\"}}\n{{\"cwd\":\"{}/sub\"}}\n{{\"cwd\":\"{}\"}}\n", project.display(), project.display())).unwrap();
-        assert_eq!(project_dir_from_transcripts(&claude, &encoded(&project)), Some(project.clone()));
-        assert_eq!(project_dir_from_transcripts(&claude, "-some-other-name"), None);
+        assert_eq!(project_dir_from_transcripts(&claude, &encoded(&project), false), Some(project.clone()));
+        assert_eq!(project_dir_from_transcripts(&claude, "-some-other-name", false), None);
 
         // Without transcripts the walk refuses guarded folders: the cloud folder and Documents stay unlisted
         assert!(guarded(&home.join("Library/CloudStorage"), Some(&home)) && guarded(&home.join("Documents/book"), Some(&home)) && guarded(Path::new("/Volumes/Disk"), Some(&home)));
         assert!(!guarded(&home.join("work"), Some(&home)) && !guarded(&home.join("Library"), Some(&home)));
-        assert_eq!(decode_project_dir(&encoded(&project), Some(&home)), None);
-        assert_eq!(decode_project_dir(&encoded(&home.join("Documents/book")), Some(&home)), None);
+        assert_eq!(decode_project_dir(&encoded(&project), Some(&home), false), None);
+        assert_eq!(decode_project_dir(&encoded(&home.join("Documents/book")), Some(&home), false), None);
 
         // A folder with no permissions next to the way is never examined: the walk still finds its target
         let sibling = home.join("work").join("other");
         fs::create_dir_all(&sibling).unwrap();
         fs::set_permissions(&sibling, fs::Permissions::from_mode(0o000)).unwrap();
-        assert_eq!(decode_project_dir(&encoded(&home.join("work/app")), Some(&home)), Some(home.join("work/app")));
+        assert_eq!(decode_project_dir(&encoded(&home.join("work/app")), Some(&home), false), Some(home.join("work/app")));
         fs::set_permissions(&sibling, fs::Permissions::from_mode(0o755)).unwrap();
         let _ = fs::remove_dir_all(&home);
+    }
+
+    /// MCR-287: a Qwen Code memory belongs to the project its chat records
+    /// name. The chats lie one level deeper than Claude Code's transcripts;
+    /// a name no chat confirms and no folder matches stays about nothing
+    #[cfg(unix)]
+    #[test]
+    fn a_qwen_memory_is_about_the_project_its_chats_name() {
+        let home = std::env::temp_dir().join(format!("mdviewer-qwen-memory-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let project = home.join("work").join("my-app");
+        fs::create_dir_all(&project).unwrap();
+        let home = canonicalize(&home).unwrap();
+        let project = home.join("work/my-app");
+        let encoded = encode_project_dir(&project.to_string_lossy());
+        let chats = home.join(".qwen/projects").join(&encoded).join("chats");
+        fs::create_dir_all(&chats).unwrap();
+        // A session moved into a subfolder: only the folder the project is named after counts
+        fs::write(chats.join("0b8c9630-d8ae-4b6f-a765-44266a0929e0.jsonl"), format!("{{\"type\":\"user\",\"cwd\":\"{}/sub\"}}\n{{\"type\":\"assistant\",\"cwd\":\"{}\"}}\n", project.display(), project.display())).unwrap();
+        assert_eq!(project_dir_from_transcripts(&chats, &encoded, true), Some(project.clone()));
+        assert_eq!(project_dir_from_transcripts(&chats, "-some-other-name", true), None);
+        // The fallback walk finds the folder by its encoded name too, and refuses a name no folder matches
+        assert_eq!(decode_project_dir(&encoded, Some(&home), true), Some(project));
+        assert_eq!(decode_project_dir(&format!("{encoded}-nope"), Some(&home), true), None);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// MCR-287 review: Qwen Code's `sanitizeCwd` lowercases the path on
+    /// Windows before encoding it, so a memory of a folder with a capital
+    /// letter still gets its project there. Pure in the platform, tested here;
+    /// Claude Code's encoding keeps the case on every platform
+    #[test]
+    fn qwen_project_names_on_windows_are_lowercased() {
+        assert_eq!(encode_qwen_project_dir("C:\\Users\\Me\\My-App", true), "c--users-me-my-app");
+        assert_eq!(encode_qwen_project_dir("/Users/Me/My-App", false), "-Users-Me-My-App");
+        // On Windows the lowercased form is accepted, and the exact one too
+        assert!(qwen_project_name_fits("c--users-me-my-app", "C:\\Users\\Me\\My-App", true));
+        assert!(qwen_project_name_fits("C--Users-Me-My-App", "C:\\Users\\Me\\My-App", true));
+        assert!(!qwen_project_name_fits("c--users-me-other", "C:\\Users\\Me\\My-App", true));
+        // Elsewhere the match stays exact, as Claude Code's
+        assert!(qwen_project_name_fits("-Users-Me-My-App", "/Users/Me/My-App", false));
+        assert!(!qwen_project_name_fits("-users-me-my-app", "/Users/Me/My-App", false));
+        assert_eq!(encode_project_dir("C:\\Users\\Me\\My-App"), "C--Users-Me-My-App");
     }
 }

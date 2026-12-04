@@ -74,7 +74,7 @@ export default function SessionDocuments({ folder, active }: { folder: string; a
   if (enabled === false) {
     return <div className="hs-docs-intro">
       <Bot size={28} aria-hidden/>
-      <p>See what the agents in this folder read and write: <code>CLAUDE.md</code> and <code>AGENTS.md</code>, rules, memory, plans, skills and commands, with what changed since you last looked.</p>
+      <p>See what the agents in this folder read and write: <code>CLAUDE.md</code>, <code>AGENTS.md</code> and <code>QWEN.md</code>, rules, memory, plans, skills and commands, with what changed since you last looked.</p>
       <p className="hs-stats-note">Covers the agents' own folders and the folders your sessions work in. Settings, keys and transcripts are never read. You can turn it off again in {AGENT_DOCUMENTS_SETTING}.</p>
       <Button variant="primary" size="sm" onClick={() => enableAgents(agents, reader).catch(e => console.error('Failed to turn on the agent workspace:', e))}>Show agent documents</Button>
     </div>;
@@ -94,12 +94,12 @@ export default function SessionDocuments({ folder, active }: { folder: string; a
       <h3>This folder</h3>
       {docs.home && <p className="hs-stats-note">This folder holds your home folder: the folders below it are other projects, and their documents are not listed here.</p>}
       {groups.folder.length === 0
-        ? <p className="hs-stats-note">No agent documents in this folder: no <code>CLAUDE.md</code>, <code>AGENTS.md</code>, rules, memory, plans or skills.</p>
+        ? <p className="hs-stats-note">No agent documents in this folder: no <code>CLAUDE.md</code>, <code>AGENTS.md</code>, <code>QWEN.md</code>, rules, memory, plans or skills.</p>
         : groups.folder.map(section => <DocumentList key={section.kind} label={section.label} kind={section.kind} entries={section.entries} folder={folder} open={setChosen}/>)}
     </div>
     {groups.own.length > 0 && <div className="hs-docs-group" role="group" aria-label="The agents’ own">
       <h3>The agents’ own</h3>
-      <p className="hs-stats-note">Kept in the agents’ own folders: what Claude Code, Codex and Gemini CLI keep in your home folder.</p>
+      <p className="hs-stats-note">Kept in the agents’ own folders: what Claude Code, Codex, Gemini CLI and Qwen Code keep in your home folder.</p>
       {groups.own.map(section => <DocumentList key={section.kind} label={section.label} kind={section.kind} entries={section.entries} folder={folder} open={setChosen}/>)}
     </div>}
     <p className="hs-stats-note hs-docs-off">Agent MCR reads these while you allow it: stop in {AGENT_DOCUMENTS_SETTING}.</p>

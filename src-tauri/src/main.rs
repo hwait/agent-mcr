@@ -1647,11 +1647,11 @@ mod tests {
     #[test]
     fn agent_files_of_session_folders_open_only_while_the_workspace_is_on() {
         let mut access = Access { agent_workspace: true, session_folders: vec![PathBuf::from("/work/app")], ..Access::default() };
-        for path in ["/work/app/CLAUDE.md", "/work/app/AGENTS.md", "/work/app/.claude/plans/next.md", "/work/app/crates/core/CLAUDE.md", "/work/app/.cursor/rules/api.mdc"] {
+        for path in ["/work/app/CLAUDE.md", "/work/app/AGENTS.md", "/work/app/.claude/plans/next.md", "/work/app/crates/core/CLAUDE.md", "/work/app/.cursor/rules/api.mdc", "/work/app/QWEN.md", "/work/app/.qwen/QWEN.local.md", "/work/app/.qwen/skills/ship/SKILL.md"] {
             assert!(access.can_open(Path::new(path)) && access.can_stat(Path::new(path)), "{path}");
         }
         // Nothing else in the folder, and nothing in a folder no session works in
-        for path in ["/work/app/README.md", "/work/app/src/main.rs", "/work/app/.claude/settings.json", "/work/app/.env", "/work/app/node_modules/x/CLAUDE.md", "/work/other/CLAUDE.md", "/work/application/CLAUDE.md"] {
+        for path in ["/work/app/README.md", "/work/app/src/main.rs", "/work/app/.claude/settings.json", "/work/app/.env", "/work/app/node_modules/x/CLAUDE.md", "/work/other/CLAUDE.md", "/work/application/CLAUDE.md", "/work/app/.qwen/settings.json", "/work/app/.qwen/commands/ship.toml", "/work/app/.qwen/workflows/flow.js", "/work/app/.qwen/memory/MEMORY.md", "/work/app/QWEN.local.md", "/work/app/sub/QWEN.local.md", "/work/app/.qwen/notes.md"] {
             assert!(!access.can_open(Path::new(path)), "{path}");
         }
         assert!(!access.can_list(Path::new("/work/app")) && !access.can_read_image(Path::new("/work/app/logo.png")));
