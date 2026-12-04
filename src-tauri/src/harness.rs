@@ -1114,8 +1114,8 @@ pub struct Attention {
 pub struct Awaited {
     /// What was typed: `notice` (an inbox notice) or `task`, the reason the mark gives
     pub what: String,
-    /// When it was armed, just before the text and its Enter were written:
-    /// the wait time runs from here
+    /// When it was armed, just before its Enter was written: the wait time
+    /// runs from here
     pub since: u64,
     /// The wait time passed while another mark stood: the operator was
     /// notified, and the mark follows once that one goes (`Store::untaken`)
@@ -1182,9 +1182,10 @@ pub struct Tracked {
     /// When its last turn ended
     pub turn_ended: u64,
     /// What the harness typed that the session has not taken yet with a sign
-    /// of its own (MCR-292, `Store::untaken`)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub awaited: Option<Awaited>,
+    /// of its own (MCR-292, `Store::untaken`): at most one notice and one
+    /// task, each with its own time
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub awaits: Vec<Awaited>,
     /// The operator has a line in its input box that is not sent yet, by the
     /// app's word (`operator_draft`, MCR-85): nothing is typed into it meanwhile
     pub draft: bool,
@@ -1957,22 +1958,29 @@ impl Store {
         let wait = self.turn_wait_ms();
         let mut found = Vec::new();
         for (id, t) in self.sessions.iter_mut() {
-            let Some(awaited) = t.awaited.as_mut().filter(|a| now.saturating_sub(a.since) >= wait) else { continue };
-            let text = untaken_text(&awaited.what);
-            let notify = !awaited.told;
-            if t.state == ENDED {
-                t.awaited = None;
-                continue;
-            }
-            if mark_free(&t.attention) {
-                let what = awaited.what.clone();
-                t.awaited = None;
-                t.attention = Some(Attention { kind: "assessment".into(), text: text.into(), since: now, untaken: Some(what), ..Attention::default() });
-            } else {
-                awaited.told = true;
-            }
-            if notify {
-                found.push((id.clone(), label(t), text));
+            // A notice and a task each have their own time (17961, 2)
+            let mut i = 0;
+            while i < t.awaits.len() {
+                let (what, since, told) = { let a = &t.awaits[i]; (a.what.clone(), a.since, a.told) };
+                if now.saturating_sub(since) < wait {
+                    i += 1;
+                    continue;
+                }
+                let text = untaken_text(&what);
+                if t.state == ENDED {
+                    t.awaits.remove(i);
+                    continue;
+                }
+                if mark_free(&t.attention) {
+                    t.awaits.remove(i);
+                    t.attention = Some(Attention { kind: "assessment".into(), text: text.into(), since: now, untaken: Some(what), ..Attention::default() });
+                } else {
+                    t.awaits[i].told = true;
+                    i += 1;
+                }
+                if !told {
+                    found.push((id.clone(), label(t), text));
+                }
             }
         }
         found
@@ -1982,7 +1990,7 @@ impl Store {
     /// the operator was not told yet, or the mark that stood in its way went.
     fn untaken_due(&self, now: u64) -> bool {
         let wait = self.turn_wait_ms();
-        self.sessions.values().any(|t| t.awaited.as_ref().is_some_and(|a| now.saturating_sub(a.since) >= wait && (!a.told || mark_free(&t.attention) || t.state == ENDED)))
+        self.sessions.values().any(|t| t.awaits.iter().any(|a| now.saturating_sub(a.since) >= wait && (!a.told || mark_free(&t.attention) || t.state == ENDED)))
     }
 
     /// Unread messages of a session, oldest first, marked read.
@@ -2645,35 +2653,32 @@ fn mark_free(attention: &Option<Attention>) -> bool {
     attention.as_ref().is_none_or(untaken_mark)
 }
 
-/// Its hooks report each turn start (MCR-292): a typed task is awaited only
-/// there. A Codex that only notifies says nothing until its turn ends, so
-/// any task longer than the wait time would be marked: a false alarm.
-fn reports_turn_starts(t: &Tracked) -> bool {
-    adapter(&t.profile).reports_from_start() || t.own_hooks
+/// Whether a sign can tell that the session took a typed notice or task
+/// (MCR-292). Where its hooks report each turn start (Claude, a Codex with
+/// its own hooks), its turn start takes either. A Codex that only notifies
+/// says nothing until its turn ends, and reads its inbox when its turn gets
+/// there, which may be long after the wait time: neither its tasks nor its
+/// notices are awaited, or a slow agent would be marked (17961, 1). An agent
+/// without state tracking (Antigravity, OpenCode, Pi) has nothing else that
+/// would show it froze: its notice is awaited, and reading its inbox is the sign.
+fn awaits_sign(t: &Tracked, what: &str) -> bool {
+    let agent = adapter(&t.profile);
+    agent.reports_from_start() || t.own_hooks || (what == "notice" && !agent.is_agent() && !agent.is_plain_terminal())
 }
 
 /// Wait for the session's own sign that it took what the harness is about
-/// to type (MCR-292). Armed before the text and its Enter are written, so a
-/// sign that comes before the write returns is not lost. One already
-/// awaited keeps its time, so a further notice never puts the mark off; a
-/// task makes it a task's, whose only sign is a turn start. Returns whether
-/// this armed a new wait.
+/// to type (MCR-292). Armed just before the Enter is written: a turn start
+/// that answers the Enter at once is not lost, and one during the paste
+/// before it (the operator's) does not take it. A notice and a task each
+/// keep their own time: a further notice never puts the notice's mark off,
+/// and a task does not take over a notice's time (17961, 2). Returns
+/// whether this armed a new wait.
 fn arm(tracked: &mut Tracked, what: &str, now: u64) -> bool {
-    if what == "task" && !reports_turn_starts(tracked) {
+    if !awaits_sign(tracked, what) || tracked.awaits.iter().any(|a| a.what == what) {
         return false;
     }
-    match tracked.awaited.as_mut() {
-        Some(a) => {
-            if what == "task" {
-                a.what = what.into();
-            }
-            false
-        }
-        None => {
-            tracked.awaited = Some(Awaited { what: what.into(), since: now, told: false });
-            true
-        }
-    }
+    tracked.awaits.push(Awaited { what: what.into(), since: now, told: false });
+    true
 }
 
 /// A sign of the session's own that it took what was typed (MCR-292): a
@@ -2683,9 +2688,7 @@ fn arm(tracked: &mut Tracked, what: &str, now: u64) -> bool {
 /// never taken by the turn before it. The mark for what it took goes.
 fn took(tracked: &mut Tracked, turn_start: bool) {
     let takes = |what: &str| turn_start || what != "task";
-    if tracked.awaited.as_ref().is_some_and(|a| takes(&a.what)) {
-        tracked.awaited = None;
-    }
+    tracked.awaits.retain(|a| !takes(&a.what));
     if tracked.attention.as_ref().is_some_and(|a| untaken_mark(a) && a.untaken.as_deref().is_some_and(takes)) {
         tracked.attention = None;
     }
@@ -4832,7 +4835,7 @@ impl Harness {
     }
 
     /// `deliver`, and wait for the session's sign that it took it (`what`:
-    /// `notice` or `task`, MCR-292): armed just before the text is written.
+    /// `notice` or `task`, MCR-292): armed just before its Enter is written.
     fn deliver_awaiting(&self, session: &str, text: &str, what: Option<&str>) -> Result<(), String> {
         let clean: String = text.chars().filter(|c| *c != '\x1b').collect();
         let agent = lock(&self.store).sessions.get(session).is_some_and(|t| adapter(&t.profile).is_agent());
@@ -4851,8 +4854,8 @@ impl Harness {
 
     /// `submit`, for the harness's own input (`deliver`: a task or a notice)
     /// when `own` is set. With `awaits`, the session's sign that it took the
-    /// text is awaited from before its first write (`arm`, MCR-292), and no
-    /// longer if the write fails.
+    /// text is awaited from just before its Enter (`arm`, MCR-292), and no
+    /// longer if that write fails.
     fn submit_as(&self, session: &str, text: &str, own: bool, awaits: Option<&str>) -> Result<(), String> {
         // From the text to its Enter nobody else writes there (MCR-97)
         let writer = self.writer(session);
@@ -4872,28 +4875,37 @@ impl Harness {
         }
         // Agents always turn it on, and their old output may have left the scrollback
         let agent = lock(&self.store).sessions.get(session).is_some_and(|t| adapter(&t.profile).is_agent());
-        // The prompt that follows is the harness's own, not the operator's
-        // answer. What it awaits is armed in the same change, before any
-        // write: a turn start that answers the Enter at once is not lost
-        let armed = self.update(|s| {
-            let t = s.sessions.get_mut(session)?;
-            let now = now_ms();
-            t.injected = now;
-            awaits.filter(|what| arm(t, what, now)).map(|_| now)
+        // The prompt that follows is the harness's own, not the operator's answer
+        self.update(|s| {
+            if let Some(t) = s.sessions.get_mut(session) {
+                t.injected = now_ms();
+            }
         });
         let bracketed = agent || runner::snapshot(&runner_socket(&self.dir), session).is_ok_and(|bytes| wants_bracketed_paste(&bytes));
         let writes = submit_writes(text, bracketed);
+        let enter = writes.len() - 1;
+        let mut armed = None;
         let written = writes.iter().enumerate().try_for_each(|(i, data)| {
             if i > 0 {
                 std::thread::sleep(Duration::from_millis(250));
             }
+            // What it awaits is armed just before the Enter (17961, 3): a turn
+            // start that answers the Enter at once is not lost (17958, 2), and
+            // one during the paste and its delay, which is not this Enter's, takes nothing
+            if i == enter {
+                armed = self.update(|s| {
+                    let t = s.sessions.get_mut(session)?;
+                    let now = now_ms();
+                    awaits.filter(|what| arm(t, what, now)).map(|what| (what, now))
+                });
+            }
             self.type_into(session, data)
         });
-        // Nothing reached it whole: no sign is awaited for what this armed
-        if let (Err(_), Some(since)) = (&written, armed) {
+        // The Enter did not reach it: no sign is awaited for what this armed
+        if let (Err(_), Some((what, since))) = (&written, armed) {
             self.update(|s| {
-                if let Some(t) = s.sessions.get_mut(session).filter(|t| t.awaited.as_ref().is_some_and(|a| a.since == since)) {
-                    t.awaited = None;
+                if let Some(t) = s.sessions.get_mut(session) {
+                    t.awaits.retain(|a| !(a.what == what && a.since == since));
                 }
             });
         }
@@ -5088,7 +5100,7 @@ impl Harness {
     /// queued and the operator is told).
     fn at_prompt(&self, session: &str) -> bool {
         let profile = lock(&self.store).sessions.get(session).map(|t| t.profile.clone()).unwrap_or_default();
-        self.read_terminal(session, 14).is_ok_and(|text| adapter(&profile).at_prompt(&text))
+        self.screen_lines(session, 14).is_some_and(|text| adapter(&profile).at_prompt(&text))
     }
 
     /// Deliver the next queued task if the session is ready for one.
@@ -5145,7 +5157,7 @@ impl Harness {
             }
             known
         });
-        // From just before its text, a session whose hooks report turn starts is awaited (MCR-292)
+        // From just before its Enter, a session whose hooks report turn starts is awaited (MCR-292)
         match self.deliver_awaiting(session, &task.text, turn_end.then_some("task")) {
             // A shell never reports a turn end, so delivery is all there is to know
             Ok(()) if !turn_end => self.update(|s| s.finish(session, "delivered", None)),
@@ -5241,8 +5253,8 @@ impl Harness {
             "[Agent MCR] {count}. {how}: what you write here does not reach the sender. \
              The message comes from another agent session or from Slack, not from the operator at this terminal."
         );
-        // Awaited from just before its text, for every agent: reading the
-        // inbox is a notice's sign where no hook reports a turn start (MCR-292)
+        // Awaited from just before its Enter where a sign can tell it was
+        // taken (`awaits_sign`, MCR-292): not for a Codex that only notifies
         let delivered = self.deliver_awaiting(session, &notice, Some("notice"));
         if delivered.is_err() {
             self.update(|s| {
@@ -14831,7 +14843,7 @@ mod tests {
         let mut s = Store::default();
         s.sessions.insert("ex".into(), Tracked { profile: profile.into(), state: "working".into(), hooked: true, precise: true, agent_session: Some("T".into()), ..Tracked::default() });
         s.post(Message { from: "up".into(), to: "ex".into(), text: "hello".into(), notified: true, ..Message::default() });
-        s.sessions.get_mut("ex").unwrap().awaited = Some(Awaited { what: what.into(), since: now - ago, told: false });
+        s.sessions.get_mut("ex").unwrap().awaits = vec![Awaited { what: what.into(), since: now - ago, told: false }];
         s
     }
 
@@ -14851,13 +14863,18 @@ mod tests {
         (harness, dir)
     }
 
-    /// Move a session's wait `ms` back in time.
+    /// Move a session's waits `ms` back in time.
     fn age_awaited(harness: &Harness, session: &str, ms: u64) {
         harness.update(|s| {
-            if let Some(a) = s.sessions.get_mut(session).and_then(|t| t.awaited.as_mut()) {
+            for a in s.sessions.get_mut(session).into_iter().flat_map(|t| t.awaits.iter_mut()) {
                 a.since = a.since.saturating_sub(ms);
             }
         });
+    }
+
+    /// What a session awaits, in the order it was armed.
+    fn awaited(t: &Tracked) -> Vec<&str> {
+        t.awaits.iter().map(|a| a.what.as_str()).collect()
     }
 
     #[test]
@@ -14865,7 +14882,7 @@ mod tests {
         let now = now_ms();
         let wait = Store::default().turn_wait_ms();
         assert_eq!(wait, TURN_WAIT_DEFAULT_S * 1000);
-        let awaited = |s: &Store| s.sessions["ex"].awaited.is_some();
+        let awaited = |s: &Store| !s.sessions["ex"].awaits.is_empty();
         // Within the wait time nothing happens, however slow the agent is
         let mut s = awaiting("claude", "notice", now, wait - 1);
         assert!(s.untaken(now).is_empty());
@@ -14931,7 +14948,7 @@ mod tests {
     }
 
     #[test]
-    fn the_wait_is_armed_before_the_write_so_a_turn_start_at_the_enter_counts_and_an_old_turn_takes_nothing() {
+    fn the_wait_is_armed_at_the_enter_so_a_turn_start_at_it_counts_and_one_during_the_paste_or_an_old_turn_takes_nothing() {
         let (harness, dir) = untaken_harness("untaken-boundary");
         let wait = lock(&harness.store).turn_wait_ms();
         let tracked = || lock(&harness.store).sessions["ex"].clone();
@@ -14944,15 +14961,15 @@ mod tests {
         message();
         let saw = seen.clone();
         during(Box::new(move |s: &mut Store, data: &str| {
-            saw.lock().unwrap().push((data.to_string(), s.sessions["ex"].awaited.is_some()));
+            saw.lock().unwrap().push((data.to_string(), !s.sessions["ex"].awaits.is_empty()));
             if data == "\r" {
                 apply_hook(s, "ex", "UserPromptSubmit", &json!({"session_id": "T"}));
             }
         }));
         harness.nudge("ex");
-        // Armed before the text and before the Enter
-        assert_eq!(seen.lock().unwrap().iter().map(|(_, armed)| *armed).collect::<Vec<_>>(), [true, true]);
-        assert!(tracked().awaited.is_none());
+        // Armed at the Enter, not at the paste before it (17961, 3)
+        assert_eq!(seen.lock().unwrap().iter().map(|(_, armed)| *armed).collect::<Vec<_>>(), [false, true]);
+        assert!(tracked().awaits.is_empty());
         age_awaited(&harness, "ex", wait);
         harness.check_notices();
         assert!(tracked().attention.is_none(), "a normal wake gets no mark");
@@ -14963,9 +14980,26 @@ mod tests {
         message();
         *lock(&harness.during_write) = None;
         harness.nudge("ex");
-        assert!(tracked().awaited.is_some());
+        assert_eq!(awaited(&tracked()), ["notice"]);
         harness.update(|s| apply_hook(s, "ex", "UserPromptSubmit", &json!({"session_id": "T"})));
-        assert!(tracked().awaited.is_none());
+        assert!(tracked().awaits.is_empty());
+
+        // 2b. A turn starts during the paste and its 250 ms delay, before the
+        // Enter: the operator's, not this Enter's, so it takes nothing, and
+        // the notice is still awaited after the Enter (17961, 3)
+        harness.update(|s| s.take_unread("ex"));
+        harness.update(|s| s.set_state("ex", "idle"));
+        message();
+        during(Box::new(|s: &mut Store, data: &str| {
+            if data != "\r" {
+                apply_hook(s, "ex", "UserPromptSubmit", &json!({"session_id": "T"}));
+            }
+        }));
+        harness.nudge("ex");
+        *lock(&harness.during_write) = None;
+        assert_eq!(awaited(&tracked()), ["notice"]);
+        harness.update(|s| apply_hook(s, "ex", "UserPromptSubmit", &json!({"session_id": "T"})));
+        assert!(tracked().awaits.is_empty());
 
         // 3. The turn before the Enter sends its tool use and its end during
         // the text and after the Enter: a swallowed notice stays awaited and is
@@ -14985,7 +15019,7 @@ mod tests {
             apply_hook(s, "ex", "PostToolUse", &json!({"session_id": "T"}));
             apply_hook(s, "ex", "Stop", &json!({"session_id": "T"}));
         });
-        assert_eq!(tracked().awaited.map(|a| a.what), Some("notice".into()));
+        assert_eq!(awaited(&tracked()), ["notice"]);
         age_awaited(&harness, "ex", wait);
         harness.check_notices();
         assert_eq!(tracked().attention.and_then(|a| a.untaken), Some("notice".into()));
@@ -15002,9 +15036,9 @@ mod tests {
             }
         }));
         harness.pump("ex");
-        assert_eq!(tracked().awaited.map(|a| a.what), Some("task".into()));
+        assert_eq!(awaited(&tracked()), ["task"]);
         harness.update(|s| apply_hook(s, "ex", "UserPromptSubmit", &json!({"session_id": "T"})));
-        assert!(tracked().awaited.is_none());
+        assert!(tracked().awaits.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -15028,16 +15062,16 @@ mod tests {
 
         harness.nudge("ex");
         assert_eq!(typed(), 2);
-        assert_eq!(tracked().awaited.map(|a| a.what), Some("notice".into()));
+        assert_eq!(awaited(&tracked()), ["notice"]);
         // A further notice keeps the time of the first (17942, 3)
-        let since = tracked().awaited.unwrap().since;
+        let since = tracked().awaits[0].since;
         edit(&|t| assert!(!arm(t, "notice", now_ms())));
-        assert_eq!(tracked().awaited.unwrap().since, since);
+        assert_eq!(tracked().awaits.iter().map(|a| a.since).collect::<Vec<_>>(), [since]);
         // A slow start: nothing happens
         age_awaited(&harness, "ex", wait - 5_000);
         let before = unchanged();
         harness.check_notices();
-        assert!(tracked().awaited.is_some() && tracked().attention.is_none());
+        assert!(!tracked().awaits.is_empty() && tracked().attention.is_none());
         assert_eq!(unchanged(), before);
 
         // The wait time passes without a sign: the mark, with its own typed
@@ -15046,7 +15080,7 @@ mod tests {
         harness.check_notices();
         assert_eq!(unchanged(), before);
         let t = tracked();
-        assert!(t.awaited.is_none());
+        assert!(t.awaits.is_empty());
         let a = t.attention.unwrap();
         assert_eq!((a.kind.as_str(), a.text.as_str(), a.untaken.as_deref()), ("assessment", NOTICE_UNTAKEN, Some("notice")));
         // The same words without the reason are not that mark (17958, 5)
@@ -15070,7 +15104,7 @@ mod tests {
         });
         harness.pump("ex");
         assert!(lock(&harness.typed).as_ref().unwrap().iter().any(|(_, d)| d.contains("Validate MCR-292")));
-        assert_eq!(tracked().awaited.map(|a| a.what), Some("task".into()));
+        assert_eq!(awaited(&tracked()), ["task"]);
         age_awaited(&harness, "ex", wait);
         let before = unchanged();
         assert_eq!((before.0.as_str(), before.5[0].1.as_str()), ("working", "working"));
@@ -15091,14 +15125,14 @@ mod tests {
         assert!(s.untaken_due(now));
         assert_eq!(s.untaken(now).iter().map(|(_, _, text)| *text).collect::<Vec<_>>(), [TASK_UNTAKEN]);
         assert_eq!(s.sessions["ex"].attention, Some(prompt.clone()));
-        assert!(s.sessions["ex"].awaited.as_ref().is_some_and(|a| a.told));
+        assert!(s.sessions["ex"].awaits.iter().all(|a| a.told) && !s.sessions["ex"].awaits.is_empty());
         assert!(!s.untaken_due(now) && s.untaken(now).is_empty());
         // The prompt goes: the mark follows, without a second notification
         s.sessions.get_mut("ex").unwrap().attention = None;
         assert!(s.untaken_due(now));
         assert!(s.untaken(now).is_empty());
         assert_eq!(s.sessions["ex"].attention.as_ref().and_then(|a| a.untaken.as_deref()), Some("task"));
-        assert!(s.sessions["ex"].awaited.is_none());
+        assert!(s.sessions["ex"].awaits.is_empty());
         // A sign while the other mark stands: no mark follows
         let mut s = awaiting("claude", "notice", now, wait);
         s.sessions.get_mut("ex").unwrap().attention = Some(prompt);
@@ -15146,57 +15180,104 @@ mod tests {
         assert!(marked());
         // Its own turn start takes the task and the notice's mark
         harness.update(|s| apply_hook(s, "ex", "UserPromptSubmit", &json!({"session_id": "T"})));
-        assert!(!marked() && tracked().awaited.is_none());
+        assert!(!marked() && tracked().awaits.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn an_antigravity_notice_and_a_notify_only_codex_notice_are_awaited_a_notify_only_codex_task_is_not() {
+    fn an_antigravity_notice_is_awaited_through_nudge_and_a_notify_only_codex_gets_no_mark_however_slow() {
         let dir = std::env::temp_dir().join(format!("agent-mcr-untaken-agy-{}", runner::random_id()));
         let harness = Harness::open(&dir);
         *lock(&harness.typed) = Some(Vec::new());
         let wait = lock(&harness.store).turn_wait_ms();
-        // A frozen Antigravity still shows its input box: each message types a
-        // notice, and the first one's time stands (17958, 3; 17942, 3)
+        let enters = |id: &str| lock(&harness.typed).as_ref().unwrap().iter().filter(|(to, d)| to == id && d == "\r").count();
+        let message = |to: &str| harness.update(|s| s.post(Message { from: "up".into(), to: to.into(), text: "one".into(), ..Message::default() }));
+        // A frozen Antigravity still shows its input box: `nudge` claims each
+        // message and types its notice, which is awaited, and the first one's
+        // time stands (17958, 3; 17942, 3; 17961, 4)
         harness.update(|s| {
             s.sessions.insert("agy".into(), Tracked { profile: "antigravity".into(), state: "unknown".into(), ..Tracked::default() });
-            s.post(Message { from: "up".into(), to: "agy".into(), text: "one".into(), ..Message::default() });
         });
-        // What `nudge` does once the screen shows the input box (`at_prompt`
-        // reads the runner's screen, which a test has not): the notice is
-        // typed and awaited, for an agent without hooks too
-        let notice = "[Agent MCR] New message in your inbox";
-        assert!(harness.deliver_awaiting("agy", notice, Some("notice")).is_ok());
+        lock(&harness.shown).insert("agy".into(), "\n> \n? for shortcuts\n".into());
         let agy = || lock(&harness.store).sessions["agy"].clone();
-        let since = agy().awaited.map(|a| (a.what, a.since));
-        assert_eq!(since.as_ref().map(|(what, _)| what.as_str()), Some("notice"));
+        message("agy");
+        harness.nudge("agy");
+        assert_eq!(enters("agy"), 1);
+        assert_eq!(awaited(&agy()), ["notice"]);
+        let since = agy().awaits[0].since;
         age_awaited(&harness, "agy", wait - 10_000);
-        assert!(harness.deliver_awaiting("agy", notice, Some("notice")).is_ok());
-        assert_eq!(lock(&harness.typed).as_ref().unwrap().iter().filter(|(id, d)| id == "agy" && d == "\r").count(), 2);
-        assert_eq!(agy().awaited.map(|a| a.since + wait - 10_000), since.map(|(_, since)| since));
+        message("agy");
+        harness.nudge("agy");
+        assert_eq!(enters("agy"), 2);
+        assert_eq!(agy().awaits.iter().map(|a| a.since + wait - 10_000).collect::<Vec<_>>(), [since]);
         age_awaited(&harness, "agy", 10_000);
         harness.check_notices();
         assert_eq!(agy().attention.and_then(|a| a.untaken), Some("notice".into()));
+        assert_eq!(agy().state, "unknown");
         // Its sign is reading the inbox
-        harness.update(|s| s.take_unread("agy"));
+        assert_eq!(harness.update(|s| s.take_unread("agy")).len(), 2);
         assert!(agy().attention.is_none());
 
-        // A Codex that only notifies: a notice is awaited until it reads its
-        // inbox (its turn end is no sign); a task is not awaited at all, since
-        // every task longer than the wait time would be marked
+        // A Codex that only notifies takes the notice, thinks past the wait
+        // time, then reads its inbox: no mark at any point, since it says
+        // nothing at its turn start (17961, 1). Its tasks are not awaited either
         harness.update(|s| {
-            let t = s.sessions.entry("cx".into()).or_insert_with(|| Tracked { profile: "codex".into(), state: "idle".into(), hooked: true, precise: true, agent_session: Some("T".into()), ..Tracked::default() });
-            assert!(!arm(t, "task", 1) && t.awaited.is_none());
-            assert!(arm(t, "notice", 1));
-            apply_hook(s, "cx", "codex-notify", &json!({"type": "agent-turn-complete", "thread-id": "T"}));
-            assert!(s.sessions["cx"].awaited.is_some());
-            s.take_unread("cx");
-            assert!(s.sessions["cx"].awaited.is_none());
-            // With its own hooks it reports each turn start: a task is awaited
-            let t = s.sessions.get_mut("cx").unwrap();
-            t.own_hooks = true;
-            assert!(arm(t, "task", 1));
+            s.sessions.insert("cx".into(), Tracked { profile: "codex".into(), state: "idle".into(), hooked: true, precise: true, agent_session: Some("T".into()), ..Tracked::default() });
         });
+        let cx = || lock(&harness.store).sessions["cx"].clone();
+        message("cx");
+        harness.nudge("cx");
+        assert_eq!(enters("cx"), 1);
+        assert!(cx().awaits.is_empty());
+        age_awaited(&harness, "cx", wait * 2);
+        harness.check_notices();
+        assert!(cx().attention.is_none());
+        harness.update(|s| apply_hook(s, "cx", "codex-notify", &json!({"type": "agent-turn-complete", "thread-id": "T"})));
+        harness.check_notices();
+        assert_eq!(harness.update(|s| s.take_unread("cx")).len(), 1);
+        assert!(cx().attention.is_none());
+        harness.update(|s| {
+            let t = s.sessions.get_mut("cx").unwrap();
+            assert!(!arm(t, "task", 1) && !arm(t, "notice", 1) && t.awaits.is_empty());
+            // With its own hooks it reports each turn start: both are awaited
+            t.own_hooks = true;
+            assert!(arm(t, "notice", 1) && arm(t, "task", 1));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_task_typed_while_a_notice_waits_gets_its_own_wait_time_and_the_notice_keeps_its_own() {
+        let (harness, dir) = untaken_harness("untaken-task-time");
+        let tracked = || lock(&harness.store).sessions["ex"].clone();
+        let wait = lock(&harness.store).turn_wait_ms();
+        assert_eq!(wait, 300_000);
+        harness.update(|s| s.post(Message { from: "up".into(), to: "ex".into(), text: "hello".into(), ..Message::default() }));
+        harness.nudge("ex");
+        assert_eq!(awaited(&tracked()), ["notice"]);
+        // The notice has waited 299 s when a task is typed (17961, 2)
+        age_awaited(&harness, "ex", 299_000);
+        harness.update(|s| {
+            s.set_state("ex", "idle");
+            s.add_task_for_test("ex", "Validate MCR-292");
+        });
+        harness.pump("ex");
+        assert_eq!(awaited(&tracked()), ["notice", "task"]);
+        // 2 s later: the notice's time is up, the task's is not
+        age_awaited(&harness, "ex", 2_000);
+        harness.check_notices();
+        let t = tracked();
+        assert_eq!(t.attention.as_ref().and_then(|a| a.untaken.as_deref()), Some("notice"));
+        assert_eq!(awaited(&t), ["task"]);
+        assert!(now_ms().saturating_sub(t.awaits[0].since) < 10_000);
+        // The task's own wait time passes: its mark
+        age_awaited(&harness, "ex", wait);
+        harness.check_notices();
+        assert_eq!(tracked().attention.and_then(|a| a.untaken), Some("task".into()));
+        assert!(tracked().awaits.is_empty());
+        // The task's turn start takes both
+        harness.update(|s| apply_hook(s, "ex", "UserPromptSubmit", &json!({"session_id": "T"})));
+        assert!(tracked().attention.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
