@@ -846,6 +846,33 @@ impl Indexed {
                     self.session.tool_event(at, "result", text, None, fact);
                 }
             }
+            "system" => {
+                // A subagent's model response is written only as telemetry
+                // (MCR-287 review): its usage belongs to the session's totals
+                // and per-model totals, never to its context, turns, events or
+                // status. The counts hold the same parts rule as usageMetadata
+                // (verified on real records: cached ≤ input, thoughts ≤ output,
+                // total = input + output). A response without subagent_id is
+                // the main chain's, already counted from its assistant record
+                if r["subtype"].as_str() != Some("ui_telemetry") {
+                    return;
+                }
+                let event = &r["systemPayload"]["uiEvent"];
+                if event["event.name"].as_str() != Some("qwen-code.api_response")
+                    || !event["subagent_id"].as_str().is_some_and(|s| !s.is_empty())
+                {
+                    return;
+                }
+                let n = |k: &str| event[k].as_u64().unwrap_or(0);
+                let usage = Usage {
+                    input: n("input_token_count"),
+                    cached: n("cached_content_token_count"),
+                    cache_write: 0,
+                    output: n("output_token_count"),
+                    reasoning: n("thoughts_token_count"),
+                };
+                self.usage(strv(event, "response_id"), usage, strv(event, "model"));
+            }
             _ => {}
         }
     }
@@ -950,14 +977,22 @@ impl Indexed {
             struct RecordType {
                 #[serde(rename = "type")]
                 kind: String,
+                #[serde(default)]
+                subtype: String,
             }
             let relevant = match self.session.provider.as_str() {
                 "claude" => serde_json::from_slice::<RecordType>(&line)
                     .map(|r| r.kind == "assistant" || r.kind == "user" || r.kind == "summary")
                     .unwrap_or(true),
-                // Qwen Code's system snapshots and telemetry carry no figures
+                // Qwen Code's system snapshots carry no figures; its telemetry
+                // holds the subagents' usage (MCR-287 review)
                 "qwen" => serde_json::from_slice::<RecordType>(&line)
-                    .map(|r| r.kind == "assistant" || r.kind == "user" || r.kind == "tool_result")
+                    .map(|r| {
+                        r.kind == "assistant"
+                            || r.kind == "user"
+                            || r.kind == "tool_result"
+                            || (r.kind == "system" && r.subtype == "ui_telemetry")
+                    })
                     .unwrap_or(true),
                 _ => true,
             };
@@ -1838,6 +1873,50 @@ mod tests {
         let err = i.session.events.iter().find(|e| e.kind == "result" && e.fact.as_ref().is_some_and(|f| f.call_id == "call-r3")).unwrap();
         assert_eq!(err.fact.as_ref().unwrap().explicit_error, Some(true));
     }
+    /// MCR-287 review: a subagent's model response is written only as
+    /// telemetry. Its usage joins the session's totals and per-model totals,
+    /// deduplicated by response_id, and touches nothing else: no context,
+    /// turns, events or status. A telemetry record without subagent_id is the
+    /// main chain's, already counted from its assistant record. Words are synthetic
+    #[test]
+    fn qwen_subagent_usage_comes_from_telemetry_into_the_totals_only() {
+        let mut i = Indexed::new(Path::new("q.jsonl"), "qwen");
+        let tele = |rid: &str, sub: Option<&str>, input: u64, cached: u64, output: u64, thoughts: u64| {
+            let mut event = json!({"event.name":"qwen-code.api_response","response_id":rid,"model":"qwen4-max","status_code":200,
+                "input_token_count":input,"cached_content_token_count":cached,"output_token_count":output,"thoughts_token_count":thoughts,"total_token_count":input+output,
+                "response_text":"words that are never kept"});
+            if let Some(s) = sub {
+                event["subagent_id"] = json!(s);
+                event["subagent_name"] = json!("worker");
+            }
+            json!({"type":"system","subtype":"ui_telemetry","uuid":format!("t-{rid}"),"timestamp":"2026-01-01T10:00:00Z","systemPayload":{"uiEvent":event}})
+        };
+        i.row(json!({"type":"assistant","uuid":"r1","timestamp":"2026-01-01T10:00:00Z","cwd":"/work","model":"qwen3-coder-plus","contextWindowSize":1_000_000,
+            "usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":0,"candidatesTokenCount":10,"thoughtsTokenCount":4,"totalTokenCount":110},
+            "message":{"role":"model","parts":[{"text":"an answer"}]}}));
+        // The main chain's own telemetry: never counted, the assistant record holds it
+        i.row(tele("resp-main-1", None, 100, 0, 10, 4));
+        i.row(tele("resp-empty", Some(""), 999, 0, 9, 0));
+        // Two subagent responses; the first reported twice counts once
+        i.row(tele("resp-sub-1", Some("s1"), 73_413, 0, 1_437, 1_068));
+        i.row(tele("resp-sub-1", Some("s1"), 73_413, 0, 1_437, 1_068));
+        i.row(tele("resp-sub-2", Some("s1"), 74_896, 73_407, 97, 33));
+        // Other events and snapshots say nothing of usage
+        i.row(json!({"type":"system","subtype":"ui_telemetry","systemPayload":{"uiEvent":{"event.name":"qwen-code.tool_call","subagent_id":"s1","input_token_count":999}}}));
+        i.row(json!({"type":"system","subtype":"file_history_snapshot","systemPayload":{"uiEvent":{"event.name":"qwen-code.api_response","subagent_id":"s1","input_token_count":999}}}));
+        let u = &i.session.usage;
+        assert_eq!((u.input, u.cached, u.output, u.reasoning, u.cache_write), (148_409, 73_407, 1_544, 1_105, 0), "cached and thoughts are parts, never added again");
+        assert_eq!(i.session.models.get("qwen4-max").map(|m| (m.input, m.cached, m.output, m.reasoning)), Some((148_309, 73_407, 1_534, 1_101)));
+        assert_eq!(i.session.models.get("qwen3-coder-plus").map(|m| m.input), Some(100));
+        // The context, the events and the status are the assistant record's alone
+        let ctx = &i.session.context;
+        assert_eq!((ctx.first, ctx.peak, ctx.now, ctx.window, ctx.compactions, ctx.cold_wakeups), (100, 100, 100, 1_000_000, 0, 0));
+        assert_eq!(i.session.status, "idle");
+        assert!(i.session.tools.is_empty());
+        let kinds: Vec<&str> = i.session.events.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, ["assistant"]);
+        assert!(i.session.events.iter().all(|e| !e.text.contains("words that are never kept")));
+    }
     #[test]
     fn qwen_scan_indexes_only_the_chats_conversations() {
         let home = std::env::temp_dir().join(format!("mdviewer-qwen-scan-{}", std::process::id()));
@@ -1847,6 +1926,8 @@ mod tests {
         let id = "1b8c9630-d8ae-4b6f-a765-44266a0929e0";
         let row = json!({"type":"user","uuid":"u1","sessionId":id,"timestamp":"2026-01-01T10:00:00Z","cwd":"/work/app","message":{"role":"user","parts":[{"text":"Fix the login bug"}]}});
         append(&chats.join(format!("{id}.jsonl")), row.clone());
+        // The read path parses telemetry too: a subagent's usage reaches the totals
+        append(&chats.join(format!("{id}.jsonl")), json!({"type":"system","subtype":"ui_telemetry","uuid":"t1","timestamp":"2026-01-01T10:00:01Z","systemPayload":{"uiEvent":{"event.name":"qwen-code.api_response","response_id":"resp-sub-1","subagent_id":"s1","model":"qwen4-max","input_token_count":500,"cached_content_token_count":0,"output_token_count":20,"thoughts_token_count":5}}}));
         append(&chats.join("notes.jsonl"), row.clone());
         append(&chats.join("subagents/0b8c9630-d8ae-4b6f-a765-44266a0929e0/2b8c9630-d8ae-4b6f-a765-44266a0929e0.jsonl"), row);
         let mut index = Index::default();
@@ -1854,6 +1935,7 @@ mod tests {
         let qwen: Vec<&Session> = s.sessions.iter().filter(|x| x.provider == "qwen").collect();
         assert_eq!(qwen.len(), 1, "only the conversation under chats, not a note or a subagent's file");
         assert_eq!((qwen[0].id.as_str(), qwen[0].origin.as_str(), qwen[0].title.as_str()), (id, "human", "Fix the login bug"));
+        assert_eq!((qwen[0].usage.input, qwen[0].usage.output), (500, 20));
         let _ = fs::remove_dir_all(&home);
     }
     #[test]
