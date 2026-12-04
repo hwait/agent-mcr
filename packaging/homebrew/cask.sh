@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Prints Casks/agent-mcr.rb for lambda-house/homebrew-tap (MCR-251; the
 # design is Jira MCR-251 comments 17701, 17705 and 17707). The release
-# workflow runs it; nobody edits the cask in the tap by hand.
+# workflow runs it; nobody edits the cask in the tap by hand. From 0.2.3 on
+# the disk image is signed with a Developer ID and notarized (MCR-9), so the
+# cask says nothing about Gatekeeper.
 #
 #   cask.sh <version> <sha256 of Agent-MCR_<version>_aarch64.dmg>
 #
@@ -71,16 +73,11 @@ cask "agent-mcr" do
       ]
 
   caveats <<~EOS
-    Agent MCR is a preview. It is not notarized by Apple yet, so macOS
-    refuses to open it at first and may refuse again after an upgrade.
-    Open it once, then allow it in System Settings > Privacy & Security >
-    "Open Anyway" and enter your login password. Or, from a terminal:
-      xattr -dr com.apple.quarantine "#{appdir}/Agent MCR.app"
-
-    Agent MCR asks before it starts its background processes. Uninstalling
-    leaves them and their sessions running: first end your sessions and
-    choose Remove background items in Settings > Harnesses > Background
-    processes. To remove the settings and session history as well:
+    Agent MCR is a preview. It asks before it starts its background
+    processes. Uninstalling leaves them and their sessions running: first
+    end your sessions and choose Remove background items in Settings >
+    Harnesses > Background processes. To remove the settings and session
+    history as well:
       brew uninstall --zap agent-mcr
   EOS
 end
