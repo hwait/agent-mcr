@@ -68,20 +68,26 @@ staged="$work/stage/Agent MCR.app"
 ditto "$app" "$staged"
 xattr -cr "$staged"
 
-# Waits for Apple's answer. notarytool exits 0 for a refusal too, so the
-# status decides; a refusal's log says which file and why.
+# Submits a file and waits up to 30 minutes for Apple's answer. The
+# submission's id is read first, so a wait that runs out still names it:
+# `notarytool submit --wait` prints nothing on its standard output then. A
+# refusal's log says which file and why.
 notarize() {
-  local file=$1 answer id status
-  answer=$(xcrun notarytool submit "$file" "${notary[@]}" --wait --timeout 30m --output-format json) || true
-  id=$(plutil -extract id raw -o - - <<<"$answer" 2>/dev/null) || id=
-  status=$(plutil -extract status raw -o - - <<<"$answer" 2>/dev/null) || status=
-  echo "notarytool: $(basename "$file"): ${status:-no answer} ${id:+($id)}"
-  if [ "$status" != Accepted ]; then
-    if [ -n "$id" ]; then
+  local file=$1 id status
+  id=$(xcrun notarytool submit "$file" "${notary[@]}" --output-format json | plutil -extract id raw -o - -)
+  [ -n "$id" ] || fail "Apple's notary service did not take $(basename "$file")"
+  echo "notarytool: $(basename "$file") is submission $id; waiting for Apple"
+  xcrun notarytool wait "$id" "${notary[@]}" --timeout 30m > /dev/null 2>&1 || true
+  status=$(xcrun notarytool info "$id" "${notary[@]}" --output-format json | plutil -extract status raw -o - -) || status=
+  echo "notarytool: $(basename "$file"): ${status:-no answer}"
+  case $status in
+    Accepted) ;;
+    "In Progress")
+      fail "Apple has not answered within 30 minutes: submission $id of $(basename "$file") is still in progress. A team's first submissions can take hours. \`xcrun notarytool info $id\` says when it is done; then run this again." ;;
+    *)
       xcrun notarytool log "$id" "${notary[@]}" >&2 || true
-    fi
-    fail "Apple did not notarize $(basename "$file"): ${status:-no answer}"
-  fi
+      fail "Apple did not notarize $(basename "$file"): ${status:-no answer}" ;;
+  esac
 }
 
 # Gatekeeper's own answer, as a Mac that downloaded the file gives it
