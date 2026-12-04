@@ -1,5 +1,34 @@
 # Changelog
 
+## Agent MCR 0.2.3 (2026-12-04)
+
+### Signed and notarized (macOS)
+
+- The macOS app and its disk image are signed with an Apple Developer ID and notarized by Apple, and both carry their notarization ticket. macOS opens Agent MCR after its usual question about an app downloaded from the internet, also on a Mac that is offline; the **Open Anyway** step of the earlier previews is gone, and the cask no longer prints its Gatekeeper note.
+- After the upgrade from an earlier preview to 0.2.3, macOS may ask once more whether Agent MCR may use each stored sign-in it reads (memory and Slack, if you connected them). The earlier previews asked this after every upgrade.
+- The release workflow signs in the job that publishes, after the owner's approval; the job that builds the app has no certificate. The disk image is now made from the signed app, so it has no volume icon. `SHA256SUMS` is attested beside the two files.
+- The Windows installer is still not code-signed.
+
+### Starting a session without its agent
+
+- When Claude Code or Codex is not installed, starting a session no longer ends in a pane that dies with `command not found`. The app checks for the agent before a start; a session that exits at once because its agent is missing shows the same install panel in its pane.
+- The install panel shows the agent's official install line. **Install for me** runs it in a visible terminal pane, only after a click; when it succeeds, the panel checks again and offers **Start here**. **Copy commands**, the install guide and **Check again** are there too. Installers that edit your shell profile are offered for copying only.
+- When the agent is installed in a known place that your PATH misses, the panel shows the line to add to your shell profile. It never writes it.
+- On Windows, the check for an agent now works, through PATH and PATHEXT.
+
+### Live
+
+- After **Restart now**, every pane, the selection and the Back/Forward history follow the sessions that were resumed; before, they stayed on the sessions that had ended.
+- A resumed conversation no longer appears a second time as an "Earlier" row under its folder.
+
+### Agents working together
+
+- An agent that asks a peer can wait for the answer in the same call: `ask` takes `wait` and `timeout_seconds`, and `listen` takes `reply_to`. Only a reply from the peer that was asked, to that question, ends the wait; a timeout leaves the question open.
+
+### Fixes
+
+- The in-app Keychain text says that macOS may ask again after an update, once for each Keychain item Agent MCR reads.
+
 ## Agent MCR 0.2.2 (2026-12-01)
 
 ### Windows installer (preview)
