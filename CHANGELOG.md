@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Qwen Code
+
+- Qwen Code is a third agent in Live, beside Claude Code and Codex, and it is on by default. A folder's **+** menu starts it, an earlier Qwen Code conversation of the folder can be resumed there, and a session can be restarted.
+- A Qwen Code session reports its state through Qwen Code's own hooks (working, idle, waiting for you), takes tasks, and reaches the other sessions through the `mcr` tools. Agent MCR passes the hooks and the tools for each launch and writes nothing into your Qwen Code settings.
+- It starts with `--approval-mode auto-edit`: file edits pass, shell commands ask you. Auto-mode roots do not apply to it.
+- The welcome card looks for `qwen` too. When it is missing, the card offers `brew install qwen-code` or `npm install -g @qwen-code/qwen-code@latest` (Node.js 22 or newer).
+- Not yet: Qwen Code sessions in Past and in the Usage pane, `QWEN.md` in a session's Documents, cockpit clicks that place a line in a Qwen Code session, and Qwen Code as Supervisor.
+- If you chose your harnesses in Settings → Harnesses before this version, your choice is kept: turn Qwen Code on there.
+
 ## Agent MCR 0.2.2 (2026-12-01)
 
 ### Windows installer (preview)

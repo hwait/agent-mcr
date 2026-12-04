@@ -1000,12 +1000,17 @@ pub fn bare(adapter_id: &str) -> Option<Launchable> {
 }
 
 /// The order of the ceiling (16639 9.2): plan and read-only lowest, then
-/// manual, then acceptEdits and workspace-write; auto above them all
+/// manual, then acceptEdits and workspace-write; auto above them all. Qwen
+/// Code's `default` asks for edits and commands as `manual` does, and its
+/// `auto-edit` passes edits as `acceptEdits` does (MCR-285). A mode missing
+/// here ranks above everything, so `bare` finds no profile for its adapter
+/// and its executor would start without its creator's ceiling: every mode
+/// an adapter lists is ranked here, and a test holds that
 fn mode_rank(mode: &str) -> u8 {
     match mode {
         "plan" | "read-only" => 0,
-        "manual" => 1,
-        "acceptEdits" | "workspace-write" => 2,
+        "manual" | "default" => 1,
+        "acceptEdits" | "workspace-write" | "auto-edit" => 2,
         _ => 3,
     }
 }
@@ -1415,6 +1420,8 @@ mod tests {
         assert_eq!(of("antigravity"), Level::C1);
         assert_eq!(of("codex"), Level::C2);
         assert_eq!(of("claude"), Level::C3);
+        // Qwen Code reports through hooks from its start, as Claude Code does (MCR-285)
+        assert_eq!(of("qwen"), Level::C3);
         // Codex with its own hooks reporting is C3 for that session only
         assert_eq!(session_level("codex", true), Level::C3);
         assert_eq!(session_level("claude", false), Level::C3);
@@ -1439,6 +1446,13 @@ mod tests {
         assert!(refused(&base("claude", "implementer", "workspace-write")).contains("claude takes"));
         assert!(parse(&base("claude", "implementer", "acceptEdits"), Origin::Operator).is_ok());
         assert!(parse(&base("codex", "implementer", "workspace-write"), Origin::Operator).is_ok());
+        // Qwen Code: its own three, never the modes where nobody answers (MCR-285)
+        for mode in ["bypassPermissions", "dontAsk", "danger-full-access", "never", "auto", "yolo", "acceptEdits", "manual", "workspace-write", ""] {
+            assert!(refused(&base("qwen", "implementer", mode)).contains("permissions.mode"), "qwen {mode}");
+        }
+        for mode in ["plan", "default", "auto-edit"] {
+            assert!(parse(&base("qwen", "implementer", mode), Origin::Operator).is_ok(), "qwen {mode}");
+        }
     }
 
     #[test]
@@ -2134,7 +2148,17 @@ mod tests {
         let claude = bare("claude").unwrap();
         assert_eq!((claude.profile.id.as_str(), claude.profile.permissions.mode.as_deref()), ("custom@bare-claude", Some("acceptEdits")));
         assert_eq!(bare("codex").unwrap().profile.permissions.mode.as_deref(), Some("workspace-write"));
+        assert_eq!(bare("qwen").unwrap().profile.permissions.mode.as_deref(), Some("auto-edit"));
         assert!(bare("shell").is_none() && bare("nothing").is_none());
+        // An agent that can be an executor has a bare profile, or it would
+        // start without its creator's ceiling; and every mode a profile may
+        // name has its place in the order, below the modes nobody answers in
+        for a in adapters() {
+            assert_eq!(bare(a.id()).is_some(), a.is_agent(), "{}", a.id());
+            for mode in a.expresses().modes.iter().filter(|m| **m != "auto") {
+                assert!(mode_rank(mode) < 3, "{}: {mode} has no rank", a.id());
+            }
+        }
         // Every role has its own part, and the common rules carry the owner words
         let parts: std::collections::BTreeSet<&str> = ["supervisor", "lead", "sre", "backlog", "implementer", "validator", "custom"].iter().map(|r| role_part(r)).collect();
         assert_eq!(parts.len(), 7);
@@ -2151,6 +2175,24 @@ mod tests {
 
     /// 16771 M1: a creator that may not edit gives a Codex executor no way to
     /// edit; L3: no executor is lowered into plan while plan is unverified
+    #[test]
+    fn a_bare_qwen_executor_keeps_its_creators_ceiling() {
+        let dir = Path::new("/nonexistent-config-dir");
+        let get = |id: &str| choose(dir, id).unwrap();
+        // Below a creator that edits, it runs as its bare line does
+        let (same, _) = lower_of(&bare("qwen").unwrap(), &get("implementer@claude-opus").profile).unwrap();
+        assert_eq!(same.profile.permissions.mode.as_deref(), Some("auto-edit"));
+        // Below a creator in manual, its edits ask too
+        let mut manual = get("implementer@claude-opus").profile;
+        manual.permissions.mode = Some("manual".into());
+        let (low, notes) = lower_of(&bare("qwen").unwrap(), &manual).unwrap();
+        assert_eq!(low.profile.permissions.mode.as_deref(), Some("default"));
+        assert!(notes.iter().any(|n| n.contains("lowered to default")), "{notes:?}");
+        // Below one that may not edit it would be plan, which is not verified (M3): refused
+        let refusal = lower_of(&bare("qwen").unwrap(), &get("validator@claude-opus").profile).unwrap_err();
+        assert!(refusal.contains("plan mode"), "{refusal}");
+    }
+
     #[test]
     fn a_creator_that_may_not_edit_lowers_a_codex_executor_to_read_only() {
         let dir = Path::new("/nonexistent-config-dir");

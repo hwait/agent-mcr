@@ -3,7 +3,7 @@
 **Agent Mission Control Room.** A local harness for a group of coding agents on macOS or Windows.
 
 - **Sessions.** The Claude Code and Codex sessions on this machine: active and inactive, who started whom, models, tokens, tool calls, and ticket mentions.
-- **Live.** Claude Code, Codex and shell terminals running inside the app. They keep running when the app quits. Each shows what it is doing (working, idle, waiting for you), and the ones waiting for you are listed on top and raise a macOS notification. An earlier Claude or Codex session can be resumed here.
+- **Live.** Claude Code, Codex, Qwen Code and shell terminals running inside the app. They keep running when the app quits. Each shows what it is doing (working, idle, waiting for you), and the ones waiting for you are listed on top and raise a macOS notification. An earlier Claude Code, Codex or Qwen Code session can be resumed here.
 - **Supervisor.** A Supervisor session in the app, or an outside agent you allowed, creates and resumes sessions, gives them tasks and follows the results through an MCP server (below). It cannot answer permission prompts: those are yours.
 - **Between sessions.** Every hosted agent gets the `mcr` tools: see its peers and their roles, message them, report to you that it needs you or that a piece of work is done, and leave notes for later sessions on a bulletin board.
 - **Documents.** The agents' own Markdown (instructions, rules, memory, plans, skills) by the folder their sessions work in, with what changed since you last read it.
@@ -23,7 +23,7 @@ On a Mac, from version 0.2.0 on:
 brew install --cask lambda-house/tap/agent-mcr
 ```
 
-- **What you need.** A Mac with Apple silicon and macOS 26 (Tahoe) or later. It also needs Claude Code or Codex, installed on their own. Install Claude Code with `curl -fsSL https://claude.ai/install.sh | bash` or `brew install --cask claude-code`, and Codex with `brew install --cask codex`. Claude Desktop does not add the `claude` command. Agent MCR starts the agents through your login shell, so `claude` or `codex` must be on the PATH it sets up. With fish as your login shell, Agent MCR uses `/bin/zsh` for them, so a PATH set only in fish's configuration is not seen: set it for zsh as well.
+- **What you need.** A Mac with Apple silicon and macOS 26 (Tahoe) or later. It also needs Claude Code, Codex or Qwen Code, installed on their own. Install Claude Code with `curl -fsSL https://claude.ai/install.sh | bash` or `brew install --cask claude-code`, Codex with `brew install --cask codex`, and Qwen Code with `brew install qwen-code`. Claude Desktop does not add the `claude` command. Agent MCR starts the agents through your login shell, so `claude`, `codex` or `qwen` must be on the PATH it sets up. With fish as your login shell, Agent MCR uses `/bin/zsh` for them, so a PATH set only in fish's configuration is not seen: set it for zsh as well.
 - **The first launch.** Agent MCR is a preview and not notarized by Apple yet, so macOS refuses to open it at first. It may refuse again after an upgrade. Open it once, then go to System Settings → Privacy & Security and click **Open Anyway** next to Agent MCR, and enter your login password. Or, from a terminal: `xattr -dr com.apple.quarantine "/Applications/Agent MCR.app"`.
 - **Background processes.** Before it starts its two background processes, the app asks (see Background processes, below).
 - **Upgrades.** `brew upgrade --cask agent-mcr` installs a newer preview. macOS lets a terminal replace an app only with **App Management** permission: if an upgrade fails for want of it, allow your terminal under System Settings → Privacy & Security → App Management. While Agent MCR is a preview, macOS may ask after an upgrade whether Agent MCR may use each stored sign-in it reads (memory and Slack, if you connected them), so it may ask more than once.
@@ -32,7 +32,7 @@ brew install --cask lambda-house/tap/agent-mcr
 
 On Windows, from version 0.2.2 on, download `Agent-MCR_<version>_x64-setup.exe` from the [releases page](https://github.com/lambda-house/agent-mcr/releases) and run it. This is a preview that has not been validated on a real Windows machine yet: the release workflow only installs and uninstalls it silently on GitHub's Windows runner.
 
-- **What you need.** 64-bit Windows 10 (1903 or later) or Windows 11, and Claude Code or Codex, installed on their own. The installer downloads Microsoft's WebView2 Runtime when Windows does not have it.
+- **What you need.** 64-bit Windows 10 (1903 or later) or Windows 11, and Claude Code, Codex or Qwen Code, installed on their own. The installer downloads Microsoft's WebView2 Runtime when Windows does not have it.
 - **Where it goes.** For your user only, into `%LOCALAPPDATA%\Agent MCR`, without administrator rights. Uninstall it from Settings → Apps → Installed apps (on Windows 10, Settings → Apps → Apps & features).
 - **The checksum.** Before you run it, compare its SHA-256 with the line for it in the release's `SHA256SUMS`: in PowerShell, `Get-FileHash .\Agent-MCR_<version>_x64-setup.exe` (it prints the hash in capitals). `gh attestation verify`, above, works for the installer too.
 - **The first run.** The installer is not code-signed, so SmartScreen says "Windows protected your PC": choose **More info**, then **Run anyway**.

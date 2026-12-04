@@ -323,15 +323,22 @@ pub fn claude_file_names(supervisor: bool, memory: bool) -> (&'static str, &'sta
     }
 }
 
+/// The hooks that report a session's state, in the settings shape Claude Code
+/// and Qwen Code share: one command per event, which tells this service and
+/// prints nothing. Both agents send the same events under the same names
+pub fn report_hooks(exe: &str) -> serde_json::Map<String, Value> {
+    let hook = |event: &str| json!([{ "hooks": [{ "type": "command", "command": claude_hook_command(exe, event, cfg!(windows)), "timeout": 5 }] }]);
+    REPORT_HOOKS.iter().map(|event| (event.to_string(), hook(event))).collect()
+}
+
+/// The events `report_hooks` asks for
+pub const REPORT_HOOKS: [&str; 5] = ["SessionStart", "UserPromptSubmit", "PostToolUse", "Notification", "Stop"];
+
 /// Claude Code hooks for one launch (`--settings`): each reports to this
 /// service and prints nothing, so it never changes what the agent does.
 /// `memory`: memory is turned on (MCR-246), and its server allowed.
 pub fn claude_settings(exe: &str, supervisor: bool, memory: bool) -> Value {
-    let hook = |event: &str| json!([{ "hooks": [{ "type": "command", "command": claude_hook_command(exe, event, cfg!(windows)), "timeout": 5 }] }]);
-    let mut hooks = serde_json::Map::new();
-    for event in ["SessionStart", "UserPromptSubmit", "PostToolUse", "Notification", "Stop"] {
-        hooks.insert(event.into(), hook(event));
-    }
+    let hooks = report_hooks(exe);
     // The harness tools need no approval: they only reach other sessions' inboxes.
     // The memory tools need none either (owner's decision of 2026-11-19, MCR-49):
     // they read and write the connected memory and run nothing here. The rule names
@@ -1234,14 +1241,26 @@ fn lenient_foreign<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Stri
     })
 }
 
+/// Whether a hook comes from a second copy of the agent that a command of the
+/// session's own agent started (MCR-285). Where the hooks reach an agent
+/// through its environment (`Adapter::nested_marker`: Qwen Code), such a
+/// copy inherits them and reports under the session's name: its start would
+/// be taken for the session's new conversation, and its turn end would end
+/// the session's task while the agent still works. An empty mark is not set
+pub fn nested_hook(profile: &str, env: impl Fn(&str) -> Option<String>) -> bool {
+    adapter(profile).nested_marker().and_then(env).is_some_and(|mark| !mark.is_empty())
+}
+
 /// The session's own name from its terminal title: without the agent's status
 /// glyph and the folder Codex appends, and nothing when the title is only the
 /// agent's or the folder's name.
 pub fn title_name(title: &str, cwd: &str) -> String {
     let text = title.trim_start_matches(|c: char| !c.is_alphanumeric()).split(" | ").next().unwrap_or("").trim();
+    // What an agent puts before the folder's name (`Qwen - folder`) names nothing
+    let text = adapters().filter_map(|a| a.title_prefix()).find_map(|prefix| text.strip_prefix(prefix)).unwrap_or(text).trim();
     let folder = cwd.rsplit('/').find(|p| !p.is_empty()).unwrap_or("");
     // Codex's title while it waits for an answer is a state, not a name
-    if text.is_empty() || text == "Action Required" || text == folder || profiles().iter().any(|p| p.label.eq_ignore_ascii_case(text)) || text.eq_ignore_ascii_case("claude") {
+    if text.is_empty() || text == "Action Required" || text == folder || profiles().iter().any(|p| p.label.eq_ignore_ascii_case(text) || p.id.eq_ignore_ascii_case(text)) {
         return String::new();
     }
     text.chars().filter(|c| !c.is_control() && *c != '"').take(80).collect()
@@ -3300,7 +3319,10 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
             }
         }
     }
-    if let Some(path) = payload["transcript_path"].as_str().filter(|_| foreign.is_none()) {
+    // A hook of a subagent, which runs inside the agent's process and
+    // reports under the session's own conversation (Qwen Code 0.29.2, MCR-285)
+    let subagent = payload["agent_id"].as_str().is_some_and(|a| !a.is_empty());
+    if let Some(path) = payload["transcript_path"].as_str().filter(|_| foreign.is_none() && !subagent) {
         tracked.transcript = Some(path.to_string());
     }
     tracked.hooked = true;
@@ -3316,6 +3338,12 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
             }
             false
         }
+        // A background subagent outlives the turn that started it. Its tool
+        // ends after the session's Stop, and no Stop follows it: taken as
+        // the session's, it would leave an idle session `working` for good,
+        // with its tasks and notices never typed. The turn it wakes later
+        // reports a prompt or a tool of its own
+        "PostToolUse" if subagent && tracked.state == "idle" => false,
         "UserPromptSubmit" | "PostToolUse" => {
             tracked.precise = true;
             drop_prompt(tracked);
@@ -4233,7 +4261,7 @@ impl Harness {
         let home = self.launch_home()?;
         let resume = req["resume"].as_str().filter(|s| !s.is_empty());
         let found = match resume {
-            Some(id) => Some(find_resumable(&home, id).ok_or_else(|| format!("No Claude or Codex session {id} to resume"))?),
+            Some(id) => Some(find_resumable(&home, id).ok_or_else(|| format!("No Claude Code, Codex or Qwen Code session {id} to resume"))?),
             None => None,
         };
         let asked = req["profile"].as_str().unwrap_or("");
@@ -4330,7 +4358,8 @@ impl Harness {
                 std::fs::write(&path, content).map_err(|e| e.to_string())?;
             }
         }
-        let (settings, mcp) = claude_file_names(supervisor, memory);
+        // The adapter names the files its line reads: its own, never another agent's
+        let (settings, mcp) = agent.file_names(supervisor, memory);
         let (settings, mcp) = (self.dir.join(settings), self.dir.join(mcp));
         // A session with a role gets the plugin with its role skill too (agent-mcr:role);
         // the bare root Supervisor gets the supervisor's (16647 M5)
@@ -4439,7 +4468,11 @@ impl Harness {
         };
         let (argv, mut spawn_env) = match install {
             Some(id) => crate::agent_install::launch(id)?,
-            None => launch_for(&launch)?,
+            None => {
+                let (argv, mut env) = launch_for(&launch)?;
+                env.extend(agent.env(&launch).into_iter().map(|(name, value)| (name.to_string(), value)));
+                (argv, env)
+            }
         };
         // The text launched is kept, so a restart starts the same version (L5)
         if let Some(c) = &chosen {
@@ -5807,7 +5840,7 @@ impl Harness {
                 }
                 let asked = if crate::profiles::is_profile_id(&profile) { Some(crate::profiles::choose(&self.dir, &profile)?) } else { own.as_ref().and_then(|_| crate::profiles::bare(&profile)) };
                 if !adapter(asked.as_ref().map_or(profile.as_str(), |a| a.profile.adapter.as_str())).is_agent() {
-                    return Err("An executor is an agent session: a profile id (see whoami and the guide), claude or codex".into());
+                    return Err("An executor is an agent session: a profile id (see whoami and the guide), claude, codex or qwen".into());
                 }
                 let (launch, lowered) = match (asked, &own) {
                     (Some(a), Some(own)) => {
@@ -6726,7 +6759,8 @@ impl Harness {
         let wants: Vec<(String, crate::transcript_stats::Want)> = seats.iter().filter_map(|(id, seat)| {
             let (folder, depth) = adapter(&seat.profile).transcripts()?;
             let conversation = seat.conversation.clone().filter(|c| is_uuid(c))?;
-            let claude = adapter(&seat.profile).id() != "codex";
+            // Only an agent whose records the parser knows; never one format read as another's
+            let claude = adapter(&seat.profile).records()? == crate::agents::Records::Claude;
             Some((id.clone(), crate::transcript_stats::Want { home: home.clone(), folder, depth, conversation, reported: seat.transcript.clone(), claude }))
         }).collect();
         let mut answers = self.contexts.ask(wants, |id| known.contains(id), CONTEXT_BUDGET);
@@ -6899,7 +6933,8 @@ impl Harness {
             "session_interrupt" => {
                 let id = text("session")?;
                 refuse_if_waiting(id)?;
-                match adapter(self.session(id)?["harness"]["profile"].as_str().unwrap_or("")).interrupt() {
+                let session = self.session(id)?;
+                match adapter(session["harness"]["profile"].as_str().unwrap_or("")).interrupt_in(session["harness"]["state"].as_str().unwrap_or("")) {
                     Interrupt::Key(key) => self.runner(json!({"op": "write", "id": id, "data": key}))?,
                     Interrupt::Signal(signal) => self.runner(json!({"op": "signal", "id": id, "signal": signal}))?,
                 };
@@ -7362,7 +7397,7 @@ fn supervisor_tools() -> Value {
         tool("overview", "All live supervisor/executor trees, then independent sessions: state and status ages in seconds (null when unknown), open tasks, unread messages, waits, latest open report and attention. Each session's context: its context size in tokens, seconds since its last model turn and whether the prompt cache is likely still warm, its rounds (tasks) and the turns of the latest, its input-equivalent tokens so far, and for executors freshRecommended (reasons to start a fresh one instead of reusing it).", json!({}), &[]),
         tool("session_list", "All hosted sessions: state (starting, working, idle, waiting, unknown, exited), what they wait for, open tasks.", json!({}), &[]),
         tool("session_status", "One session with its tasks, its last message and its context (as in overview).", json!({"session": session}), &["session"]),
-        tool("session_create", "Start an agent session in a terminal the operator can watch. Give `profile` with `cwd` or `worktree`, or `resume` with the id of an earlier Claude or Codex session (see session_resumable). `task` is the first prompt; the result then carries its task id for task_wait.", json!({
+        tool("session_create", "Start an agent session in a terminal the operator can watch. Give `profile` with `cwd` or `worktree`, or `resume` with the id of an earlier Claude Code, Codex or Qwen Code session (see session_resumable). `task` is the first prompt; the result then carries its task id for task_wait.", json!({
             "profile": {"type": "string", "description": "An agent profile id such as implementer@claude-opus (see profiles_list), or an enabled harness id for a session without a profile"},
             "role": {"type": "string", "description": "The part it plays (reviewer, implementer of X): its peers see it in list_peers"},
             "cwd": {"type": "string", "description": "Working folder (absolute path). With worktree, the optional track directory that will contain wt"},
@@ -7372,7 +7407,7 @@ fn supervisor_tools() -> Value {
             "resume": {"type": "string", "description": "Id of the earlier session to continue"},
             "supervisor": {"type": "string", "description": "Id of the running agent session it works for: that session then has the task tools over it"},
         }), &[]),
-        tool("session_resumable", "Earlier top-level Claude and Codex sessions that can be resumed here: agent, id, folder, last change. A session changed in the last minutes may still be open in another terminal; ask the operator to close it there first.", json!({"days": {"type": "integer", "description": "How far back to look (default 3)"}}), &[]),
+        tool("session_resumable", "Earlier top-level Claude Code, Codex and Qwen Code sessions that can be resumed here: agent, id, folder, last change. A session changed in the last minutes may still be open in another terminal; ask the operator to close it there first.", json!({"days": {"type": "integer", "description": "How far back to look (default 3)"}}), &[]),
         tool("session_result", "The last message the agent ended a turn with.", json!({"session": session}), &["session"]),
         tool("task_assign", "Give a session a task. It is typed in when the session is idle; until then it is queued. Returns the task; follow it with task_wait.", json!({"session": session, "text": {"type": "string", "description": "The prompt"}}), &["session", "text"]),
         tool("task_status", "A task's state: queued, working, completed (with the agent's last message as result), delivered (the session reports no turn end) or failed.", json!({"task": {"type": "string"}}), &["task"]),
@@ -7429,7 +7464,7 @@ fn agent_tools() -> Value {
         tool("guide", "The working rules for sessions that see each other here: when and how to reach a peer, and what a message from a peer is. Read it before your first message to a peer.", json!({}), &[], true),
         tool("overview", "Your session and its executor tree only: state and status ages in seconds, open tasks, unread messages, waits, latest open report and attention. Unknown ages are null. Each session's context: its context size in tokens, seconds since its last model turn and whether the prompt cache is likely still warm, its rounds (tasks) and the turns of the latest, its input-equivalent tokens so far, and for executors freshRecommended (reasons to start a fresh one instead of reusing it).", json!({}), &[], true),
         tool("whoami", "This session as the harness knows it: id, name, agent kind, folder, state, and its context (as in overview).", json!({}), &[], true),
-        tool("list_peers", "The other running agent sessions on this machine: id, name, agent kind (claude, codex, shell), folder, state, role and what they say they are doing. Sessions in your folder come first: `folder` is same, below (a subfolder of yours) or above (it contains yours). Call it when you start and before you change shared files.", json!({"same_folder": {"type": "boolean", "description": "Only the sessions in your folder, below it or above it"}}), &[], true),
+        tool("list_peers", "The other running agent sessions on this machine: id, name, agent kind (claude, codex, qwen, shell), folder, state, role and what they say they are doing. Sessions in your folder come first: `folder` is same, below (a subfolder of yours) or above (it contains yours). Call it when you start and before you change shared files.", json!({"same_folder": {"type": "boolean", "description": "Only the sessions in your folder, below it or above it"}}), &[], true),
         tool("send_message", "Leave a message in a peer's inbox. The peer is told when it is idle. No reply is expected; use ask for a question.", json!({"to": to, "text": {"type": "string"}}), &["to", "text"], false),
         tool("ask", "Ask a peer a question. Its reply arrives in your inbox; end your turn and you are told, or wait with listen.", json!({"to": to, "question": {"type": "string"}}), &["to", "question"], false),
         tool("reply", "Answer a message from your inbox. The sender is told.", json!({"message": {"type": "string", "description": "The id of the message you answer"}, "text": {"type": "string"}}), &["message", "text"], false),
@@ -7447,7 +7482,7 @@ fn agent_tools() -> Value {
         tool("bulletin_post", "Leave a note for the sessions that start after you: a fact they must know and would not find in the code. Not for messages to one peer or for your own progress.", json!({"text": {"type": "string", "description": "The fact, complete without your context"}, "expires_hours": {"type": "integer", "description": "How long it stays true or useful: 1 to 336. A stale note misleads; choose shorter when unsure"}, "until_i_end": {"type": "boolean", "description": "Also remove it when your session ends: for what is about your running work"}, "scope": {"type": "string", "enum": ["folder", "all"], "description": "folder (default): sessions in your folder, below and above it. all: every session"}}), &["text", "expires_hours"], false),
         tool("bulletin_remove", "Take back a note of yours that is no longer true.", json!({"note": {"type": "string", "description": "Note id from bulletin_read"}}), &["note"], false),
         tool("executor_create", "Start a new agent session that works for you: your executor. The operator sees it under your session. It starts in your folder with your agent kind unless you say otherwise. Give it a first task here or later with task_assign. Use it for work that should run next to yours with its own context; not for a quick question (ask a peer) or a subtask your own subagents can do.", json!({
-            "profile": {"type": "string", "description": "An agent profile id such as implementer@claude-opus, or claude or codex for a session without a profile (default: your own agent kind). It is lowered to your own profile where it would be wider"},
+            "profile": {"type": "string", "description": "An agent profile id such as implementer@claude-opus, or claude, codex or qwen for a session without a profile (default: your own agent kind). It is lowered to your own profile where it would be wider"},
             "cwd": {"type": "string", "description": "Working folder, or the track directory with worktree. Use your folder or an absolute path below it"},
             "worktree": worktree_schema(),
             "name": {"type": "string", "description": "A short name shown to the operator"},
@@ -7821,6 +7856,10 @@ fn connect_for_hook(path: &Path, within: Duration) -> Option<Stream> {
 /// Always quiet and successful: a hook must never change what the agent does.
 pub fn hook_bridge(event: &str, argument: Option<String>) {
     let (Ok(session), Ok(path)) = (std::env::var("AGENT_MCR_SESSION"), std::env::var("AGENT_MCR_HARNESS")) else { return };
+    let profile = std::env::var("AGENT_MCR_PROFILE").unwrap_or_default();
+    if nested_hook(&profile, |name| std::env::var(name).ok()) {
+        return;
+    }
     let raw = argument.unwrap_or_else(|| {
         let mut input = String::new();
         let _ = std::io::stdin().take(8 * 1024 * 1024).read_to_string(&mut input);
@@ -10164,6 +10203,69 @@ mod tests {
         store.tasks.insert(id.into(), Task { id: id.into(), session: session.into(), text: id.into(), state: state.into(), created, started: 0, finished: 0, result: None, by: String::new(), told: false });
     }
 
+    /// MCR-285: the payloads Qwen Code 0.29.2 builds (read from its bundle;
+    /// the live run confirms them), through the branch Claude Code's take
+    #[test]
+    fn qwen_hooks_drive_the_session_as_claude_codes_do() {
+        let own = "11111111-2222-4333-8444-555555555555";
+        let path = format!("/home/u/.qwen/projects/-w-app/chats/{own}.jsonl");
+        let base = |event: &str| json!({"session_id": own, "transcript_path": path, "cwd": "/w/app", "hook_event_name": event, "timestamp": "2026-12-03T16:33:16.386Z", "permission_mode": "auto-edit"});
+        let with = |event: &str, more: Value| {
+            let mut payload = base(event);
+            payload.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            payload
+        };
+        let mut s = Store::default();
+        s.sessions.insert("a".into(), Tracked { profile: "qwen".into(), state: "starting".into(), agent_session: Some(own.into()), launch_conversation: Some(own.into()), precise: true, ..Tracked::default() });
+        task(&mut s, "t1", "a", "queued", 1);
+
+        assert!(apply_hook(&mut s, "a", "SessionStart", &with("SessionStart", json!({"source": "startup", "model": "qwen3-coder-plus", "agent_type": "main"}))));
+        assert_eq!((s.sessions["a"].state.as_str(), s.sessions["a"].hooked, s.sessions["a"].transcript.as_deref()), ("idle", true, Some(path.as_str())));
+        assert_eq!(s.next("a", false).unwrap().id, "t1");
+
+        apply_hook(&mut s, "a", "UserPromptSubmit", &with("UserPromptSubmit", json!({"prompt": "t1"})));
+        assert_eq!(s.sessions["a"].state, "working");
+        // A shell command asks in auto-edit: the operator's to answer (D6)
+        apply_hook(&mut s, "a", "Notification", &with("Notification", json!({"notification_type": "permission_prompt", "message": "Qwen Code needs your permission to use run_shell_command"})));
+        assert_eq!((s.sessions["a"].state.as_str(), s.sessions["a"].attention.as_ref().unwrap().kind.as_str()), ("waiting", "permission"));
+        apply_hook(&mut s, "a", "PostToolUse", &with("PostToolUse", json!({"tool_name": "run_shell_command", "tool_use_id": "c1"})));
+        assert_eq!((s.sessions["a"].state.as_str(), s.sessions["a"].attention.is_none()), ("working", true));
+        // A subagent's tool inside the turn changes nothing about it, and
+        // its transcript is not the session's
+        let sub = "/home/u/.qwen/projects/-w-app/chats/subagents/x/agent.jsonl";
+        apply_hook(&mut s, "a", "PostToolUse", &with("PostToolUse", json!({"agent_id": "explore-1", "agent_type": "Explore", "transcript_path": sub})));
+        assert_eq!((s.sessions["a"].state.as_str(), s.sessions["a"].transcript.as_deref()), ("working", Some(path.as_str())));
+
+        assert!(apply_hook(&mut s, "a", "Stop", &with("Stop", json!({"stop_hook_active": false, "last_assistant_message": "done", "background_tasks": []}))));
+        assert_eq!((s.sessions["a"].state.as_str(), s.tasks["t1"].state.as_str(), s.tasks["t1"].result.as_deref()), ("idle", "completed", Some("done")));
+
+        // A background subagent that outlives the turn: its late tool leaves
+        // the idle session idle, so its next task is still typed
+        task(&mut s, "t2", "a", "queued", 2);
+        assert!(!apply_hook(&mut s, "a", "PostToolUse", &with("PostToolUse", json!({"agent_id": "explore-1", "transcript_path": sub}))));
+        assert_eq!((s.sessions["a"].state.as_str(), s.sessions["a"].transcript.as_deref()), ("idle", Some(path.as_str())));
+        assert_eq!(s.next("a", false).unwrap().id, "t2");
+        // The session's own tool, with no agent, still moves it
+        s.requeue("a");
+        apply_hook(&mut s, "a", "PostToolUse", &with("PostToolUse", json!({"agent_id": ""})));
+        assert_eq!(s.sessions["a"].state, "working");
+    }
+
+    #[test]
+    fn a_nested_qwen_reports_nothing_for_the_session() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
+        // Qwen Code's shell tool marks what it starts; the hooks of a `qwen`
+        // started there are that process's, not the session's
+        assert!(nested_hook("qwen", env(&[("QWEN_CODE", "1")])));
+        // The session's own hook runner sets no mark; the launch empties an inherited one
+        assert!(!nested_hook("qwen", env(&[])));
+        assert!(!nested_hook("qwen", env(&[("QWEN_CODE", "")])));
+        // The mark is Qwen Code's alone: Claude Code inside a Qwen shell reports as before
+        for profile in ["claude", "codex", "shell", "", "no-such-profile"] {
+            assert!(!nested_hook(profile, env(&[("QWEN_CODE", "1")])), "{profile}");
+        }
+    }
+
     #[test]
     fn hooks_drive_state_attention_and_tasks() {
         let mut s = store_with("a", "starting");
@@ -11011,6 +11113,12 @@ mod tests {
         for (title, cwd) in [("\u{2733} Claude Code", "/x"), ("teob-ai", "/work/teob-ai"), ("", "/x"), ("Codex", "/x")] {
             assert_eq!(title_name(title, cwd), "", "{title}");
         }
+        // Qwen Code puts its name before the folder, or before the name the
+        // session has there, and pads the title to 80 characters (MCR-285)
+        for title in ["Qwen - teob-ai", "\u{25d0} Qwen - teob-ai", "\u{2733} Qwen - teob-ai", &format!("{:<80}", "\u{25d0} Qwen - teob-ai"), "Qwen - Qwen Code", "Qwen"] {
+            assert_eq!(title_name(title, "/work/teob-ai"), "", "{title:?}");
+        }
+        assert_eq!(title_name(&format!("{:<80}", "\u{25d0} Qwen - parser review"), "/work/teob-ai"), "parser review");
         let titled = Tracked { profile: "claude".into(), title: "TEOB Rust".into(), ..Tracked::default() };
         assert_eq!(label(&titled), "TEOB Rust");
         assert_eq!(label(&Tracked { name: "Executor".into(), ..titled }), "Executor");
@@ -11388,7 +11496,7 @@ mod tests {
         assert!(refused(json!({"profile": "pi", "cwd": "/tmp", "task": "go"})).contains("can't tell when this agent finishes"));
         // A resume names no profile: it is not taken for a shell (MCR-76), and an id without a transcript is `create`'s to refuse
         let none = "00000000-0000-4000-8000-000000000000";
-        assert_eq!(refused(json!({"resume": none, "task": "go"})), format!("No Claude or Codex session {none} to resume"));
+        assert_eq!(refused(json!({"resume": none, "task": "go"})), format!("No Claude Code, Codex or Qwen Code session {none} to resume"));
         assert!(refused(json!({"resume": none, "task": "!ls"})).contains("Refused"));
         let _ = std::fs::remove_dir_all(&dir);
     }

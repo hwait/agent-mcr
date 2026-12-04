@@ -56,12 +56,12 @@ Both units exit after ten idle minutes with nothing running, and neither starts 
 
 The harness passes everything per launch. Nothing is written into the person's own agent configuration.
 
-| | Claude Code | Codex |
-|---|---|---|
-| State reports | `--settings` with hooks: SessionStart, UserPromptSubmit, PostToolUse, Notification, Stop | `-c notify=…` (turn end only) |
-| `mcr` tools | `--mcp-config` | `-c mcp_servers.mcr.*` |
-| Start-up note | `--append-system-prompt` | `-c developer_instructions=…` |
-| Working rules | Two skills from a per-launch plugin (`agent-mcr:peers`, `agent-mcr:reporting`) | The `guide` tool |
+| | Claude Code | Codex | Qwen Code |
+|---|---|---|---|
+| State reports | `--settings` with hooks: SessionStart, UserPromptSubmit, PostToolUse, Notification, Stop | `-c notify=…` (turn end only) | The same five hooks, in a file named by `QWEN_CODE_SYSTEM_DEFAULTS_PATH` |
+| `mcr` tools | `--mcp-config` | `-c mcp_servers.mcr.*` | `--mcp-config` |
+| Start-up note | `--append-system-prompt` | `-c developer_instructions=…` | `--append-system-prompt` |
+| Working rules | Two skills from a per-launch plugin (`agent-mcr:peers`, `agent-mcr:reporting`) | The `guide` tool | The `guide` tool |
 
 Everything specific to one agent program is in one adapter (`agents.rs`): its command line, the files a launch reads, how it reports, how a turn is interrupted. `harness.rs` asks the adapter and never compares agent names, so another agent is another adapter.
 

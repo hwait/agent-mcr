@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { normalizeLiveList } from '../store';
-import { agentProfileTitle, canUnlockStore, DEFAULT_LIVE_LIST, folderVisibility, temporaryFolder, type DirSection, gist, heldNote, hostedLabel, hostedState, pastedImage, needLinks, pointerMatcher, pointerSpans, programHint, runningFor, secretStoreName, sessionLinks, sessionReference, sessionSummary, shellQuote, showHostedRow, type Hosted, relationRows, executorsBelow, supervisorChoices, reportGroups, type Report, directorySections, pathBelow, subfolderTag, type Resumable, unframe } from './harness';
+import { agentProfileTitle, canRestart, canUnlockStore, DEFAULT_LIVE_LIST, folderVisibility, temporaryFolder, type DirSection, gist, heldNote, hostedLabel, hostedState, pastedImage, needLinks, pointerMatcher, pointerSpans, programHint, runningFor, secretStoreName, sessionLinks, sessionReference, sessionSummary, shellQuote, showHostedRow, type Hosted, relationRows, executorsBelow, supervisorChoices, reportGroups, type Report, directorySections, pathBelow, subfolderTag, type Resumable, unframe } from './harness';
 
 const hosted = (over: Partial<Hosted> = {}): Hosted => ({ id: 'a', pid: 1, argv: ['/bin/zsh', '-l', '-i', '-c', 'exec codex'], cwd: '/w', started: 0, cols: 80, rows: 24, title: '', lastOutput: 0, exit: null, meta: {}, ...over });
 
@@ -57,6 +57,15 @@ describe('harness helpers', () => {
     expect(hostedLabel({ ...session, harness: { ...session.harness!, named: true } }, titles)).toBe('Codex');
     expect(hostedLabel({ ...session, harness: { ...session.harness!, name: 'API maintainer' } }, titles)).toBe('API maintainer');
     expect(hostedLabel(session)).toBe('Codex');
+  });
+  it('reads no name from what Qwen Code puts before the folder in its title', () => {
+    const qwen = (title: string) => hosted({ title, cwd: '/work/api', meta: { profile: 'qwen', label: 'Qwen Code' }, harness: { name: '', named: false, profile: 'qwen', since: 0, precise: true, agentSession: 'conversation', attention: null, lastMessage: null, state: 'idle' } });
+    // Its title is its status glyph, `Qwen - ` and the folder, padded to 80 characters
+    for (const title of ['Qwen - api', '\u25d0 Qwen - api', '\u2733 Qwen - api'.padEnd(80), 'Qwen', '\u25d0 Qwen - Qwen Code']) expect(hostedLabel(qwen(title))).toBe('Qwen Code');
+    // A name the session has there stays
+    expect(hostedLabel(qwen('\u25d0 Qwen - parser review'.padEnd(80)))).toBe('parser review');
+    expect(canRestart(qwen('Qwen - api'))).toBe(true);
+    expect(canRestart({ ...qwen('Qwen - api'), exit: { code: 0, signal: null, at: 1 } })).toBe(false);
   });
   it('escapes pasted paths the way Terminal does for dropped files', () => {
     expect(shellQuote('/Users/me/Library/Caches/agent-mcr/a.png')).toBe('/Users/me/Library/Caches/agent-mcr/a.png');

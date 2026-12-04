@@ -525,7 +525,7 @@ describe('Live workspace', () => {
     expect(host.querySelector('[role="menu"]')).toBeNull();
     const item = (text: string) => [...host.querySelectorAll('[role="menuitem"]')].find(b => b.textContent?.includes(text)) as HTMLButtonElement;
     await act(async () => button('Actions for Fixing tests').click());
-    expect([...host.querySelectorAll('[role="menuitem"]')].map(b => b.textContent?.trim())).toEqual(['New executor (Claude Code) · Preview', 'New executor (Codex) · Preview', 'Connect to supervisor…', 'Copy reference', 'Restart (reload settings)', 'Close session']);
+    expect([...host.querySelectorAll('[role="menuitem"]')].map(b => b.textContent?.trim())).toEqual(['New executor (Claude Code) · Preview', 'New executor (Codex) · Preview', 'New executor (Qwen Code) · Preview', 'Connect to supervisor…', 'Copy reference', 'Restart (reload settings)', 'Close session']);
     await act(async () => item('Copy reference').click()); await flush();
     // A pointer, not a paragraph: the id the mcr tools take, and the name for the reader
     expect(copy.mock.calls[0][0]).toBe("mcr:r1 'Fixing tests'");
@@ -1189,7 +1189,7 @@ describe('Live workspace', () => {
     vi.mocked(harnessApi.list).mockResolvedValue([]);
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
     const card = () => host.querySelector('[aria-label="Welcome"]') as HTMLElement | null;
-    expect(card()!.querySelector('.hs-welcome-here')!.textContent).toMatch(/^On this (Mac|computer): ✓ Claude Code 2\.1\.326 · ✗ Codex not found$/);
+    expect(card()!.querySelector('.hs-welcome-here')!.textContent).toMatch(/^On this (Mac|computer): ✓ Claude Code 2\.1\.326 · ✗ Codex not found · ✗ Qwen Code not found$/);
     expect(harnessApi.list).not.toHaveBeenCalled();
     expect(host.querySelector('[role="alert"]')).toBeNull();
     // The Supervisor's line waits for the service: there is no status yet
@@ -1659,7 +1659,7 @@ describe('a missing agent (MCR-281)', () => {
     vi.mocked(harnessApi.status).mockResolvedValue(status);
     await act(async () => byText('Allow and continue…').click()); await flush();
     const card = () => host.querySelector('[aria-label="Welcome"]') as HTMLElement | null;
-    expect(card()!.querySelector('strong')!.textContent).toBe('No Claude Code or Codex found');
+    expect(card()!.querySelector('strong')!.textContent).toBe('No Claude Code, Codex or Qwen Code found');
     vi.mocked(harnessApi.install).mockResolvedValue(installer);
     vi.mocked(harnessApi.list).mockResolvedValue([installer]);
     await act(async () => byText('Install for me').click()); await flush();

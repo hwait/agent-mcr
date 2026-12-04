@@ -40,6 +40,8 @@ export default function SessionStats({ session, active }: { session: Hosted; act
   }, [active, provider, id]);
 
   const body = () => {
+    // Qwen Code's transcripts are not indexed yet (MCR-287)
+    if (provider === 'qwen') return <p className="hs-stats-note">Usage is not read for Qwen Code sessions yet.</p>;
     if (provider !== 'claude' && provider !== 'codex') return <p className="hs-stats-note">A shell has no usage to show.</p>;
     if (!id) return <p className="hs-stats-note">No conversation yet: figures appear after the first reply.</p>;
     if (!stats) {

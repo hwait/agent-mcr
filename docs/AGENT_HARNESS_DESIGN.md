@@ -185,6 +185,8 @@ A terminal is the minimum. Adapters add precision.
 
 Nothing is written into the user's own agent config files. MCP servers and hooks are passed per launch.
 
+Qwen Code (MCR-285) is a third adapter with Claude Code's column: `qwen --session-id <uuid> --mcp-config <file>`, the same five hooks (passed in a file named by `QWEN_CODE_SYSTEM_DEFAULTS_PATH`, because it has no `--settings` flag), `qwen --resume <id>`, Ctrl-C to stop a running turn. Its wake-up is the fixed notice typed when idle. Its details are in `docs/ARCHITECTURE.md`, "Qwen Code (MCR-285)".
+
 ### MCP surfaces
 
 | Surface | Served by | Who calls it | Tools |

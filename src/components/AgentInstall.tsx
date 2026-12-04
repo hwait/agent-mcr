@@ -4,14 +4,15 @@ import { PLATFORM } from '../utils/platform';
 import { harnessApi, type AgentCheck, type AgentFound, type Hosted, type InstallOffer, type Resumable } from '../utils/harness';
 import { openExternal } from '../utils/tauri';
 
-// MCR-281: a Claude Code or Codex session whose program is missing. The
+// MCR-281: a Claude Code, Codex or Qwen Code session whose program is missing. The
 // panel says so, offers the install command of the fixed table in Rust
 // (`agent_install.rs`) to run in a terminal pane on the person's click, the
 // commands to copy and the vendor's guide, Check again, and the line that
 // puts an installed agent's folder on PATH. It never edits a shell profile.
 
-export const AGENT_NAMES: Record<string, string> = { claude: 'Claude Code', codex: 'Codex' };
-export const AGENTS: readonly string[] = ['claude', 'codex'];
+export const AGENT_NAMES: Record<string, string> = { claude: 'Claude Code', codex: 'Codex', qwen: 'Qwen Code' };
+/** The agents the check knows, as `agent_check::AGENTS` in Rust */
+export const AGENTS: readonly string[] = ['claude', 'codex', 'qwen'];
 const NEEDS: Record<string, string> = { brew: 'Homebrew', npm: 'Node.js (npm)', curl: 'curl' };
 /** Read at each render, so a test can say which system it is */
 const windows = () => PLATFORM === 'windows';

@@ -40,16 +40,19 @@ beforeEach(() => {
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
 
 describe('what is checked and offered', () => {
-  it('checks the agent a start would run, and only Claude Code and Codex', () => {
+  it('checks the agent a start would run, and only Claude Code, Codex and Qwen Code', () => {
     const resumable = [{ agent: 'codex', id: 'r-1', cwd: '/w', modified: 0 } as Resumable];
     const profiles = [{ id: 'implementer@claude-opus', adapter: 'claude' }, { id: 'x@pi', adapter: 'pi' }];
     expect(agentToCheck('claude', '', profiles, resumable)).toBe('claude');
     expect(agentToCheck('codex', '', profiles, resumable)).toBe('codex');
+    expect(agentToCheck('qwen', '', profiles, resumable)).toBe('qwen');
+    expect(agentToCheck('', 'r-2', profiles, [...resumable, { agent: 'qwen', id: 'r-2', cwd: '/w', modified: 0 } as Resumable])).toBe('qwen');
     expect(agentToCheck('implementer@claude-opus', '', profiles, resumable)).toBe('claude');
     expect(agentToCheck('', 'r-1', profiles, resumable)).toBe('codex');
     for (const p of ['shell', 'pi', 'x@pi', 'unknown@nothing']) expect(agentToCheck(p, '', profiles, resumable)).toBeNull();
     expect(agentToCheck('', 'r-unknown', profiles, resumable)).toBeNull();
     expect(installAgent('codex-npm-windows')).toBe('codex');
+    expect(installAgent('qwen-brew')).toBe('qwen');
   });
 
   it('Install for me offers the first command that runs and whose needs are there', () => {

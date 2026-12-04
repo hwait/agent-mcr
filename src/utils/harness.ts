@@ -106,9 +106,9 @@ export interface SessionWait {
   /** Who was told that it runs late */
   escalated: 'supervisor' | 'operator' | null;
 }
-/** An earlier Claude or Codex session that can continue in the harness. */
+/** An earlier Claude Code, Codex or Qwen Code session that can continue in the harness. */
 export interface Resumable {
-  agent: 'claude' | 'codex';
+  agent: 'claude' | 'codex' | 'qwen';
   id: string;
   cwd: string;
   modified: number;
@@ -633,7 +633,7 @@ export const harnessApi = {
   /** The welcome card's "On this Mac" line: the login shell's PATH searched for the agents, at most about 7 s */
   agentCheck: () => invoke<AgentCheck>('harness_agent_check'),
   /**
-   * Whether a Claude Code or Codex session may start in `folder`: false only when the check ran there and found the
+   * Whether a Claude Code, Codex or Qwen Code session may start in `folder`: false only when the check ran there and found the
    * agent nowhere (MCR-281). The login shell runs in that folder, as the session's line will
    */
   agentReady: (agent: string, folder: string) => invoke<{ ready: boolean; check: AgentCheck }>('harness_agent_ready', { agent, folder: folder || null }),
@@ -730,11 +730,11 @@ export function shellQuote(path: string): string {
   return path.replace(/([^A-Za-z0-9_\-.,:/@+=%^~])/g, '\\$1');
 }
 
-const HARNESS_NAME = /^(claude code|claude|codex|antigravity|antigravity cli|agy|pi|opencode|shell|terminal|root)$/i;
+const HARNESS_NAME = /^(claude code|claude|codex|qwen code|qwen|antigravity|antigravity cli|agy|pi|opencode|shell|terminal|root)$/i;
 
-/** The name in a terminal title: without the agent's status glyph and Codex's folder suffix. */
+/** The name in a terminal title: without the agent's status glyph, Codex's folder suffix and what Qwen Code puts before the folder (`title_name` in Rust). */
 function titleName(h: Hosted): string {
-  const text = h.title.replace(/^[^\p{L}\p{N}]+/u, '').split(' | ')[0].trim();
+  const text = h.title.replace(/^[^\p{L}\p{N}]+/u, '').split(' | ')[0].trim().replace(/^Qwen - /, '').trim();
   const folder = basename(h.cwd);
   return !text || text === folder || HARNESS_NAME.test(text) ? '' : text;
 }
@@ -909,7 +909,7 @@ export function sessionReference(h: Hosted, titles: Record<string, string> = {})
 }
 
 /** A session whose agent can be ended and started again on the same conversation. */
-export const canRestart = (h: Hosted) => !h.exit && ['claude', 'codex'].includes(h.harness?.profile || h.meta.profile || '');
+export const canRestart = (h: Hosted) => !h.exit && ['claude', 'codex', 'qwen'].includes(h.harness?.profile || h.meta.profile || '');
 
 /** How long something has been running, short: 40s, 12m, 3h 5m. */
 export function runningFor(started: number, now: number): string {
