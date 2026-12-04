@@ -77,6 +77,10 @@ jobs:
     # certificate
     permissions:
       contents: read
+    # The archive's checksum, as this job itself says it: `publish` compares
+    # it with the artifact, which another job of the run could replace
+    outputs:
+      sha256: ${{ steps.sums.outputs.sha256 }}
     env:
       TAG: ${{ github.ref_name }}
     steps:
@@ -108,6 +112,10 @@ jobs:
       - name: Check the app, archive it, write SHA256SUMS
         run: packaging/release/check-bundle.sh src-tauri/target/aarch64-apple-darwin/release/bundle "${TAG#v}" out
 
+      - name: Say the archive's checksum as this job's output
+        id: sums
+        run: echo "sha256=$(cut -d ' ' -f 1 out/SHA256SUMS)" >> "$GITHUB_OUTPUT"
+
       # Kept 7 days: an approval or a re-run of `publish` later than that
       # finds no build and fails; then re-run all jobs (review 17716 P3-4)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -129,6 +137,9 @@ jobs:
     # write token, no OIDC, no secret
     permissions:
       contents: read
+    # The installer's checksum, as in `build`
+    outputs:
+      sha256: ${{ steps.sums.outputs.sha256 }}
     env:
       TAG: ${{ github.ref_name }}
     steps:
@@ -156,6 +167,11 @@ jobs:
       - name: Build the installer and smoke-test it
         shell: pwsh
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build-and-smoke.ps1 -Version ($env:TAG.Substring(1)) -OutDir out
+
+      - name: Say the installer's checksum as this job's output
+        id: sums
+        shell: bash
+        run: echo "sha256=$(cut -d ' ' -f 1 out/SHA256SUMS)" >> "$GITHUB_OUTPUT"
 
       # Kept as long as the disk image: the same 7 days (review 17716 P3-4)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -216,14 +232,25 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           version=${TAG#v}
-          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            echo "published=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
           other() {
             echo "::error::The release $TAG exists, but $1. Delete the release first, then re-run this job."
             exit 1
           }
+          # Only gh's own "release not found" means there is none: any other
+          # failure (the network, a rate limit) must not be read as that, or
+          # this job would sign a second disk image (review of 0bc296d, 1)
+          if ! draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>&1); then
+            if [ "$draft" = "release not found" ]; then
+              echo "published=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error::Could not ask GitHub whether the release $TAG exists: $draft. Nothing was signed. Re-run this job."
+            exit 1
+          fi
+          # `gh release create` uploads into a draft and publishes it last: a
+          # draft is a publish step that did not finish, and its download
+          # address does not work, so the cask must not name it (the same, 2)
+          [ "$draft" = false ] || other "it is a draft that was never published"
           dmg="Agent-MCR_${version}_aarch64.dmg" setup="Agent-MCR_${version}_x64-setup.exe"
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir out \
             --pattern "$dmg" --pattern "$setup" --pattern SHA256SUMS || other "it does not hold $dmg, $setup and SHA256SUMS"
@@ -248,13 +275,22 @@ jobs:
           name: release-windows
           path: builds/windows
 
-      # Each artifact holds its one file and a SHA256SUMS of one line naming it
+      # Each artifact holds its one file and a SHA256SUMS of one line naming
+      # it, with the checksum its build job gave as its output: an artifact
+      # another job of this run put in its place is refused (review of 0bc296d, 5)
       - name: The artifacts are the app and the installer their SHA256SUMS name, and nothing else
         if: steps.release.outputs.published != 'true'
+        env:
+          MACOS_SHA256: ${{ needs.build.outputs.sha256 }}
+          WINDOWS_SHA256: ${{ needs.build-windows.outputs.sha256 }}
         run: |
           version=${TAG#v}
           expect() {
-            local dir=$1 file=$2 files
+            local dir=$1 file=$2 said=$3 files
+            if ! [[ $said =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::The job that built $file gave no checksum as its output"
+              exit 1
+            fi
             files=$(find "$dir" -mindepth 1 -maxdepth 1 -exec basename {} \; | LC_ALL=C sort | tr '\n' ' ')
             if [ "$files" != "$file SHA256SUMS " ]; then
               echo "::error::The build's artifact $dir holds '$files', not $file and SHA256SUMS"
@@ -264,10 +300,14 @@ jobs:
               echo "::error::$dir/SHA256SUMS is not one line for $file"
               exit 1
             fi
+            if [ "$(cut -d ' ' -f 1 "$dir/SHA256SUMS")" != "$said" ]; then
+              echo "::error::The artifact $dir is not the $file its build job made: the checksums differ"
+              exit 1
+            fi
             (cd "$dir" && shasum -a 256 --check --strict SHA256SUMS)
           }
-          expect builds/macos "Agent-MCR_${version}_aarch64.app.tar"
-          expect builds/windows "Agent-MCR_${version}_x64-setup.exe"
+          expect builds/macos "Agent-MCR_${version}_aarch64.app.tar" "$MACOS_SHA256"
+          expect builds/windows "Agent-MCR_${version}_x64-setup.exe" "$WINDOWS_SHA256"
 
           # The archive holds the app and nothing beside it. tar refuses `..`
           # and a path through a link by itself; the app has no links at all
@@ -410,6 +450,7 @@ jobs:
           sha=$(awk -v f="Agent-MCR_${version}_aarch64.dmg" '$2 == f { print $1 }' out/SHA256SUMS)
 
           install -m 600 /dev/null "$RUNNER_TEMP/key"
+          trap 'rm -f "$RUNNER_TEMP/key"' EXIT
           printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/key"
           export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
           git clone -q git@github.com:lambda-house/homebrew-tap.git tap

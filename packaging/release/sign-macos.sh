@@ -83,19 +83,46 @@ notarize() {
   case $status in
     Accepted) ;;
     "In Progress")
-      fail "Apple has not answered within 30 minutes: submission $id of $(basename "$file") is still in progress. A team's first submissions can take hours. \`xcrun notarytool info $id\` says when it is done; then run this again." ;;
+      fail "Apple has not answered within 30 minutes: submission $id of $(basename "$file") is still in progress. A team's first submissions can take hours. \`xcrun notarytool info $id\` says when it is done. A new run signs and submits again; Apple then answers within minutes as a rule." ;;
     *)
       xcrun notarytool log "$id" "${notary[@]}" >&2 || true
       fail "Apple did not notarize $(basename "$file"): ${status:-no answer}" ;;
   esac
 }
 
-# Gatekeeper's own answer, as a Mac that downloaded the file gives it
+# Two answers: codesign's check of the notarization, which is the same on
+# every Mac, and Gatekeeper's own, as a Mac that downloaded the file gives
+# it. Gatekeeper's is required wherever it is switched on; where it is off
+# (`spctl --status`), spctl has no answer to give and codesign's stands.
 gatekeeper() {
-  local answer
+  local file=${*: -1} answer
+  codesign --verify --strict -R="notarized" --check-notarization "$file" || fail "codesign does not find $(basename "$file") notarized"
   answer=$(spctl --assess -vv "$@" 2>&1) || true
   echo "$answer"
-  grep -qx 'source=Notarized Developer ID' <<<"$answer" || fail "Gatekeeper does not accept ${*: -1} as notarized"
+  if grep -qx 'source=Notarized Developer ID' <<<"$answer"; then
+    return 0
+  fi
+  if [ "$(spctl --status 2>&1)" = "assessments enabled" ]; then
+    fail "Gatekeeper does not accept $file as notarized"
+  fi
+  echo "::warning::Gatekeeper is switched off on this Mac, so spctl was not asked about $(basename "$file"); codesign finds it notarized"
+}
+
+# Up to three tries, for the two calls known to fail for a moment on a CI
+# runner: hdiutil finds its image busy, and Apple does not serve a ticket
+# yet right after it accepted the file
+retry() {
+  local try
+  for try in 1 2 3; do
+    if "$@"; then
+      return 0
+    fi
+    if [ "$try" != 3 ]; then
+      echo "$1 failed (try $try of 3); trying again in $((try * 15)) seconds"
+      sleep $((try * 15))
+    fi
+  done
+  return 1
 }
 
 codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" ${keychain[@]+"${keychain[@]}"} "$staged"
@@ -109,17 +136,17 @@ grep '^Authority=Developer ID Application: \|^TeamIdentifier=' <<<"$signature"
 
 ditto -c -k --keepParent "$staged" "$work/app.zip"
 notarize "$work/app.zip"
-xcrun stapler staple "$staged"
+retry xcrun stapler staple "$staged" || fail "The app's ticket could not be stapled"
 xcrun stapler validate "$staged"
 gatekeeper --type execute "$staged"
 
 mkdir -p "$out"
 dmg="$out/Agent-MCR_${version}_aarch64.dmg"
 ln -s /Applications "$work/stage/Applications"
-hdiutil create -quiet -volname "Agent MCR" -srcfolder "$work/stage" -fs HFS+ -format UDZO -ov "$dmg"
+retry hdiutil create -quiet -volname "Agent MCR" -srcfolder "$work/stage" -fs HFS+ -format UDZO -ov "$dmg" || fail "hdiutil could not make the disk image"
 codesign --force --timestamp --sign "$SIGN_IDENTITY" ${keychain[@]+"${keychain[@]}"} "$dmg"
 notarize "$dmg"
-xcrun stapler staple "$dmg"
+retry xcrun stapler staple "$dmg" || fail "The disk image's ticket could not be stapled"
 xcrun stapler validate "$dmg"
 gatekeeper --type open --context context:primary-signature "$dmg"
 
