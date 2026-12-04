@@ -64,14 +64,17 @@ done
 # executable is the only Mach-O file of the bundle (review 17981, 6)
 main="$app/Contents/MacOS/$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")"
 [ -f "$main" ] || fail "The app has no main executable"
-while IFS= read -r -d '' item; do
-  case $(file -b "$item") in
-    Mach-O*) [ "$item" = "$main" ] || fail "${item#"$app"/} is code this script does not sign" ;;
-  esac
-done < <(find "$app" -type f -print0)
-
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+# The list first and each answer on its own, so a find or a file that fails
+# stops the script instead of passing for "no other code" (review 17984)
+find "$app" -type f -print0 > "$work/files" || fail "The app's files could not be listed"
+while IFS= read -r -d '' item; do
+  kind=$(file -bE "$item") || fail "file could not say what ${item#"$app"/} is"
+  case $kind in
+    Mach-O*) [ "$item" = "$main" ] || fail "${item#"$app"/} is code this script does not sign" ;;
+  esac
+done < "$work/files"
 mkdir "$work/stage"
 staged="$work/stage/Agent MCR.app"
 ditto "$app" "$staged"
@@ -118,11 +121,12 @@ retry() {
 
 # Two answers: codesign's check of the notarization, which is the same on
 # every Mac (it asks Apple, so it gets three tries), and Gatekeeper's own, as
-# a Mac that downloaded the file gives it. Gatekeeper's is required wherever
-# it is switched on; where `spctl --status` does not say so, spctl has no
-# such answer to give and codesign's stands.
+# a Mac that downloaded the file gives it. Gatekeeper's is required, except
+# where `spctl --status` says in so many words that it is switched off: there
+# spctl has no such answer to give and codesign's stands. Any other state,
+# or none, fails (review 17984, 2).
 gatekeeper() {
-  local file=${*: -1} answer accepted=yes
+  local file=${*: -1} answer accepted=yes state
   retry codesign --verify --strict -R="notarized" --check-notarization "$file" || fail "codesign does not find $(basename "$file") notarized"
   # Both: spctl accepts (its exit status) and names the notarized source
   answer=$(spctl --assess -vv "$@" 2>&1) || accepted=no
@@ -130,10 +134,12 @@ gatekeeper() {
   if [ "$accepted" = yes ] && grep -qx 'source=Notarized Developer ID' <<<"$answer"; then
     return 0
   fi
-  if [ "$(spctl --status 2>&1)" = "assessments enabled" ]; then
-    fail "Gatekeeper does not accept $file as notarized"
+  # `spctl --status` exits 1 when it says "assessments disabled"
+  state=$(spctl --status 2>&1) || true
+  if [ "$state" != "assessments disabled" ]; then
+    fail "Gatekeeper does not accept $file as notarized (spctl --status: ${state:-no answer})"
   fi
-  echo "::warning::Gatekeeper is not switched on on this Mac (spctl --status), so spctl's answer above about $(basename "$file") does not count; codesign finds it notarized"
+  echo "::warning::Gatekeeper is switched off on this Mac (spctl --status), so spctl's answer above about $(basename "$file") does not count; codesign finds it notarized"
 }
 
 codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" ${keychain[@]+"${keychain[@]}"} "$staged"

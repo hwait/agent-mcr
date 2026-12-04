@@ -390,15 +390,18 @@ jobs:
       - name: Remove the keychain and the notary key
         if: always()
         run: |
-          rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary.p8"
+          # Both are tried, whatever the first one's result (review 17984)
           keychain=$RUNNER_TEMP/signing.keychain-db
+          rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary.p8" || true
           if [ -e "$keychain" ]; then
-            security delete-keychain "$keychain"
+            security delete-keychain "$keychain" || true
           fi
-          if [ -e "$keychain" ]; then
-            echo "::error::The signing keychain is still there. Nothing was published."
-            exit 1
-          fi
+          for left in "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary.p8" "$keychain"; do
+            if [ -e "$left" ]; then
+              echo "::error::$(basename "$left") is still there. Nothing was published."
+              exit 1
+            fi
+          done
 
       # The release gets both files and one SHA256SUMS, macOS first
       - name: Put the disk image and the installer together
