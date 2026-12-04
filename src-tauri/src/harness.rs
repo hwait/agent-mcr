@@ -1508,8 +1508,8 @@ struct Store {
     /// Who asked whom, by question id, apart from `messages` (MCR-291,
     /// review 17936): the correlated wait checks a reply's sender against
     /// it after `trim` removed the question, and a restart moves it along.
-    /// Not kept in the file: after a service restart only a question still
-    /// in `messages` can be waited on
+    /// Not kept in the file: `Harness::open` builds it again from the
+    /// questions still in `messages` (review 17940)
     #[serde(skip)]
     asked: BTreeMap<String, Asked>,
     #[serde(skip)]
@@ -3696,6 +3696,8 @@ impl Harness {
         }
         // No bridge is connected to a service that just started; they come back on their own
         store.sessions.values_mut().for_each(|t| t.tools = false);
+        // Who asked whom is not in the file: the questions kept there tell it again (MCR-291, review 17940)
+        store.asked = store.messages.values().filter(|m| m.expects_reply).map(|m| (m.id.clone(), Asked { asker: m.from.clone(), peer: m.to.clone(), created: m.created })).collect();
         let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), screens: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new() };
         if noticed {
             // Once the file is kept, the store goes to disk with the notice
@@ -10656,9 +10658,9 @@ mod tests {
     /// MCR-291, review 17936 finding 3: the late reply trims the question
     /// away; `listen` with `reply_to` still returns it, checked against the
     /// recorded peer, and not the third session's answer with the same id.
-    /// With nothing known of whom the question went to (the record is not
-    /// kept across a service restart) it refuses, though the inbox holds
-    /// the reply: no sender is taken unchecked.
+    /// With nothing known of whom the question went to (a service restart
+    /// after the question was trimmed away) it refuses, though the inbox
+    /// holds the reply: no sender is taken unchecked.
     #[test]
     fn listen_with_reply_to_returns_the_reply_after_trim_removed_the_question() {
         let (dir, server, h) = two_peers();
@@ -10677,6 +10679,32 @@ mod tests {
         assert!(h.agent_tool("b", "listen", &json!({"reply_to": asked})).unwrap_err().contains("No question"));
         h.update(|s| s.asked.clear());
         assert!(h.agent_tool("a", "listen", &json!({"reply_to": asked, "timeout_seconds": 0})).unwrap_err().contains("No question"));
+        stop_two_peers(dir, server);
+    }
+
+    /// MCR-291, review 17940: the service restarts after A's wait ran out
+    /// and before B replies, the store at capacity. The record of whom A
+    /// asked comes back from the question kept in the file, so B's late
+    /// reply, which trims the question away, is still returned to
+    /// `listen` with `reply_to`, and the third session's is not.
+    #[test]
+    fn listen_with_reply_to_returns_the_reply_after_a_service_restart_and_trim() {
+        let (dir, server, h) = two_peers();
+        let asked = h.agent_tool("a", "ask", &json!({"to": "b", "question": "after restart?"})).unwrap()["message"].as_str().unwrap().to_string();
+        h.update(|s| {
+            let created = s.messages[&asked].created;
+            s.messages.get_mut(&asked).unwrap().read = now_ms();
+            fill_messages(s, MAX_MESSAGES - 2, created);
+            s.post(Message { from: "c".into(), to: "a".into(), text: "forged".into(), in_reply_to: Some(asked.clone()), ..Message::default() });
+        });
+        drop(h);
+        let h = Harness::open(&dir);
+        assert_eq!(lock(&h.store).messages.len(), MAX_MESSAGES);
+        h.agent_tool("b", "reply", &json!({"message": asked, "text": "answer after restart"})).unwrap();
+        assert!(!lock(&h.store).messages.contains_key(&asked), "the reply should have trimmed the question away");
+        let out = h.agent_tool("a", "listen", &json!({"reply_to": asked, "timeout_seconds": 0})).unwrap();
+        assert_eq!((&out["outcome"], &out["reply"]["from"]["id"], &out["reply"]["text"]), (&json!("replied"), &json!("b"), &json!("answer after restart")));
+        assert!(h.agent_tool("b", "listen", &json!({"reply_to": asked})).unwrap_err().contains("No question"));
         stop_two_peers(dir, server);
     }
 
