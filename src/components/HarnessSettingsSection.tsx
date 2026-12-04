@@ -20,6 +20,16 @@ export function programQueryDescription(on: boolean): string {
     : `${what} Off: nothing is answered; reports are shown all the same.`;
 }
 
+/** The wait times offered for a typed notice or task (MCR-292), in seconds; the service's default is 300. */
+export const TURN_WAIT_CHOICES = [60, 120, 300, 600, 900, 1800, 3600];
+
+const minutes = (seconds: number) => seconds % 60 === 0 ? `${seconds / 60} min` : `${seconds} s`;
+
+/** What the wait time for a typed notice or task does (MCR-292). */
+export function turnWaitDescription(seconds: number): string {
+  return `After Agent MCR types a message notice or a task into a session, it waits ${minutes(seconds)} for the session to start a turn or read its inbox. If neither happens, the session is marked for you and you get a notification. Nothing is typed again, and its state, tasks and messages stay as they are. A task is watched only where the agent reports each turn start (Claude, Codex with its own hooks). A longer time spares agents that think long before they start.`;
+}
+
 const endedWithoutReports = async () => (await harnessApi.list())
   .filter(h => h.exit && !h.harness?.attention?.report).map(h => h.id);
 
@@ -94,6 +104,11 @@ export default function HarnessSettingsSection() {
           <input type="checkbox" aria-label="Answer program status queries" checked={!!status.programQuery} onChange={e => { void harnessApi.programQuery(e.target.checked).then(on => setStatus({ ...status, programQuery: on })).catch(e => setError(String(e))); }}/>
           <span className="settings-toggle-slider"/>
         </label>
+      }/>}
+      {typeof status?.turnWaitSeconds === 'number' && status.turnWaitSeconds > 0 && <SettingRow label="Wait for a notice or task to be taken" description={turnWaitDescription(status.turnWaitSeconds)} control={
+        <select aria-label="Wait for a notice or task to be taken" value={status.turnWaitSeconds} onChange={e => { void harnessApi.turnWait(Number(e.target.value)).then(seconds => setStatus({ ...status, turnWaitSeconds: seconds })).catch(e => setError(String(e))); }}>
+          {[...new Set([...TURN_WAIT_CHOICES, status.turnWaitSeconds])].sort((a, b) => a - b).map(s => <option key={s} value={s}>{minutes(s)}</option>)}
+        </select>
       }/>}
       {status?.supervisorCommand && <SettingRow label="Supervisor setup command" description={status.supervisorCommand} control={<button type="button" onClick={() => { void navigator.clipboard.writeText(status.supervisorCommand!).then(() => setCopied(true)).catch(e => setError(String(e))); }}>{copied ? 'Copied' : 'Copy'}</button>}/>}
       <SettingRow label="Supervisor" description="Harness for the next supervisor session. Close the current supervisor to switch." control={
