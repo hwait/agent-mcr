@@ -90,25 +90,7 @@ notarize() {
   esac
 }
 
-# Two answers: codesign's check of the notarization, which is the same on
-# every Mac, and Gatekeeper's own, as a Mac that downloaded the file gives
-# it. Gatekeeper's is required wherever it is switched on; where it is off
-# (`spctl --status`), spctl has no answer to give and codesign's stands.
-gatekeeper() {
-  local file=${*: -1} answer
-  codesign --verify --strict -R="notarized" --check-notarization "$file" || fail "codesign does not find $(basename "$file") notarized"
-  answer=$(spctl --assess -vv "$@" 2>&1) || true
-  echo "$answer"
-  if grep -qx 'source=Notarized Developer ID' <<<"$answer"; then
-    return 0
-  fi
-  if [ "$(spctl --status 2>&1)" = "assessments enabled" ]; then
-    fail "Gatekeeper does not accept $file as notarized"
-  fi
-  echo "::warning::Gatekeeper is switched off on this Mac, so spctl was not asked about $(basename "$file"); codesign finds it notarized"
-}
-
-# Up to three tries, for the two calls known to fail for a moment on a CI
+# Up to three tries, for the calls known to fail for a moment on a CI
 # runner: hdiutil finds its image busy, and Apple does not serve a ticket
 # yet right after it accepted the file
 retry() {
@@ -123,6 +105,25 @@ retry() {
     fi
   done
   return 1
+}
+
+# Two answers: codesign's check of the notarization, which is the same on
+# every Mac (it asks Apple, so it gets three tries), and Gatekeeper's own, as
+# a Mac that downloaded the file gives it. Gatekeeper's is required wherever
+# it is switched on; where `spctl --status` does not say so, spctl has no
+# such answer to give and codesign's stands.
+gatekeeper() {
+  local file=${*: -1} answer
+  retry codesign --verify --strict -R="notarized" --check-notarization "$file" || fail "codesign does not find $(basename "$file") notarized"
+  answer=$(spctl --assess -vv "$@" 2>&1) || true
+  echo "$answer"
+  if grep -qx 'source=Notarized Developer ID' <<<"$answer"; then
+    return 0
+  fi
+  if [ "$(spctl --status 2>&1)" = "assessments enabled" ]; then
+    fail "Gatekeeper does not accept $file as notarized"
+  fi
+  echo "::warning::Gatekeeper is not switched on on this Mac (spctl --status), so spctl's answer above about $(basename "$file") does not count; codesign finds it notarized"
 }
 
 codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" ${keychain[@]+"${keychain[@]}"} "$staged"

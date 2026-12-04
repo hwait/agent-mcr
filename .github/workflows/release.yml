@@ -236,21 +236,25 @@ jobs:
             echo "::error::The release $TAG exists, but $1. Delete the release first, then re-run this job."
             exit 1
           }
-          # Only gh's own "release not found" means there is none: any other
-          # failure (the network, a rate limit) must not be read as that, or
-          # this job would sign a second disk image (review of 0bc296d, 1)
-          if ! draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>&1); then
-            if [ "$draft" = "release not found" ]; then
-              echo "published=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            echo "::error::Could not ask GitHub whether the release $TAG exists: $draft. Nothing was signed. Re-run this job."
+          # One call, to the list of releases, so a failure is a failure and
+          # is never read as "no release", which would sign a second disk
+          # image. `gh release view` is two calls, and says "release not
+          # found" when only the one for published releases fails (reviews of
+          # 0bc296d and 9e9f2a0, 1). The tag's form was checked in `check`.
+          if ! drafts=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate --jq ".[] | select(.tag_name == \"$TAG\") | .draft"); then
+            echo "::error::Could not ask GitHub for the releases of $GITHUB_REPOSITORY. Nothing was signed. Re-run this job."
             exit 1
           fi
           # `gh release create` uploads into a draft and publishes it last: a
           # draft is a publish step that did not finish, and its download
           # address does not work, so the cask must not name it (the same, 2)
-          [ "$draft" = false ] || other "it is a draft that was never published"
+          case $drafts in
+            "")
+              echo "published=false" >> "$GITHUB_OUTPUT"
+              exit 0 ;;
+            false) ;;
+            *) other "it is a draft that was never published, or the tag has more than one release" ;;
+          esac
           dmg="Agent-MCR_${version}_aarch64.dmg" setup="Agent-MCR_${version}_x64-setup.exe"
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir out \
             --pattern "$dmg" --pattern "$setup" --pattern SHA256SUMS || other "it does not hold $dmg, $setup and SHA256SUMS"
