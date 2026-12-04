@@ -60,6 +60,15 @@ said=$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.p
 for nested in Frameworks PlugIns Helpers XPCServices Library; do
   [ ! -e "$app/Contents/$nested" ] || fail "Contents/$nested holds code this script does not sign"
 done
+# And nowhere else either, such as a helper among the resources: the main
+# executable is the only Mach-O file of the bundle (review 17981, 6)
+main="$app/Contents/MacOS/$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")"
+[ -f "$main" ] || fail "The app has no main executable"
+while IFS= read -r -d '' item; do
+  case $(file -b "$item") in
+    Mach-O*) [ "$item" = "$main" ] || fail "${item#"$app"/} is code this script does not sign" ;;
+  esac
+done < <(find "$app" -type f -print0)
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -113,11 +122,12 @@ retry() {
 # it is switched on; where `spctl --status` does not say so, spctl has no
 # such answer to give and codesign's stands.
 gatekeeper() {
-  local file=${*: -1} answer
+  local file=${*: -1} answer accepted=yes
   retry codesign --verify --strict -R="notarized" --check-notarization "$file" || fail "codesign does not find $(basename "$file") notarized"
-  answer=$(spctl --assess -vv "$@" 2>&1) || true
+  # Both: spctl accepts (its exit status) and names the notarized source
+  answer=$(spctl --assess -vv "$@" 2>&1) || accepted=no
   echo "$answer"
-  if grep -qx 'source=Notarized Developer ID' <<<"$answer"; then
+  if [ "$accepted" = yes ] && grep -qx 'source=Notarized Developer ID' <<<"$answer"; then
     return 0
   fi
   if [ "$(spctl --status 2>&1)" = "assessments enabled" ]; then

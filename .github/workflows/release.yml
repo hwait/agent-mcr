@@ -258,8 +258,13 @@ jobs:
           dmg="Agent-MCR_${version}_aarch64.dmg" setup="Agent-MCR_${version}_x64-setup.exe"
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir out \
             --pattern "$dmg" --pattern "$setup" --pattern SHA256SUMS || other "it does not hold $dmg, $setup and SHA256SUMS"
-          (cd out && shasum -a 256 --check --strict SHA256SUMS) || other "its files are not the ones its SHA256SUMS names"
-          for file in "$dmg" "$setup"; do
+          # The whole list, byte for byte, as this job writes it: the two
+          # names in this order and nothing else. `shasum --check` alone
+          # would pass a list cut off after its first line (review 17981, 4)
+          (cd out && shasum -a 256 -- "$dmg" "$setup" | cmp -s - SHA256SUMS) || other "its SHA256SUMS is not the list of $dmg and $setup, or its files are not the ones the list names"
+          # The list is attested too, so the names its checksums stand under
+          # are this workflow's, not only the files' bytes
+          for file in "$dmg" "$setup" SHA256SUMS; do
             gh attestation verify "out/$file" --repo "$GITHUB_REPOSITORY" \
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
               --source-ref "refs/tags/$TAG" --source-digest "$GITHUB_SHA" > /dev/null || other "this workflow did not attest its $file at this tag's commit"
@@ -379,11 +384,21 @@ jobs:
           SIGN_KEYCHAIN=$RUNNER_TEMP/signing.keychain-db NOTARY_KEY=$RUNNER_TEMP/notary.p8 \
             src/packaging/release/sign-macos.sh "app/Agent MCR.app" "${TAG#v}" signed
 
+      # A keychain that could not be removed fails the job here, before the
+      # attestation, the release and the tap: no later step runs with the
+      # signing identity still at hand (review 17981, 1)
       - name: Remove the keychain and the notary key
         if: always()
         run: |
-          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2> /dev/null || true
           rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary.p8"
+          keychain=$RUNNER_TEMP/signing.keychain-db
+          if [ -e "$keychain" ]; then
+            security delete-keychain "$keychain"
+          fi
+          if [ -e "$keychain" ]; then
+            echo "::error::The signing keychain is still there. Nothing was published."
+            exit 1
+          fi
 
       # The release gets both files and one SHA256SUMS, macOS first
       - name: Put the disk image and the installer together
@@ -402,6 +417,7 @@ jobs:
           subject-path: |
             out/Agent-MCR_*_aarch64.dmg
             out/Agent-MCR_*_x64-setup.exe
+            out/SHA256SUMS
 
       - name: Publish the pre-release
         if: steps.release.outputs.published != 'true'
