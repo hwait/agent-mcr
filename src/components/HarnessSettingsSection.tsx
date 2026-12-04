@@ -27,7 +27,7 @@ const minutes = (seconds: number) => seconds % 60 === 0 ? `${seconds / 60} min` 
 
 /** What the wait time for a typed notice or task does (MCR-292). */
 export function turnWaitDescription(seconds: number): string {
-  return `After Agent MCR types a message notice or a task into a session, it waits ${minutes(seconds)} for the session to start a turn or read its inbox. If neither happens, the session is marked for you and you get a notification. Nothing is typed again, and its state, tasks and messages stay as they are. A task is watched only where the agent reports each turn start (Claude, Codex with its own hooks). A longer time spares agents that think long before they start.`;
+  return `After Agent MCR types a message notice or a task into a session, it waits ${minutes(seconds)} for the session to start a turn or read its inbox. If neither happens, the session is marked for you and you get a notification; where another mark stands, it stays, and this one follows when it goes. Nothing is typed again, and its state, tasks and messages stay as they are. A task counts as taken only when a turn starts, and is watched only where the agent reports each turn start (Claude, Codex with its own hooks). A longer time spares agents that think long before they start.`;
 }
 
 const endedWithoutReports = async () => (await harnessApi.list())

@@ -113,6 +113,8 @@ it('sets how long a typed notice or task waits to be taken, and hides the row fo
 it('says the mark only informs: nothing is typed again and nothing changes (MCR-292)', () => {
   const text = turnWaitDescription(300);
   expect(text).toContain('Nothing is typed again, and its state, tasks and messages stay as they are');
+  expect(text).toContain('where another mark stands, it stays, and this one follows when it goes');
+  expect(text).toContain('A task counts as taken only when a turn starts');
   expect(text).not.toMatch(/announced again|counts as idle/i);
 });
 
