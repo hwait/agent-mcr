@@ -25,8 +25,8 @@
 //! (tracked on MCR-191). Git 2.54's `worktree remove` has no hook event of
 //! its own, but its `git status` refreshes the index and, with optional
 //! locks on, writes a stat-changed one and fires `post-index-change`: the
-//! runner sets `GIT_OPTIONAL_LOCKS=0` and refuses an unconfined run without
-//! it (review 18097). Git before 2.54 has no hook in configuration.
+//! runner sets `GIT_OPTIONAL_LOCKS=0` and starts no Git without it, its
+//! scans included (`capture_git`, reviews 18097 and 18100). Git before 2.54 has no hook in configuration.
 //!
 //! Windows confines nothing: every operation runs as with the guards only,
 //! through Git for Windows' launcher (`git.exe` on PATH), as before. Its
@@ -75,6 +75,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// No optional lock, so no Git of the runner writes the index unasked.
+/// `capture_git` checks the literal setting, not this constant.
 const OPTIONAL_LOCKS: (&str, &str) = ("GIT_OPTIONAL_LOCKS", "0");
 
 /// Settings for a Git that runs alone. Linux counts threads against the
@@ -128,12 +129,47 @@ fn runs_alone(
 /// if it needs a child, rather than run one.
 #[cfg(unix)]
 fn writes_head_in_a_child(git: &Path, timeout: Duration) -> Result<bool, Error> {
-    let mut version = local_command(git, Path::new("/"));
+    Ok(version_of(git, Path::new("/"), timeout)?.is_some_and(|v| v < (2, 44)))
+}
+
+/// Major and minor version of `git`, from `git version` run alone on Unix;
+/// `None` when it fails or cannot be read.
+fn version_of(git: &Path, cwd: &Path, timeout: Duration) -> Result<Option<(u32, u32)>, Error> {
+    let mut version = local_command(git, cwd);
     version.arg("version");
+    #[cfg(unix)]
     confine(&mut version);
-    let found = capture(version, timeout, 4096)?;
-    Ok(found.status.success()
-        && parse_version(&String::from_utf8_lossy(&found.stdout)).is_some_and(|v| v < (2, 44)))
+    let found = capture_git(version, timeout, 4096)?;
+    Ok(found
+        .status
+        .success()
+        .then(|| parse_version(&String::from_utf8_lossy(&found.stdout)))
+        .flatten())
+}
+
+/// The major and minor version of the Git the runner uses, read from `git
+/// version` in `cwd` (an absolute directory); `None` when it cannot be read.
+/// The number is the upstream release a build names: Apple's and Git for
+/// Windows' builds say which upstream release they are made from
+/// (`2.54.0 (Apple Git-157)`, `2.54.0.windows.1`), and a fix backported to
+/// an older release counts for nothing here.
+pub fn version(cwd: &Path, timeout: Duration) -> Result<Option<(u32, u32)>, Error> {
+    #[cfg(test)]
+    if let Some(text) = tests::VERSION.with(|version| version.borrow().clone()) {
+        return Ok(parse_version(&text));
+    }
+    if !cwd.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "requires an absolute working directory",
+        )
+        .into());
+    }
+    #[cfg(unix)]
+    may_run_alone()?;
+    let start = Instant::now();
+    let git = git_program(timeout)?;
+    version_of(&git, cwd, timeout.saturating_sub(start.elapsed()))
 }
 
 /// Callers supply a fixed Git subcommand followed by its arguments. Place user
@@ -220,7 +256,7 @@ pub fn run_from(
             ]);
             #[cfg(unix)]
             confine(&mut config);
-            let found = capture(config, timeout.saturating_sub(start.elapsed()), 64 * 1024)?;
+            let found = capture_git(config, timeout.saturating_sub(start.elapsed()), 64 * 1024)?;
             match found.status.code() {
                 Some(0) => {
                     let names = String::from_utf8(found.stdout).map_err(io::Error::other)?;
@@ -282,16 +318,6 @@ pub fn run_from(
         }
         command.args(operands);
     }
-    // A Git that may start programs must not write the index unasked: an
-    // unforced `worktree remove`'s `git status` would fire
-    // `post-index-change` for a hook registered after the scan (MCR-204).
-    if !alone
-        && !command
-            .get_envs()
-            .any(|(key, value)| key == OPTIONAL_LOCKS.0 && value == Some(OsStr::new(OPTIONAL_LOCKS.1)))
-    {
-        return Err(io::Error::other("refuses to run Git unconfined with optional locks").into());
-    }
     let remaining = timeout.saturating_sub(start.elapsed());
     if remaining.is_zero() {
         return Err(timed_out().into());
@@ -300,7 +326,24 @@ pub fn run_from(
     if let Some(mut hook) = tests::BEFORE_RUN.with(|hook| hook.borrow_mut().take()) {
         hook()
     }
-    capture(command, remaining, max_output)
+    capture_git(command, remaining, max_output)
+}
+
+/// Starts a Git of the runner (`local_command`): the one place every Git
+/// process starts, its scans and version reads included. It refuses one
+/// whose optional locks are not off (review 18100): an unconfined Git
+/// (`worktree remove`, every Git on Windows) must not write the index
+/// unasked, as an unforced remove's `git status` would and so fire
+/// `post-index-change` for a hook registered after the scan (MCR-204).
+/// Checked against the literal setting, not the one `local_command` uses.
+fn capture_git(command: Command, timeout: Duration, max_output: usize) -> Result<Output, Error> {
+    if !command
+        .get_envs()
+        .any(|(key, value)| key == "GIT_OPTIONAL_LOCKS" && value == Some(OsStr::new("0")))
+    {
+        return Err(io::Error::other("refuses to run Git with optional locks on").into());
+    }
+    capture(command, timeout, max_output)
 }
 
 /// Refuses credentials the process limit may not bind. Unix exempts user id
@@ -453,9 +496,7 @@ fn git_program(timeout: Duration) -> io::Result<PathBuf> {
 }
 
 /// Major and minor version from `git version` output, such as `git version
-/// 2.54.0 (Apple Git-157)` or `git version 2.54.0.windows.1`. Only Unix
-/// asks it outside tests (`runs_alone`).
-#[cfg(any(unix, test))]
+/// 2.54.0 (Apple Git-157)` or `git version 2.54.0.windows.1`.
 pub(crate) fn parse_version(text: &str) -> Option<(u32, u32)> {
     let mut parts = text.trim().strip_prefix("git version ")?.split('.');
     let major = parts.next()?.parse().ok()?;
@@ -473,12 +514,6 @@ fn local_command(executable: &Path, cwd: &Path) -> Command {
     // Inherited Git variables can redirect an operation away from its working directory,
     // add configuration, or send traces to a file.
     strip_git_env(&mut command);
-    #[cfg(test)]
-    tests::TEST_ENV.with(|vars| {
-        for (name, value) in vars.borrow().iter() {
-            command.env(name, value);
-        }
-    });
     command
         .args([
             "--no-pager",
@@ -504,10 +539,17 @@ fn local_command(executable: &Path, cwd: &Path) -> Command {
         // Load-bearing for MCR-204: an unforced `worktree remove` runs
         // unconfined and starts `git status`, which with optional locks on
         // refreshes and writes the index and so fires `post-index-change`.
-        // Checked again before every unconfined run (`run_from`).
+        // Every Git start checks it (`capture_git`).
         .env(OPTIONAL_LOCKS.0, OPTIONAL_LOCKS.1)
         .env("GIT_LFS_SKIP_SMUDGE", "1")
         .current_dir(cwd);
+    // Last, so a test can also replace a setting above.
+    #[cfg(test)]
+    tests::TEST_ENV.with(|vars| {
+        for (name, value) in vars.borrow().iter() {
+            command.env(name, value);
+        }
+    });
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -638,6 +680,8 @@ pub mod tests {
         /// thread: `GIT_CONFIG_SYSTEM` and `GIT_CONFIG_GLOBAL`, so a test does
         /// not read the person's own files, or xcrun's.
         pub static TEST_ENV: std::cell::RefCell<Vec<(&'static str, std::path::PathBuf)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// `git version` output that `version` reads instead of asking Git.
+        pub static VERSION: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     }
 
     const TIMEOUT: Duration = Duration::from_secs(5);
@@ -728,7 +772,7 @@ pub mod tests {
     }
 
     /// These variables for the runner on this thread, until the guard drops.
-    fn test_env(vars: Vec<(&'static str, std::path::PathBuf)>) -> TestEnv {
+    pub fn test_env(vars: Vec<(&'static str, std::path::PathBuf)>) -> TestEnv {
         TEST_ENV.with(|env| *env.borrow_mut() = vars);
         TestEnv
     }
@@ -960,6 +1004,31 @@ pub mod tests {
     }
 
     /// Settles a parsed `git version` line for Git's own formats.
+    /// Review 18100 P3: no Git starts, not even the guard's scan, while its
+    /// optional locks are not off. `GIT_TRACE2_EVENT` shows which Git
+    /// processes started; the control shows the scan is one of them.
+    #[test]
+    fn no_git_starts_with_optional_locks_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        committed(&repo, &[("file", "text")]);
+        let trace = repo.join("trace");
+        {
+            let _env = test_env(vec![("GIT_OPTIONAL_LOCKS", "1".into()), ("GIT_TRACE2_EVENT", trace.clone())]);
+            for args in [&["rev-parse", "HEAD"][..], &["worktree", "remove", "--", "elsewhere"]] {
+                let error = run(&repo, args, TIMEOUT, 4096).unwrap_err().to_string();
+                assert!(error.contains("refuses to run Git with optional locks on"), "{args:?}: {error}");
+            }
+            let error = version(&repo, TIMEOUT).unwrap_err().to_string();
+            assert!(error.contains("optional locks"), "{error}");
+            assert!(!trace.exists(), "a Git started: {}", std::fs::read_to_string(&trace).unwrap());
+        }
+        let _env = test_env(vec![("GIT_TRACE2_EVENT", trace.clone())]);
+        ok(run(&repo, &["rev-parse", "HEAD"], TIMEOUT, 4096).unwrap());
+        let events = std::fs::read_to_string(&trace).unwrap();
+        assert!(events.contains("\"event\":\"cmd_name\",") && events.contains("\"name\":\"config\""), "{events}");
+    }
+
     #[test]
     fn git_versions_parse() {
         for (text, version) in [

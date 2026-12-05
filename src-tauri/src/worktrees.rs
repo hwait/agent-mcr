@@ -106,10 +106,30 @@ impl Pending {
     }
 }
 
+impl Pending {
+    /// Undoes the checkout now, as a drop would, and when it cannot, says
+    /// what stays and how to remove it (review 18100). Its own deadline, as a
+    /// drop's: the caller's may be spent.
+    fn roll_back(mut self) -> Result<(), String> {
+        let tree = self.managed.take().expect("pending worktree");
+        let deadline = Instant::now() + ROLLBACK;
+        tree.remove(deadline, Some(&self.head)).map(drop).map_err(|reason| {
+            format!(
+                ". The worktree is kept, because {reason}: the harness removes only the checkout it made as asked. It stays in the folder {} and is registered with Git in {}. To recover, check that the folder holds nothing you need, then run `git -C <repository> worktree remove --force -- <folder>` with the repository {} and that folder, and retry: a retry is refused while the branch name is a symbolic ref",
+                tree.path.display(),
+                tree.admin.display(),
+                tree.repo.display()
+            )
+        })
+    }
+}
+
+const ROLLBACK: Duration = Duration::from_secs(3);
+
 impl Drop for Pending {
     fn drop(&mut self) {
         if let Some(tree) = self.managed.take() {
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let deadline = Instant::now() + ROLLBACK;
             if let Err(reason) = tree.remove(deadline, Some(&self.head)) {
                 eprintln!(
                     "Could not roll back worktree {}: {reason}",
@@ -194,7 +214,11 @@ pub fn create(
                 _ => base_head.clone(),
             };
             // A symbolic branch name (MCR-204 review 18097) would send the
-            // checkout, or a new branch, to the ref it names.
+            // checkout, or a new branch, to the ref it names. This refuses
+            // only a name symbolic now: one made symbolic after this and
+            // before the add is followed by Git's add, and the identity check
+            // after it refuses the checkout and names the worktree it keeps
+            // (review 18100).
             let symbolic = run(&repo, &["symbolic-ref", "-q", &full], deadline)?;
             match symbolic.status.code() {
                 Some(1) => {}
@@ -207,7 +231,12 @@ pub fn create(
                     Add::Existing(branch.clone()),
                     commit(&repo, &full, deadline)?,
                 ),
-                Some(1) => (Add::Branch(branch.clone()), base_head),
+                Some(1) => {
+                    let version = git::version(&repo, deadline.saturating_duration_since(Instant::now()))
+                        .map_err(|e| e.to_string())?;
+                    may_create_branch(version)?;
+                    (Add::Branch(branch.clone()), base_head)
+                }
                 _ => return Err(failure(&exists)),
             };
             (Checkout::Branch { branch, base }, name, add, start)
@@ -269,7 +298,7 @@ pub fn create(
             // take the branch before the add, and no Git command deletes it
             // only if nobody else has (review 18097). A failure names it.
             Some(format!(
-                ". The branch {branch} was created at {start} and is kept: a retry with the same branch checks it out as an existing branch, and `git branch -d {branch}` deletes it while no checkout uses it"
+                ". The branch {branch} was created at {start} and is kept: a retry with the same branch checks it out as an existing branch, and `git branch -d -- <branch>` with that branch deletes it while no checkout uses it"
             ))
         }
         _ => None,
@@ -319,13 +348,22 @@ pub fn create(
             }),
             head: start.clone(),
         };
-        pending.worktree().check_checkout(deadline)?;
-        // Read filter settings from the new checkout, where onbranch and gitdir
-        // includes can differ from the source. Checkout-index never overwrites
-        // files that have appeared since the worktree was reserved.
-        checked(&path, &["read-tree", "HEAD"], deadline)?;
-        checked(&path, &["checkout-index", "--all", "--index"], deadline)?;
-        Ok(pending)
+        let checkout = (|| -> Result<(), String> {
+            pending.worktree().check_checkout(deadline)?;
+            // Read filter settings from the new checkout, where onbranch and gitdir
+            // includes can differ from the source. Checkout-index never overwrites
+            // files that have appeared since the worktree was reserved.
+            checked(&path, &["read-tree", "HEAD"], deadline)?;
+            checked(&path, &["checkout-index", "--all", "--index"], deadline)?;
+            Ok(())
+        })();
+        match checkout {
+            Ok(()) => Ok(pending),
+            Err(reason) => Err(match pending.roll_back() {
+                Ok(()) => reason,
+                Err(kept) => format!("{reason}{kept}"),
+            }),
+        }
     })();
     result.map_err(|reason| {
         format!(
@@ -340,6 +378,27 @@ enum Add {
     Existing(String),
     Branch(String),
     Scratch,
+}
+
+/// The first Git whose create-only `update-ref --no-deref` refuses a dangling
+/// symbolic ref instead of replacing it: upstream 450fc2bace ("refs: do not
+/// clobber dangling symrefs"), first released in v2.52.0, in no 2.51.x
+/// (review 18100).
+const REFUSES_DANGLING: (u32, u32) = (2, 52);
+
+/// Whether the harness may create a new branch with a Git of `version`. An
+/// unreadable version fails closed; the request can name a branch that
+/// exists instead.
+fn may_create_branch(version: Option<(u32, u32)>) -> Result<(), String> {
+    match version {
+        Some(version) if version >= REFUSES_DANGLING => Ok(()),
+        found => Err(format!(
+            "Creating a new worktree branch needs Git {}.{} or later, whose branch creation never replaces a symbolic ref; found {}. Create the branch yourself and ask for it as an existing branch",
+            REFUSES_DANGLING.0,
+            REFUSES_DANGLING.1,
+            found.map_or("a version that cannot be read".into(), |(major, minor)| format!("Git {major}.{minor}"))
+        )),
+    }
 }
 
 fn branch_folder(repo: &Path, branch: &str, deadline: Instant) -> Result<String, String> {
@@ -1330,6 +1389,121 @@ pub mod tests {
         assert_eq!(branch_at(&repo, "main"), Some(head));
         assert_eq!(plain(&repo, &["symbolic-ref", "refs/heads/alias"]), "refs/heads/main");
         assert!(!repo.parent().unwrap().join("wt").read_dir().is_ok_and(|mut d| d.next().is_some()));
+    }
+
+    /// Review 18100 P2: a branch name made symbolic between the harness's
+    /// check and its add sends Git's add to another branch. The checkout is
+    /// refused and kept, for an existing branch and a just-created one; the
+    /// error names the folder, its Git registration and the repository, and
+    /// its recovery works.
+    #[test]
+    fn a_branch_made_symbolic_before_the_add_keeps_a_named_worktree() {
+        for existing in [true, false] {
+            let (_root, repo) = fixture();
+            let head = git(&repo, &["rev-parse", "HEAD"]);
+            git(&repo, &["update-ref", "refs/heads/unused", &head]);
+            if existing {
+                git(&repo, &["update-ref", "refs/heads/review", &head]);
+            }
+            let from = repo.clone();
+            let _seam = before(&["worktree", "add"], move || {
+                plain(&from, &["symbolic-ref", "refs/heads/review", "refs/heads/unused"]);
+            });
+            let error = attempt(&repo, "review");
+            let folder = canonical(&repo.parent().unwrap().join("wt/review")).unwrap();
+            let admin = canonical(&repo.join(".git/worktrees/review")).unwrap();
+            for part in [
+                "the worktree branch or detached commit changed. The worktree is kept, because the worktree branch or detached commit changed".to_string(),
+                format!("It stays in the folder {} and is registered with Git in {}.", folder.display(), admin.display()),
+                format!("with the repository {} and that folder", canonical(&repo).unwrap().display()),
+                "`git -C <repository> worktree remove --force -- <folder>`".into(),
+            ] {
+                assert!(error.contains(&part), "existing {existing}: {part}\n{error}");
+            }
+            assert_eq!(error.contains("The branch review was created"), !existing, "{error}");
+            assert!(admin.is_dir() && folder.join(".git").is_file(), "existing {existing}");
+            // Making the name a plain branch again is not enough: the folder stays.
+            plain(&repo, &["symbolic-ref", "--delete", "refs/heads/review"]);
+            plain(&repo, &["update-ref", "refs/heads/review", &head]);
+            let error = attempt(&repo, "review");
+            assert!(error.contains("Worktree path already exists"), "{error}");
+            // The recovery the error gives, then a retry.
+            let output = git::tests::raw(
+                &repo,
+                &["-C", repo.to_str().unwrap(), "worktree", "remove", "--force", "--", folder.to_str().unwrap()],
+            );
+            assert!(output.status.success(), "{output:?}");
+            let managed = make(&repo, json!({"repo": repo, "branch": "review", "base": "main"})).keep();
+            assert_eq!(plain(&managed.path, &["symbolic-ref", "HEAD"]), "refs/heads/review");
+            assert_eq!(branch_at(&repo, "unused").as_deref(), Some(head.as_str()));
+        }
+    }
+
+    /// Review 18100 P2: Git before 2.52 replaces a dangling symbolic ref in a
+    /// create-only `update-ref --no-deref`, so a new branch needs 2.52; an
+    /// existing branch does not.
+    #[test]
+    fn a_new_branch_needs_git_2_52() {
+        for (text, allowed) in [
+            ("git version 2.51.0", false),
+            ("git version 2.51.3", false),
+            ("git version 2.51.2 (Apple Git-155)", false),
+            ("git version 2.44.0.windows.1", false),
+            ("git version 2.52.0", true),
+            ("git version 2.52.0.windows.1", true),
+            ("git version 2.54.0 (Apple Git-157)", true),
+            ("git version 3.0.0", true),
+            ("git version two", false),
+            ("", false),
+        ] {
+            let gate = may_create_branch(git::parse_version(text));
+            assert_eq!(gate.is_ok(), allowed, "{text}: {gate:?}");
+            if let Err(error) = gate {
+                assert!(error.starts_with("Creating a new worktree branch needs Git 2.52 or later"), "{error}");
+                assert!(error.contains("Create the branch yourself and ask for it as an existing branch"), "{error}");
+            }
+        }
+        assert!(may_create_branch(git::parse_version("git version 2.51.2")).unwrap_err().contains("found Git 2.51."));
+        assert!(may_create_branch(None).unwrap_err().contains("found a version that cannot be read."));
+
+        let (_root, repo) = fixture();
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["update-ref", "refs/heads/existing", &head]);
+        let injected = |text: &str| git::tests::VERSION.with(|v| *v.borrow_mut() = Some(text.into()));
+        injected("git version 2.51.2 (Apple Git-155)");
+        let error = attempt(&repo, "fresh");
+        assert!(error.contains("needs Git 2.52 or later") && error.contains("found Git 2.51"), "{error}");
+        assert_eq!(branch_at(&repo, "fresh"), None);
+        assert!(!repo.parent().unwrap().join("wt/fresh").exists());
+        make(&repo, json!({"repo": repo, "branch": "existing", "base": "main"})).keep();
+        injected("git version 2.52.0");
+        make(&repo, json!({"repo": repo, "branch": "fresh", "base": "main"})).keep();
+        assert_eq!(branch_at(&repo, "fresh").as_deref(), Some(head.as_str()));
+        git::tests::VERSION.with(|v| v.borrow_mut().take());
+    }
+
+    /// Review 18100 P2: the kept-branch note never puts the branch name into
+    /// a command: it gives a template, and the name only in its text. A name
+    /// Git refuses (a space, a leading `-`) is refused before.
+    #[test]
+    fn the_kept_branch_note_puts_no_name_into_a_command() {
+        let (_root, repo) = fixture();
+        git(&repo, &["update-ref", "refs/heads/bystander", &git(&repo, &["rev-parse", "HEAD"])]);
+        for name in ["with space", "-x"] {
+            assert_eq!(attempt(&repo, name), "Invalid worktree branch name", "{name}");
+        }
+        fs::write(repo.join(".git/worktrees"), "").unwrap();
+        for name in ["team/O'Brien", "say\"hi\"", "cost$HOME", "tick`id`", "x$(id)", "team/-x"] {
+            let error = attempt(&repo, name);
+            assert!(error.contains(&format!("The branch {name} was created")), "{name}: {error}");
+            assert!(error.contains("`git branch -d -- <branch>` with that branch deletes it"), "{name}: {error}");
+            assert!(!error.contains(&format!("-d -- {name}")) && !error.contains(&format!("-d {name}")), "{name}: {error}");
+            // Following the template, the name as one argument, deletes exactly it.
+            let output = git::tests::raw(&repo, &["branch", "-d", "--", name]);
+            assert!(output.status.success(), "{name}: {output:?}");
+            assert_eq!(branch_at(&repo, name), None, "{name}");
+        }
+        assert!(branch_at(&repo, "bystander").is_some() && branch_at(&repo, "main").is_some());
     }
 
     /// Review 18097 P3: the lifecycle test's plain-Git control stays in its
