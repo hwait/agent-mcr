@@ -193,6 +193,14 @@ pub fn create(
                 r if r.starts_with("refs/heads/") || r.starts_with("refs/remotes/") => r.to_owned(),
                 _ => base_head.clone(),
             };
+            // A symbolic branch name (MCR-204 review 18097) would send the
+            // checkout, or a new branch, to the ref it names.
+            let symbolic = run(&repo, &["symbolic-ref", "-q", &full], deadline)?;
+            match symbolic.status.code() {
+                Some(1) => {}
+                Some(0) => return Err(format!("The worktree branch {branch} is a symbolic ref: refused")),
+                _ => return Err(failure(&symbolic)),
+            }
             let exists = run(&repo, &["show-ref", "--verify", "--quiet", &full], deadline)?;
             let (add, start) = match exists.status.code() {
                 Some(0) => (
@@ -244,14 +252,25 @@ pub fn create(
     // A new branch is created here, not by `worktree add -b`, which runs
     // `git branch` as a child: so every step that updates a ref or the index
     // runs alone on Unix and starts no hook registered in configuration
-    // (MCR-204). The empty old value refuses a branch that exists by now.
-    let created = match &add {
+    // (MCR-204). The empty old value refuses a branch that exists by now, and
+    // `--no-deref` a symbolic ref there, dangling or not, instead of writing
+    // the ref it names.
+    let kept = match &add {
         Add::Branch(branch) => {
             let full = format!("refs/heads/{branch}");
             let message = format!("branch: Created from {start}");
-            checked(&repo, &["update-ref", "-m", &message, &full, &start, ""], deadline)
-                .map_err(|reason| format!("Cannot create branch {branch}: {reason}"))?;
-            Some(full)
+            checked(
+                &repo,
+                &["update-ref", "--no-deref", "-m", &message, &full, &start, ""],
+                deadline,
+            )
+            .map_err(|reason| format!("Cannot create branch {branch}: {reason}"))?;
+            // Never deleted again here: once created, another checkout can
+            // take the branch before the add, and no Git command deletes it
+            // only if nobody else has (review 18097). A failure names it.
+            Some(format!(
+                ". The branch {branch} was created at {start} and is kept: a retry with the same branch checks it out as an existing branch, and `git branch -d {branch}` deletes it while no checkout uses it"
+            ))
         }
         _ => None,
     };
@@ -276,15 +295,7 @@ pub fn create(
         ],
     };
     let result = (|| -> Result<Pending, String> {
-        if let Err(reason) = checked(&repo, &add_args, deadline) {
-            // Take back only the branch created above, and only while it is
-            // still where it was created. As with `worktree add -b`, a branch
-            // stays once its checkout exists.
-            if let Some(full) = &created {
-                let _ = run(&repo, &["update-ref", "-d", full, &start], deadline);
-            }
-            return Err(reason);
-        }
+        checked(&repo, &add_args, deadline)?;
         let admin = git_path(&path, "--absolute-git-dir", deadline)?;
         if git_path(&path, "--git-common-dir", deadline)? != common
             || admin.parent() != Some(common.join("worktrees").as_path())
@@ -316,7 +327,13 @@ pub fn create(
         checked(&path, &["checkout-index", "--all", "--index"], deadline)?;
         Ok(pending)
     })();
-    result.map_err(|reason| format!("Cannot prepare worktree {}: {reason}", path.display()))
+    result.map_err(|reason| {
+        format!(
+            "Cannot prepare worktree {}: {reason}{}",
+            path.display(),
+            kept.as_deref().unwrap_or("")
+        )
+    })
 }
 
 enum Add {
@@ -1168,50 +1185,174 @@ pub mod tests {
             // for onbranch).
             git(&repo, &["symbolic-ref", "HEAD", "refs/heads/feature/new"]);
             assert!(!marker.exists(), "{place}");
-            let config = |name: &str, path: &Path| (name.to_owned(), path.to_owned());
-            let output = std::process::Command::new("git")
-                .current_dir(&repo)
-                .envs([config("GIT_CONFIG_GLOBAL", &global), config("GIT_CONFIG_SYSTEM", &system)])
-                .env_remove("GIT_CONFIG_NOSYSTEM")
-                .args(["update-ref", "refs/heads/control", &head])
-                .output()
-                .unwrap();
+            let output = git::tests::raw_with(&repo, &system, &global, &["update-ref", "refs/heads/control", &head]);
             assert!(output.status.success(), "{place}: {output:?}");
             assert!(marker.exists(), "{place}: a plain Git should run the hook");
         }
     }
 
-    /// The harness creates a new branch before `worktree add` (MCR-204). When
-    /// the add fails, the branch it created goes again (`update-ref -d` with
-    /// its start as old value), and a branch that was there before stays.
+    /// Runs `action` once, just before the runner's next Git whose arguments
+    /// start with `operation` on this thread; the seam is cleared when the
+    /// guard drops.
+    fn before(operation: &'static [&'static str], action: impl FnOnce() + 'static) -> Seam {
+        type Action = std::rc::Rc<std::cell::RefCell<Option<Box<dyn FnOnce()>>>>;
+        fn arm(operation: &'static [&'static str], action: Action) {
+            git::tests::BEFORE_RUN.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    let next = git::tests::RAN.with(|ran| {
+                        ran.borrow().last().is_some_and(|(_, args)| {
+                            args.len() >= operation.len() && args.iter().zip(operation).all(|(a, b)| a == b)
+                        })
+                    });
+                    match next {
+                        true => {
+                            if let Some(action) = action.borrow_mut().take() {
+                                action()
+                            }
+                        }
+                        false => arm(operation, action.clone()),
+                    }
+                }))
+            });
+        }
+        arm(operation, std::rc::Rc::new(std::cell::RefCell::new(Some(Box::new(action)))));
+        Seam
+    }
+
+    struct Seam;
+
+    impl Drop for Seam {
+        fn drop(&mut self) {
+            git::tests::BEFORE_RUN.with(|slot| slot.borrow_mut().take());
+        }
+    }
+
+    fn plain(cwd: &Path, args: &[&str]) -> String {
+        let output = git::tests::raw(cwd, args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        line(&output.stdout).unwrap().to_owned()
+    }
+
+    fn branch_at(repo: &Path, branch: &str) -> Option<String> {
+        let out = run(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")], deadline()).unwrap();
+        out.status.success().then(|| line(&out.stdout).unwrap().to_owned())
+    }
+
+    fn attempt(repo: &Path, branch: &str) -> String {
+        let track = repo.parent().unwrap();
+        let request = serde_json::from_value(json!({"repo": repo, "branch": branch, "base": "main"})).unwrap();
+        create(request, None, Some(track), track, "test").err().unwrap()
+    }
+
+    /// Review 18097 P2: a creation that fails after the harness made the
+    /// branch keeps the branch, says so with its start, and says what a retry
+    /// does. A branch that was there before gets no such note.
     #[test]
-    fn a_failed_add_takes_back_only_the_branch_it_created() {
+    fn a_failed_creation_keeps_the_new_branch_and_names_it() {
         let (_root, repo) = fixture();
         let head = git(&repo, &["rev-parse", "HEAD"]);
         git(&repo, &["update-ref", "refs/heads/existing", &head]);
         // Git cannot make the worktree's folder under a file.
         fs::write(repo.join(".git/worktrees"), "").unwrap();
+        let error = attempt(&repo, "fresh");
+        assert!(error.starts_with("Cannot prepare worktree"), "{error}");
+        assert!(
+            error.contains(&format!("The branch fresh was created at {head} and is kept")),
+            "{error}"
+        );
+        assert!(error.contains("a retry with the same branch checks it out as an existing branch"), "{error}");
+        assert_eq!(branch_at(&repo, "fresh").as_deref(), Some(head.as_str()));
+        let error = attempt(&repo, "existing");
+        assert!(!error.contains("was created"), "{error}");
+        assert_eq!(branch_at(&repo, "existing").as_deref(), Some(head.as_str()));
         let track = repo.parent().unwrap();
-        let attempt = |branch: &str| {
-            let request = serde_json::from_value(json!({"repo": repo, "branch": branch, "base": "main"})).unwrap();
-            create(request, None, Some(track), track, "test").err().unwrap()
-        };
-        let exists = |branch: &str| {
-            run(&repo, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")], deadline())
-                .unwrap()
-                .status
-                .success()
-        };
-        assert!(attempt("fresh").contains("Cannot prepare worktree"));
-        assert!(!exists("fresh"), "the branch created for the add goes again");
-        attempt("existing");
-        assert!(exists("existing"), "a branch that was there stays");
         assert!(!track.join("wt/fresh").exists() && !track.join("wt/existing").exists());
-        // Without the file, the same request works.
+        // Without the file, the retry checks out the kept branch.
         fs::remove_file(repo.join(".git/worktrees")).unwrap();
         let managed = make(&repo, json!({"repo": repo, "branch": "fresh", "base": "main"})).keep();
         assert_eq!(git(&managed.path, &["rev-parse", "HEAD"]), head);
-        assert_eq!(git(&repo, &["reflog", "-1", "--format=%gs", "refs/heads/fresh"]), format!("branch: Created from {head}"));
+        assert_eq!(
+            git(&repo, &["reflog", "-1", "--format=%gs", "refs/heads/fresh"]),
+            format!("branch: Created from {head}")
+        );
+    }
+
+    /// Review 18097 P1: another checkout that takes the new branch between
+    /// its creation and the harness's add makes the add fail; the branch
+    /// stays for that checkout, at its tip whether or not it moved on.
+    #[test]
+    fn a_new_branch_another_checkout_took_is_kept() {
+        for advanced in [false, true] {
+            let (root, repo) = fixture();
+            let head = git(&repo, &["rev-parse", "HEAD"]);
+            let other = root.path().join("other");
+            let (from, to) = (repo.clone(), other.clone());
+            let _seam = before(&["worktree", "add"], move || {
+                plain(&from, &["worktree", "add", "--", to.to_str().unwrap(), "review"]);
+                if advanced {
+                    fs::write(to.join("tracked"), "theirs").unwrap();
+                    plain(&to, &["-c", "user.name=Other", "-c", "user.email=other@example.invalid", "commit", "-qam", "theirs"]);
+                }
+            });
+            let error = attempt(&repo, "review");
+            assert!(other.is_dir(), "advanced {advanced}: the seam did not run");
+            assert!(error.contains("The branch review was created at"), "advanced {advanced}: {error}");
+            let tip = plain(&other, &["rev-parse", "--verify", "HEAD"]);
+            assert_eq!(branch_at(&repo, "review"), Some(tip.clone()), "advanced {advanced}");
+            assert_eq!(tip != head, advanced);
+            assert_eq!(plain(&other, &["symbolic-ref", "HEAD"]), "refs/heads/review");
+        }
+    }
+
+    /// Review 18097 P1: a branch name that is a symbolic ref, dangling or
+    /// not, is refused, and neither it nor the ref it names changes; one made
+    /// symbolic between the check and the creation is refused by Git
+    /// (`--no-deref` with an empty old value).
+    #[test]
+    fn a_symbolic_branch_name_is_refused() {
+        let (_root, repo) = fixture();
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+        plain(&repo, &["symbolic-ref", "refs/heads/alias", "refs/heads/main"]);
+        plain(&repo, &["symbolic-ref", "refs/heads/dangling", "refs/heads/missing"]);
+        for name in ["alias", "dangling"] {
+            let error = attempt(&repo, name);
+            assert!(error.contains("is a symbolic ref"), "{name}: {error}");
+        }
+        let (from, raced) = (repo.clone(), "refs/heads/elsewhere");
+        let _seam = before(&["update-ref"], move || {
+            plain(&from, &["symbolic-ref", "refs/heads/raced", raced]);
+        });
+        let error = attempt(&repo, "raced");
+        assert!(error.contains("Cannot create branch raced"), "{error}");
+        assert_eq!(plain(&repo, &["symbolic-ref", "refs/heads/raced"]), raced);
+        assert_eq!(branch_at(&repo, "elsewhere"), None, "the ref a symbolic name points at is not created");
+        assert_eq!(branch_at(&repo, "missing"), None);
+        assert_eq!(branch_at(&repo, "main"), Some(head));
+        assert_eq!(plain(&repo, &["symbolic-ref", "refs/heads/alias"]), "refs/heads/main");
+        assert!(!repo.parent().unwrap().join("wt").read_dir().is_ok_and(|mut d| d.next().is_some()));
+    }
+
+    /// Review 18097 P3: the lifecycle test's plain-Git control stays in its
+    /// fixture whatever `GIT_*` variables this process has. Runs that test
+    /// alone in a child with a repository, work tree and command-scope
+    /// setting that would each break the control if it inherited them.
+    #[test]
+    fn the_plain_git_control_ignores_inherited_git_variables() {
+        let elsewhere = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "worktrees::tests::a_hook_registered_in_configuration_runs_at_no_lifecycle_step",
+                "--test-threads=1",
+            ])
+            .env("GIT_DIR", elsewhere.path().join("missing.git"))
+            .env("GIT_WORK_TREE", elsewhere.path())
+            .env("GIT_CONFIG_PARAMETERS", "'hook.mcr-probe.enabled'='false'")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed"), "{output:?}");
+        assert!(fs::read_dir(elsewhere.path()).unwrap().next().is_none(), "the child wrote outside its fixture");
     }
 
     #[test]

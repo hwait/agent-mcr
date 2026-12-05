@@ -71,6 +71,9 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// No optional lock, so no Git of the runner writes the index unasked.
+const OPTIONAL_LOCKS: (&str, &str) = ("GIT_OPTIONAL_LOCKS", "0");
+
 /// Settings for a Git that runs alone. Linux counts threads against the
 /// process limit, and Git treats a failed worker thread as fatal: preloading
 /// starts threads from 1,000 index entries, index reading by the core count.
@@ -275,6 +278,16 @@ pub fn run_from(
             command.arg("--ignore-submodules=dirty");
         }
         command.args(operands);
+    }
+    // A Git that may start programs must not write the index unasked: an
+    // unforced `worktree remove`'s `git status` would fire
+    // `post-index-change` for a hook registered after the scan (MCR-204).
+    if !alone
+        && !command
+            .get_envs()
+            .any(|(key, value)| key == OPTIONAL_LOCKS.0 && value == Some(OsStr::new(OPTIONAL_LOCKS.1)))
+    {
+        return Err(io::Error::other("refuses to run Git unconfined with optional locks").into());
     }
     let remaining = timeout.saturating_sub(start.elapsed());
     if remaining.is_zero() {
@@ -485,7 +498,11 @@ fn local_command(executable: &Path, cwd: &Path) -> Command {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_OPTIONAL_LOCKS", "0")
+        // Load-bearing for MCR-204: an unforced `worktree remove` runs
+        // unconfined and starts `git status`, which with optional locks on
+        // refreshes and writes the index and so fires `post-index-change`.
+        // Checked again before every unconfined run (`run_from`).
+        .env(OPTIONAL_LOCKS.0, OPTIONAL_LOCKS.1)
         .env("GIT_LFS_SKIP_SMUDGE", "1")
         .current_dir(cwd);
     #[cfg(unix)]
@@ -624,7 +641,7 @@ pub mod tests {
 
     /// Git as a person would run it, outside the runner, without the
     /// person's own global or system configuration.
-    fn raw(cwd: &Path, args: &[&str]) -> Output {
+    pub fn raw(cwd: &Path, args: &[&str]) -> Output {
         let mut command = Command::new("git");
         strip_git_env(&mut command);
         command
@@ -649,6 +666,22 @@ pub mod tests {
                 "GIT_CONFIG_GLOBAL",
                 if cfg!(windows) { "NUL" } else { "/dev/null" },
             )
+            .env("GIT_CONFIG_SYSTEM", system)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    /// Git as a person would run it with `system` and `global` as its
+    /// configuration files, and none of this process's `GIT_*` variables
+    /// (`GIT_DIR`, `GIT_CONFIG_PARAMETERS` and the like), so it stays in
+    /// `cwd`'s repository and its fixture's settings (review 18097).
+    pub fn raw_with(cwd: &Path, system: &Path, global: &Path, args: &[&str]) -> Output {
+        let mut command = Command::new("git");
+        strip_git_env(&mut command);
+        command
+            .current_dir(cwd)
+            .env("GIT_CONFIG_GLOBAL", global)
             .env("GIT_CONFIG_SYSTEM", system)
             .args(args)
             .output()
@@ -944,7 +977,9 @@ pub mod tests {
     /// read it, on every event, starts at no step of a managed worktree: the
     /// steps that write a ref or the index run alone. A reference transaction
     /// whose hook cannot start is refused; an index write goes on without it.
-    /// `worktree remove` runs unconfined: Git 2.54 fires no hook there.
+    /// `worktree remove` runs unconfined, and its `git status` would write a
+    /// stat-changed index and fire `post-index-change` with optional locks on:
+    /// `GIT_OPTIONAL_LOCKS=0` keeps it from writing (review 18097).
     #[cfg(unix)]
     #[test]
     fn a_hook_registered_after_the_guard_looked_does_not_run() {
@@ -988,6 +1023,16 @@ pub mod tests {
             let _ = std::fs::remove_file(checked.join("file"));
             if args[0] == "read-tree" {
                 std::fs::write(checked.join("file"), "original\n").unwrap();
+            }
+            if args[0] == "worktree" && args[1] == "remove" {
+                // A stat change that `git status` would write back to the
+                // index with optional locks on, firing `post-index-change`.
+                std::fs::File::options()
+                    .write(true)
+                    .open(fixture.path().join("removed/file"))
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+                    .unwrap();
             }
             let (config, late) = (config.clone(), late.clone());
             BEFORE_RUN.with(|slot| {
