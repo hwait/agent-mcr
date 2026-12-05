@@ -8,16 +8,26 @@
 //! `info/attributes` after the guards below looked at the configuration
 //! cannot run there (MCR-194).
 //!
-//! `worktree` and `checkout-index` (`UNCONFINED`) need Git's own children and
-//! parallel-checkout workers, and run with the `-c` and `GIT_CONFIG_*` guards
-//! only, which disable the filter drivers the configuration names when the
-//! guard reads it. A driver configured between that read and Git's own can
-//! still run for those operations, which the harness runs only at a
-//! session's start and end (tracked on MCR-191).
+//! So do the steps of a managed worktree that write refs or the index:
+//! `update-ref`, `worktree add` (without `-b` and without a checkout),
+//! `read-tree` and `checkout-index` (one checkout worker). Git 2.54 runs
+//! hooks registered in configuration (`hook.<name>.*`) at ref updates
+//! (`reference-transaction`) and index writes (`post-index-change`), and
+//! `core.hooksPath` does not reach them (MCR-204): alone, Git cannot start
+//! one, and a reference transaction whose hook cannot start is refused.
+//!
+//! `worktree remove` runs `git status` for Git's own dirty and submodule
+//! check, and `worktree add` on a Git older than 2.44 writes the new HEAD
+//! through a child (`runs_alone`). They run with the `-c` and `GIT_CONFIG_*`
+//! guards only, which disable the filter drivers and hooks the
+//! configuration names when the guard reads it. A driver configured between
+//! that read and Git's own can still run for them, at a session's end
+//! (tracked on MCR-191). Git 2.54's `worktree remove` fires no hook event,
+//! and Git before 2.54 has no hook in configuration.
 //!
 //! Windows confines nothing: every operation runs as with the guards only,
 //! through Git for Windows' launcher (`git.exe` on PATH), as before. Its
-//! confinement and the race above are MCR-191.
+//! confinement and the race above, for filters and hooks, are MCR-191.
 //!
 //! The system configuration is read as Git reads it (MCR-194: Git for Windows
 //! keeps `core.autocrlf=true` there). Whoever can write it can replace Git
@@ -61,20 +71,63 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Operations that start Git's own children (`worktree add` runs `git branch`
-/// and `update-ref`, `worktree remove` runs `git status`) or checkout workers.
-/// They run without the process limit, with the name-scan guard only.
-const UNCONFINED: [&str; 2] = ["worktree", "checkout-index"];
+/// Settings for a Git that runs alone. Linux counts threads against the
+/// process limit, and Git treats a failed worker thread as fatal: preloading
+/// starts threads from 1,000 index entries, index reading by the core count.
+/// Parallel checkout (`checkout.workers`) starts worker processes.
+const ALONE: [&str; 6] = [
+    "-c",
+    "core.preloadIndex=false",
+    "-c",
+    "index.threads=1",
+    "-c",
+    "checkout.workers=1",
+];
 
-/// Linux counts threads against the process limit, and Git treats a failed
-/// worker thread as fatal: preloading starts threads from 1,000 index
-/// entries, index reading by the core count.
-const ONE_THREAD: [&str; 4] = ["-c", "core.preloadIndex=false", "-c", "index.threads=1"];
+/// Whether the Git of `args` runs alone (MCR-204): on Unix every operation
+/// but `worktree remove`, which runs `git status` for Git's own dirty check,
+/// and `worktree add` on a Git older than 2.44, which writes the new HEAD
+/// through a `git update-ref` or `git symbolic-ref` child. From 2.44 an add
+/// without `-b` or a checkout starts no process of its own. Hooks
+/// registered in configuration came with 2.54, and the hooks folder is off
+/// (`core.hooksPath`), so an older Git runs no hook there. On Windows none.
+fn runs_alone(
+    args: &[impl AsRef<OsStr>],
+    git: &Path,
+    timeout: Duration,
+) -> Result<bool, Error> {
+    #[cfg(unix)]
+    {
+        let word = |index: usize| args.get(index).map(|word| word.as_ref());
+        if word(0) != Some(OsStr::new("worktree")) {
+            return Ok(true);
+        }
+        if word(1) == Some(OsStr::new("remove")) {
+            return Ok(false);
+        }
+        if word(1) == Some(OsStr::new("add")) {
+            return Ok(!writes_head_in_a_child(git, timeout)?);
+        }
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (args, git, timeout);
+        Ok(false)
+    }
+}
 
-/// Whether the Git of `operation` runs alone: on Unix every operation but
-/// `UNCONFINED`, on Windows none.
-fn runs_alone(operation: &OsStr) -> bool {
-    cfg!(unix) && !UNCONFINED.iter().any(|name| operation == OsStr::new(name))
+/// Whether `git` is older than 2.44, asked of `git version` run alone. A
+/// version it cannot read counts as newer: the add then runs alone and fails
+/// if it needs a child, rather than run one.
+#[cfg(unix)]
+fn writes_head_in_a_child(git: &Path, timeout: Duration) -> Result<bool, Error> {
+    let mut version = local_command(git, Path::new("/"));
+    version.arg("version");
+    confine(&mut version);
+    let found = capture(version, timeout, 4096)?;
+    Ok(found.status.success()
+        && parse_version(&String::from_utf8_lossy(&found.stdout)).is_some_and(|v| v < (2, 44)))
 }
 
 /// Callers supply a fixed Git subcommand followed by its arguments. Place user
@@ -82,15 +135,18 @@ fn runs_alone(operation: &OsStr) -> bool {
 ///
 /// The guards cover the subcommands used so far: plumbing (`rev-parse`,
 /// `ls-files`, `show-ref`, `merge-base`, `config`, `read-tree`,
-/// `checkout-index`, `symbolic-ref`, `check-ref-format`), `worktree`,
+/// `checkout-index`, `symbolic-ref`, `check-ref-format`, `update-ref`),
+/// `worktree` (`add` without `-b` or a checkout, `remove`, `list`),
 /// `status`, and `diff`, `show` and `log`, which also get `--no-ext-diff` and
 /// `--no-textconv`. Formats must not use the `%G` signature placeholders, which
 /// run the configured gpg program. `blame`, `grep --textconv` and
 /// `cat-file --textconv` are not guarded: they would still run a configured
 /// textconv program. Add a guard here before calling them.
 ///
-/// On Unix every operation but `UNCONFINED` may start no child process: one
-/// that needs a program, or a Git subcommand, fails.
+/// On Unix every operation but those `runs_alone` names may start no child
+/// process: one that needs a program, or a Git subcommand, fails. So does a
+/// `worktree add -b` or one with a checkout: create the branch with
+/// `update-ref` and check out with `read-tree` and `checkout-index`.
 pub fn run(
     cwd: &Path,
     args: &[impl AsRef<OsStr>],
@@ -125,7 +181,6 @@ pub fn run_from(
         )
         .into());
     }
-    let alone = runs_alone(args.first().map_or(OsStr::new(""), |op| op.as_ref()));
     // Even the guard's own config reads run alone.
     #[cfg(unix)]
     may_run_alone()?;
@@ -133,15 +188,21 @@ pub fn run_from(
     // One Git program for every process of this call: the guard's scans and
     // the operation read the configuration with the same Git.
     let git = git_program(timeout)?;
+    let alone = runs_alone(args, &git, timeout.saturating_sub(start.elapsed()))?;
     let mut command = local_command(&git, cwd);
     #[cfg(unix)]
     if alone {
         confine(&mut command);
     }
     if let Some((operation, operands)) = args.split_first() {
-        // Worktree checkout and even status/diff can invoke configured filters.
-        // Inspect only their names, and disable them before running the operation.
+        // Worktree checkout and even status/diff can invoke configured filters,
+        // and ref and index updates hooks registered in configuration
+        // (`hook.<name>.*`, Git 2.54; MCR-204), which `core.hooksPath` does
+        // not reach. Inspect only their names, and disable them before
+        // running the operation. One registered later still cannot start
+        // where Git runs alone.
         let mut filters = BTreeSet::new();
+        let mut hooks = BTreeSet::new();
         for dir in config_from {
             let mut config = local_command(&git, dir);
             config.args([
@@ -149,7 +210,7 @@ pub fn run_from(
                 "--name-only",
                 "--null",
                 "--get-regexp",
-                "^filter\\.",
+                "^(filter|hook)\\.",
             ]);
             #[cfg(unix)]
             confine(&mut config);
@@ -157,39 +218,48 @@ pub fn run_from(
             match found.status.code() {
                 Some(0) => {
                     let names = String::from_utf8(found.stdout).map_err(io::Error::other)?;
-                    filters.extend(
-                        names
-                            .split_terminator('\0')
-                            .filter_map(|key| key.rsplit_once('.').map(|(name, _)| name.to_owned())),
-                    );
+                    // Git names a hook by what lies between `hook.` and the
+                    // last dot, empty for `hook.command`: `hook.enabled`
+                    // then disables it.
+                    for key in names.split_terminator('\0') {
+                        if let Some((name, _)) = key.rsplit_once('.') {
+                            if key.starts_with("hook.") {
+                                hooks.insert(name.to_owned());
+                            } else {
+                                filters.insert(name.to_owned());
+                            }
+                        }
+                    }
                 }
                 Some(1) if found.stderr.is_empty() => {}
                 _ => return Err(io::Error::other("cannot inspect Git filter configuration").into()),
             }
         }
-        if !filters.is_empty() {
-            // Keep keys and values separate. Git's -c syntax splits on
-            // the first '=' even when it belongs to a filter driver name.
-            let mut index = 0;
-            for filter in filters {
-                for (setting, value) in [
-                    ("clean", ""),
-                    ("smudge", ""),
-                    ("process", ""),
-                    ("required", "false"),
-                ] {
-                    command.env(
-                        format!("GIT_CONFIG_KEY_{index}"),
-                        format!("{filter}.{setting}"),
-                    );
-                    command.env(format!("GIT_CONFIG_VALUE_{index}"), value);
-                    index += 1;
-                }
+        // Keep keys and values separate. Git's -c syntax splits on the first
+        // '=' even when it belongs to a filter driver or hook name.
+        let mut settings = Vec::new();
+        for filter in &filters {
+            for (setting, value) in [
+                ("clean", ""),
+                ("smudge", ""),
+                ("process", ""),
+                ("required", "false"),
+            ] {
+                settings.push((format!("{filter}.{setting}"), value));
             }
-            command.env("GIT_CONFIG_COUNT", index.to_string());
+        }
+        for hook in &hooks {
+            settings.push((format!("{hook}.enabled"), "false"));
+        }
+        if !settings.is_empty() {
+            for (index, (key, value)) in settings.iter().enumerate() {
+                command.env(format!("GIT_CONFIG_KEY_{index}"), key);
+                command.env(format!("GIT_CONFIG_VALUE_{index}"), value);
+            }
+            command.env("GIT_CONFIG_COUNT", settings.len().to_string());
         }
         if alone {
-            command.args(ONE_THREAD);
+            command.args(ALONE);
         }
         command.arg(operation);
         let operation = operation.as_ref();
@@ -364,6 +434,15 @@ fn git_program(timeout: Duration) -> io::Result<PathBuf> {
         return Err(cannot());
     }
     Ok(path.to_path_buf())
+}
+
+/// Major and minor version from `git version` output, such as `git version
+/// 2.54.0 (Apple Git-157)` or `git version 2.54.0.windows.1`.
+pub(crate) fn parse_version(text: &str) -> Option<(u32, u32)> {
+    let mut parts = text.trim().strip_prefix("git version ")?.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
 }
 
 fn local_command(executable: &Path, cwd: &Path) -> Command {
@@ -603,7 +682,7 @@ pub mod tests {
 
     /// The runner's Git on this thread reads `system` as its system
     /// configuration and `global` as its global one, until the guard drops.
-    fn config_files(system: &Path, global: &Path) -> TestEnv {
+    pub fn config_files(system: &Path, global: &Path) -> TestEnv {
         test_env(vec![
             ("GIT_CONFIG_SYSTEM", system.to_path_buf()),
             ("GIT_CONFIG_GLOBAL", global.to_path_buf()),
@@ -616,7 +695,7 @@ pub mod tests {
         TestEnv
     }
 
-    struct TestEnv;
+    pub struct TestEnv;
 
     impl Drop for TestEnv {
         fn drop(&mut self) {
@@ -795,10 +874,11 @@ pub mod tests {
 
     /// The runner's Git starts no program on Unix, whatever the configuration
     /// says: here a shell alias. The same alias runs under a plain Git.
-    /// `worktree` still runs Git's own children.
+    /// `worktree remove` still runs Git's own `git status`; `worktree add -b`
+    /// runs alone from Git 2.44, so its `git branch` cannot start.
     #[cfg(unix)]
     #[test]
-    fn the_runners_git_starts_no_program_except_for_worktrees() {
+    fn the_runners_git_starts_no_program_except_to_remove_a_worktree() {
         let fixture = tempfile::tempdir().unwrap();
         let repo = fixture.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
@@ -819,17 +899,116 @@ pub mod tests {
         let output = run(&repo, &["probe"], TIMEOUT, 4096).unwrap();
         assert!(!output.status.success(), "{output:?}");
         assert!(!ran(&repo), "the alias ran under the runner");
-        // `worktree add -b` runs `git branch`, `worktree remove` runs `git status`.
         let tree = fixture.path().join("tree");
         let tree = tree.to_str().unwrap();
-        ok(run(
+        let version = parse_version(&ok(run(&repo, &["version"], TIMEOUT, 4096).unwrap()));
+        let branched = run(
             &repo,
-            &["worktree", "add", "-b", "side", "--", tree],
+            &["worktree", "add", "--no-checkout", "-b", "side", "--", tree],
             TIMEOUT,
             4096,
         )
-        .unwrap());
-        ok(run(&repo, &["worktree", "remove", "--", tree], TIMEOUT, 4096).unwrap());
+        .unwrap();
+        if version.is_none_or(|v| v >= (2, 44)) {
+            assert!(!branched.status.success(), "{branched:?}");
+            assert!(!Path::new(tree).exists());
+            assert!(!raw(&repo, &["rev-parse", "--verify", "--quiet", "side"]).status.success());
+            ok(run(&repo, &["worktree", "add", "--no-checkout", "--detach", "--", tree], TIMEOUT, 4096).unwrap());
+        } else {
+            ok(branched);
+        }
+        // `worktree remove` runs `git status`.
+        ok(run(&repo, &["worktree", "remove", "--force", "--", tree], TIMEOUT, 4096).unwrap());
+    }
+
+    /// Settles a parsed `git version` line for Git's own formats.
+    #[test]
+    fn git_versions_parse() {
+        for (text, version) in [
+            ("git version 2.54.0 (Apple Git-157)\n", Some((2, 54))),
+            ("git version 2.54.0.windows.1\n", Some((2, 54))),
+            ("git version 2.39.5\n", Some((2, 39))),
+            ("git version 2.43.0.vfs.0.0\n", Some((2, 43))),
+            ("git version 3.0.0\n", Some((3, 0))),
+            ("git versions 2.54.0\n", None),
+            ("git version two\n", None),
+            ("", None),
+        ] {
+            assert_eq!(parse_version(text), version, "{text:?}");
+        }
+    }
+
+    /// MCR-204 (Unix): a hook registered in configuration after the guard
+    /// read it, on every event, starts at no step of a managed worktree: the
+    /// steps that write a ref or the index run alone. A reference transaction
+    /// whose hook cannot start is refused; an index write goes on without it.
+    /// `worktree remove` runs unconfined: Git 2.54 fires no hook there.
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_registered_after_the_guard_looked_does_not_run() {
+        use crate::worktrees::tests::{config_hooks, hook_config};
+        let fixture = tempfile::tempdir().unwrap();
+        let empty = fixture.path().join("empty.gitconfig");
+        std::fs::write(&empty, "").unwrap();
+        let _files = config_files(&empty, &empty);
+        let repo = fixture.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        committed(&repo, &[("file", "original\n")]);
+        let marker = fixture.path().join("hook-ran");
+        let head = ok(raw(&repo, &["rev-parse", "HEAD"])).trim().to_owned();
+        let path = |name: &str| fixture.path().join(name).to_str().unwrap().to_owned();
+        ok(raw(&repo, &["update-ref", "refs/heads/existing", &head]));
+        ok(raw(&repo, &["worktree", "add", "--", &path("checked"), "existing"]));
+        ok(raw(&repo, &["worktree", "add", "--detach", "--", &path("removed"), &head]));
+        let checked = fixture.path().join("checked");
+        let config = repo.join(".git/config");
+        let original = std::fs::read_to_string(&config).unwrap();
+        let late = hook_config(&marker);
+        // Folder, operation, whether it succeeds, and what must hold after.
+        type Step<'a> = (&'a Path, Vec<String>, bool, Box<dyn Fn() -> bool + 'a>);
+        let strings = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let steps: Vec<Step> = vec![
+            (&repo, strings(&["update-ref", "-m", "branch: Created", "refs/heads/new", &head, ""]), false,
+                Box::new(|| !raw(&repo, &["rev-parse", "--verify", "--quiet", "new"]).status.success())),
+            (&repo, strings(&["worktree", "add", "--no-checkout", "--", &path("added"), "existing2"]), false,
+                Box::new(|| !fixture.path().join("added").exists())),
+            (&repo, strings(&["worktree", "add", "--no-checkout", "--detach", "--", &path("scratch"), &head]), false,
+                Box::new(|| !fixture.path().join("scratch").exists() && !repo.join(".git/worktrees/scratch").exists())),
+            (&checked, strings(&["read-tree", "HEAD"]), true, Box::new(|| true)),
+            (&checked, strings(&["checkout-index", "--all", "--index"]), true,
+                Box::new(|| std::fs::read(checked.join("file")).unwrap() == b"original\n")),
+            (&repo, strings(&["worktree", "remove", "--", &path("removed")]), true,
+                Box::new(|| !fixture.path().join("removed").exists())),
+        ];
+        ok(raw(&repo, &["update-ref", "refs/heads/existing2", &head]));
+        for (cwd, args, succeeds, holds) in &steps {
+            std::fs::write(&config, &original).unwrap();
+            let _ = std::fs::remove_file(checked.join("file"));
+            if args[0] == "read-tree" {
+                std::fs::write(checked.join("file"), "original\n").unwrap();
+            }
+            let (config, late) = (config.clone(), late.clone());
+            BEFORE_RUN.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    let mut text = std::fs::read_to_string(&config).unwrap();
+                    text.push_str(&late);
+                    std::fs::write(&config, text).unwrap();
+                }))
+            });
+            let output = run(cwd, args, TIMEOUT, 64 * 1024).unwrap();
+            assert!(BEFORE_RUN.with(|slot| slot.borrow().is_none()), "{args:?}");
+            assert!(!marker.exists(), "{args:?} started the late hook: {output:?}");
+            // An older Git has no hook to refuse the transaction.
+            if config_hooks(&repo) {
+                assert_eq!(output.status.success(), *succeeds, "{args:?}: {output:?}");
+                assert!(holds(), "{args:?}: {output:?}");
+            }
+        }
+        if config_hooks(&repo) {
+            // The same registration runs under a plain Git.
+            ok(raw(&repo, &["update-ref", "refs/heads/control", &head]));
+            assert!(marker.exists(), "a plain Git should run the hook");
+        }
     }
 
     /// MCR-194 P1 (Unix): on the operations that run alone, a driver

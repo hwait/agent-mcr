@@ -241,19 +241,22 @@ pub fn create(
         }
     }
     let operand = path.as_os_str();
+    // A new branch is created here, not by `worktree add -b`, which runs
+    // `git branch` as a child: so every step that updates a ref or the index
+    // runs alone on Unix and starts no hook registered in configuration
+    // (MCR-204). The empty old value refuses a branch that exists by now.
+    let created = match &add {
+        Add::Branch(branch) => {
+            let full = format!("refs/heads/{branch}");
+            let message = format!("branch: Created from {start}");
+            checked(&repo, &["update-ref", "-m", &message, &full, &start, ""], deadline)
+                .map_err(|reason| format!("Cannot create branch {branch}: {reason}"))?;
+            Some(full)
+        }
+        _ => None,
+    };
     let add_args: Vec<&OsStr> = match &add {
-        Add::Branch(branch) => vec![
-            "worktree".as_ref(),
-            "add".as_ref(),
-            "--no-checkout".as_ref(),
-            "--no-track".as_ref(),
-            "-b".as_ref(),
-            branch.as_ref(),
-            "--".as_ref(),
-            operand,
-            start.as_ref(),
-        ],
-        Add::Existing(branch) => vec![
+        Add::Branch(branch) | Add::Existing(branch) => vec![
             "worktree".as_ref(),
             "add".as_ref(),
             "--no-checkout".as_ref(),
@@ -273,7 +276,15 @@ pub fn create(
         ],
     };
     let result = (|| -> Result<Pending, String> {
-        checked(&repo, &add_args, deadline)?;
+        if let Err(reason) = checked(&repo, &add_args, deadline) {
+            // Take back only the branch created above, and only while it is
+            // still where it was created. As with `worktree add -b`, a branch
+            // stays once its checkout exists.
+            if let Some(full) = &created {
+                let _ = run(&repo, &["update-ref", "-d", full, &start], deadline);
+            }
+            return Err(reason);
+        }
         let admin = git_path(&path, "--absolute-git-dir", deadline)?;
         if git_path(&path, "--git-common-dir", deadline)? != common
             || admin.parent() != Some(common.join("worktrees").as_path())
@@ -1040,12 +1051,167 @@ pub mod tests {
         .keep();
         let path = managed.path.to_str().unwrap();
         git(&repo, &["worktree", "remove", "--", path]);
-        git(&repo, &["worktree", "add", "--", path, "feature"]);
+        // The runner's `worktree add` runs alone: Git's checkout child cannot start.
+        git(&repo, &["worktree", "add", "--no-checkout", "--", path, "feature"]);
         assert!(managed
             .cleanup(deadline())
             .unwrap_err()
             .contains("no longer the harness-owned worktree"));
         assert!(managed.path.exists());
+    }
+
+    /// Every hook event Git 2.54 knows (githooks(5)), so a lifecycle step
+    /// that fires one nobody expected is caught too.
+    const HOOK_EVENTS: &[&str] = &[
+        "applypatch-msg", "pre-applypatch", "post-applypatch", "pre-commit",
+        "pre-merge-commit", "prepare-commit-msg", "commit-msg", "post-commit",
+        "pre-rebase", "post-checkout", "post-merge", "pre-push", "pre-receive",
+        "update", "proc-receive", "post-receive", "post-update",
+        "reference-transaction", "push-to-checkout", "pre-auto-gc",
+        "post-rewrite", "sendemail-validate", "fsmonitor-watchman",
+        "p4-changelist", "p4-prepare-changelist", "p4-post-changelist",
+        "p4-pre-submit", "post-index-change",
+    ];
+
+    /// A hook registered in configuration (`hook.<name>.*`, Git 2.54) on
+    /// every event, which records its start with shell builtins only.
+    pub fn hook_config(marker: &Path) -> String {
+        let mut text = String::from("[hook \"mcr-probe\"]\n");
+        for event in HOOK_EVENTS {
+            text.push_str(&format!("\tevent = {event}\n"));
+        }
+        // Git runs it through the shell: Git for Windows' sh takes `/`.
+        let marker = marker.to_string_lossy().replace('\\', "/");
+        text.push_str(&format!("\tcommand = echo ran >> '{marker}'\n"));
+        text
+    }
+
+    /// Whether this Git has hooks registered in configuration (2.54).
+    pub fn config_hooks(cwd: &Path) -> bool {
+        git::parse_version(&git(cwd, &["version"])).is_none_or(|v| v >= (2, 54))
+    }
+
+    fn append(path: &Path, text: &str) {
+        let mut file = fs::OpenOptions::new().append(true).create(true).open(path).unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+    }
+
+    /// MCR-204: a hook registered in configuration, wherever it sits, runs at
+    /// no step of the lifecycle: a new branch, an existing branch, a scratch
+    /// checkout (each with its `read-tree` and `checkout-index`), the
+    /// rollback of a launch that never spawned, and cleanup. The same
+    /// registration runs under a plain Git, where Git has such hooks.
+    #[test]
+    fn a_hook_registered_in_configuration_runs_at_no_lifecycle_step() {
+        for place in ["local", "include", "onbranch", "worktree", "global", "system"] {
+            let (root, repo) = fixture();
+            let marker = root.path().join("hook-ran");
+            let file = root.path().join("hooks.gitconfig");
+            let empty = root.path().join("empty.gitconfig");
+            fs::write(&empty, "").unwrap();
+            // Parallel checkout would start workers, which a lone Git cannot.
+            git(&repo, &["config", "--local", "checkout.workers", "4"]);
+            git(&repo, &["config", "--local", "checkout.thresholdForParallelism", "0"]);
+            let head = git(&repo, &["rev-parse", "HEAD"]);
+            git(&repo, &["update-ref", "refs/heads/existing", &head]);
+            let local = repo.join(".git/config");
+            let (mut system, mut global) = (empty.clone(), empty.clone());
+            match place {
+                "local" => append(&local, &hook_config(&marker)),
+                "include" | "onbranch" => {
+                    fs::write(&file, hook_config(&marker)).unwrap();
+                    // Only the new branch's checkout reads the onbranch one.
+                    let section = if place == "include" { "[include]" } else { "[includeIf \"onbranch:feature/**\"]" };
+                    append(&local, &format!("{section}\n\tpath = {}\n", file.to_string_lossy().replace('\\', "/")));
+                }
+                "worktree" => {
+                    git(&repo, &["config", "--local", "core.repositoryFormatVersion", "1"]);
+                    git(&repo, &["config", "--local", "extensions.worktreeConfig", "true"]);
+                    fs::write(repo.join(".git/config.worktree"), hook_config(&marker)).unwrap();
+                }
+                "global" => {
+                    fs::write(&file, hook_config(&marker)).unwrap();
+                    global = file.clone();
+                }
+                _ => {
+                    fs::write(&file, hook_config(&marker)).unwrap();
+                    system = file.clone();
+                }
+            }
+            let _env = git::tests::config_files(&system, &global);
+            let fresh = make(&repo, json!({"repo": repo, "branch": "feature/new", "base": "main"})).keep();
+            let existing = make(&repo, json!({"repo": repo, "branch": "existing", "base": "main"})).keep();
+            let scratch = make(&repo, json!({"repo": repo, "commit": head}));
+            assert!(!marker.exists(), "{place}: a hook ran while creating");
+            for tree in [&fresh, &existing, scratch.worktree()] {
+                assert_eq!(fs::read(tree.path.join("tracked")).unwrap(), b"original", "{place}");
+            }
+            assert_eq!(git(&fresh.path, &["symbolic-ref", "HEAD"]), "refs/heads/feature/new");
+            assert_eq!(git(&fresh.path, &["rev-parse", "HEAD"]), head);
+            // A branch the harness creates has no upstream, as with --no-track.
+            assert!(!run(&repo, &["config", "--get-regexp", "^branch\\."], deadline())
+                .unwrap()
+                .status
+                .success());
+            let path = scratch.worktree().path.clone();
+            drop(scratch);
+            assert!(!path.exists(), "{place}: the rollback removes the scratch checkout");
+            fresh.cleanup(deadline()).unwrap();
+            existing.cleanup(deadline()).unwrap();
+            assert!(!fresh.path.exists() && !existing.path.exists(), "{place}");
+            assert!(!marker.exists(), "{place}: a hook ran in the lifecycle");
+            assert_eq!(git(&repo, &["rev-parse", "refs/heads/feature/new"]), head, "Git keeps the branch");
+            if !config_hooks(&repo) {
+                continue;
+            }
+            // A plain Git with the same files runs the hook (on the new branch,
+            // for onbranch).
+            git(&repo, &["symbolic-ref", "HEAD", "refs/heads/feature/new"]);
+            assert!(!marker.exists(), "{place}");
+            let config = |name: &str, path: &Path| (name.to_owned(), path.to_owned());
+            let output = std::process::Command::new("git")
+                .current_dir(&repo)
+                .envs([config("GIT_CONFIG_GLOBAL", &global), config("GIT_CONFIG_SYSTEM", &system)])
+                .env_remove("GIT_CONFIG_NOSYSTEM")
+                .args(["update-ref", "refs/heads/control", &head])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{place}: {output:?}");
+            assert!(marker.exists(), "{place}: a plain Git should run the hook");
+        }
+    }
+
+    /// The harness creates a new branch before `worktree add` (MCR-204). When
+    /// the add fails, the branch it created goes again (`update-ref -d` with
+    /// its start as old value), and a branch that was there before stays.
+    #[test]
+    fn a_failed_add_takes_back_only_the_branch_it_created() {
+        let (_root, repo) = fixture();
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["update-ref", "refs/heads/existing", &head]);
+        // Git cannot make the worktree's folder under a file.
+        fs::write(repo.join(".git/worktrees"), "").unwrap();
+        let track = repo.parent().unwrap();
+        let attempt = |branch: &str| {
+            let request = serde_json::from_value(json!({"repo": repo, "branch": branch, "base": "main"})).unwrap();
+            create(request, None, Some(track), track, "test").err().unwrap()
+        };
+        let exists = |branch: &str| {
+            run(&repo, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")], deadline())
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(attempt("fresh").contains("Cannot prepare worktree"));
+        assert!(!exists("fresh"), "the branch created for the add goes again");
+        attempt("existing");
+        assert!(exists("existing"), "a branch that was there stays");
+        assert!(!track.join("wt/fresh").exists() && !track.join("wt/existing").exists());
+        // Without the file, the same request works.
+        fs::remove_file(repo.join(".git/worktrees")).unwrap();
+        let managed = make(&repo, json!({"repo": repo, "branch": "fresh", "base": "main"})).keep();
+        assert_eq!(git(&managed.path, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git(&repo, &["reflog", "-1", "--format=%gs", "refs/heads/fresh"]), format!("branch: Created from {head}"));
     }
 
     #[test]
