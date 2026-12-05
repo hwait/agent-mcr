@@ -75,42 +75,47 @@ pub const FORCE_PUSH_DENIES: [&str; 14] = [
 /// What a delivering lead on Claude Code is launched with besides its
 /// profile's denies (MCR-254): a pushed `v*` tag starts the release workflow,
 /// and a version tag is the owner's, like a release. Added at every launch,
-/// also of an older pinned profile, so no profile has to list them. Claude
-/// Code's only wildcard is `*`, with no class like `[0-9]`, so `v*` cannot
-/// tell `v0.2.4` from the branch `validator-fix`: one rule per digit catches
-/// a name that starts with `v` and a digit after a space, which every
-/// release tag (`vX.Y.Z`) does and almost no branch does. A branch that does
-/// (`v2-redesign`) is pushed as `HEAD:refs/heads/v2-redesign`. Each other
-/// rule starts at a word too, as `FORCE_PUSH_DENIES` does (review 17009);
-/// `--ta` and `--fol` are the shortest prefixes git takes for `--tags` and
+/// also of an older pinned profile, so no profile has to list them. They
+/// deny explicit tag pushes in the command text and nothing more: git also
+/// picks refs from its config (`push.followTags`, a `remote.<name>.push`
+/// refspec), and `git -C`, `git -c`, aliases and scripts fall outside the
+/// pre-approved `git push origin *` (they prompt, or go to the classifier
+/// under an auto-mode root) and outside these rules.
+///
+/// Claude Code's only wildcard is `*`, with no class like `[0-9]`, so `v*`
+/// cannot tell `v0.2.4` from the branch `validator-fix`: one rule per digit
+/// catches a name that starts with `v` and a digit (every release tag,
+/// `vX.Y.Z`) after a space, a quote or a colon (`other-tag:v0.2.5`: git puts
+/// an unqualified destination under `refs/tags` when the source is a tag). A
+/// branch named that way (`v2-redesign`) is pushed as
+/// `HEAD:refs/heads/v2-redesign`, and one that starts with `tags/v` as
+/// `HEAD:refs/heads/tags/v...`: the short `tags/v0.2.4` names the tag. The
+/// rules for `"` are left out of a cmd.exe launch, which refuses `"` in an
+/// argument (`cmd_line`), so on Windows a double-quoted version name is not
+/// caught. Each other rule starts at a word, as `FORCE_PUSH_DENIES` does
+/// (review 17009), except `refs/tags/`, which no branch name holds; `--ta`
+/// and `--fol` are the shortest prefixes git takes for `--tags` and
 /// `--follow-tags`; a leading `+` and `--mirror` are denied already. Not
-/// caught: what `FORCE_PUSH_DENIES` does not catch (`git -C`, `git -c`,
-/// aliases, scripts), a version name after a colon with another tag as the
-/// source (`other-tag:v0.2.5`), quoted names, and `push.followTags` set in a
-/// git config. The ruleset on `v*` tags on GitHub is what enforces it
-pub const TAG_PUSH_DENIES: [&str; 18] = [
-    // A version tag by its short name, with or without a refspec
-    "Bash(git push * v0*)",
-    "Bash(git push * v1*)",
-    "Bash(git push * v2*)",
-    "Bash(git push * v3*)",
-    "Bash(git push * v4*)",
-    "Bash(git push * v5*)",
-    "Bash(git push * v6*)",
-    "Bash(git push * v7*)",
-    "Bash(git push * v8*)",
-    "Bash(git push * v9*)",
-    // Any tag by its full or partial ref name, as source or destination
-    "Bash(git push * refs/tags/*)",
-    "Bash(git push *:refs/tags/*)",
-    "Bash(git push * tags/*)",
-    "Bash(git push * tag *)",
-    // --tags (and --tag, --ta), --follow-tags (and --fol...)
-    "Bash(git push --ta*)",
-    "Bash(git push * --ta*)",
-    "Bash(git push --fol*)",
-    "Bash(git push * --fol*)",
-];
+/// caught besides: a quoted `tags/v...`, `tag` or option
+pub fn tag_push_denies(cmd_exe: bool) -> Vec<String> {
+    let before: &[&str] = if cmd_exe { &[" ", " '", ":"] } else { &[" ", " '", " \"", ":"] };
+    let mut rules: Vec<String> = before.iter().flat_map(|b| (0..10).map(move |d| format!("Bash(git push *{b}v{d}*)"))).collect();
+    rules.extend(
+        [
+            // A version tag by its partial ref name; any tag by its full one
+            "Bash(git push * tags/v*)",
+            "Bash(git push *refs/tags/*)",
+            "Bash(git push * tag *)",
+            // --tags (and --tag, --ta), --follow-tags (and --fol...)
+            "Bash(git push --ta*)",
+            "Bash(git push * --ta*)",
+            "Bash(git push --fol*)",
+            "Bash(git push * --fol*)",
+        ]
+        .map(String::from),
+    );
+    rules
+}
 
 /// What an executor below a delivering lead is denied where its adapter takes
 /// tool lists: delivery is the lead's and is never handed down (MCR-136)
@@ -1230,7 +1235,8 @@ You lead one track below the Supervisor, with executors of your own.
 - Always push as `git push origin <branch>` and verify that `origin` points to the track's GitHub repository. For the pre-approved Claude Code merge, check that the PR head is the approved commit immediately before running `gh pr merge --merge -- <PR>`. The final `--` ends option parsing. Use the normal approval flow for `--match-head-commit`, which lets GitHub enforce the expected head itself. Run each as a bare command from the worktree, with no chaining, pipes or `git -C`. Deny rules take precedence. Never merge with `--admin`.
 - Codex keeps its `on-request` approvals. Its command-prefix allows run outside the sandbox and apply through shared config layers. The harness's approval hook reports the prompt for the operator to decide (D6).
 - Never force-push, and never rewrite main. Your deny rules catch the usual forms (`--force` and its kin, `-f`, `+ref`, `--mirror`, and deleting main as `:main`, `--delete main` or `-d main` after the remote) and not `git -C <dir> push`, `git -c ... push`, an alias, a script, bundled short flags such as `-uf`, `--prune`, other orders of deleting main, or a ref update through `gh api`; never use those to get around them. Main's protection is the guard.
-- A version tag is the owner's, like a release: never create or push one, never push tags (`--tags`, `--follow-tags`, `refs/tags/...`, `tag <name>`), and ask for it as a need with the word `release`. A pushed `v*` tag starts the release workflow. Your deny rules catch these forms and a name that starts with `v` and a digit, so push a branch named that way as `HEAD:refs/heads/<branch>`; they do not catch what the force-push rules miss.
+- A version tag is the owner's, like a release: never create or push one, never push tags (`--tags`, `--follow-tags`, `refs/tags/...`, `tag <name>`), and ask for it as a need with the word `release`. A pushed `v*` tag starts the release workflow. This holds on every adapter.
+- On Claude Code, your launch also denies those explicit forms and a name that starts with `v` and a digit, quoted or after a colon, and `tags/v...`: push a branch named that way as `HEAD:refs/heads/<branch>`. The rules see only the command text: git can still push tags through its config (`push.followTags`, a `remote.<name>.push` refspec), and `git -C`, `git -c`, aliases and scripts are not caught; never use those to get around them. On Codex no such list exists: the rule above is yours to keep.
 - Comment the merge on the issue: commit, CI run, validator comment.
 - Rebuilds, restarts and deploys are still the owner's words. Ask for them as a need.
 - If your profile does not deliver (`push: none`), merge and push stay the owner's words: never merge.
@@ -1657,7 +1663,7 @@ mod tests {
         assert!(NO_DELIVERY_DENIES.iter().all(|r| deny.contains(&r.to_string())), "the implementer still never pushes or merges");
         // The guide: the lead's part carries the delivery contract, the implementer still never merges
         let lead = role_part("lead");
-        for clause in ["independent validator's APPROVE on that exact commit", "green CI on the merge result", "hand-in comment on the issue", "Never force-push, and never rewrite main", "Comment the merge on the issue", "Rebuilds, restarts and deploys are still the owner's words", "A version tag is the owner's, like a release", "ask for it as a need with the word `release`"] {
+        for clause in ["independent validator's APPROVE on that exact commit", "green CI on the merge result", "hand-in comment on the issue", "Never force-push, and never rewrite main", "Comment the merge on the issue", "Rebuilds, restarts and deploys are still the owner's words", "A version tag is the owner's, like a release", "ask for it as a need with the word `release`", "This holds on every adapter", "On Claude Code, your launch also denies", "On Codex no such list exists"] {
             assert!(lead.contains(clause), "{clause}");
         }
         assert!(role_part("implementer").contains("never merge"));
@@ -1827,107 +1833,140 @@ mod tests {
         assert!(FORCE_PUSH_DENIES.iter().all(|r| tool_rule(r)));
     }
 
-    /// MCR-254: a delivering lead's launch denies every form of pushing a
-    /// version tag the pre-approved `git push origin *` would let through,
-    /// and leaves its ordinary branch pushes pre-approved, also of branches
-    /// whose names start with `v` or hold `tag` (review 17009). Read from the
-    /// launch words, so it is what Claude Code gets; the documented rule
-    /// syntax, not a run of Claude Code
+    /// MCR-254: a delivering lead's launch denies the explicit forms of
+    /// pushing a version tag that the pre-approved `git push origin *` would
+    /// let through, and leaves its ordinary branch pushes pre-approved, also
+    /// of branches whose names start with `v` or hold `tag` (review 17009).
+    /// Read from the launch words of both paths, so it is what Claude Code
+    /// gets; the documented rule syntax, not a run of Claude Code. The cases
+    /// are written out or built from the digits here, never from the rules
     #[test]
     fn the_tag_push_denies_catch_the_forms_and_leave_branch_pushes() {
-        use crate::agents::{windows_args, Launch};
+        use crate::agents::{adapter, windows_args, Launch};
 
         let lead = choose(Path::new("/nonexistent-config-dir"), "lead@claude-opus").unwrap();
-        let words = windows_args(&Launch { profile: "claude", agent: Some(&lead.profile), settings: "/claude-hooks.json", ..Default::default() }).unwrap();
-        let rules = |flag| {
-            let start = words.iter().position(|word| word == flag).unwrap() + 1;
-            words[start..].iter().take_while(|word| !word.starts_with("--"))
-        };
-        let tag_denied = |cmd: &str, mid_empty: bool| TAG_PUSH_DENIES.iter().any(|r| bash_rule_matches(r, cmd, mid_empty));
-        for mid_empty in [false, true] {
-            let allowed = |cmd| rules("--allowedTools").any(|rule| bash_rule_matches(rule, cmd, mid_empty));
-            let denied = |cmd| rules("--disallowedTools").any(|rule| bash_rule_matches(rule, cmd, mid_empty));
-            // Each would be pre-approved without the denies
-            for cmd in [
-                "git push origin v0.2.4",
-                "git push origin v1.0.0",
-                "git push origin v9.9.9",
-                "git push origin v10.0.0",
-                "git push origin v0.2.4:v0.2.4",
-                "git push origin main v0.2.4",
-                "git push origin v0.2.4 main",
-                "git push origin --no-verify v0.2.4",
-                "git push origin refs/tags/v0.2.4",
-                "git push origin refs/tags/anything",
-                "git push origin HEAD:refs/tags/v0.2.4",
-                "git push origin main:refs/tags/v0.2.4",
-                "git push origin refs/tags/v0.2.4:refs/tags/v0.2.4",
-                "git push origin :refs/tags/v0.2.4",
-                "git push origin tags/v0.2.4",
-                "git push origin tag v0.2.4",
-                "git push origin tag release-x",
-                "git push origin --tags",
-                "git push origin --tag",
-                "git push origin --ta",
-                "git push origin main --tags",
-                "git push origin --follow-tags",
-                "git push origin --follow-tags main",
-                "git push origin main --follow-tags",
-                "git push origin --fol main",
-                "git push origin --force v0.2.4",
-                "git push origin +v0.2.4",
-                "git push origin +refs/tags/v0.2.4",
-            ] {
-                assert!(allowed(cmd) && denied(cmd), "{cmd} (mid_empty {mid_empty})");
+        let unix = adapter("claude").profile_words(&lead.profile).unwrap();
+        let windows = windows_args(&Launch { profile: "claude", agent: Some(&lead.profile), settings: "/claude-hooks.json", ..Default::default() }).unwrap();
+        for (words, cmd_exe) in [(&unix, false), (&windows, true)] {
+            let rules = |flag| {
+                let start = words.iter().position(|word| word == flag).unwrap() + 1;
+                words[start..].iter().take_while(|word| !word.starts_with("--"))
+            };
+            for mid_empty in [false, true] {
+                let allowed = |cmd: &str| rules("--allowedTools").any(|rule| bash_rule_matches(rule, cmd, mid_empty));
+                let denied = |cmd: &str| rules("--disallowedTools").any(|rule| bash_rule_matches(rule, cmd, mid_empty));
+                let at = format!("(cmd.exe {cmd_exe}, mid_empty {mid_empty})");
+                // Every digit on its own, so no digit's rule can stand in for another's
+                for d in 0..10 {
+                    for cmd in [
+                        format!("git push origin v{d}.2.4"),
+                        format!("git push origin v{d}"),
+                        format!("git push origin main v{d}.2.4"),
+                        format!("git push origin 'v{d}.2.4'"),
+                        format!("git push origin some-tag:v{d}.2.5"),
+                        format!("git push origin v{d}.2.4:v{d}.2.4"),
+                        format!("git push origin tags/v{d}.2.4"),
+                    ] {
+                        assert!(allowed(&cmd) && denied(&cmd), "{cmd} {at}");
+                    }
+                    // A double-quoted name: denied where the rule can be passed (not through cmd.exe)
+                    let quoted = format!("git push origin \"v{d}.2.4\"");
+                    assert!(allowed(&quoted) && denied(&quoted) != cmd_exe, "{quoted} {at}");
+                    // The full branch spelling of a name that starts with `v` and this digit stays pre-approved
+                    for cmd in [format!("git push origin HEAD:refs/heads/v{d}-redesign"), format!("git push origin HEAD:refs/heads/tags/v{d}-notes")] {
+                        assert!(allowed(&cmd) && !denied(&cmd), "{cmd} {at}");
+                    }
+                    // The trade-offs: the short spellings of such a branch are denied
+                    for cmd in [format!("git push origin v{d}-redesign"), format!("git push origin HEAD:v{d}-redesign"), format!("git push origin tags/v{d}-notes")] {
+                        assert!(denied(&cmd), "{cmd} {at}");
+                    }
+                }
+                // Each would be pre-approved without the denies
+                for cmd in [
+                    "git push origin v10.0.0",
+                    "git push origin v0.2.4 main",
+                    "git push origin --no-verify v0.2.4",
+                    "git push origin refs/tags/v0.2.4",
+                    "git push origin refs/tags/anything",
+                    "git push origin 'refs/tags/v0.2.4'",
+                    "git push origin \"refs/tags/v0.2.4\"",
+                    "git push origin HEAD:refs/tags/v0.2.4",
+                    "git push origin main:refs/tags/v0.2.4",
+                    "git push origin refs/tags/v0.2.4:refs/tags/v0.2.4",
+                    "git push origin :refs/tags/v0.2.4",
+                    "git push origin tag v0.2.4",
+                    "git push origin tag release-x",
+                    "git push origin --tags",
+                    "git push origin --tag",
+                    "git push origin --ta",
+                    "git push origin main --tags",
+                    "git push origin --follow-tags",
+                    "git push origin --follow-tags main",
+                    "git push origin main --follow-tags",
+                    "git push origin --fol main",
+                    "git push origin --force v0.2.4",
+                    "git push origin +v0.2.4",
+                    "git push origin +refs/tags/v0.2.4",
+                ] {
+                    assert!(allowed(cmd) && denied(cmd), "{cmd} {at}");
+                }
+                // Not pre-approved (the remote comes later or is missing), and denied too
+                for cmd in [
+                    "git push --tags",
+                    "git push --tags origin",
+                    "git push --follow-tags",
+                    "git push --follow-tags origin main",
+                    "git push -u origin v0.2.4",
+                    "git push upstream v0.2.4",
+                    "git push upstream --tags",
+                ] {
+                    assert!(!allowed(cmd) && denied(cmd), "{cmd} {at}");
+                }
+                // Ordinary branch pushes stay pre-approved: no deny matches them
+                for cmd in [
+                    "git push origin mcr-254-x",
+                    "git push origin mcr-254-tag-push-denies",
+                    "git push origin validator-fix",
+                    "git push origin version-bump",
+                    "git push origin vendor-v2",
+                    "git push origin fix-v1.2",
+                    "git push origin release-v0.2.4-notes",
+                    "git push origin 'validator-fix'",
+                    "git push origin \"validator-fix\"",
+                    "git push origin 'my-branch'",
+                    "git push origin HEAD:my-branch",
+                    "git push origin HEAD:validator-fix",
+                    "git push origin main:version-bump",
+                    "git push origin HEAD:fix-v1.2",
+                    "git push origin HEAD:feature/v2",
+                    "git push origin main",
+                    "git push origin main other",
+                    "git push origin tag-cleanup",
+                    "git push origin retag",
+                    "git push origin tagged",
+                    "git push origin feature/tags-list",
+                    "git push origin feature/tag",
+                    "git push origin tags-cleanup",
+                    "git push origin docs/tags/howto",
+                    "git push origin tags/docs-cleanup",
+                    "git push origin -u tags/docs-cleanup",
+                    "git push origin HEAD:refs/heads/tags/docs-cleanup",
+                    "git push origin --no-verify validator-fix",
+                    "git push origin --atomic main other",
+                    "git push origin --delete validator-fix",
+                ] {
+                    assert!(allowed(cmd) && !denied(cmd), "{cmd} {at}");
+                }
+                // Branch pushes the remote-first allow rule never pre-approved: no tag rule adds a deny
+                for cmd in ["git push -u origin my-branch", "git push -u origin validator-fix", "git push --set-upstream origin version-bump", "git push", "git push upstream validator-fix"] {
+                    assert!(!denied(cmd), "{cmd} {at}");
+                }
             }
-            // Not pre-approved (the remote comes later or is missing), and denied too
-            for cmd in [
-                "git push --tags",
-                "git push --tags origin",
-                "git push --follow-tags",
-                "git push --follow-tags origin main",
-                "git push -u origin v0.2.4",
-                "git push upstream v0.2.4",
-                "git push upstream --tags",
-            ] {
-                assert!(!allowed(cmd) && denied(cmd), "{cmd} (mid_empty {mid_empty})");
-            }
-            // Ordinary branch pushes stay pre-approved: none of the tag rules matches them
-            for cmd in [
-                "git push origin mcr-254-x",
-                "git push origin mcr-254-tag-push-denies",
-                "git push origin validator-fix",
-                "git push origin version-bump",
-                "git push origin vendor-v2",
-                "git push origin fix-v1.2",
-                "git push origin release-v0.2.4-notes",
-                "git push origin HEAD:validator-fix",
-                "git push origin HEAD:refs/heads/v2-redesign",
-                "git push origin main",
-                "git push origin main other",
-                "git push origin tag-cleanup",
-                "git push origin retag",
-                "git push origin tagged",
-                "git push origin tag",
-                "git push origin feature/tags-list",
-                "git push origin feature/tag",
-                "git push origin tags-cleanup",
-                "git push origin docs/tags/howto",
-                "git push origin --no-verify validator-fix",
-                "git push origin --atomic main other",
-                "git push origin --delete validator-fix",
-            ] {
-                assert!(allowed(cmd) && !denied(cmd), "{cmd} (mid_empty {mid_empty})");
-            }
-            // Branch pushes the remote-first allow rule never pre-approved: no tag rule adds a deny
-            for cmd in ["git push -u origin my-branch", "git push -u origin validator-fix", "git push --set-upstream origin version-bump", "git push", "git push upstream validator-fix"] {
-                assert!(!tag_denied(cmd, mid_empty), "{cmd} (mid_empty {mid_empty})");
-            }
-            // The trade-off: a branch that starts with `v` and a digit is denied by its short name
-            assert!(tag_denied("git push origin v2-redesign", mid_empty));
         }
-        // Every rule is one the profile check takes, and none starts with `-`
-        assert!(TAG_PUSH_DENIES.iter().all(|r| tool_rule(r) && !r.starts_with('-')));
+        // Launch rules, not profile rules: a quote is allowed in them, a `%` or a leading `-` never
+        for cmd_exe in [false, true] {
+            assert!(tag_push_denies(cmd_exe).iter().all(|r| r.starts_with("Bash(git push ") && r.ends_with(')') && !r.contains('%')));
+        }
     }
 
     /// MCR-136 review 17005 P1: `below` takes delivery out of a profile that
