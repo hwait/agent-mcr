@@ -1230,6 +1230,13 @@ pub struct Tracked {
     /// nor the dialog the operator still has to answer
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     child_asks: BTreeSet<String>,
+    /// While a subagent's dialog is open the session is `waiting`, as main
+    /// makes it for any prompt, so no task or notice is typed (MCR-285
+    /// review 18036): the state the foreground would have meanwhile
+    /// (`idle`, `working`), to which it returns when the last subagent went
+    /// on (`Store::keep_child_marks`). Kept in the file with `child_asks`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    child_was: Option<String>,
     /// When the operator last pressed Enter in its terminal, by the app's
     /// word (`operator_input`). Exact while the cockpit points the operator
     /// at this session, to `SENT_STEP_MS` otherwise (MCR-103)
@@ -1835,11 +1842,22 @@ impl Store {
     /// in front of the session's report, which comes back once it goes
     /// (`raise_pending`). A mark of a subagent's whose subagents all went on
     /// goes. Run at every write of the store
+    ///
+    /// The session also stays `waiting` while any subagent asks (review
+    /// 18036): a foreground hook that moves it on (its turn ends, a tool
+    /// runs, its own prompt is answered) changes only the state it returns
+    /// to (`child_was`). Once its subagents all went on, it returns there,
+    /// unless the foreground's own prompt stands; then it waits for that
     fn keep_child_marks(&mut self, now: u64) {
         let asking: Vec<String> = self.sessions.iter().filter(|(_, t)| !t.child_asks.is_empty() && t.state != ENDED).map(|(id, _)| id.clone()).collect();
         for id in asking {
             let open = self.open_report(&id).map(|r| r.id.clone());
             let Some(t) = self.sessions.get_mut(&id) else { continue };
+            if t.state != "waiting" {
+                t.child_was = Some(t.state.clone());
+                t.state = "waiting".into();
+                t.since = now;
+            }
             if t.attention.as_ref().is_some_and(|a| a.kind == "permission") {
                 continue;
             }
@@ -1848,6 +1866,14 @@ impl Store {
         }
         for t in self.sessions.values_mut().filter(|t| t.child_asks.is_empty() && t.attention.as_ref().is_some_and(|a| a.child)) {
             t.attention = None;
+        }
+        for t in self.sessions.values_mut().filter(|t| t.child_asks.is_empty() && t.child_was.is_some()) {
+            let was = t.child_was.take().unwrap_or_default();
+            let own_prompt = t.attention.as_ref().is_some_and(|a| a.kind == "permission" && !a.child);
+            if t.state == "waiting" && !own_prompt {
+                t.state = was;
+                t.since = now;
+            }
         }
     }
 
@@ -3566,8 +3592,9 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
     // MCR-285), told by `agent_id` before anything else is read from it
     // (MCR-285 review 18019, 3). It says nothing about the foreground: it
     // never binds or changes the conversation, sets or clears the foreign
-    // mark, drops the foreground's prompt mark, touches a draft, ends a turn
-    // or moves the state. A background one outlives its turn, and its late
+    // mark, drops the foreground's prompt mark, touches a draft or ends a
+    // turn, and it moves the state only to `waiting` for its own dialog
+    // (review 18036). A background one outlives its turn, and its late
     // tool would otherwise clear the permission mark of a dialog the
     // operator still has to answer, or a foreign mark the foreground never
     // left. Its own permission dialog is the operator's to answer all the
@@ -3575,7 +3602,8 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
     // `session_interrupt` are refused while it is open; review 18022, 3):
     // the subagent counts as asking (`child_asks`) until a later hook of its
     // own says it went on, and only then does that mark go. `trim` keeps the
-    // mark up while any subagent asks, whatever else took it away
+    // mark up and the session `waiting` while any subagent asks, whatever
+    // else took them away, and then gives it back the state it waited from
     let subagent = event != "codex-notify" && payload["agent_id"].as_str().is_some_and(|a| !a.is_empty());
     if subagent {
         tracked.hooked = true;
@@ -3588,9 +3616,20 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
                 keep_behind_prompt(tracked, &open);
                 tracked.attention = Some(Attention { kind: "permission".into(), text: message, since: now_ms(), child: true, ..Attention::default() });
             }
-        } else if event != "Notification" && tracked.child_asks.remove(&agent) && tracked.child_asks.is_empty() && tracked.attention.as_ref().is_some_and(|a| a.child) {
-            // The foreground's draft is not the answer to it (review 18027, 2)
-            tracked.attention = None;
+            // The terminal waits for the operator, as main has it for any
+            // prompt: no task or notice is typed (review 18036). The state
+            // it returns to is kept; the draft and the binding stay
+            if tracked.state != "waiting" && tracked.state != ENDED {
+                tracked.child_was = Some(tracked.state.clone());
+            }
+            store.set_state(session, "waiting");
+        } else if event != "Notification" && tracked.child_asks.remove(&agent) && tracked.child_asks.is_empty() {
+            if tracked.attention.as_ref().is_some_and(|a| a.child) {
+                // The foreground's draft is not the answer to it (review 18027, 2)
+                tracked.attention = None;
+            }
+            // `trim` gives the session back the state it waited from; what waits goes in then
+            return true;
         }
         return false;
     }
@@ -14773,8 +14812,10 @@ mod tests {
     }
 
     /// MCR-285 review 18019, 3: a subagent's hook (`agent_id`) never changes
-    /// the foreground: not its permission mark, state, conversation,
-    /// transcript or draft, and not a foreign mark, in either order
+    /// the foreground: not its permission mark, conversation, transcript or
+    /// draft, and not a foreign mark, in either order. Its state changes
+    /// only to `waiting` for the subagent's own dialog (review 18036;
+    /// `a_subagents_dialog_holds_what_is_typed_until_it_goes_on`)
     #[test]
     fn a_subagents_hook_never_changes_the_foreground() {
         let conversation = "11111111-2222-4333-8444-555555555555";
@@ -14789,7 +14830,8 @@ mod tests {
         let marked = foreground(&s.sessions["q"]);
         assert_eq!(marked.0, "waiting");
         for event in ["PostToolUse", "UserPromptSubmit", "Notification", "Stop", "SessionStart"] {
-            assert!(!apply_hook(&mut s, "q", event, &child(conversation)), "{event}");
+            // Only the hook after its own dialog says the subagent went on
+            assert_eq!(apply_hook(&mut s, "q", event, &child(conversation)), event == "Stop", "{event}");
             assert_eq!(foreground(&s.sessions["q"]), marked, "{event}");
         }
         // The child first: a hook that is no dialog of its own moves nothing
@@ -14806,6 +14848,14 @@ mod tests {
         assert_eq!(foreground(&s.sessions["q"]).0, "waiting");
         apply_hook(&mut s, "q", "PostToolUse", &child(conversation));
         assert_eq!(foreground(&s.sessions["q"]).0, "waiting");
+        // The child's own dialog: the session waits, apply_hook alone; nothing else of the foreground moves
+        let mut s = Store::default();
+        s.sessions.insert("q".into(), session());
+        let before = foreground(&s.sessions["q"]);
+        assert!(!apply_hook(&mut s, "q", "Notification", &child(conversation)));
+        let after = foreground(&s.sessions["q"]);
+        assert_eq!((after.0.as_str(), s.sessions["q"].child_was.as_deref()), ("waiting", Some("working")));
+        assert_eq!((after.2, after.3, after.4, after.5), (before.2, before.3, before.4, before.5));
         // The foreground resumed another conversation: a late child hook that
         // carries the session's own id does not take it back
         let mut s = Store::default();
@@ -14824,7 +14874,7 @@ mod tests {
     /// MCR-285 review 18022, 3: a subagent's permission dialog is the
     /// operator's to answer. Its Notification marks the session, so D6
     /// refuses `task_assign`, `terminal_write` and `session_interrupt`; the
-    /// state and the conversation stay. The mark stays while the foreground
+    /// session waits (review 18036) and the conversation stays. The mark stays while the foreground
     /// moves on or asks and is answered itself, and while another subagent
     /// goes on; it goes with that subagent's own later hook, and D6 lets
     /// them through again. A new process forgets the old one's dialogs
@@ -14864,10 +14914,10 @@ mod tests {
         let row = |h: &Harness| { let s = lock(&h.store); (s.sessions["q"].state.clone(), s.sessions["q"].agent_session.clone()) };
         assert_eq!(d6(&h), (false, false, false), "nothing asks yet");
         h.update(|s| s.tasks.clear());
-        // The child asks: marked, D6 refuses all three, the row is as it was
+        // The child asks: marked, D6 refuses all three, the row waits in its conversation
         h.hook("q", "Notification", &child("sub-1"));
         assert_eq!(mark(&h).as_deref(), Some("permission"));
-        assert_eq!(row(&h), ("working".to_string(), Some(conversation.to_string())));
+        assert_eq!(row(&h), ("waiting".to_string(), Some(conversation.to_string())));
         assert_eq!(d6(&h), (true, true, true));
         // The foreground moves on, then asks and is answered: the child's dialog is still open
         h.hook("q", "PostToolUse", &json!({"session_id": conversation, "tool_name": "read_file"}));
@@ -14899,6 +14949,79 @@ mod tests {
         writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
         server.join().unwrap();
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// MCR-285 review 18036: while a subagent's permission dialog is open
+    /// the session waits, as main has it for any prompt: a queued task and a
+    /// pending notice are not typed and arm no wait. A foreground hook in the
+    /// meantime (its turn ends) does not take it out of `waiting`. The
+    /// subagent's own later hook gives the session back its state, and each
+    /// is typed exactly once, through main's unchanged path. A line the
+    /// operator began during the dialog is still held after it
+    #[test]
+    fn a_subagents_dialog_holds_what_is_typed_until_it_goes_on() {
+        let conversation = "11111111-2222-4333-8444-555555555555";
+        let asks = json!({"session_id": conversation, "agent_id": "sub-1", "notification_type": "permission_prompt", "message": "a child asks"});
+        let goes_on = json!({"session_id": conversation, "agent_id": "sub-1", "tool_name": "read_file"});
+        for (profile, what) in [("claude", "task"), ("claude", "notice"), ("qwen", "task"), ("claude", "draft"), ("claude", "prompt")] {
+            let dir = std::env::temp_dir().join(format!("agent-mcr-child-holds-{}", runner::random_id()));
+            let harness = Harness::open(&dir);
+            *lock(&harness.typed) = Some(Vec::new());
+            // Qwen's foreground is still working when the child asks, and its turn ends during the dialog
+            let start = if profile == "qwen" { "working" } else { "idle" };
+            harness.update(|h| {
+                h.sessions.insert("s".into(), Tracked { profile: profile.into(), state: start.into(), hooked: true, precise: true, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), ..Tracked::default() });
+            });
+            let tracked = || lock(&harness.store).sessions["s"].clone();
+            let writes = || lock(&harness.typed).as_ref().unwrap().len();
+            let delivered = || match what {
+                "notice" => lock(&harness.store).messages.values().filter(|m| m.notified).count(),
+                _ => lock(&harness.store).tasks.values().filter(|t| t.state != "queued").count(),
+            };
+            harness.hook("s", "Notification", &asks);
+            assert_eq!(tracked().state, "waiting", "{profile} {what}");
+            if what == "draft" {
+                assert!(harness.control(&json!({"op": "operator_draft", "id": "s", "draft": true})).unwrap()["draft"].as_bool().unwrap());
+            }
+            harness.update(|h| match what {
+                "notice" => {
+                    h.post(Message { to: "s".into(), text: "hello".into(), ..Message::default() });
+                }
+                _ => h.add_task_for_test("s", "Task A"),
+            });
+            if profile == "qwen" {
+                harness.hook("s", "Stop", &json!({"session_id": conversation}));
+                assert_eq!(tracked().state, "waiting", "the foreground's turn end does not end the wait");
+            }
+            harness.pump("s");
+            harness.nudge("s");
+            assert_eq!((writes(), delivered(), tracked().awaits.len()), (0, 0, 0), "{profile} {what}: nothing typed or awaited while the dialog is open");
+            if what == "prompt" {
+                // The foreground asks too: the subagent going on leaves it waiting for that
+                harness.hook("s", "Notification", &json!({"session_id": conversation, "notification_type": "permission_prompt", "message": "the foreground asks"}));
+                harness.hook("s", "PostToolUse", &goes_on);
+                assert_eq!((tracked().state.as_str(), writes()), ("waiting", 0));
+                harness.pump("s");
+                assert_eq!(writes(), 0);
+                // Answered: the foreground's turn goes on, and the task waits for its end
+                harness.hook("s", "PostToolUse", &json!({"session_id": conversation, "tool_name": "edit"}));
+                harness.hook("s", "Stop", &json!({"session_id": conversation}));
+                assert_eq!((writes(), delivered()), (2, 1));
+                std::fs::remove_dir_all(&dir).ok();
+                continue;
+            }
+            // The subagent goes on: its hook alone lets what waited go in, once
+            harness.hook("s", "PostToolUse", &goes_on);
+            let typed: Vec<String> = lock(&harness.typed).as_ref().unwrap().iter().map(|(_, d)| d.clone()).collect();
+            if what == "draft" {
+                assert_eq!((typed.len(), tracked().draft, tracked().state.as_str()), (0, true, "idle"), "the operator's line is still held");
+            } else {
+                let text = if what == "notice" { "New message in your inbox" } else { "Task A" };
+                assert_eq!(typed.iter().filter(|d| d.contains(text)).count(), 1, "{profile} {what}: {typed:?}");
+                assert_eq!((typed.len(), delivered(), tracked().state.as_str()), (2, 1, "working"), "{profile} {what}");
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     /// MCR-285 review 18027, 2: a subagent's dialog is not in the
@@ -14962,7 +15085,7 @@ mod tests {
         let bytes = saved(&store).unwrap();
         let written: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(written["schema"], json!(2));
-        assert_eq!((written["sessions"]["s"]["attention"]["child"].clone(), written["sessions"]["s"]["childAsks"].clone()), (json!(true), json!(["sub-1"])));
+        assert_eq!((written["sessions"]["s"]["attention"]["child"].clone(), written["sessions"]["s"]["childAsks"].clone(), written["sessions"]["s"]["childWas"].clone()), (json!(true), json!(["sub-1"]), json!("working")));
         let (mut back, lost) = read_store(&bytes).unwrap();
         assert!(lost.is_empty(), "{lost:?}");
         let t = &back.sessions["s"];
@@ -14979,12 +15102,17 @@ mod tests {
         std::fs::write(dir.join(STATE_FILE), saved(&back).unwrap()).unwrap();
         let harness = Harness::open(&dir);
         assert!(lock(&harness.store).notice.is_none(), "{:?}", lock(&harness.store).notice);
+        let state = || lock(&harness.store).sessions["s"].state.clone();
+        // It still waits, and what it returns to was kept (review 18036)
+        assert_eq!((state(), lock(&harness.store).sessions["s"].child_was.clone()), ("waiting".to_string(), Some("working".to_string())));
         harness.hook("s", "PostToolUse", &json!({"session_id": conversation, "tool_name": "read_file"}));
         let marked = || lock(&harness.store).sessions["s"].attention.as_ref().is_some_and(|a| a.child && a.kind == "permission");
         assert!(marked());
+        assert_eq!(state(), "waiting");
         // The subagent's own later hook: the mark goes
         harness.hook("s", "PostToolUse", &json!({"session_id": conversation, "agent_id": "sub-1", "tool_name": "read_file"}));
         assert!(!marked() && lock(&harness.store).sessions["s"].child_asks.is_empty());
+        assert_eq!(state(), "working");
         std::fs::remove_dir_all(&dir).ok();
     }
 
