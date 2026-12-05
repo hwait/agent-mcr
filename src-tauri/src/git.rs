@@ -22,8 +22,11 @@
 //! guards only, which disable the filter drivers and hooks the
 //! configuration names when the guard reads it. A driver configured between
 //! that read and Git's own can still run for them, at a session's end
-//! (tracked on MCR-191). Git 2.54's `worktree remove` fires no hook event,
-//! and Git before 2.54 has no hook in configuration.
+//! (tracked on MCR-191). Git 2.54's `worktree remove` has no hook event of
+//! its own, but its `git status` refreshes the index and, with optional
+//! locks on, writes a stat-changed one and fires `post-index-change`: the
+//! runner sets `GIT_OPTIONAL_LOCKS=0` and refuses an unconfined run without
+//! it (review 18097). Git before 2.54 has no hook in configuration.
 //!
 //! Windows confines nothing: every operation runs as with the guards only,
 //! through Git for Windows' launcher (`git.exe` on PATH), as before. Its
