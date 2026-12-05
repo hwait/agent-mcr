@@ -4,7 +4,7 @@
 //! and how it reports. The harness service asks the adapter and never names
 //! an agent itself, so another agent is another adapter.
 
-use crate::harness::{claude_file_names, claude_mcp, claude_plugin, claude_settings, report_hooks, Resumable, Subagent, AGENT_SERVER, PEER_NOTE};
+use crate::harness::{claude_file_names, claude_mcp, claude_plugin, claude_settings, hooks_for, Resumable, Subagent, AGENT_SERVER, PEER_NOTE};
 use serde::Serialize;
 #[cfg(any(unix, test))]
 use serde_json::json;
@@ -1266,6 +1266,12 @@ pub const QWEN_DEFAULTS: &str = "QWEN_CODE_SYSTEM_DEFAULTS_PATH";
 /// `QWEN_DEFAULTS` with it, so the hooks of that second process carry it
 pub const QWEN_NESTED: &str = "QWEN_CODE";
 
+/// The events Qwen Code's hooks report: Claude Code's (`REPORT_HOOKS`), and
+/// a subagent's failed tool and end (`CHILD_HOOKS`, MCR-310). A subagent
+/// whose dialog the operator refused may end with no other hook, and its
+/// end is what releases the session's mark and hold
+pub const QWEN_HOOKS: [&str; 7] = ["SessionStart", "UserPromptSubmit", "PostToolUse", "Notification", "Stop", "PostToolUseFailure", "SubagentStop"];
+
 /// Qwen Code's launch files: the hooks are the same with and without
 /// memory, the MCP servers are not (MCR-246)
 fn qwen_file_names(memory: bool) -> (&'static str, &'static str) {
@@ -1500,7 +1506,7 @@ impl Adapter for Qwen {
     fn files(&self, exe: &str, _supervisor: bool, memory: bool) -> Vec<(String, String)> {
         let pretty = |v: serde_json::Value| serde_json::to_string_pretty(&v).unwrap_or_default();
         let (hooks, mcp) = qwen_file_names(memory);
-        vec![(hooks.to_string(), pretty(serde_json::json!({ "hooks": report_hooks(exe) }))), (mcp.to_string(), pretty(claude_mcp(exe, false, memory)))]
+        vec![(hooks.to_string(), pretty(serde_json::json!({ "hooks": hooks_for(exe, &QWEN_HOOKS) }))), (mcp.to_string(), pretty(claude_mcp(exe, false, memory)))]
     }
     fn file_names(&self, _supervisor: bool, memory: bool) -> (&'static str, &'static str) {
         qwen_file_names(memory)
@@ -2382,13 +2388,22 @@ mod tests {
             let hooks: serde_json::Value = serde_json::from_str(&files[0].1).unwrap();
             // Only hooks: a settings layer that sets nothing else of the person's
             assert_eq!(hooks.as_object().unwrap().keys().collect::<Vec<_>>(), ["hooks"]);
-            for event in crate::harness::REPORT_HOOKS {
+            for event in QWEN_HOOKS {
                 let hook = &hooks["hooks"][event][0]["hooks"][0];
                 assert_eq!(hook["type"], "command");
                 assert!(hook["command"].as_str().unwrap().ends_with(&format!("--harness-hook {event}")), "{hook}");
                 assert_eq!(hook["timeout"], 5);
             }
-            assert_eq!(hooks["hooks"].as_object().unwrap().len(), crate::harness::REPORT_HOOKS.len());
+            assert_eq!(hooks["hooks"].as_object().unwrap().len(), QWEN_HOOKS.len());
+            // Claude Code's events, and a subagent's failed tool and end (MCR-310)
+            assert_eq!(QWEN_HOOKS.to_vec(), [crate::harness::REPORT_HOOKS.as_slice(), crate::harness::CHILD_HOOKS.as_slice()].concat());
+            // Claude Code's hooks stay its five: it is not asked for the subagents' events
+            let claude = crate::harness::claude_settings("/Apps/Agent MCR.app/agent-mcr", false, memory);
+            let mut events: Vec<&str> = claude["hooks"].as_object().unwrap().keys().map(String::as_str).collect();
+            events.sort_unstable();
+            let mut five = crate::harness::REPORT_HOOKS.to_vec();
+            five.sort_unstable();
+            assert_eq!(events, five);
             let mcp: serde_json::Value = serde_json::from_str(&files[1].1).unwrap();
             let servers: Vec<&String> = mcp["mcpServers"].as_object().unwrap().keys().collect();
             assert_eq!(servers, if memory { vec!["mcr", "mcr-memory"] } else { vec!["mcr"] });
