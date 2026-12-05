@@ -17,7 +17,7 @@ use crate::ipc::{self, Listener, Stream};
 use crate::peer;
 use crate::memory::{self, Memory};
 use crate::slack::{self, Slack};
-use crate::agents::{adapter, is_uuid, modified_ms, sh, Interrupt, adapters, profiles};
+use crate::agents::{adapter, is_uuid, modified_ms, sh, Interrupt, TypeWait, adapters, profiles};
 use crate::runner::{self, lock, now_ms, Client, Unit};
 use crate::session_mcp::{read_frame, Protocol, Server};
 use serde::{Deserialize, Serialize};
@@ -1831,11 +1831,7 @@ impl Store {
     /// reports nothing, so it takes one only when its terminal shows the
     /// prompt (`at_prompt`): text typed into a start-up question would answer it.
     fn next(&mut self, session: &str, at_prompt: bool) -> Option<Task> {
-        // Never into a conversation the session did not start (MCR-179)
-        let ready = self.sessions.get(session).is_some_and(|t| {
-            t.foreign.is_none() && (t.state == "idle" || (t.state == "unknown" && (!adapter(&t.profile).detects_prompt() || at_prompt)))
-        });
-        if !ready || self.tasks.values().any(|t| t.session == session && t.state == "working") {
+        if !self.takes_task(session, at_prompt) {
             return None;
         }
         let id = self.tasks.values().filter(|t| t.session == session && t.state == "queued").min_by_key(|t| t.created)?.id.clone();
@@ -1843,6 +1839,15 @@ impl Store {
         task.state = "working".into();
         task.started = now_ms();
         Some(task.clone())
+    }
+
+    /// Whether `next` would hand the session a task now, if one is queued.
+    fn takes_task(&self, session: &str, at_prompt: bool) -> bool {
+        // Never into a conversation the session did not start (MCR-179)
+        let ready = self.sessions.get(session).is_some_and(|t| {
+            t.foreign.is_none() && (t.state == "idle" || (t.state == "unknown" && (!adapter(&t.profile).detects_prompt() || at_prompt)))
+        });
+        ready && !self.tasks.values().any(|t| t.session == session && t.state == "working")
     }
 
     fn unread(&self, session: &str) -> usize {
@@ -2555,6 +2560,47 @@ const UNPROVEN_TASK: &str = "A task or a message notice waits for it, but the ha
 
 /// The screen no longer proved a new conversation at the moment of writing (review 17361, 3).
 const UNPROVEN_LINE: &str = "Refused: nothing proves any more that the conversation in that session's terminal is its own";
+
+/// The screen no longer showed the agent take the harness's text at the
+/// moment of writing (`Adapter::type_wait`, MCR-303); asked under the
+/// writer's lock, as `HELD_LINE`.
+const BOX_UNREADY_LINE: &str = "Refused: the screen does not show that the agent's input box takes the text now";
+
+/// The mark of input that waits for the agent's empty input box (`TypeWait::NoBox`, MCR-303).
+const BOX_WAIT_TASK: &str = "A task or a message notice waits for it, but its screen does not show the agent's empty input box at rest \
+     (it may still be starting, or show a dialog, a line nobody sent, a suggestion in the box or a running turn): the harness types nothing until it does";
+
+/// The mark of a task that waits because the survey would take its first digit (`TypeWait::SurveyDigit`, MCR-303).
+const SURVEY_DIGIT_TASK: &str = "A task that starts with a digit waits for it, but Qwen Code's session survey is on its screen and would take \
+     that digit as its answer: answer or dismiss the survey in its terminal, and the task goes in";
+
+/// How long input may wait for the agent's box before the session is marked:
+/// a resumed agent draws its box within a few seconds.
+const BOX_WAIT_MS: u64 = 15_000;
+
+/// How every inbox notice the harness types begins (`Harness::nudge`).
+const NOTICE_HEAD: &str = "[Agent MCR]";
+
+/// A refusal at the moment of typing that sends the task back to its queue:
+/// the session may take it a moment later (an unsent line was sent, the
+/// conversation or the box is proved again). Any other error fails the task.
+fn requeued(error: &str) -> bool {
+    [HELD_LINE, FOREIGN_LINE, UNPROVEN_LINE, BOX_UNREADY_LINE].contains(&error)
+}
+
+/// The mark for input that has waited for the agent's box (MCR-303): none
+/// before `BOX_WAIT_MS` have passed since it was queued and since the
+/// session's state last changed (a restarted session is not marked while it
+/// starts).
+fn box_wait_mark(wait: TypeWait, queued: u64, since: u64, now: u64) -> Option<&'static str> {
+    if now.saturating_sub(queued.max(since)) <= BOX_WAIT_MS {
+        return None;
+    }
+    Some(match wait {
+        TypeWait::NoBox => BOX_WAIT_TASK,
+        TypeWait::SurveyDigit => SURVEY_DIGIT_TASK,
+    })
+}
 
 /// An agent that does not name its conversation (Codex), launched by this
 /// build, that has not said which conversation it is in yet: what is
@@ -4718,6 +4764,11 @@ impl Harness {
         if own && !self.own_conversation_shown(session) {
             return Err(UNPROVEN_LINE.into());
         }
+        // Where only the screen says the agent takes text (MCR-303), it is
+        // read again here too: the box may have gone since the caller looked
+        if own && self.type_wait(session, text).is_some() {
+            return Err(BOX_UNREADY_LINE.into());
+        }
         // Agents always turn it on, and their old output may have left the scrollback
         let agent = lock(&self.store).sessions.get(session).is_some_and(|t| adapter(&t.profile).is_agent());
         // The prompt that follows is the harness's own, not the operator's answer
@@ -4926,15 +4977,15 @@ impl Harness {
 
     /// Deliver the next queued task if the session is ready for one.
     fn pump(&self, session: &str) {
-        let (queued, unsure, unproven) = {
+        let (first, unsure, unproven) = {
             let store = lock(&self.store);
-            let queued = store.tasks.values().filter(|t| t.session == session && t.state == "queued").map(|t| t.created).min();
+            let first = store.tasks.values().filter(|t| t.session == session && t.state == "queued").min_by_key(|t| t.created).map(|t| (t.created, t.text.clone()));
             let t = store.sessions.get(session);
             // A session that would take a task now, and must prove its conversation first (review 17365, 1)
             let unwatched = t.is_some_and(|t| conversation_unwatched(t) && t.state == "idle");
-            (queued, t.is_some_and(|t| adapter(&t.profile).detects_prompt() && t.state == "unknown"), t.is_some_and(conversation_unknown) || unwatched)
+            (first, t.is_some_and(|t| adapter(&t.profile).detects_prompt() && t.state == "unknown"), t.is_some_and(conversation_unknown) || unwatched)
         };
-        let Some(queued) = queued else { return };
+        let Some((queued, text)) = first else { return };
         // The operator is writing there, or its agent is in a conversation that
         // is not the session's (MCR-179): the task stays queued, the timer comes back
         if lock(&self.store).sessions.get(session).is_some_and(|t| held(t, now_ms()) || t.foreign.is_some()) {
@@ -4946,6 +4997,21 @@ impl Harness {
             true => self.own_conversation_shown(session),
             false => unsure && self.at_prompt(session),
         };
+        // Where only the screen says the agent takes text (Qwen Code, MCR-303),
+        // the task waits in the queue until it does; the screen is read only
+        // when the store would hand the task over now
+        if !(unproven && !at_prompt) {
+            let (takes, since) = {
+                let store = lock(&self.store);
+                (store.takes_task(session, at_prompt), store.sessions.get(session).map(|t| t.since).unwrap_or(0))
+            };
+            if takes {
+                if let Some(wait) = self.type_wait(session, &text) {
+                    self.mark_box_wait(session, wait, queued, since);
+                    return;
+                }
+            }
+        }
         let task = if unproven && !at_prompt { None } else { self.update(|s| s.next(session, at_prompt)) };
         let Some(task) = task else {
             if (unsure || unproven) && !at_prompt && now_ms().saturating_sub(queued) > 15_000 {
@@ -4982,7 +5048,7 @@ impl Harness {
             Ok(()) => {}
             // The operator got a line there in the moment between the look and
             // the typing: the task goes back to the queue, as if `held` had said so
-            Err(e) if e == HELD_LINE || e == FOREIGN_LINE || e == UNPROVEN_LINE => self.update(|s| s.requeue(session)),
+            Err(e) if requeued(&e) => self.update(|s| s.requeue(session)),
             Err(e) => self.update(|s| s.finish(session, "failed", Some(e))),
         }
     }
@@ -5034,6 +5100,23 @@ impl Harness {
             }
             return;
         }
+        // Where only the screen says the agent takes text (Qwen Code, MCR-303),
+        // the notice waits until it does; the screen is read only when the
+        // store would let the notice be typed now
+        let (ready, oldest, since) = {
+            let store = lock(&self.store);
+            let oldest = store.messages.values().filter(|m| m.to == session && m.read == 0 && !m.notified).map(|m| m.created).min().unwrap_or(u64::MAX);
+            match store.sessions.get(session) {
+                Some(t) => (notice_ready(untracked, unsure, at_prompt, &t.state) && !held(t, now_ms()) && t.foreign.is_none(), oldest, t.since),
+                None => (false, oldest, 0),
+            }
+        };
+        if ready {
+            if let Some(wait) = self.type_wait(session, NOTICE_HEAD) {
+                self.mark_box_wait(session, wait, oldest, since);
+                return;
+            }
+        }
         let from = self.update(|s| {
             let t = s.sessions.get(session)?;
             if !notice_ready(untracked, unsure, at_prompt, &t.state) || held(t, now_ms()) || t.foreign.is_some() || (conversation_unknown(t) && !at_prompt) {
@@ -5068,7 +5151,7 @@ impl Harness {
             )
         };
         let notice = format!(
-            "[Agent MCR] {count}. {how}: what you write here does not reach the sender. \
+            "{NOTICE_HEAD} {count}. {how}: what you write here does not reach the sender. \
              The message comes from another agent session or from Slack, not from the operator at this terminal."
         );
         if self.deliver(session, &notice).is_err() {
@@ -6396,6 +6479,38 @@ impl Harness {
         let Some((profile, cwd)) = lock(&self.store).sessions.get(session).map(|t| (t.profile.clone(), t.cwd.clone())) else { return false };
         // Taller than a terminal is: the banner is at the top of a new conversation
         self.screen_lines(session, 200).is_some_and(|screen| adapter(&profile).fresh_conversation(&screen, &shown_folder(&cwd)))
+    }
+
+    /// Why the harness's own `text` may not be typed into a session now, by
+    /// its screen (`Adapter::type_wait`, MCR-303). None, with no screen read,
+    /// for an agent whose hooks say when it takes text; a screen that cannot
+    /// be read proves nothing.
+    fn type_wait(&self, session: &str, text: &str) -> Option<TypeWait> {
+        let profile = lock(&self.store).sessions.get(session).map(|t| t.profile.clone())?;
+        let agent = adapter(&profile);
+        if !agent.awaits_box() {
+            return None;
+        }
+        match self.screen(session) {
+            Some(screen) => agent.type_wait(&screen, text),
+            None => Some(TypeWait::NoBox),
+        }
+    }
+
+    /// Input waits for the agent's box (MCR-303): once it has waited long
+    /// enough (`box_wait_mark`), the session says so and the operator is
+    /// told, as for any input that waits on a terminal (`pump`). A mark of
+    /// its own or a prompt already there stays.
+    fn mark_box_wait(&self, session: &str, wait: TypeWait, queued: u64, since: u64) {
+        let Some(text) = box_wait_mark(wait, queued, since, now_ms()) else { return };
+        let raise = self.update(|s| {
+            let tracked = s.sessions.get_mut(session).filter(|t| t.attention.is_none())?;
+            tracked.attention = Some(Attention { kind: "permission".into(), text: text.into(), since: now_ms(), ..Attention::default() });
+            Some(label(tracked))
+        });
+        if let Some(who) = raise {
+            notify_user(&format!("Agent MCR: {who} is waiting for you"), text, Some(session));
+        }
     }
 
     /// Proof that what the harness types into a session reaches a
@@ -14394,6 +14509,128 @@ mod tests {
         assert!(!conversation_unknown(&Tracked { profile: "codex".into(), ..Tracked::default() }), "a record from before keeps the old rule");
         assert!(!conversation_unknown(&Tracked { profile: "claude".into(), launched, ..Tracked::default() }), "Claude's is named at launch");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// MCR-303: a restarted Qwen Code session reports SessionStart before it
+    /// reads keys. A task or a notice typed then was lost and left the row
+    /// `working`. The harness types its own text only once the screen shows
+    /// the empty box at rest, and no leading digit while the survey is up.
+    #[test]
+    fn a_resumed_qwen_session_gets_input_only_at_its_empty_box() {
+        let dir = std::env::temp_dir().join(format!("agent-mcr-qwen-box-{}", runner::random_id()));
+        let harness = Harness::open(&dir);
+        *lock(&harness.typed) = Some(Vec::new());
+        let conversation = "11111111-2222-4333-8444-555555555555";
+        let launched = now_ms();
+        harness.update(|h| {
+            h.sessions.insert("q".into(), Tracked { profile: "qwen".into(), state: "starting".into(), cwd: "/work/my-app".into(), launched, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), ..Tracked::default() });
+            h.sessions.insert("cl".into(), Tracked { profile: "claude".into(), state: "idle".into(), hooked: true, ..Tracked::default() });
+            h.tasks.insert("t1".into(), Task { id: "t1".into(), session: "q".into(), text: "Review MCR-303".into(), state: "queued".into(), created: 1, started: 0, finished: 0, result: None, by: String::new(), told: false });
+            h.tasks.insert("t2".into(), Task { id: "t2".into(), session: "cl".into(), text: "Review MCR-292".into(), state: "queued".into(), created: 1, started: 0, finished: 0, result: None, by: String::new(), told: false });
+            h.post(Message { to: "q".into(), text: "hello".into(), ..Message::default() });
+        });
+        let show = |screen: &str| lock(&harness.shown).insert("q".to_string(), screen.to_string());
+        let typed = || lock(&harness.typed).as_ref().unwrap().iter().filter(|(id, _)| id == "q").map(|(_, text)| text.clone()).collect::<Vec<String>>();
+        let session = || lock(&harness.store).sessions["q"].clone();
+        let rule = "\u{2500}".repeat(80);
+        let frame = |above: &str, prompt: &str, mode: &str| format!("{above}{rule}\n{prompt}\n{rule}\n  \u{279c} my-app \u{b7} qwen4-max\n  {mode}\n");
+        let empty = frame("(the resumed conversation)\n", ">   Type your message or @path/to/file", "auto-accept edits (shift + tab to cycle)");
+        let survey = "  How is Qwen doing this session? (optional)\n  1: Good 2: Bad 3: Fine 0: Dismiss\n";
+
+        // The hook arrives before the screen can even be read: nothing is
+        // typed, the session is idle (not `working`), the task stays queued
+        // and the message is not announced
+        harness.hook("q", "SessionStart", &json!({"session_id": conversation, "source": "resume", "transcript_path": "/q.jsonl"}));
+        harness.pump("q");
+        harness.nudge("q");
+        assert!(typed().is_empty(), "{:?}", typed());
+        assert_eq!(session().state, "idle");
+        // Nor while the screen shows no box yet
+        show("  Qwen Code\n  Resuming session\u{2026}\n");
+        harness.pump("q");
+        harness.nudge("q");
+        assert!(typed().is_empty(), "{:?}", typed());
+        assert_eq!(session().state, "idle");
+        assert_eq!(lock(&harness.store).tasks["t1"].state, "queued");
+        assert!(lock(&harness.store).messages.values().all(|m| !m.notified));
+        // Just after the start the session is not marked
+        assert!(session().attention.is_none());
+        // Nor while a line, a suggestion, or a running turn is in the box
+        for screen in [frame("", "> review slice 2", "auto-accept edits (shift + tab to cycle)"), frame("", ">", "Enter to steer \u{b7} Ctrl+Q to queue")] {
+            show(&screen);
+            harness.pump("q");
+            harness.nudge("q");
+            assert!(typed().is_empty(), "{screen}");
+        }
+        // The proof is read again under the writer's lock, just before the text
+        assert_eq!(harness.deliver("q", "Review MCR-303").unwrap_err(), BOX_UNREADY_LINE);
+        // A notice that has waited long marks the session, as a task does
+        harness.update(|h| {
+            h.sessions.get_mut("q").unwrap().since = 1;
+            h.messages.values_mut().for_each(|m| m.created = 1);
+        });
+        harness.nudge("q");
+        assert_eq!(session().attention.map(|a| a.text), Some(BOX_WAIT_TASK.to_string()));
+        assert!(typed().is_empty() && lock(&harness.store).messages.values().all(|m| !m.notified));
+        harness.update(|h| h.sessions.get_mut("q").unwrap().attention = None);
+        // A Claude Code session is not asked for a screen: its hooks say when
+        harness.pump("cl");
+        assert_eq!(lock(&harness.store).tasks["t2"].state, "working");
+
+        // The empty box at rest: the task goes in, and the session works
+        show(&empty);
+        harness.pump("q");
+        assert_eq!(typed().len(), 2, "the task and its Enter: {:?}", typed());
+        assert!(typed()[0].contains("Review MCR-303"));
+        assert_eq!((session().state.as_str(), lock(&harness.store).tasks["t1"].state.as_str()), ("working", "working"));
+
+        // The turn ends with the survey drawn above the box. The notice starts
+        // with `[`, so its first key closes the survey and it goes in
+        harness.hook("q", "Stop", &json!({"session_id": conversation, "last_assistant_message": "Reviewed."}));
+        show(&frame(survey, ">   Type your message or @path/to/file", "auto-accept edits (shift + tab to cycle)"));
+        harness.nudge("q");
+        assert_eq!(typed().len(), 4, "{:?}", typed());
+        assert!(typed()[2].contains(NOTICE_HEAD));
+        // A task that starts with a digit would answer the survey: it waits
+        harness.hook("q", "Stop", &json!({"session_id": conversation}));
+        harness.update(|h| {
+            h.tasks.insert("t3".into(), Task { id: "t3".into(), session: "q".into(), text: "1. Run the gate".into(), state: "queued".into(), created: 1, started: 0, finished: 0, result: None, by: String::new(), told: false });
+        });
+        harness.pump("q");
+        assert_eq!(typed().len(), 4, "{:?}", typed());
+        assert_eq!((session().state.as_str(), lock(&harness.store).tasks["t3"].state.as_str()), ("idle", "queued"));
+        assert_eq!(harness.deliver("q", "1. Run the gate").unwrap_err(), BOX_UNREADY_LINE);
+        // Once it has waited, the session says why
+        harness.update(|h| h.sessions.get_mut("q").unwrap().since = 1);
+        harness.pump("q");
+        assert_eq!(session().attention.map(|a| a.text), Some(SURVEY_DIGIT_TASK.to_string()));
+        // The survey is gone: the task goes in, and the mark with it
+        show(&empty);
+        harness.pump("q");
+        assert_eq!(typed().len(), 6, "{:?}", typed());
+        assert!(typed()[4].contains("1. Run the gate"));
+        assert!(session().attention.is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// MCR-303: input waiting for the agent's box marks the session only once
+    /// it has waited `BOX_WAIT_MS`, counted from the later of its queueing
+    /// and the session's last change of state.
+    #[test]
+    fn input_waiting_for_the_box_is_marked_only_after_a_while() {
+        // A refusal at the moment of typing puts the task back; others fail it
+        for e in [HELD_LINE, FOREIGN_LINE, UNPROVEN_LINE, BOX_UNREADY_LINE] {
+            assert!(requeued(e), "{e}");
+        }
+        assert!(!requeued("Session not found") && !requeued(""));
+        let now = 1_000_000;
+        for wait in [TypeWait::NoBox, TypeWait::SurveyDigit] {
+            assert_eq!(box_wait_mark(wait, now - BOX_WAIT_MS, 0, now), None);
+            assert_eq!(box_wait_mark(wait, 0, now - BOX_WAIT_MS, now), None, "a restarted session is not marked while it starts");
+            assert_eq!(box_wait_mark(wait, now, 0, now), None);
+        }
+        assert_eq!(box_wait_mark(TypeWait::NoBox, 0, now - BOX_WAIT_MS - 1, now), Some(BOX_WAIT_TASK));
+        assert_eq!(box_wait_mark(TypeWait::SurveyDigit, now - BOX_WAIT_MS - 1, 0, now), Some(SURVEY_DIGIT_TASK));
     }
 
     /// Review 17365 (1): a Codex session without hooks of its own has said

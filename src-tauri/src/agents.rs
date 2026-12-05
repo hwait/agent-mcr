@@ -465,6 +465,18 @@ pub struct Expresses {
     pub tools: bool,
 }
 
+/// Why the harness types none of its own text into a session now
+/// (`Adapter::type_wait`, MCR-303). The text waits in its queue
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeWait {
+    /// The screen does not show the agent's empty input box at rest: it may
+    /// not read keys yet, or shows a dialog, a line, a suggestion or a turn
+    NoBox,
+    /// The box is there, but a survey above it would take the text's first
+    /// key, a digit, as its answer
+    SurveyDigit,
+}
+
 /// How the current turn of an agent is stopped.
 pub enum Interrupt {
     /// Typed into the terminal
@@ -578,6 +590,18 @@ pub trait Adapter: Sync {
     /// doesn't, the answer is always no and the screen is not read to ask
     fn sees_prompt(&self) -> bool {
         false
+    }
+    /// Whether the harness types its own text (a task, an inbox notice) only
+    /// after the screen says the agent takes it (`type_wait`, MCR-303). Where
+    /// not, its hooks say when, and no screen is read for it
+    fn awaits_box(&self) -> bool {
+        false
+    }
+    /// Why the harness's own `text` may not be typed into `screen` now; None
+    /// when it may. Asked only where `awaits_box`. Fails closed: a screen
+    /// that proves nothing waits
+    fn type_wait(&self, _screen: &str, _text: &str) -> Option<TypeWait> {
+        Some(TypeWait::NoBox)
     }
     /// Positive proof from the screen that the input box belongs to a new,
     /// empty conversation in `folder` (as the agent shows it), for an agent
@@ -1317,6 +1341,20 @@ const QWEN_PLACEHOLDERS: [&str; 2] = ["Type your message or @path/to/file", "Typ
 /// translated, the digit keys are not. A rule shorter than the width, a cut
 /// or narrow screen, a prompt without the rules: no proof
 fn qwen_box_text(screen: &str) -> Option<String> {
+    qwen_frame(screen).filter(|f| !f.survey).map(|f| f.text)
+}
+
+/// Qwen Code's input-box frame at the bottom of the screen, as
+/// `qwen_box_text` proves it, without its survey rule: the text after the
+/// `>`, whether the survey's option keys stand above the box, and whether
+/// the mode line is a running turn's (`Enter to steer`)
+struct QwenFrame {
+    text: String,
+    survey: bool,
+    turning: bool,
+}
+
+fn qwen_frame(screen: &str) -> Option<QwenFrame> {
     let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
     let last = lines.iter().rposition(|l| !l.is_empty())?;
     let lines = &lines[..=last];
@@ -1345,10 +1383,30 @@ fn qwen_box_text(screen: &str) -> Option<String> {
     if !prompt.starts_with('>') {
         return None;
     }
-    if lines[..n - 5].iter().any(|l| ["1:", "2:", "3:", "0:"].iter().all(|k| l.contains(k))) {
-        return None;
+    let survey = lines[..n - 5].iter().any(|l| ["1:", "2:", "3:", "0:"].iter().all(|k| l.contains(k)));
+    Some(QwenFrame { text: prompt[1..].trim().to_string(), survey, turning: mode.starts_with("Enter to steer") })
+}
+
+/// Why the harness may not type its own text (a task, an inbox notice) into
+/// a Qwen Code screen now, or None when it may (MCR-303). It may only into
+/// the empty box at rest: the frame of `qwen_box_text`, the prompt alone or
+/// with a placeholder, and the idle mode line. A resumed session runs its
+/// SessionStart hook before it reads keys (seen live on 4 Dec 2026: a notice
+/// typed 1.3 s after the launch was lost), so the hook alone never says the
+/// box takes text; a dialog, a line in the box, a suggestion drawn there or a
+/// turn's steering line all wait. The survey does not stop it: its first key
+/// closes the survey and goes on to the box, unless that key is a digit,
+/// which answers the survey instead (`FEEDBACK_DIALOG_KEYS`, MCR-303 comment
+/// 17964). So a text whose first character other than a space is a digit
+/// waits while the survey's keys are on screen; whether a paste would come as
+/// one key is not known, so any digit counts
+fn qwen_type_wait(screen: &str, text: &str) -> Option<TypeWait> {
+    match qwen_frame(screen) {
+        Some(f) if !f.turning && (f.text.is_empty() || QWEN_PLACEHOLDERS.contains(&f.text.as_str())) => {
+            (f.survey && text.trim_start().starts_with(|c: char| c.is_ascii_digit())).then_some(TypeWait::SurveyDigit)
+        }
+        _ => Some(TypeWait::NoBox),
     }
-    Some(prompt[1..].trim().to_string())
 }
 
 /// Qwen Code's empty input box: the frame of `qwen_box_text`, the prompt
@@ -1513,8 +1571,8 @@ impl Adapter for Qwen {
         true
     }
     /// The box is on screen (MCR-288). Its hooks report from the start, as
-    /// Claude Code's, so the harness reads no screen for tasks or notices
-    /// (`sees_prompt` stays false); this answers for any caller that asks
+    /// Claude Code's, so `sees_prompt` stays false; whether the harness's own
+    /// text may be typed is `type_wait` (MCR-303), not this
     fn at_prompt(&self, screen: &str) -> bool {
         qwen_box_text(screen).is_some()
     }
@@ -1534,6 +1592,14 @@ impl Adapter for Qwen {
     // false, `answered` clears that draft; a hold ends at Enter or Ctrl+C only
     fn input_box_with_text(&self, screen: &str) -> bool {
         qwen_input_box_with_text(screen)
+    }
+    /// Its SessionStart hook comes before it reads keys, and a survey takes a
+    /// leading digit (MCR-303): only into the empty box at rest
+    fn awaits_box(&self) -> bool {
+        true
+    }
+    fn type_wait(&self, screen: &str, text: &str) -> Option<TypeWait> {
+        qwen_type_wait(screen, text)
     }
     /// Escape stops a turn only while the input box is empty, and with a
     /// line in it does nothing. Ctrl+C stops a running turn; at an idle
@@ -1959,12 +2025,59 @@ mod tests {
             let a = adapter(p);
             assert!(!a.input_box(&idle("", placeholder)) && !a.empty_input_box(&idle("", placeholder)) && !a.shows_empty_input_box() && !a.at_prompt(&idle("", placeholder)), "{p}");
         }
-        // Qwen's hooks report from the start, as Claude Code's: no screen is
-        // read for tasks or notices. shows_empty_input_box stays false: the
+        // Qwen's hooks report from the start, as Claude Code's: `sees_prompt`
+        // stays false (the harness's own text waits on `type_wait` instead,
+        // MCR-303). shows_empty_input_box stays false: the
         // empty-box proof is often defeated (the survey line up for hours, a
         // suggestion in the box), so `answered` must clear the draft a digit
         // key made answering a prompt, not leave it to check_drafts
         assert!(!Qwen.sees_prompt() && !Qwen.shows_empty_input_box());
+    }
+
+    /// MCR-303: the harness types its own text into a Qwen Code session only
+    /// into the empty box at rest, and no leading digit while the survey is up
+    #[test]
+    fn qwen_takes_the_harnesss_text_only_at_its_empty_box_at_rest() {
+        let rule = "\u{2500}".repeat(80);
+        let status = "  \u{279c} my-app \u{b7} git:(main) \u{b7} qwen4-max high \u{b7} 1.0m Context 36.6% used";
+        let mode = "  auto-accept edits (shift + tab to cycle)";
+        let placeholder = ">   Type your message or @path/to/file";
+        let idle = |above: &str, prompt: &str| format!("{above}{rule}\n{prompt}\n{rule}\n{status}\n{mode}\n");
+        let survey = "  \u{25cf}\u{fe0e} How is Qwen doing this session? (optional)\n\n  1: Good 2: Bad 3: Fine 0: Dismiss\n\n";
+        let notice = "[Agent MCR] New message in your inbox.";
+        // The empty box at rest takes any text, a leading digit too
+        for prompt in [">", placeholder, ">   Type your request, or /usage"] {
+            for text in [notice, "Review MCR-303", "1. Run the gate"] {
+                assert_eq!(Qwen.type_wait(&idle("(text)\n", prompt), text), None, "{prompt} {text}");
+            }
+        }
+        // With the survey up, its first key closes it and goes on to the box,
+        // unless it is a digit: that would answer the survey
+        let surveyed = idle(survey, placeholder);
+        assert_eq!(Qwen.type_wait(&surveyed, notice), None);
+        assert_eq!(Qwen.type_wait(&surveyed, "Review MCR-303"), None);
+        for text in ["1. Run the gate", "0", "  2 things", "9 files"] {
+            assert_eq!(Qwen.type_wait(&surveyed, text), Some(TypeWait::SurveyDigit), "{text}");
+        }
+        // No proof that it reads keys: still starting (nothing drawn yet, a
+        // banner without the frame), a dialog, a line or a suggestion in the
+        // box, a turn's steering line, a cut screen. The survey changes none
+        let turning = format!("{rule}\n{placeholder}\n{rule}\n{status}\n  Enter to steer \u{b7} Ctrl+Q to queue \u{b7} type to add context\n");
+        let dialog = "   Allow execution of: 'grep'?\n\n   \u{203a} 1. Yes, allow once\n     2. Yes, allow always\n     3. No, suggest changes\n";
+        let cut: String = idle("", placeholder).lines().map(|l| l.chars().take(40).collect::<String>() + "\n").collect();
+        for screen in [String::new(), "  Qwen Code\n  Resuming session\u{2026}\n".into(), dialog.into(), idle("", "> review slice 2"), idle(survey, "> review slice 2"), turning, cut] {
+            for text in [notice, "Review MCR-303", "1. Run the gate"] {
+                assert_eq!(Qwen.type_wait(&screen, text), Some(TypeWait::NoBox), "{screen}");
+            }
+        }
+        // The click's proof is unchanged: the survey still refuses it
+        assert!(!Qwen.input_box(&surveyed) && Qwen.input_box(&idle("", placeholder)));
+        // Only Qwen waits for the box; the trait's default fails closed
+        assert!(Qwen.awaits_box());
+        for p in ["claude", "codex", "shell", "agy", "opencode", "pi"] {
+            assert!(!adapter(p).awaits_box(), "{p}");
+        }
+        assert_eq!(Claude.type_wait(&idle("", placeholder), notice), Some(TypeWait::NoBox));
     }
 
     /// MCR-287 slice 4: synthetic telemetry lines with the keys 0.29.2 writes
