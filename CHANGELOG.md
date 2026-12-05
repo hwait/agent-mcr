@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Security
+
+- Hooks registered in Git configuration (`hook.<name>.command` with `hook.<name>.event`, new in Git 2.54) no longer run when the harness creates or removes a session's worktree (MCR-204). Before, such a hook in a repository's shared `.git/config`, a file it includes, `config.worktree`, or your global or system Git config ran as you, outside any agent sandbox, each time the harness added a worktree or checked it out. Any agent that could write the repository's config could place one there. The harness now turns off every such hook it finds, and on macOS and Linux every step that changes a branch or the index runs a Git that can start no other program. A hook registered in the moment between the two cannot start either: a step that changes a branch then fails, and the worktree is not created. The harness now creates a new session branch itself before it adds the worktree, and deletes it again if the add fails. Windows relies on turning the hooks off only (MCR-191).
+
 ### Qwen Code
 
 - Qwen Code is a third agent in Live, beside Claude Code and Codex, and it is on by default. A folder's **+** menu starts it, an earlier Qwen Code conversation of the folder can be resumed there, and a session can be restarted.
