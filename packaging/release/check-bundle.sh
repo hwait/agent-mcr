@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Checks the app the release build made and puts what is published in <out>
-# (MCR-251): Agent-MCR_<version>_aarch64.dmg and SHA256SUMS.
+# Checks the app the release build made and puts what the publish job signs
+# in <out> (MCR-251, MCR-9): Agent-MCR_<version>_aarch64.app.tar and SHA256SUMS.
 #
 #   check-bundle.sh <tauri bundle folder> <version> <out folder>
 #
-# The app must be ad-hoc signed, arm64 only and declare macOS 26 as its
-# minimum (bundle.macOS.minimumSystemVersion, the cask's depends_on); the
-# bundle folder must hold exactly one disk image.
+# The app must be ad-hoc signed (the build holds no certificate: sign-macos.sh
+# signs it in the publish job), arm64 only and declare macOS 26 as its minimum
+# (bundle.macOS.minimumSystemVersion, the cask's depends_on).
 set -euo pipefail
 
 if [ $# -ne 3 ]; then
@@ -33,10 +33,8 @@ archs=$(lipo -archs "$app/Contents/MacOS/agent-mcr")
 minimum=$(plutil -extract LSMinimumSystemVersion raw -o - "$app/Contents/Info.plist")
 [ "$minimum" = 26.0 ] || fail "The app declares macOS $minimum as its minimum, not 26.0"
 
-shopt -s nullglob
-dmgs=("$bundle"/dmg/*.dmg)
-[ ${#dmgs[@]} -eq 1 ] || fail "Expected one disk image, found ${#dmgs[@]}"
-
+# A tar, because the artifact's zip keeps no permissions; without extended
+# attributes, which a signature does not allow in a bundle
 mkdir -p "$out"
-cp "${dmgs[0]}" "$out/Agent-MCR_${version}_aarch64.dmg"
-(cd "$out" && shasum -a 256 -- "Agent-MCR_${version}_aarch64.dmg" > SHA256SUMS && cat SHA256SUMS)
+COPYFILE_DISABLE=1 tar -cf "$out/Agent-MCR_${version}_aarch64.app.tar" --no-xattrs --no-mac-metadata -C "$bundle/macos" "Agent MCR.app"
+(cd "$out" && shasum -a 256 -- "Agent-MCR_${version}_aarch64.app.tar" > SHA256SUMS && cat SHA256SUMS)
