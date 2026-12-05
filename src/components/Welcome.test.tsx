@@ -323,7 +323,7 @@ describe('the earlier sessions row (MCR-251 S4)', () => {
   it('after the first session, while refused: the quiet row', async () => {
     done();
     await showOffer(true);
-    expect(offer()!.textContent).toBe('See your earlier Claude and Codex sessions and continue them here.Show earlier sessions…Not now');
+    expect(offer()!.textContent).toBe('See your earlier Claude Code, Codex and Qwen Code sessions and continue them here.Show earlier sessions…Not now');
     expect(host.querySelector('[role="alert"]')).toBeNull();
   });
 

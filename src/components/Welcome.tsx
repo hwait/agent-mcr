@@ -292,7 +292,7 @@ export function EarlierOffer({ refused, granted, error }: {
   };
   return <>
     {earlierOfferShown(welcome, offer, refused, granted) && <div className="hs-earlier-offer" role="region" aria-label="Earlier sessions">
-      <p>See your earlier Claude and Codex sessions and continue them here.</p>
+      <p>See your earlier Claude Code, Codex and Qwen Code sessions and continue them here.</p>
       <div className="hs-welcome-go">
         <Button variant="secondary" size="xs" disabled={busy} onClick={() => void grant()}>Show earlier sessions…</Button>
         <Button variant="ghost" size="xs" disabled={busy} onClick={() => setLiveList(prefs => ({ ...prefs, earlierOffer: 'dismissed' }))}>Not now</Button>

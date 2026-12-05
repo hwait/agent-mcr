@@ -11639,12 +11639,25 @@ mod tests {
         std::fs::write(claude.join(format!("{a}/subagents/agent-x.jsonl")), "{\"cwd\":\"/work/app\"}\n").unwrap();
         std::fs::write(codex.join(format!("rollout-2026-11-12T10-00-00-{b}.jsonl")), format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{b}\",\"cwd\":\"/work/\\\"q\\\"\",\"thread_source\":\"user\"}}}}\n")).unwrap();
         std::fs::write(codex.join(format!("rollout-2026-11-12T10-00-01-{c}.jsonl")), format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{c}\",\"cwd\":\"/work/sub\",\"thread_source\":\"subagent\"}}}}\n")).unwrap();
+        // Qwen Code (MCR-307): a conversation directly under `chats` is listed
+        // beside the other agents'; a subagent's chat and a non-UUID file are not
+        let qwen = home.join(".qwen/projects/-work-app/chats");
+        let d = "44444444-4444-4444-8444-444444444444";
+        let e = "55555555-5555-4555-8555-555555555555";
+        std::fs::create_dir_all(qwen.join(format!("subagents/{d}"))).unwrap();
+        std::fs::write(qwen.join(format!("{d}.jsonl")), format!("{{\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"{d}\",\"type\":\"user\",\"cwd\":\"/work/app\",\"version\":\"0.29.2\"}}\n")).unwrap();
+        std::fs::write(qwen.join(format!("subagents/{d}/{e}.jsonl")), "{\"type\":\"user\",\"cwd\":\"/work/app\"}\n").unwrap();
+        std::fs::write(qwen.join("notes.jsonl"), "{\"type\":\"user\",\"cwd\":\"/work/app\"}\n").unwrap();
 
         let list = resumable(&home, 0, 10);
         let ids: BTreeSet<&str> = list.iter().map(|r| r.id.as_str()).collect();
-        assert_eq!(ids, BTreeSet::from([a, b]));
+        assert_eq!(ids, BTreeSet::from([a, b, d]));
+        assert_eq!(list.iter().find(|r| r.id == d).map(|r| (r.agent, r.cwd.as_str())), Some(("qwen", "/work/app")));
         assert_eq!(find_resumable(&home, a).unwrap().cwd, "/work/app");
         assert_eq!(find_resumable(&home, b).unwrap().cwd, "/work/\"q\"");
+        assert_eq!(find_resumable(&home, d).unwrap().cwd, "/work/app");
+        assert!(find_resumable(&home, e).is_none());
+        assert_eq!(asked_profile(Path::new("/nonexistent-config-dir"), &home, &json!({"resume": d})).as_deref(), Some("qwen"));
         assert!(find_resumable(&home, c).is_none());
         assert!(find_resumable(&home, "../../etc/passwd").is_none());
         assert!(resumable(&home, now_ms() + 60_000, 10).is_empty());
