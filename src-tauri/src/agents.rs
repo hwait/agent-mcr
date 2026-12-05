@@ -1207,7 +1207,8 @@ fn one_sandbox(words: &[String]) -> Result<(), String> {
 /// A command-line `--sandbox` wins over `default_permissions`, which is then
 /// ignored without a word, so it is left out: `default_permissions` names a
 /// permission profile defined here. Its filesystem is workspace-write's as
-/// Codex renders it (read everywhere; write the folder, `/tmp` and `$TMPDIR`;
+/// Codex renders it (read everywhere; write the folder, `/tmp` and `$TMPDIR`,
+/// on macOS the session's own folder (MCR-243, `session_tmp`);
 /// the folder's `.git`, `.codex`, `.agents` and `.aws` read-only): the
 /// built-in `:workspace` leaves `.git` and `.codex` writable.
 ///

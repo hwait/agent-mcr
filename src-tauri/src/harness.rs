@@ -300,8 +300,9 @@ pub(crate) fn login_argv(cmd: String) -> Vec<String> {
 /// with whether the plain line was then shown to have no network
 type SocketsVerdict = Result<(bool, Option<&'static str>), (&'static str, bool)>;
 
+/// Given the variables the check runs with (MCR-243: the session's `TMPDIR`)
 #[cfg(test)]
-type SocketsCheck = Box<dyn Fn() -> SocketsVerdict + Send>;
+type SocketsCheck = Box<dyn Fn(&[(String, String)]) -> SocketsVerdict + Send>;
 
 /// Claude hook command string for the current platform.
 pub fn claude_hook_command(exe: &str, event: &str, windows: bool) -> String {
@@ -3840,6 +3841,13 @@ pub struct Harness {
     /// here too
     #[cfg(test)]
     launch_os: Option<&'static str>,
+    /// Codex sessions' own temporary folders (MCR-243, `session_tmp`) that
+    /// this service removes when the runner shows the session ended, by
+    /// session id, with when each was recorded: after its spawn returned, so
+    /// a runner list asked earlier never removes a starting session's
+    session_tmp: Mutex<BTreeMap<String, Instant>>,
+    /// Whether the folders left by an earlier run of the service were looked at
+    session_tmp_swept: std::sync::atomic::AtomicBool,
     /// Cockpit entries whose publisher was told that they are behind (`tell_outdated`)
     outdated_told: Mutex<BTreeSet<ToldOutdated>>,
     dir: PathBuf,
@@ -4064,7 +4072,7 @@ impl Harness {
         store.sessions.values_mut().for_each(|t| t.tools = false);
         // Who asked whom is not in the file: the questions kept there tell it again (MCR-291, review 17940)
         store.asked = store.messages.values().filter(|m| m.expects_reply).map(|m| (m.id.clone(), Asked { asker: m.from.clone(), peer: m.to.clone(), created: m.created })).collect();
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), screens: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new() };
+        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, session_tmp: Mutex::new(BTreeMap::new()), session_tmp_swept: std::sync::atomic::AtomicBool::new(false), outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), screens: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new() };
         if noticed {
             // Once the file is kept, the store goes to disk with the notice
             // and without the parts left out: the next start finds a file it
@@ -4295,7 +4303,9 @@ impl Harness {
     }
 
     fn sessions(&self) -> Result<Vec<Value>, String> {
+        let asked = Instant::now();
         let infos = self.runner_sessions()?;
+        self.sweep_session_tmp(asked, &infos);
         let ids: BTreeSet<&str> = infos.iter().filter_map(|i| i["id"].as_str()).collect();
         let processes = self.processes();
         lock(&self.activity).retain(|pid, _| processes.iter().any(|p| p.pid == *pid));
@@ -4609,9 +4619,9 @@ impl Harness {
     fn codex_sockets_check(&self, exe: &str, dir: &Path, env: &[(String, String)]) -> SocketsVerdict {
         #[cfg(test)]
         {
-            let _ = (exe, dir, env);
+            let _ = (exe, dir);
             match &*lock(&self.sockets_check) {
-                Some(check) => check(),
+                Some(check) => check(env),
                 None => Err(("not checked in tests", false)),
             }
         }
@@ -4636,6 +4646,66 @@ impl Harness {
             return os;
         }
         std::env::consts::OS
+    }
+
+    /// Where Codex sessions' own temporary folders go (MCR-243): below the
+    /// per-user temporary folder on macOS; below the test's own folder in tests
+    fn session_tmp_root(&self) -> std::io::Result<PathBuf> {
+        #[cfg(test)]
+        return Ok(self.dir.join(crate::session_tmp::ROOT));
+        #[cfg(not(test))]
+        crate::session_tmp::root()
+    }
+
+    /// Removes the temporary folders of these ended sessions (MCR-243), with
+    /// no lock held: the folders are local, but nothing waits for them
+    fn remove_session_tmp(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        let Ok(root) = self.session_tmp_root() else { return };
+        for id in ids {
+            if let Err(e) = crate::session_tmp::remove(&root, id) {
+                eprintln!("harness: the temporary folder of session {id} was not removed: {e}");
+            }
+        }
+    }
+
+    /// After a runner list asked at `asked`: the recorded temporary folders
+    /// of sessions it does not show running are removed. The first time, the
+    /// folders an earlier run of the service left are looked at too: a
+    /// running session's is recorded, one of a session the store or the
+    /// list shows ended is removed, and an unknown one (another instance's,
+    /// or a launch still starting) is left alone
+    fn sweep_session_tmp(&self, asked: Instant, infos: &[Value]) {
+        let running: BTreeSet<&str> = infos.iter().filter(|i| i["exit"].is_null()).filter_map(|i| i["id"].as_str()).collect();
+        let mut ended: Vec<String> = {
+            let mut recorded = lock(&self.session_tmp);
+            let ended: Vec<String> = recorded.iter().filter(|(id, at)| **at < asked && !running.contains(id.as_str())).map(|(id, _)| id.clone()).collect();
+            for id in &ended {
+                recorded.remove(id);
+            }
+            ended
+        };
+        if !self.session_tmp_swept.swap(true, Ordering::SeqCst) {
+            if let Ok(root) = self.session_tmp_root() {
+                let found = crate::session_tmp::ids(&root);
+                let listed_ended: BTreeSet<&str> = infos.iter().filter(|i| !i["exit"].is_null()).filter_map(|i| i["id"].as_str()).collect();
+                let store_ended: BTreeSet<String> = {
+                    let store = lock(&self.store);
+                    found.iter().filter(|id| store.sessions.get(id.as_str()).is_some_and(|t| t.state == ENDED)).cloned().collect()
+                };
+                let mut recorded = lock(&self.session_tmp);
+                for id in found {
+                    if running.contains(id.as_str()) {
+                        recorded.entry(id).or_insert(asked);
+                    } else if listed_ended.contains(id.as_str()) || store_ended.contains(&id) {
+                        ended.push(id);
+                    }
+                }
+            }
+        }
+        self.remove_session_tmp(&ended);
     }
 
     fn launch_home(&self) -> Result<PathBuf, String> {
@@ -4825,15 +4895,30 @@ impl Harness {
                 (m.root, m.rejected)
             }
         };
+        // MCR-243: a Codex session on macOS gets a temporary folder of its
+        // own as TMPDIR, so its sandbox no longer writes the per-user one
+        // (xcrun's cache); made before the socket check, which runs with it,
+        // and removed again if the launch stops before its spawn
+        let tmp = match profile.as_str() {
+            "codex" if install.is_none() && self.launch_os() == "macos" => Some(
+                self.session_tmp_root()
+                    .and_then(|root| crate::session_tmp::Made::create(&root, &id))
+                    .map_err(|e| format!("Codex's temporary folder could not be made: {e}"))?,
+            ),
+            _ => None,
+        };
         // The socket profile only after Codex itself showed its policy for
         // this folder (review 17269 P1); decided here, before a restart hangs
         // up the session it replaces
         // The check runs with what the session's terminal will have.
-        let own_env = [
+        let mut own_env = vec![
             ("AGENT_MCR_PROFILE".to_string(), profile.clone()),
             ("AGENT_MCR_SESSION".to_string(), id.clone()),
             ("AGENT_MCR_HARNESS".to_string(), socket(&self.dir).display().to_string()),
         ];
+        if let Some(made) = &tmp {
+            own_env.push(("TMPDIR".to_string(), crate::session_tmp::env_value(&made.path)));
+        }
         let (sockets_refused, codex_ports, ports_refused, network_off_checked) = match &root {
             Some(_) if codex_could => match self.codex_sockets_check(&exe, &dir, &own_env) {
                 Ok((ports, why)) => (None, ports, why, false),
@@ -4945,6 +5030,11 @@ impl Harness {
             "cols": req["cols"].as_u64().unwrap_or(120),
             "rows": req["rows"].as_u64().unwrap_or(32),
         }));
+        // Whether or not the spawn answered: the runner's list decides when it goes
+        if let Some(made) = tmp {
+            made.keep();
+            lock(&self.session_tmp).insert(id.clone(), Instant::now());
+        }
         if let Err(reason) = spawn {
             if pending.is_none() {
                 return Err(reason);
@@ -6646,6 +6736,10 @@ impl Harness {
     /// whose agent has no hook for them.
     fn runner_event(&self, event: &Value) {
         let Some(id) = event["id"].as_str() else { return };
+        // Its process ended: its own temporary folder goes (MCR-243)
+        if event["event"] == "exited" && lock(&self.session_tmp).remove(id).is_some() {
+            self.remove_session_tmp(&[id.to_string()]);
+        }
         match event["event"].as_str() {
             Some("exited") => self.update(|s| {
                 // A restart keeps the queue and the open questions for the new process
@@ -10056,8 +10150,14 @@ mod tests {
         h.launch_os = os;
         let verdict: Arc<Mutex<SocketsVerdict>> = Arc::new(Mutex::new(Ok((true, None))));
         let (told, answer) = (events.clone(), verdict.clone());
-        *lock(&h.sockets_check) = Some(Box::new(move || {
+        // MCR-243: the TMPDIR each check ran with, and whether its folder was there
+        let checked_tmp: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
+        let tmp_seen = checked_tmp.clone();
+        *lock(&h.sockets_check) = Some(Box::new(move |env: &[(String, String)]| {
             lock(&told).push("check".into());
+            let tmp = env.iter().find(|(k, _)| k == "TMPDIR").map(|(_, v)| v.clone()).unwrap_or_default();
+            let there = !tmp.is_empty() && Path::new(&tmp).is_dir();
+            lock(&tmp_seen).push((tmp, there));
             *lock(&answer)
         }));
         let checks = || lock(&events).iter().filter(|e| *e == "check").count();
@@ -10142,7 +10242,53 @@ mod tests {
             assert!(line(8).starts_with("exec codex '--sandbox' 'workspace-write' '-c' 'sandbox_workspace_write.network_access=false' '--ask-for-approval' 'on-request' "), "{}", line(8));
         }
         assert!(!line(5).contains("network_proxy") && !line(5).contains("default_permissions"), "{}", line(5));
+
+        // MCR-243: on macOS every Codex launch (profile, executor, bare,
+        // outside a root, restarted, refused) has a TMPDIR of its own, a new
+        // 0700 folder below the test's root named by its session id, never
+        // the per-user one, and the check ran with it; the socket profile's
+        // `:tmpdir` and plain workspace-write's TMPDIR root are that folder.
+        // Claude, and Codex elsewhere, keep the runner's TMPDIR
+        let root = dir.join(crate::session_tmp::ROOT);
+        let tmp = |i: usize| spawned[i]["env"]["TMPDIR"].as_str().map(str::to_owned);
+        let mut given = BTreeSet::new();
+        for i in [0, 1, 2, 3, 4, 6, 7, 8, 9] {
+            if !macos {
+                assert_eq!(tmp(i), None, "{i}");
+                continue;
+            }
+            let id = spawned[i]["id"].as_str().unwrap();
+            let expected = format!("{}/", root.join(id).display());
+            assert_eq!(tmp(i).as_deref(), Some(expected.as_str()), "{i}");
+            assert!(given.insert(expected.clone()), "a folder of its own: {i}");
+            assert!(expected.starts_with(&format!("{}/", dir.display())), "{expected}");
+            let line = line(i);
+            assert!(!line.contains("TMPDIR") && !line.contains("/var/folders"), "{line}");
+            assert_eq!(line.contains(r#"":tmpdir"="write""#), [0, 1, 2, 6, 7].contains(&i), "{line}");
+        }
+        assert_eq!(tmp(5), None, "Claude keeps the runner's TMPDIR");
+        let checked = lock(&checked_tmp).clone();
+        assert_eq!(checked.len(), if macos { 7 } else { 0 });
+        for (folder, there) in &checked {
+            assert!(given.contains(folder) && *there, "{folder}");
+        }
         drop(spawned);
+        if macos {
+            let mode = |p: &Path| std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(p).unwrap().permissions()) & 0o777;
+            assert_eq!(mode(&root), 0o700);
+            // The sessions the restarts replaced have ended in the runner: a
+            // list removes their folders and keeps the running sessions'
+            h.tool("session_list", &json!({})).unwrap();
+            let left: BTreeSet<String> = crate::session_tmp::ids(&root).into_iter().collect();
+            assert!(!left.contains(&executor_id) && !left.contains(&replacement_id), "{left:?}");
+            for id in [&lead_id, &restarted["id"].as_str().unwrap().to_string()] {
+                assert!(left.contains(id.as_str()), "{id}: {left:?}");
+                assert_eq!(mode(&root.join(id)), 0o700);
+            }
+            // The runner's own exit event removes a folder at once
+            h.runner_event(&json!({"id": lead_id, "event": "exited"}));
+            assert!(!root.join(&lead_id).exists());
+        }
         stop_test_runner(&dir, server);
     }
 
@@ -10177,7 +10323,7 @@ mod tests {
         let mut h = Harness::open(&dir);
         h.launch_home = Some(home.clone());
         h.launch_os = os;
-        *lock(&h.sockets_check) = Some(Box::new(|| panic!("no root is known, so nothing may be checked")));
+        *lock(&h.sockets_check) = Some(Box::new(|_: &[(String, String)]| panic!("no root is known, so nothing may be checked")));
         // A read-only Codex profile of the operator's, approved
         std::fs::create_dir_all(dir.join("profiles")).unwrap();
         std::fs::write(dir.join("profiles/ro.toml"), "id = \"custom@codex-ro\"\nversion = 1\nrole = \"custom\"\nadapter = \"codex\"\n\n[permissions]\nmode = \"read-only\"\npush = \"none\"\n").unwrap();

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Security: xcrun's cache (MCR-243)
+
+- On macOS each Codex session gets a temporary folder of its own as `TMPDIR` (`/var/folders/…/T/amcr/<session id>/`, private to you), and its sandbox no longer writes your per-user temporary folder. That folder holds xcrun's cache, which decides what `/usr/bin/git`, `clang`, `make` and the other developer-tool commands run for you and every session; a sandboxed Codex session could rewrite it. The folder is removed when the session ends. A Codex session started before this version keeps the old folder until you restart it.
+- Agent MCR's own Git runner no longer goes through xcrun: it takes `usr/bin/git` of the developer folder `xcode-select -p` names, and runs it only when root alone can change it and every folder above it (no group or other write, no ACL; `/Applications` may be writable by the `admin` group, as macOS makes it). Otherwise the Git operation fails with the reason. An Xcode you unpacked yourself is owned by you and is refused: select the Command Line Tools or reinstall Xcode from the App Store.
+- Not changed: something unsandboxed can still rewrite xcrun's cache, and your own Terminal, Claude Code and Qwen Code sessions still trust it.
+
 ### Qwen Code
 
 - Qwen Code is a third agent in Live, beside Claude Code and Codex, and it is on by default. A folder's **+** menu starts it, an earlier Qwen Code conversation of the folder can be resumed there, and a session can be restarted.

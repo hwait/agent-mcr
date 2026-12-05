@@ -309,61 +309,215 @@ fn git_program(_timeout: Duration) -> io::Result<PathBuf> {
     .into())
 }
 
-/// Apple's `/usr/bin/git`, the stub of the developer tools.
+/// Apple's `xcode-select`, which prints the selected developer folder.
 #[cfg(target_os = "macos")]
-const STUB: &str = "/usr/bin/git";
+const XCODE_SELECT: &str = "/usr/bin/xcode-select";
 
-/// The Git program the runner starts. On macOS `/usr/bin/git` is a stub that
-/// finds the real Git through xcrun, and with Xcode selected and git missing
-/// from xcrun's per-user cache it starts `xcodebuild` to look it up: a start
-/// the process limit refuses, so a confined stub exits 71 (MCR-194 c17662).
-/// The cache can go cold at any time (first use, an Xcode update,
-/// `xcode-select`, a cleared temporary folder, `xcrun_nocache`), so every
-/// call looks the real Git up again, unconfined, through `/usr/bin/xcrun
-/// --find git`, and starts it directly for every process of the call. That
-/// costs about 6 ms with a warm cache and, when cold, the stub's own lookup
-/// (about 1.6 s), which the stub would otherwise repeat for the scan and the
-/// operation. The lookup is a fixed system program run in `/`, with the
-/// runner's cleaned environment and the call's deadline; it reads no
-/// repository and no Git configuration. A Git that cannot be found refuses
-/// the call with a fixed message: nothing runs, alone or not.
+/// The Git program the runner starts on macOS: `usr/bin/git` of the
+/// developer folder `xcode-select -p` prints (Xcode's or the Command Line
+/// Tools'), after `trusted_git` checked it. Never `/usr/bin/git` or xcrun.
+///
+/// `/usr/bin/git` is a stub that finds the real Git through xcrun, and with
+/// Xcode selected and git missing from xcrun's per-user cache it starts
+/// `xcodebuild`, a start the process limit refuses (MCR-194 c17662). xcrun
+/// also takes that cache, `$(getconf DARWIN_USER_TEMP_DIR)xcrun_db`, at face
+/// value: an entry written there chooses the program the stub and `xcrun
+/// --find git` run (MCR-243, where a sandboxed Codex session could write
+/// it). `xcrun --no-cache` reads no cache, but then runs `xcodebuild -find`
+/// on every call, 3.5 to 4.9 s with Xcode selected (measured 5 Dec 2026), so
+/// the runner asks `xcode-select -p` instead (about 20 ms): it reads the
+/// root-owned `/var/db/xcode_select_link`, `DEVELOPER_DIR` or the default
+/// locations, and no per-user cache. Git lives in the developer folder's
+/// `usr/bin` with Xcode and with the Command Line Tools alike.
+///
+/// The lookup is a fixed system program run in `/`, with the runner's
+/// cleaned environment and the call's deadline; it reads no repository and
+/// no Git configuration. No developer folder, or a Git that fails the check,
+/// refuses the call with the reason: nothing runs, alone or not, and no
+/// other Git is tried (a Git from PATH, such as Homebrew's, is the user's to
+/// replace). On a Mac without developer tools the runner has no Git, as
+/// before: `xcode-select --install` gives it one.
 #[cfg(target_os = "macos")]
 fn git_program(timeout: Duration) -> io::Result<PathBuf> {
     use std::os::unix::process::CommandExt;
-    if !Path::new(STUB).is_file() {
-        return Ok("git".into());
-    }
-    let cannot = || {
-        io::Error::other("cannot find the Git of the developer tools (xcrun --find git failed)")
+    let none = || {
+        io::Error::other(
+            "cannot find the developer tools' Git: no developer folder is selected (xcode-select -p failed)",
+        )
     };
-    let mut find = Command::new("/usr/bin/xcrun");
-    strip_git_env(&mut find);
+    let mut ask = Command::new(XCODE_SELECT);
+    strip_git_env(&mut ask);
     #[cfg(test)]
     tests::TEST_ENV.with(|vars| {
         for (name, value) in vars.borrow().iter() {
-            find.env(name, value);
+            ask.env(name, value);
         }
     });
-    find.args(["--find", "git"]).current_dir("/").process_group(0);
-    let found = match capture(find, timeout, 4096) {
+    ask.arg("-p").current_dir("/").process_group(0);
+    let found = match capture(ask, timeout, 4096) {
         Ok(found) => found,
         Err(Error::Other(error)) if error.kind() == io::ErrorKind::TimedOut => {
             return Err(timed_out())
         }
-        Err(_) => return Err(cannot()),
+        Err(_) => return Err(none()),
     };
-    let path = String::from_utf8(found.stdout).map_err(|_| cannot())?;
-    let path = Path::new(path.strip_suffix('\n').ok_or_else(cannot)?);
+    let text = String::from_utf8(found.stdout).map_err(|_| none())?;
+    let developer = Path::new(text.strip_suffix('\n').ok_or_else(none)?);
     if !found.status.success()
-        || path.as_os_str().is_empty()
-        || path.to_string_lossy().contains('\n')
-        || !path.is_absolute()
-        || path == Path::new(STUB)
-        || !path.is_file()
+        || developer.as_os_str().is_empty()
+        || developer.to_string_lossy().contains('\n')
+        || !developer.is_absolute()
     {
-        return Err(cannot());
+        return Err(none());
     }
-    Ok(path.to_path_buf())
+    trusted_git(developer, &Host)
+        .map_err(|why| io::Error::other(format!("refuses the developer tools' Git: {why}")))
+}
+
+/// What `trusted_git` reads of one path, without following a link.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    kind: Kind,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    /// Any extended ACL entry, allow or deny
+    acl: bool,
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    File,
+    Folder,
+    Other,
+}
+
+/// The file system as `trusted_git` sees it: the host's, or a test's.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+trait Files {
+    /// The path with every link resolved.
+    fn canonical(&self, path: &Path) -> io::Result<PathBuf>;
+    fn entry(&self, path: &Path) -> io::Result<Entry>;
+}
+
+/// macOS's `admin` group, which may write `/Applications`.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+const ADMIN_GID: u32 = 80;
+
+/// `developer`'s `usr/bin/git`, if only root can change what runs there
+/// (MCR-243): with every link resolved it is still `usr/bin/git` of that
+/// folder, it is a regular file, and it and every folder above it are owned
+/// by root, writable by neither group nor others, and carry no ACL. One
+/// exception: macOS makes `/Applications` writable by the `admin` group,
+/// where Xcode lives; an admin can replace Xcode there, but a sandboxed
+/// session cannot write it. Any ACL entry refuses, whatever it grants: the
+/// developer folders carry none. The path returned, the canonical one, is
+/// the one the runner starts. The error is the reason, with its path.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn trusted_git(developer: &Path, files: &impl Files) -> Result<PathBuf, String> {
+    let named = developer.join("usr/bin/git");
+    let shown = |path: &Path, error: io::Error| format!("{}: {error}", path.display());
+    let folder = files.canonical(developer).map_err(|e| shown(developer, e))?;
+    let git = files.canonical(&named).map_err(|e| shown(&named, e))?;
+    if !git.is_absolute() || git != folder.join("usr/bin/git") {
+        return Err(format!(
+            "{} leads to {}, not to usr/bin/git of {}",
+            named.display(),
+            git.display(),
+            folder.display()
+        ));
+    }
+    for (at, path) in git.ancestors().enumerate() {
+        let entry = files.entry(path).map_err(|e| shown(path, e))?;
+        let shown = path.display();
+        let (kind, what) = if at == 0 {
+            (Kind::File, "a regular file")
+        } else {
+            (Kind::Folder, "a folder")
+        };
+        if entry.kind != kind {
+            return Err(format!("{shown} is not {what}"));
+        }
+        if entry.uid != 0 {
+            return Err(format!("{shown} is not owned by root"));
+        }
+        if entry.mode & 0o002 != 0 {
+            return Err(format!("{shown} is writable by others"));
+        }
+        if entry.mode & 0o020 != 0 && !(path == Path::new("/Applications") && entry.gid == ADMIN_GID) {
+            return Err(format!("{shown} is writable by its group"));
+        }
+        if entry.acl {
+            return Err(format!("{shown} has an access control list"));
+        }
+    }
+    Ok(git)
+}
+
+/// The host's file system.
+#[cfg(target_os = "macos")]
+struct Host;
+
+#[cfg(target_os = "macos")]
+impl Files for Host {
+    fn canonical(&self, path: &Path) -> io::Result<PathBuf> {
+        std::fs::canonicalize(path)
+    }
+
+    fn entry(&self, path: &Path) -> io::Result<Entry> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path)?;
+        let kind = if meta.file_type().is_file() {
+            Kind::File
+        } else if meta.file_type().is_dir() {
+            Kind::Folder
+        } else {
+            Kind::Other
+        };
+        Ok(Entry {
+            kind,
+            uid: meta.uid(),
+            gid: meta.gid(),
+            mode: meta.mode(),
+            acl: has_acl(path)?,
+        })
+    }
+}
+
+/// Whether `path` itself (a link is not followed) carries an extended ACL
+/// entry of any kind. An error other than "no ACL" is returned, so the
+/// check fails closed.
+#[cfg(target_os = "macos")]
+fn has_acl(path: &Path) -> io::Result<bool> {
+    use std::ffi::{c_char, c_int, c_void, CString};
+    use std::os::unix::ffi::OsStrExt;
+    // <sys/acl.h>
+    const ACL_TYPE_EXTENDED: c_int = 0x0000_0100;
+    const ACL_FIRST_ENTRY: c_int = 0;
+    extern "C" {
+        fn acl_get_link_np(path: *const c_char, kind: c_int) -> *mut c_void;
+        fn acl_get_entry(acl: *mut c_void, entry_id: c_int, entry: *mut *mut c_void) -> c_int;
+        fn acl_free(object: *mut c_void) -> c_int;
+    }
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: a NUL-terminated path; the ACL returned is freed below.
+    let acl = unsafe { acl_get_link_np(path.as_ptr(), ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        let error = io::Error::last_os_error();
+        // ENOENT: the file, just read by the caller, has no ACL
+        return match error.raw_os_error() {
+            Some(libc::ENOENT) => Ok(false),
+            _ => Err(error),
+        };
+    }
+    let mut entry = std::ptr::null_mut();
+    // SAFETY: `acl` is a live ACL from acl_get_link_np, freed once.
+    let any = unsafe { acl_get_entry(acl, ACL_FIRST_ENTRY, &mut entry) } == 0;
+    // SAFETY: as above
+    unsafe { acl_free(acl) };
+    Ok(any)
 }
 
 fn local_command(executable: &Path, cwd: &Path) -> Command {
@@ -535,7 +689,7 @@ pub mod tests {
         pub static BEFORE_RUN: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
         /// Variables for the runner's Git (and, on macOS, its lookup) on this
         /// thread: `GIT_CONFIG_SYSTEM` and `GIT_CONFIG_GLOBAL`, so a test does
-        /// not read the person's own files, or xcrun's.
+        /// not read the person's own files, or `DEVELOPER_DIR`.
         pub static TEST_ENV: std::cell::RefCell<Vec<(&'static str, std::path::PathBuf)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
@@ -629,9 +783,8 @@ pub mod tests {
     /// the real Git, which the process limit refuses: a confined stub exits
     /// 71 and every call failed at its filter scan. Each case starts from a
     /// new, empty cache file, the second with the cache off as well; the
-    /// confined calls and an unconfined one must work. On a Mac with only the
-    /// Command Line Tools the stub needs no `xcodebuild`, and this passes
-    /// without the lookup too.
+    /// confined calls and an unconfined one must work. The runner starts the
+    /// developer folder's Git itself (MCR-243), so no cache is involved.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_cold_xcrun_cache_does_not_stop_the_runner() {
@@ -659,22 +812,232 @@ pub mod tests {
         }
     }
 
-    /// A real Git that cannot be found refuses the call with a fixed message,
-    /// the operation's included: nothing runs, neither alone nor unconfined.
+    /// A developer folder without Git refuses the call with the reason, the
+    /// operation's included: nothing runs, neither alone nor unconfined.
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_git_xcrun_cannot_find_refuses_the_call() {
+    fn a_git_that_cannot_be_found_refuses_the_call() {
         let fixture = tempfile::tempdir().unwrap();
-        let _env = test_env(vec![("DEVELOPER_DIR", fixture.path().join("missing"))]);
+        let missing = fixture.path().join("missing");
+        let _env = test_env(vec![("DEVELOPER_DIR", missing.clone())]);
         for args in [&["init", "-q"][..], &["worktree", "list"][..]] {
-            let error = run(fixture.path(), args, TIMEOUT, 4096).unwrap_err();
-            assert_eq!(
-                error.to_string(),
-                "Git: cannot find the Git of the developer tools (xcrun --find git failed)",
-                "{args:?}"
+            let error = run(fixture.path(), args, TIMEOUT, 4096).unwrap_err().to_string();
+            assert!(
+                error.starts_with(&format!(
+                    "Git: refuses the developer tools' Git: {}: ",
+                    missing.display()
+                )),
+                "{args:?}: {error}"
             );
         }
         assert!(!fixture.path().join(".git").exists());
+    }
+
+    /// MCR-243: a Git in a developer folder the user can write is refused
+    /// before it runs, here a program that would leave a mark.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_git_the_user_can_replace_never_runs() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = tempfile::tempdir().unwrap();
+        let developer = fixture.path().join("Developer");
+        std::fs::create_dir_all(developer.join("usr/bin")).unwrap();
+        let mark = fixture.path().join("ran");
+        let git = developer.join("usr/bin/git");
+        std::fs::write(&git, format!("#!/bin/sh\necho ran > '{}'\n", mark.display())).unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _env = test_env(vec![("DEVELOPER_DIR", developer)]);
+        let repo = fixture.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let error = run(&repo, &["init", "-q"], TIMEOUT, 4096).unwrap_err().to_string();
+        let canonical = std::fs::canonicalize(&git).unwrap();
+        assert_eq!(
+            error,
+            format!(
+                "Git: refuses the developer tools' Git: {} is not owned by root",
+                canonical.display()
+            )
+        );
+        assert!(!mark.exists() && !repo.join(".git").exists());
+    }
+
+    /// MCR-243: the runner neither reads nor writes xcrun's per-user cache,
+    /// whose entries choose what `/usr/bin/git` and `xcrun --find` run. A
+    /// lookup through xcrun, even with `--no-cache`, writes the file the
+    /// `xcrun_db` variable names.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_runner_reads_and_writes_no_xcrun_cache() {
+        let fixture = tempfile::tempdir().unwrap();
+        let db = fixture.path().join("xcrun_db");
+        let _env = test_env(vec![("xcrun_db", db.clone())]);
+        let repo = fixture.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        ok(run(&repo, &["init", "-q"], TIMEOUT, 4096).unwrap());
+        ok(run(&repo, &["status", "--porcelain"], TIMEOUT, 4096).unwrap());
+        assert!(!db.exists());
+    }
+
+    /// The selected developer tools' Git passes the check on this Mac, by
+    /// its canonical path, inside the folder `xcode-select -p` prints.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_selected_developer_tools_git_is_trusted() {
+        let git = git_program(TIMEOUT).unwrap();
+        let selected = Command::new(XCODE_SELECT).arg("-p").output().unwrap();
+        let folder = std::fs::canonicalize(String::from_utf8(selected.stdout).unwrap().trim_end()).unwrap();
+        assert_eq!(git, folder.join("usr/bin/git"));
+        assert_eq!(git, std::fs::canonicalize(&git).unwrap());
+    }
+
+    /// The ACL reader sees an entry the user adds to a file of their own,
+    /// and none on a plain file.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_acl_entry_is_seen() {
+        let fixture = tempfile::tempdir().unwrap();
+        let plain = fixture.path().join("plain");
+        let listed = fixture.path().join("listed");
+        std::fs::write(&plain, "").unwrap();
+        std::fs::write(&listed, "").unwrap();
+        let added = Command::new("/bin/chmod").args(["+a", "everyone deny delete"]).arg(&listed).status().unwrap();
+        assert!(added.success());
+        assert!(!has_acl(&plain).unwrap());
+        assert!(has_acl(&listed).unwrap());
+    }
+
+    /// A file system for `trusted_git`: entries by canonical path, and
+    /// links from a path to the canonical path it leads to.
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct Fake {
+        entries: std::collections::BTreeMap<PathBuf, Entry>,
+        links: std::collections::BTreeMap<PathBuf, PathBuf>,
+    }
+
+    #[cfg(unix)]
+    impl Files for Fake {
+        fn canonical(&self, path: &Path) -> io::Result<PathBuf> {
+            // A link anywhere in the path: replace the linked prefix
+            for ancestor in path.ancestors() {
+                if let Some(target) = self.links.get(ancestor) {
+                    let rest = path.strip_prefix(ancestor).unwrap();
+                    let joined = if rest.as_os_str().is_empty() { target.clone() } else { target.join(rest) };
+                    return self.canonical(&joined);
+                }
+            }
+            if self.entries.contains_key(path) {
+                Ok(path.to_path_buf())
+            } else {
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            }
+        }
+
+        fn entry(&self, path: &Path) -> io::Result<Entry> {
+            self.entries.get(path).copied().ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+        }
+    }
+
+    #[cfg(unix)]
+    const ROOT_DIR: Entry = Entry { kind: Kind::Folder, uid: 0, gid: 0, mode: 0o040755, acl: false };
+    #[cfg(unix)]
+    const ROOT_FILE: Entry = Entry { kind: Kind::File, uid: 0, gid: 0, mode: 0o100755, acl: false };
+    #[cfg(unix)]
+    const XCODE: &str = "/Applications/Xcode.app/Contents/Developer";
+    #[cfg(unix)]
+    const CLT: &str = "/Library/Developer/CommandLineTools";
+
+    /// Xcode in `/Applications` (`root:admin`, 0775, as macOS makes it) and
+    /// the Command Line Tools, each folder and file as on this Mac.
+    #[cfg(unix)]
+    fn developer_tools() -> Fake {
+        let mut fake = Fake::default();
+        for dev in [XCODE, CLT] {
+            let git = Path::new(dev).join("usr/bin/git");
+            for path in git.ancestors().skip(1) {
+                fake.entries.insert(path.to_path_buf(), ROOT_DIR);
+            }
+            fake.entries.insert(git, ROOT_FILE);
+            fake.entries.insert(Path::new(dev).join("usr/bin/xed"), ROOT_FILE);
+        }
+        fake.entries.insert("/Applications".into(), Entry { gid: ADMIN_GID, mode: 0o040775, ..ROOT_DIR });
+        fake
+    }
+
+    #[cfg(unix)]
+    fn refused(fake: &Fake, dev: &str) -> String {
+        trusted_git(Path::new(dev), fake).unwrap_err()
+    }
+
+    /// MCR-243: the developer tools' Git as installed passes, by its
+    /// canonical path, also through a linked developer folder.
+    #[cfg(unix)]
+    #[test]
+    fn the_developer_tools_git_passes_the_check() {
+        let mut fake = developer_tools();
+        for dev in [XCODE, CLT] {
+            assert_eq!(trusted_git(Path::new(dev), &fake), Ok(Path::new(dev).join("usr/bin/git")));
+        }
+        // xcode-select's folder may be a link, as `/Applications/Xcode.app` to a versioned Xcode
+        fake.links.insert("/Applications/Xcode-beta.app".into(), "/Applications/Xcode.app".into());
+        assert_eq!(
+            trusted_git(Path::new("/Applications/Xcode-beta.app/Contents/Developer"), &fake),
+            Ok(Path::new(XCODE).join("usr/bin/git"))
+        );
+    }
+
+    /// MCR-243: a Git that leads elsewhere is refused, even to another
+    /// root-owned program of the same folder (the ticket's `xed`) or a
+    /// root-owned Git outside it.
+    #[cfg(unix)]
+    #[test]
+    fn a_git_leading_out_of_its_developer_folder_is_refused() {
+        let mut fake = developer_tools();
+        fake.links.insert(Path::new(XCODE).join("usr/bin/git"), Path::new(XCODE).join("usr/bin/xed"));
+        assert!(refused(&fake, XCODE).contains("leads to /Applications/Xcode.app/Contents/Developer/usr/bin/xed, not to usr/bin/git of"));
+        let mut fake = developer_tools();
+        fake.links.insert(Path::new(XCODE).join("usr/bin/git"), Path::new(CLT).join("usr/bin/git"));
+        assert!(refused(&fake, XCODE).contains("not to usr/bin/git of /Applications/Xcode.app/Contents/Developer"));
+        let mut fake = developer_tools();
+        fake.links.insert(Path::new(XCODE).join("usr"), Path::new(CLT).join("usr"));
+        assert!(refused(&fake, XCODE).contains("leads to /Library/Developer/CommandLineTools/usr/bin/git"));
+        let fake = developer_tools();
+        assert!(refused(&fake, "/Applications/Missing.app/Contents/Developer").starts_with("/Applications/Missing.app/Contents/Developer: "));
+    }
+
+    /// MCR-243: the file and every folder above it are root's alone; the
+    /// one group exception is `/Applications` for `admin`.
+    #[cfg(unix)]
+    #[test]
+    fn a_git_anyone_but_root_can_change_is_refused() {
+        let git = Path::new(XCODE).join("usr/bin/git");
+        let cases: Vec<(PathBuf, Entry, &str)> = vec![
+            (git.clone(), Entry { uid: 501, ..ROOT_FILE }, "usr/bin/git is not owned by root"),
+            (git.clone(), Entry { mode: 0o100775, ..ROOT_FILE }, "usr/bin/git is writable by its group"),
+            (git.clone(), Entry { mode: 0o100757, ..ROOT_FILE }, "usr/bin/git is writable by others"),
+            (git.clone(), Entry { acl: true, ..ROOT_FILE }, "usr/bin/git has an access control list"),
+            (git.clone(), Entry { kind: Kind::Folder, ..ROOT_DIR }, "usr/bin/git is not a regular file"),
+            (git.clone(), Entry { kind: Kind::Other, ..ROOT_FILE }, "usr/bin/git is not a regular file"),
+            (Path::new(XCODE).join("usr/bin"), Entry { gid: ADMIN_GID, mode: 0o040775, ..ROOT_DIR }, "usr/bin is writable by its group"),
+            (Path::new(XCODE).join("usr"), Entry { kind: Kind::File, ..ROOT_FILE }, "Developer/usr is not a folder"),
+            ("/Applications/Xcode.app".into(), Entry { uid: 501, ..ROOT_DIR }, "/Applications/Xcode.app is not owned by root"),
+            ("/Applications/Xcode.app".into(), Entry { acl: true, ..ROOT_DIR }, "/Applications/Xcode.app has an access control list"),
+            ("/Applications".into(), Entry { gid: 20, mode: 0o040775, ..ROOT_DIR }, "/Applications is writable by its group"),
+            ("/Applications".into(), Entry { gid: ADMIN_GID, mode: 0o040777, ..ROOT_DIR }, "/Applications is writable by others"),
+            ("/Applications".into(), Entry { uid: 501, gid: ADMIN_GID, mode: 0o040775, ..ROOT_DIR }, "/Applications is not owned by root"),
+            ("/".into(), Entry { mode: 0o040775, ..ROOT_DIR }, "/ is writable by its group"),
+        ];
+        for (path, entry, reason) in cases {
+            let mut fake = developer_tools();
+            fake.entries.insert(path.clone(), entry);
+            let why = refused(&fake, XCODE);
+            assert!(why.ends_with(reason), "{}: {why}", path.display());
+        }
+        // The admin exception is `/Applications`'s alone: the Command Line Tools have none
+        let mut fake = developer_tools();
+        fake.entries.insert("/Library/Developer".into(), Entry { gid: ADMIN_GID, mode: 0o040775, ..ROOT_DIR });
+        assert!(refused(&fake, CLT).ends_with("/Library/Developer is writable by its group"));
+        assert!(trusted_git(Path::new(XCODE), &fake).is_ok());
     }
 
     /// A filter program that records its own start with shell builtins only,
