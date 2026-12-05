@@ -18,7 +18,9 @@ export interface HostedExit { code: number; signal: string | null; at: number }
 /** `assessment` and `report` come from the agent's own `report` tool: it needs the person, or finished a piece of work. */
 export interface Attention { kind: 'permission' | 'assessment' | 'notification'; text: string; since: number; report?: 'needs_human' | 'done';
   /** Read from the terminal by the harness, not reported by the agent */
-  guess?: boolean }
+  guess?: boolean;
+  /** A notice or a task the harness typed was not taken in the wait time (MCR-292) */
+  untaken?: 'notice' | 'task' }
 /** What the harness service knows about a session (`harness::Tracked`). */
 export interface Tracked {
   name: string; profile: string; state: 'starting' | 'working' | 'idle' | 'waiting' | 'unknown' | 'exited';
@@ -150,6 +152,8 @@ export interface HarnessStatus {
   codexHooksReporting?: boolean;
   /** The service answers a program's OSC 7501 feature query (MCR-115; off by default) */
   programQuery?: boolean;
+  /** Seconds a typed notice or task waits for the session's own sign that it took it (MCR-292); absent or null from an older service */
+  turnWaitSeconds?: number | null;
   /** What the service could not read of its state file at its last start, until the person has seen it */
   storeNotice?: StoreNotice | null;
 }
@@ -659,6 +663,8 @@ export const harnessApi = {
   codexHooks: (on: boolean) => invoke<boolean>('harness_codex_hooks', { on }),
   /** Asks in a native dialog before turning it on; resolves to the setting as it is afterwards */
   programQuery: (on: boolean) => invoke<boolean>('harness_program_query', { on }),
+  /** How long a typed notice or task waits to be taken before the operator is told (MCR-292); 0 for the default. Resolves to the time in force */
+  turnWait: (seconds: number) => invoke<number>('harness_turn_wait', { seconds }),
   supervisor: (cols: number, rows: number) => invoke<Hosted>('harness_supervisor', { cols, rows }),
   /** End the agent and continue its conversation in a new process; the session id changes */
   restart: (id: string) => invoke<Hosted & { replaced: string; resumed: boolean }>('harness_restart', { id }),
