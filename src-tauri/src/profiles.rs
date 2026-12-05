@@ -89,22 +89,28 @@ pub const FORCE_PUSH_DENIES: [&str; 14] = [
 /// an unqualified destination under `refs/tags` when the source is a tag). A
 /// branch named that way (`v2-redesign`) is pushed as
 /// `HEAD:refs/heads/v2-redesign`, and one that starts with `tags/v` as
-/// `HEAD:refs/heads/tags/v...`: the short `tags/v0.2.4` names the tag. The
-/// rules for `"` are left out of a cmd.exe launch, which refuses `"` in an
-/// argument (`cmd_line`), so on Windows a double-quoted version name is not
-/// caught. Each other rule starts at a word, as `FORCE_PUSH_DENIES` does
-/// (review 17009), except `refs/tags/`, which no branch name holds; `--ta`
-/// and `--fol` are the shortest prefixes git takes for `--tags` and
+/// `HEAD:refs/heads/tags/v...`: the short `tags/v0.2.4` names the tag.
+/// `refs/tags/` is matched where a ref starts (after a space, an opening
+/// quote, `:` or `+`), never inside a name: a branch may hold it
+/// (`docs/refs/tags/cleanup`). The rules for `"` are left out of a cmd.exe
+/// launch, which refuses `"` in an argument (`cmd_line`). Claude Code was
+/// seen to match deny rules against the parsed arguments too (review 18103,
+/// 2.1.337, not documented), so a plain rule probably still catches a quoted
+/// name there; native Windows enforcement is not verified. Each other rule
+/// starts at a word, as `FORCE_PUSH_DENIES` does (review 17009); `--ta` and
+/// `--fol` are the shortest prefixes git takes for `--tags` and
 /// `--follow-tags`; a leading `+` and `--mirror` are denied already. Not
-/// caught besides: a quoted `tags/v...`, `tag` or option
+/// caught besides, in the command text: a quoted `tags/v...`, `tag` or option
 pub fn tag_push_denies(cmd_exe: bool) -> Vec<String> {
-    let before: &[&str] = if cmd_exe { &[" ", " '", ":"] } else { &[" ", " '", " \"", ":"] };
-    let mut rules: Vec<String> = before.iter().flat_map(|b| (0..10).map(move |d| format!("Bash(git push *{b}v{d}*)"))).collect();
+    // Where a ref starts after a space: bare or in an opening quote
+    let quotes: &[&str] = if cmd_exe { &[" ", " '"] } else { &[" ", " '", " \""] };
+    let mut rules: Vec<String> = quotes.iter().chain(&[":"]).flat_map(|b| (0..10).map(move |d| format!("Bash(git push *{b}v{d}*)"))).collect();
+    // Any tag by its full ref name, where a ref starts
+    rules.extend(quotes.iter().chain(&[":", " +"]).map(|b| format!("Bash(git push *{b}refs/tags/*)")));
     rules.extend(
         [
-            // A version tag by its partial ref name; any tag by its full one
+            // A version tag by its partial ref name
             "Bash(git push * tags/v*)",
-            "Bash(git push *refs/tags/*)",
             "Bash(git push * tag *)",
             // --tags (and --tag, --ta), --follow-tags (and --fol...)
             "Bash(git push --ta*)",
@@ -1236,7 +1242,7 @@ You lead one track below the Supervisor, with executors of your own.
 - Codex keeps its `on-request` approvals. Its command-prefix allows run outside the sandbox and apply through shared config layers. The harness's approval hook reports the prompt for the operator to decide (D6).
 - Never force-push, and never rewrite main. Your deny rules catch the usual forms (`--force` and its kin, `-f`, `+ref`, `--mirror`, and deleting main as `:main`, `--delete main` or `-d main` after the remote) and not `git -C <dir> push`, `git -c ... push`, an alias, a script, bundled short flags such as `-uf`, `--prune`, other orders of deleting main, or a ref update through `gh api`; never use those to get around them. Main's protection is the guard.
 - A version tag is the owner's, like a release: never create or push one, never push tags (`--tags`, `--follow-tags`, `refs/tags/...`, `tag <name>`), and ask for it as a need with the word `release`. A pushed `v*` tag starts the release workflow. This holds on every adapter.
-- On Claude Code, your launch also denies those explicit forms and a name that starts with `v` and a digit, quoted or after a colon, and `tags/v...`: push a branch named that way as `HEAD:refs/heads/<branch>`. The rules see only the command text: git can still push tags through its config (`push.followTags`, a `remote.<name>.push` refspec), and `git -C`, `git -c`, aliases and scripts are not caught; never use those to get around them. On Codex no such list exists: the rule above is yours to keep.
+- On Claude Code, your launch also denies those explicit forms and a name that starts with `v` and a digit, quoted or after a colon, and `tags/v...`: push a branch named that way as `HEAD:refs/heads/<branch>`. On Windows the rules for double-quoted names are left out, and whether Claude Code catches such a name there is not verified. The rules see only the command text: git can still push tags through its config (`push.followTags`, a `remote.<name>.push` refspec), and `git -C`, `git -c`, aliases and scripts are not caught; never use those to get around them. On Codex no such list exists: the rule above is yours to keep.
 - Comment the merge on the issue: commit, CI run, validator comment.
 - Rebuilds, restarts and deploys are still the owner's words. Ask for them as a need.
 - If your profile does not deliver (`push: none`), merge and push stay the owner's words: never merge.
@@ -1663,7 +1669,7 @@ mod tests {
         assert!(NO_DELIVERY_DENIES.iter().all(|r| deny.contains(&r.to_string())), "the implementer still never pushes or merges");
         // The guide: the lead's part carries the delivery contract, the implementer still never merges
         let lead = role_part("lead");
-        for clause in ["independent validator's APPROVE on that exact commit", "green CI on the merge result", "hand-in comment on the issue", "Never force-push, and never rewrite main", "Comment the merge on the issue", "Rebuilds, restarts and deploys are still the owner's words", "A version tag is the owner's, like a release", "ask for it as a need with the word `release`", "This holds on every adapter", "On Claude Code, your launch also denies", "On Codex no such list exists"] {
+        for clause in ["independent validator's APPROVE on that exact commit", "green CI on the merge result", "hand-in comment on the issue", "Never force-push, and never rewrite main", "Comment the merge on the issue", "Rebuilds, restarts and deploys are still the owner's words", "A version tag is the owner's, like a release", "ask for it as a need with the word `release`", "This holds on every adapter", "On Claude Code, your launch also denies", "whether Claude Code catches such a name there is not verified", "On Codex no such list exists"] {
             assert!(lead.contains(clause), "{clause}");
         }
         assert!(role_part("implementer").contains("never merge"));
@@ -1852,10 +1858,15 @@ mod tests {
                 let start = words.iter().position(|word| word == flag).unwrap() + 1;
                 words[start..].iter().take_while(|word| !word.starts_with("--"))
             };
+            // What the launcher controls: the cmd.exe line carries no `"` rule, the other eleven (ten names, `refs/tags/`)
+            assert_eq!(rules("--disallowedTools").filter(|rule| rule.contains('"')).count(), if cmd_exe { 0 } else { 11 }, "cmd.exe {cmd_exe}");
             for mid_empty in [false, true] {
                 let allowed = |cmd: &str| rules("--allowedTools").any(|rule| bash_rule_matches(rule, cmd, mid_empty));
                 let denied = |cmd: &str| rules("--disallowedTools").any(|rule| bash_rule_matches(rule, cmd, mid_empty));
                 let at = format!("(cmd.exe {cmd_exe}, mid_empty {mid_empty})");
+                if !cmd_exe {
+                    assert!(allowed("git push origin \"refs/tags/v0.2.4\"") && denied("git push origin \"refs/tags/v0.2.4\""), "{at}");
+                }
                 // Every digit on its own, so no digit's rule can stand in for another's
                 for d in 0..10 {
                     for cmd in [
@@ -1869,9 +1880,12 @@ mod tests {
                     ] {
                         assert!(allowed(&cmd) && denied(&cmd), "{cmd} {at}");
                     }
-                    // A double-quoted name: denied where the rule can be passed (not through cmd.exe)
-                    let quoted = format!("git push origin \"v{d}.2.4\"");
-                    assert!(allowed(&quoted) && denied(&quoted) != cmd_exe, "{quoted} {at}");
+                    // A double-quoted name: its rule is passed only where the line does not go
+                    // through cmd.exe; on Windows Claude Code's own parsing decides (not asserted)
+                    if !cmd_exe {
+                        let quoted = format!("git push origin \"v{d}.2.4\"");
+                        assert!(allowed(&quoted) && denied(&quoted), "{quoted} {at}");
+                    }
                     // The full branch spelling of a name that starts with `v` and this digit stays pre-approved
                     for cmd in [format!("git push origin HEAD:refs/heads/v{d}-redesign"), format!("git push origin HEAD:refs/heads/tags/v{d}-notes")] {
                         assert!(allowed(&cmd) && !denied(&cmd), "{cmd} {at}");
@@ -1889,7 +1903,6 @@ mod tests {
                     "git push origin refs/tags/v0.2.4",
                     "git push origin refs/tags/anything",
                     "git push origin 'refs/tags/v0.2.4'",
-                    "git push origin \"refs/tags/v0.2.4\"",
                     "git push origin HEAD:refs/tags/v0.2.4",
                     "git push origin main:refs/tags/v0.2.4",
                     "git push origin refs/tags/v0.2.4:refs/tags/v0.2.4",
@@ -1951,6 +1964,8 @@ mod tests {
                     "git push origin tags/docs-cleanup",
                     "git push origin -u tags/docs-cleanup",
                     "git push origin HEAD:refs/heads/tags/docs-cleanup",
+                    "git push origin -u docs/refs/tags/cleanup",
+                    "git push origin HEAD:refs/heads/docs/refs/tags/cleanup",
                     "git push origin --no-verify validator-fix",
                     "git push origin --atomic main other",
                     "git push origin --delete validator-fix",
@@ -1965,6 +1980,10 @@ mod tests {
         }
         // Launch rules, not profile rules: a quote is allowed in them, a `%` or a leading `-` never
         for cmd_exe in [false, true] {
+            // `refs/tags/` at each start of a ref by the tag rules alone, though the force rules catch `+` too
+            for cmd in ["git push origin refs/tags/v0.2.4", "git push origin 'refs/tags/v0.2.4'", "git push origin HEAD:refs/tags/v0.2.4", "git push origin +refs/tags/v0.2.4"] {
+                assert!(tag_push_denies(cmd_exe).iter().any(|r| bash_rule_matches(r, cmd, false)), "{cmd} (cmd.exe {cmd_exe})");
+            }
             assert!(tag_push_denies(cmd_exe).iter().all(|r| r.starts_with("Bash(git push ") && r.ends_with(')') && !r.contains('%')));
         }
     }
