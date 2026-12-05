@@ -1971,7 +1971,12 @@ impl Store {
                     t.awaits.remove(i);
                     continue;
                 }
-                if mark_free(&t.attention) {
+                // A task's mark stays before a notice's: an inbox read takes
+                // the notice only, and would clear the task's mark with it (17965)
+                let task_marked = t.attention.as_ref().is_some_and(|a| untaken_mark(a) && a.untaken.as_deref() == Some("task"));
+                if what != "task" && task_marked {
+                    t.awaits.remove(i);
+                } else if mark_free(&t.attention) {
                     t.awaits.remove(i);
                     t.attention = Some(Attention { kind: "assessment".into(), text: text.into(), since: now, untaken: Some(what), ..Attention::default() });
                 } else {
@@ -15140,6 +15145,34 @@ mod tests {
         s.take_unread("ex");
         s.sessions.get_mut("ex").unwrap().attention = None;
         assert!(!s.untaken_due(now) && s.untaken(now).is_empty());
+        assert!(s.sessions["ex"].attention.is_none());
+    }
+
+    /// Review 17965: a task marked overdue, then a notice that times out and
+    /// an inbox read. The read takes the notice only; the task's mark stays,
+    /// and the notice is told once without a busy loop.
+    #[test]
+    fn a_notice_that_times_out_after_an_overdue_task_leaves_the_task_mark_through_an_inbox_read() {
+        let now = now_ms();
+        let wait = Store::default().turn_wait_ms();
+        let mut s = awaiting("claude", "task", now, wait + 1_000);
+        s.sessions.get_mut("ex").unwrap().awaits.push(Awaited { what: "notice".into(), since: now - wait + 2_000, told: false });
+        // The task is overdue first: its mark
+        assert_eq!(s.untaken(now).iter().map(|(_, _, text)| *text).collect::<Vec<_>>(), [TASK_UNTAKEN]);
+        assert_eq!(s.sessions["ex"].attention.as_ref().and_then(|a| a.untaken.as_deref()), Some("task"));
+        assert_eq!(awaited(&s.sessions["ex"]), ["notice"]);
+        // The notice times out: the operator is told, the task's mark stays
+        let later = now + 2_000;
+        assert!(s.untaken_due(later));
+        assert_eq!(s.untaken(later).iter().map(|(_, _, text)| *text).collect::<Vec<_>>(), [NOTICE_UNTAKEN]);
+        assert_eq!(s.sessions["ex"].attention.as_ref().and_then(|a| a.untaken.as_deref()), Some("task"));
+        assert!(s.sessions["ex"].awaits.is_empty());
+        assert!(!s.untaken_due(later) && s.untaken(later).is_empty());
+        // An inbox read takes no task: the mark stays
+        assert_eq!(s.take_unread("ex").len(), 1);
+        assert_eq!(s.sessions["ex"].attention.as_ref().and_then(|a| a.untaken.as_deref()), Some("task"));
+        // The session's own turn start takes it
+        took(s.sessions.get_mut("ex").unwrap(), true);
         assert!(s.sessions["ex"].attention.is_none());
     }
 
