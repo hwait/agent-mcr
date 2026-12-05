@@ -1224,7 +1224,8 @@ pub struct Tracked {
     pub held_told: bool,
     /// The subagents (`agent_id`) whose permission dialog is open: the
     /// operator sees it, so the session keeps a prompt's mark (D6) until
-    /// each of them sent a later hook, or a new process started (MCR-285
+    /// each of them sent a later hook, the session's own next turn started
+    /// (review 18038), or a new process started (MCR-285
     /// review 18022, 3). Kept in the file (review 18027, 3; from
     /// `STORE_SCHEMA` 2): a restart of the service does not end the agent,
     /// nor the dialog the operator still has to answer
@@ -3601,7 +3602,8 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
     // same, so it is marked (D6: `task_assign`, `terminal_write` and
     // `session_interrupt` are refused while it is open; review 18022, 3):
     // the subagent counts as asking (`child_asks`) until a later hook of its
-    // own says it went on, and only then does that mark go. `trim` keeps the
+    // own says it went on, or the session's own next turn starts (review
+    // 18038), and only then does that mark go. `trim` keeps the
     // mark up and the session `waiting` while any subagent asks, whatever
     // else took them away, and then gives it back the state it waited from
     let subagent = event != "codex-notify" && payload["agent_id"].as_str().is_some_and(|a| !a.is_empty());
@@ -3689,6 +3691,11 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
     let subagent = payload["agent_id"].as_str().is_some_and(|a| !a.is_empty());
     if foreign.is_none() && !subagent && event == "UserPromptSubmit" {
         took(tracked, true);
+        // A new turn of the session's own ends every subagent's dialog, as
+        // main's prompt mark ends there: a subagent whose dialog was denied
+        // may end without another hook of its own (MCR-285 review 18038). Its
+        // mark goes below (`drop_prompt`), and the session follows main's path
+        tracked.child_asks.clear();
     }
     match event {
         "SessionStart" => {
@@ -15020,6 +15027,61 @@ mod tests {
                 assert_eq!(typed.iter().filter(|d| d.contains(text)).count(), 1, "{profile} {what}: {typed:?}");
                 assert_eq!((typed.len(), delivered(), tracked().state.as_str()), (2, 1, "working"), "{profile} {what}");
             }
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// MCR-285 review 18038: a subagent whose dialog was denied can end
+    /// without another hook of its own. As on main, the session's own next
+    /// turn ends that wait: its UserPromptSubmit ends every subagent's
+    /// dialog and mark, the session works, and at its Stop the pending task
+    /// or notice is typed exactly once. Until that turn starts, the
+    /// foreground's tool and turn end keep the wait, also after a restart
+    #[test]
+    fn a_subagents_silent_end_is_ended_by_the_sessions_next_turn() {
+        let conversation = "11111111-2222-4333-8444-555555555555";
+        let own = json!({"session_id": conversation});
+        for (what, restart) in [("task", false), ("notice", false), ("task", true)] {
+            let dir = std::env::temp_dir().join(format!("agent-mcr-child-silent-{}", runner::random_id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut harness = Harness::open(&dir);
+            *lock(&harness.typed) = Some(Vec::new());
+            harness.update(|h| {
+                h.sessions.insert("s".into(), Tracked { profile: "claude".into(), state: "idle".into(), hooked: true, precise: true, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), ..Tracked::default() });
+            });
+            // The child asks; the operator denies it, and the child ends with no hook of its own
+            harness.hook("s", "Notification", &json!({"session_id": conversation, "agent_id": "sub-1", "notification_type": "permission_prompt", "message": "a child asks"}));
+            harness.update(|h| match what {
+                "notice" => {
+                    h.post(Message { to: "s".into(), text: "hello".into(), ..Message::default() });
+                }
+                _ => h.add_task_for_test("s", "Task A"),
+            });
+            if restart {
+                drop(harness);
+                harness = Harness::open(&dir);
+                *lock(&harness.typed) = Some(Vec::new());
+            }
+            let tracked = || lock(&harness.store).sessions["s"].clone();
+            let writes = || lock(&harness.typed).as_ref().unwrap().len();
+            let child_mark = || tracked().attention.as_ref().is_some_and(|a| a.child);
+            // The foreground's tool and turn end before a new turn: still the wait
+            harness.hook("s", "PostToolUse", &json!({"session_id": conversation, "tool_name": "read_file"}));
+            harness.hook("s", "Stop", &own);
+            harness.pump("s");
+            harness.nudge("s");
+            assert_eq!((tracked().state.as_str(), child_mark(), writes()), ("waiting", true, 0), "{what} {restart}");
+            // The session's own next turn ends it
+            harness.hook("s", "UserPromptSubmit", &own);
+            assert_eq!((tracked().state.as_str(), child_mark(), tracked().child_asks.len(), tracked().child_was.clone()), ("working", false, 0, None), "{what} {restart}");
+            harness.hook("s", "Stop", &own);
+            let typed: Vec<String> = lock(&harness.typed).as_ref().unwrap().iter().map(|(_, d)| d.clone()).collect();
+            let text = if what == "notice" { "New message in your inbox" } else { "Task A" };
+            assert_eq!((typed.len(), typed.iter().filter(|d| d.contains(text)).count()), (2, 1), "{what} {restart}: {typed:?}");
+            // Nothing more on later looks
+            harness.pump("s");
+            harness.nudge("s");
+            assert_eq!(writes(), 2);
             std::fs::remove_dir_all(&dir).ok();
         }
     }
