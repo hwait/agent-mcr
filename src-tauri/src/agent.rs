@@ -891,12 +891,18 @@ pub fn is_project_agent_file(rel: &Path) -> bool {
     if PROJECT_INSTRUCTIONS.contains(&name.as_str()) {
         return true;
     }
+    // Qwen's local instructions are one file: `.qwen/QWEN.local.md` as the
+    // last two parts of the path, never a folder of that name (MCR-285 review
+    // 18019, 9)
+    if name == "QWEN.local.md" && parts.len() >= 2 && parts[parts.len() - 2] == ".qwen" {
+        return true;
+    }
     is_markdown_file(rel)
         && parts.windows(2).any(|w| {
             matches!(
                 (w[0].as_str(), w[1].as_str()),
                 (".claude", "skills" | "agents" | "commands" | "plans" | "rules")
-                    | (".qwen", "skills" | "QWEN.local.md")
+                    | (".qwen", "skills")
                     | (".cursor", "rules")
                     | (".github", "copilot-instructions.md")
             )
@@ -1102,6 +1108,9 @@ mod tests {
         assert!(!yes(".qwen/commands/ship.toml"));
         assert!(!yes(".qwen/workflows/flow.js"));
         assert!(!yes(".qwen/skills/review/run.sh"));
+        // MCR-285 review 18019, 9: QWEN.local.md is a file, never a folder of documents
+        assert!(!yes(".qwen/QWEN.local.md/notes.md"));
+        assert!(!yes("apps/web/.qwen/QWEN.local.md/deeper/notes.md"));
         assert!(!yes(".qwen/memory/MEMORY.md"));
         assert!(!yes("QWEN.local.md"));
         assert!(!yes("apps/web/QWEN.local.md"));

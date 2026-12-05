@@ -149,7 +149,7 @@ fn transcript_summary(path: &Path, records: Records) -> TranscriptSummary {
                 // No custom-title record: the title is the person's first prompt
                 if first_user.is_none() && line.contains("\"type\":\"user\"") {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
-                        if v.get("type").and_then(|t| t.as_str()) == Some("user") {
+                        if crate::transcripts::qwen_person(&v) {
                             first_user = qwen_text(&v);
                         }
                     }
@@ -1326,7 +1326,47 @@ impl Qwen {
 /// the bundle draws as ghost text on the prompt line (`midInputGhostTextRef`,
 /// secondary colour), so the text alone cannot tell it from typed text and
 /// it counts as typed (MCR-288)
-const QWEN_PLACEHOLDERS: [&str; 2] = ["Type your message or @path/to/file", "Type your request, or /usage"];
+///
+/// Both are translated (MCR-285 review 18019, 2): the list holds every
+/// translation of the two in the locale files 0.29.2 ships (`locales/*.js`,
+/// read on 5 Dec 2026). A locale the person adds (Qwen Code's user locales
+/// folder) draws text this list does not hold: such a box proves nothing, and
+/// input waits for it with the mark (fails closed)
+const QWEN_PLACEHOLDERS: [&str; 15] = [
+    "Type your message or @path/to/file",
+    "Type your request, or /usage",
+    "\u{627}\u{643}\u{62a}\u{628} \u{631}\u{633}\u{627}\u{644}\u{62a}\u{643} \u{623}\u{648} @path/to/file",
+    "\u{627}\u{643}\u{62a}\u{628} \u{637}\u{644}\u{628}\u{643}\u{60c} \u{623}\u{648} \u{200e}/usage",
+    "Escriviu el vostre missatge o @cam\u{ed}/al/fitxer",
+    "Nachricht eingeben oder @Pfad/zur/Datei",
+    "Tapez votre message ou @chemin/vers/fichier",
+    "\u{30e1}\u{30c3}\u{30bb}\u{30fc}\u{30b8}\u{3092}\u{5165}\u{529b}\u{3001}@\u{30d1}\u{30b9}/\u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{3067}\u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{3092}\u{6dfb}\u{4ed8}(D&D\u{5bfe}\u{5fdc})",
+    "Digite sua mensagem ou @caminho/do/arquivo",
+    "\u{412}\u{432}\u{435}\u{434}\u{438}\u{442}\u{435} \u{441}\u{43e}\u{43e}\u{431}\u{449}\u{435}\u{43d}\u{438}\u{435} \u{438}\u{43b}\u{438} @\u{43f}\u{443}\u{442}\u{44c}/\u{43a}/\u{444}\u{430}\u{439}\u{43b}\u{443}",
+    "\u{412}\u{432}\u{435}\u{434}\u{438}\u{442}\u{435} \u{437}\u{430}\u{43f}\u{440}\u{43e}\u{441} \u{438}\u{43b}\u{438} /usage",
+    "\u{8f38}\u{5165}\u{60a8}\u{7684}\u{6d88}\u{606f}\u{6216} @ \u{6a94}\u{6848}\u{8def}\u{5f91}",
+    "\u{8f38}\u{5165}\u{4f60}\u{7684}\u{8acb}\u{6c42}\u{ff0c}\u{6216} /usage",
+    "\u{8f93}\u{5165}\u{60a8}\u{7684}\u{6d88}\u{606f}\u{6216} @ \u{6587}\u{4ef6}\u{8def}\u{5f84}",
+    "\u{8f93}\u{5165}\u{4f60}\u{7684}\u{8bf7}\u{6c42}\u{ff0c}\u{6216} /usage",
+];
+
+/// What Qwen Code's footer line (the last line of its box frame) says, by
+/// rules that hold in every locale 0.29.2 ships and on every platform
+/// (MCR-285 review 18019, 2). Its bundle draws, at rest, the approval mode
+/// and then the cycle hint `t("(shift + tab to cycle)")`, or on Windows
+/// `t("(tab to cycle)")`: every translation is one parenthesised group at
+/// the end of the line that names the Tab key. While a turn runs it draws
+/// `t("Enter to steer \u{b7} Ctrl+Q to queue")` first, and every translation
+/// keeps `Ctrl+Q`. `Some(false)`: at rest; `Some(true)`: a turn runs; None:
+/// any other footer (a warning, a confirmation, a hint): no frame
+fn qwen_footer(line: &str) -> Option<bool> {
+    let line = line.trim();
+    if line.contains("Ctrl+Q") {
+        return Some(true);
+    }
+    let hint = line.strip_suffix(')').and_then(|l| l.rfind('(').map(|at| &l[at + 1..]))?;
+    hint.to_lowercase().contains("tab").then_some(false)
+}
 
 /// The text after the `>` of a proved Qwen Code input box (the empty string
 /// for the prompt alone); None when the screen is not exactly the box shape.
@@ -1363,10 +1403,7 @@ fn qwen_frame(screen: &str) -> Option<QwenFrame> {
         return None;
     }
     // Below the box: the status line, then the mode line; nothing else
-    let mode = lines[n - 1].trim_start();
-    if !(mode.ends_with("(shift + tab to cycle)") || mode.starts_with("Enter to steer")) {
-        return None;
-    }
+    let turning = qwen_footer(lines[n - 1])?;
     if !lines[n - 2].trim_start().starts_with('\u{279c}') {
         return None;
     }
@@ -1384,7 +1421,7 @@ fn qwen_frame(screen: &str) -> Option<QwenFrame> {
         return None;
     }
     let survey = lines[..n - 5].iter().any(|l| ["1:", "2:", "3:", "0:"].iter().all(|k| l.contains(k)));
-    Some(QwenFrame { text: prompt[1..].trim().to_string(), survey, turning: mode.starts_with("Enter to steer") })
+    Some(QwenFrame { text: prompt[1..].trim().to_string(), survey, turning })
 }
 
 /// Why the harness may not type its own text (a task, an inbox notice) into
@@ -1619,10 +1656,12 @@ impl Adapter for Qwen {
     }
     /// The subagents its chat's telemetry names (MCR-287 slice 4): a bounded
     /// tail of the session's own chat, no state between lookups. Only a path
-    /// that resolves under the real `~/.qwen/projects` and that
-    /// `qwen_conversation` accepts is read; anything else lists nothing
-    fn subagents(&self, home: &Path, transcript: Option<&str>, _conversation: Option<&str>, since: u64) -> Vec<Subagent> {
-        let Some(t) = transcript else { return Vec::new() };
+    /// that resolves under the real `~/.qwen/projects` to exactly
+    /// `<project>/chats/<id>.jsonl`, where `<id>` is the session's known
+    /// conversation, is read (MCR-285 review 18019, 7); anything else lists
+    /// nothing, and so does a session whose conversation is not known
+    fn subagents(&self, home: &Path, transcript: Option<&str>, conversation: Option<&str>, since: u64) -> Vec<Subagent> {
+        let (Some(t), Some(conversation)) = (transcript, conversation) else { return Vec::new() };
         let path = Path::new(t);
         if path.extension().is_none_or(|e| e != "jsonl") || path.components().any(|c| c == std::path::Component::ParentDir) || !crate::transcripts::qwen_conversation(path) {
             return Vec::new();
@@ -1637,6 +1676,9 @@ impl Adapter for Qwen {
             return Vec::new();
         }
         let Ok(rel) = canon.strip_prefix(&root) else { return Vec::new() };
+        if crate::transcripts::qwen_chat_id(rel) != Some(conversation) {
+            return Vec::new();
+        }
         let Ok(mut file) = crate::transcript_stats::open_confined(&root, rel) else { return Vec::new() };
         let Ok(tail) = qwen_chat_tail(&mut file) else { return Vec::new() };
         qwen_subagents_in(&tail, since)
@@ -2080,6 +2122,59 @@ mod tests {
         assert_eq!(Claude.type_wait(&idle("", placeholder), notice), Some(TypeWait::NoBox));
     }
 
+    /// MCR-285 review 18019, 2: the box at rest is told on Windows and in the
+    /// locales 0.29.2 ships, and so is a running turn. Footers and
+    /// placeholders are those of its `locales/*.js`; a German, French,
+    /// Japanese or Portuguese running turn keeps the English steering line
+    /// (untranslated there)
+    #[test]
+    fn qwens_box_at_rest_is_told_on_windows_and_in_its_shipped_locales() {
+        // As wide as a terminal that holds the longest footer on one line
+        let rule = "\u{2500}".repeat(120);
+        let status = "  \u{279c} my-app \u{b7} qwen4-max";
+        let screen = |prompt: &str, footer: &str| format!("(text)\n{rule}\n{prompt}\n{rule}\n{status}\n  {footer}\n");
+        let steer = "Enter to steer \u{b7} Ctrl+Q to queue \u{b7} ";
+        let cases: [(&str, String, String); 6] = [
+            // Windows, English
+            ("Type your message or @path/to/file", "auto-accept edits (tab to cycle)".into(), format!("{steer}auto-accept edits (tab to cycle)")),
+            // German (its steering line is not translated)
+            ("Nachricht eingeben oder @Pfad/zur/Datei", "\u{c4}nderungen automatisch akzeptieren (Shift + Tab zum Wechseln)".into(), format!("{steer}\u{c4}nderungen automatisch akzeptieren (Shift + Tab zum Wechseln)")),
+            // Simplified Chinese on Windows
+            ("\u{8f93}\u{5165}\u{60a8}\u{7684}\u{6d88}\u{606f}\u{6216} @ \u{6587}\u{4ef6}\u{8def}\u{5f84}", "\u{81ea}\u{52a8}\u{63a5}\u{53d7}\u{7f16}\u{8f91} (\u{6309} Tab \u{5207}\u{6362})".into(),
+                "Enter \u{8ffd}\u{52a0}\u{5230}\u{5f53}\u{524d}\u{4efb}\u{52a1} \u{b7} Ctrl+Q \u{6392}\u{5230}\u{4e0b}\u{4e00}\u{8f6e} \u{b7} \u{81ea}\u{52a8}\u{63a5}\u{53d7}\u{7f16}\u{8f91} (\u{6309} Tab \u{5207}\u{6362})".into()),
+            // Russian, default mode, with a subscription
+            ("\u{412}\u{432}\u{435}\u{434}\u{438}\u{442}\u{435} \u{437}\u{430}\u{43f}\u{440}\u{43e}\u{441} \u{438}\u{43b}\u{438} /usage", "\u{23f8} \u{417}\u{430}\u{43f}\u{440}\u{430}\u{448}\u{438}\u{432}\u{430}\u{442}\u{44c} (Shift + Tab \u{434}\u{43b}\u{44f} \u{43f}\u{435}\u{440}\u{435}\u{43a}\u{43b}\u{44e}\u{447}\u{435}\u{43d}\u{438}\u{44f})".into(),
+                "Enter \u{2014} \u{43d}\u{430}\u{43f}\u{440}\u{430}\u{432}\u{438}\u{442}\u{44c} \u{b7} Ctrl+Q \u{2014} \u{432} \u{43e}\u{447}\u{435}\u{440}\u{435}\u{434}\u{44c} \u{b7} \u{23f8} \u{417}\u{430}\u{43f}\u{440}\u{430}\u{448}\u{438}\u{432}\u{430}\u{442}\u{44c} (Shift + Tab \u{434}\u{43b}\u{44f} \u{43f}\u{435}\u{440}\u{435}\u{43a}\u{43b}\u{44e}\u{447}\u{435}\u{43d}\u{438}\u{44f})".into()),
+            // Japanese, plan mode
+            ("\u{30e1}\u{30c3}\u{30bb}\u{30fc}\u{30b8}\u{3092}\u{5165}\u{529b}\u{3001}@\u{30d1}\u{30b9}/\u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{3067}\u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{3092}\u{6dfb}\u{4ed8}(D&D\u{5bfe}\u{5fdc})", "\u{30d7}\u{30e9}\u{30f3}\u{30e2}\u{30fc}\u{30c9} (Shift + Tab \u{3067}\u{5207}\u{308a}\u{66ff}\u{3048})".into(),
+                format!("{steer}\u{30d7}\u{30e9}\u{30f3}\u{30e2}\u{30fc}\u{30c9} (Shift + Tab \u{3067}\u{5207}\u{308a}\u{66ff}\u{3048})")),
+            // Arabic on Windows, with a subscription
+            ("\u{627}\u{643}\u{62a}\u{628} \u{637}\u{644}\u{628}\u{643}\u{60c} \u{623}\u{648} \u{200e}/usage", "\u{642}\u{628}\u{648}\u{644} (tab \u{644}\u{644}\u{62a}\u{628}\u{62f}\u{64a}\u{644})".into(),
+                "Enter \u{644}\u{644}\u{62a}\u{648}\u{62c}\u{64a}\u{647} \u{b7} Ctrl+Q \u{644}\u{644}\u{625}\u{62f}\u{631}\u{627}\u{62c} \u{b7} \u{642}\u{628}\u{648}\u{644} (tab \u{644}\u{644}\u{62a}\u{628}\u{62f}\u{64a}\u{644})".into()),
+        ];
+        for (placeholder, idle, running) in &cases {
+            for prompt in [format!(">   {placeholder}"), ">".to_string()] {
+                let rest = screen(&prompt, idle);
+                assert_eq!(Qwen.type_wait(&rest, "Review MCR-303"), None, "{rest}");
+                assert!(Qwen.input_box(&rest) && Qwen.empty_input_box(&rest), "{rest}");
+                // A running turn is the frame still (a click's proof), never at rest
+                let turning = screen(&prompt, running);
+                assert_eq!(Qwen.type_wait(&turning, "Review MCR-303"), Some(TypeWait::NoBox), "{turning}");
+                assert!(Qwen.at_prompt(&turning) && Qwen.input_box(&turning), "{turning}");
+            }
+        }
+        // A locale Qwen Code does not ship: its footer is told, its
+        // placeholder is not known, so only the prompt alone proves the box
+        let spanish = "edici\u{f3}n autom\u{e1}tica (May\u{fa}s + Tab para cambiar)";
+        assert_eq!(Qwen.type_wait(&screen(">   Escribe tu mensaje", spanish), "Review"), Some(TypeWait::NoBox));
+        assert_eq!(Qwen.type_wait(&screen(">", spanish), "Review"), None);
+        // Footers that are no frame: a confirmation, a hint, a warning, a group without Tab
+        for footer in ["Press Ctrl+C again to exit.", "? for shortcuts", "IDE connection unavailable: refused", "auto-accept edits (shift to cycle)", "auto-accept edits (tab to cycle) extra"] {
+            assert_eq!(Qwen.type_wait(&screen(">", footer), "Review"), Some(TypeWait::NoBox), "{footer}");
+            assert!(!Qwen.at_prompt(&screen(">", footer)), "{footer}");
+        }
+    }
+
     /// MCR-287 slice 4: synthetic telemetry lines with the keys 0.29.2 writes
     fn qsub_resp(id: &str, name: &str, at: &str) -> String {
         format!("{{\"type\":\"system\",\"subtype\":\"ui_telemetry\",\"timestamp\":\"{at}\",\"systemPayload\":{{\"uiEvent\":{{\"event.name\":\"qwen-code.api_response\",\"subagent_id\":\"{id}\",\"subagent_name\":\"{name}\",\"subagent_type\":\"{name}\",\"model\":\"qwen4-max\",\"response_text\":\"words never kept\"}}}}}}\n")
@@ -2161,8 +2256,23 @@ mod tests {
         std::fs::create_dir_all(&chats).unwrap();
         let path = chats.join("3b8c9630-d8ae-4b6f-a765-44266a0929e0.jsonl");
         std::fs::write(&path, qsub_resp("run-1", "worker", "2026-12-04T12:00:00Z")).unwrap();
-        assert_eq!(Qwen.subagents(&home, Some(path.to_str().unwrap()), None, 0).len(), 1);
-        assert!(Qwen.subagents(&home, None, None, 0).is_empty());
+        let own = Some("3b8c9630-d8ae-4b6f-a765-44266a0929e0");
+        assert_eq!(Qwen.subagents(&home, Some(path.to_str().unwrap()), own, 0).len(), 1);
+        assert!(Qwen.subagents(&home, None, own, 0).is_empty());
+        // MCR-285 review 18019, 7: only the session's own conversation, at
+        // exactly <project>/chats/<id>.jsonl. Not without a known
+        // conversation, not a sibling chat of the same folder, not a chat
+        // nested deeper under the project (a memory archive)
+        assert!(Qwen.subagents(&home, Some(path.to_str().unwrap()), None, 0).is_empty());
+        let sibling = chats.join("8b8c9630-d8ae-4b6f-a765-44266a0929e0.jsonl");
+        std::fs::write(&sibling, qsub_resp("run-b", "worker", "2026-12-04T12:00:00Z")).unwrap();
+        assert!(Qwen.subagents(&home, Some(sibling.to_str().unwrap()), own, 0).is_empty());
+        assert_eq!(Qwen.subagents(&home, Some(sibling.to_str().unwrap()), Some("8b8c9630-d8ae-4b6f-a765-44266a0929e0"), 0)[0].id, "run-b");
+        let archive = home.join(".qwen/projects/-w-app/memory/archive/chats");
+        std::fs::create_dir_all(&archive).unwrap();
+        let archived = archive.join("3b8c9630-d8ae-4b6f-a765-44266a0929e0.jsonl");
+        std::fs::write(&archived, qsub_resp("run-x", "worker", "2026-12-04T12:00:00Z")).unwrap();
+        assert!(Qwen.subagents(&home, Some(archived.to_str().unwrap()), own, 0).is_empty());
         // Outside the agent's folder, a name qwen_conversation refuses, a deeper file
         assert!(Qwen.subagents(&home, Some("/elsewhere/3b8c9630-d8ae-4b6f-a765-44266a0929e0.jsonl"), None, 0).is_empty());
         std::fs::write(chats.join("notes.jsonl"), qsub_resp("run-x", "worker", "2026-12-04T12:00:00Z")).unwrap();
@@ -2188,7 +2298,7 @@ mod tests {
         }
         content.push_str(&qsub_resp("run-late", "worker", "2026-12-04T12:00:00Z"));
         std::fs::write(&big, content).unwrap();
-        let list = Qwen.subagents(&home, Some(big.to_str().unwrap()), None, 0);
+        let list = Qwen.subagents(&home, Some(big.to_str().unwrap()), Some("6b8c9630-d8ae-4b6f-a765-44266a0929e0"), 0);
         assert_eq!(list.len(), 1, "the early run lies before the tail");
         assert_eq!(list[0].id, "run-late");
         // A start before the tail with later lines: listed, started is the
@@ -2200,7 +2310,7 @@ mod tests {
         }
         content2.push_str(&qsub_resp("run-long", "worker", "2026-12-04T12:00:00Z"));
         std::fs::write(&big2, content2).unwrap();
-        let list2 = Qwen.subagents(&home, Some(big2.to_str().unwrap()), None, 0);
+        let list2 = Qwen.subagents(&home, Some(big2.to_str().unwrap()), Some("7b8c9630-d8ae-4b6f-a765-44266a0929e0"), 0);
         assert_eq!(list2.len(), 1);
         assert_eq!(list2[0].started, qwen_record_ms("2026-12-04T12:00:00Z"));
         let _ = std::fs::remove_dir_all(&home);
@@ -2237,6 +2347,14 @@ mod tests {
         assert_eq!(s.title.as_deref(), Some("Fix the login bug"));
         assert_eq!(s.role.as_deref(), Some("Backend"));
         assert_eq!(s.tags, vec!["Rust".to_string()]);
+        // MCR-285 review 18019, 8: a notification Qwen records as a `user`
+        // record with `provenance: system` is never the title
+        let noticed = dir.join("n.jsonl");
+        std::fs::write(&noticed, concat!(
+            "{\"type\":\"user\",\"provenance\":\"system\",\"message\":{\"role\":\"user\",\"parts\":[{\"text\":\"Background work completed\"}]}}\n",
+            "{\"type\":\"user\",\"provenance\":\"real_user\",\"message\":{\"role\":\"user\",\"parts\":[{\"text\":\"Fix the login bug\"}]}}\n",
+        )).unwrap();
+        assert_eq!(transcript_summary(&noticed, Records::Qwen).title.as_deref(), Some("Fix the login bug"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

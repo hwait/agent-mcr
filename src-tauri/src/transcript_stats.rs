@@ -487,15 +487,22 @@ pub fn locate(want: &Want, deadline: Instant) -> Found {
         return Found::Nothing;
     }
     let Some(root) = real_root(&want.home, want.folder) else { return Found::Nothing };
-    let names = |p: &Path| p.extension().is_some_and(|e| e == "jsonl") && p.file_stem().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(id));
-    if let Some(rel) = want.reported.as_deref().map(Path::new).filter(|p| names(p)).and_then(|p| below(&root, p)) {
+    // Qwen Code names its chats `<project>/chats/<id>.jsonl` exactly (MCR-285
+    // review 18019, 7): no other shape and no other name, as the index reads
+    // them. The others keep their rule: a name that ends with the id
+    // (Codex's rollouts carry a time before it)
+    let names = |rel: &Path| match want.records {
+        crate::agents::Records::Qwen => crate::transcripts::qwen_chat_id(rel) == Some(id),
+        _ => rel.extension().is_some_and(|e| e == "jsonl") && rel.file_stem().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(id)),
+    };
+    if let Some(rel) = want.reported.as_deref().map(Path::new).and_then(|p| below(&root, p)).filter(|rel| names(rel)) {
         return Found::At(root, rel);
     }
     let mut files = Vec::new();
     if !jsonl_files_until(&root, want.depth, &mut files, deadline) {
         return Found::Unfinished;
     }
-    files.into_iter().find(|p| names(p)).and_then(|p| Some(p.strip_prefix(&root).ok()?.to_path_buf())).map_or(Found::Nothing, |rel| Found::At(root, rel))
+    files.into_iter().filter_map(|p| Some(p.strip_prefix(&root).ok()?.to_path_buf())).find(|rel| names(rel)).map_or(Found::Nothing, |rel| Found::At(root, rel))
 }
 
 /// The `.jsonl` files under `dir`, `depth` folders deep, following no
@@ -1048,7 +1055,24 @@ mod tests {
         assert_eq!(locate(&want, Instant::now() + Duration::from_secs(5)), Found::At(root.clone(), PathBuf::from(format!("-w/chats/{id}.jsonl"))));
         // Without the reported path the walk finds it too
         let walked = Want { reported: None, ..want.clone() };
-        assert_eq!(locate(&walked, Instant::now() + Duration::from_secs(5)), Found::At(root, PathBuf::from(format!("-w/chats/{id}.jsonl"))));
+        assert_eq!(locate(&walked, Instant::now() + Duration::from_secs(5)), Found::At(root.clone(), PathBuf::from(format!("-w/chats/{id}.jsonl"))));
+        // MCR-285 review 18019, 7: only exactly <project>/chats/<id>.jsonl,
+        // with the session's id. A nested archive, a prefixed name or a
+        // sibling chat that is reported is not taken; nor found by the walk
+        let other = "1b8c9630-d8ae-4b6f-a765-44266a0929e0";
+        let bad = [format!("-w/memory/archive/chats/{id}.jsonl"), format!("-w/chats/x-{id}.jsonl"), format!("-w/chats/{other}.jsonl")];
+        for rel in &bad {
+            let file = home.join(".qwen/projects").join(rel);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            append(&file, &[qreply("r1", "2026-01-01T10:00:00Z", 10, 0, 1, 0)]);
+            let reported = Want { reported: Some(file.display().to_string()), ..want.clone() };
+            assert_eq!(locate(&reported, Instant::now() + Duration::from_secs(5)), Found::At(root.clone(), PathBuf::from(format!("-w/chats/{id}.jsonl"))), "{rel}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        for rel in &bad {
+            let reported = Want { reported: Some(home.join(".qwen/projects").join(rel).display().to_string()), ..want.clone() };
+            assert_eq!(locate(&reported, Instant::now() + Duration::from_secs(5)), Found::Nothing, "{rel}");
+        }
         let _ = std::fs::remove_dir_all(&home);
     }
 

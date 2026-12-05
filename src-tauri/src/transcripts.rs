@@ -26,6 +26,27 @@ pub fn qwen_conversation(path: &Path) -> bool {
         && path.file_stem().and_then(|s| s.to_str()).is_some_and(is_uuid)
 }
 
+/// The conversation id of a Qwen Code chat, from its path below the real
+/// `~/.qwen/projects`: exactly `<project>/chats/<uuid>.jsonl`, nothing
+/// deeper or shallower (MCR-285 review 18019, 7: a recursive walk had
+/// accepted `<project>/memory/archive/chats/<uuid>.jsonl`)
+pub fn qwen_chat_id(rel: &Path) -> Option<&str> {
+    use std::path::Component::Normal;
+    let mut parts = rel.components();
+    let (Some(Normal(_project)), Some(Normal(chats)), Some(Normal(file)), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return None };
+    let file = Path::new(file);
+    let id = file.file_stem()?.to_str()?;
+    (chats.to_str() == Some("chats") && file.extension().is_some_and(|e| e == "jsonl") && is_uuid(id)).then_some(id)
+}
+
+/// Whether a Qwen Code `user` record is the person's own words. Its writer
+/// also records notifications as `type: user` with `provenance: system`
+/// (MCR-285 review 18019, 8): only a record without a provenance or with
+/// `real_user` is the person's
+pub fn qwen_person(r: &serde_json::Value) -> bool {
+    r["type"] == "user" && r.get("provenance").and_then(|p| p.as_str()).is_none_or(|p| p == "real_user")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

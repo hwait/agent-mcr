@@ -1,6 +1,6 @@
 //! Local transcript index. No credential/config files, symlinks, or transcript writes.
 use crate::session_db::Database;
-use crate::transcripts::{qwen_conversation, Records};
+use crate::transcripts::{qwen_chat_id, qwen_person, Records};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -788,7 +788,10 @@ impl Indexed {
             }
         }
         match r["type"].as_str().unwrap_or("") {
-            "user" => {
+            // Only the person's words: a notification recorded as `user`
+            // with `provenance: system` is neither a title nor a user event
+            // (MCR-285 review 18019, 8)
+            "user" if qwen_person(r) => {
                 let text = qwen_text(&r["message"]["parts"]);
                 self.session.title_from(&text);
                 self.session.event(at, "user", text, None);
@@ -798,17 +801,29 @@ impl Indexed {
                 if !model.is_empty() {
                     self.session.model = model.clone();
                 }
-                let mut new = true;
+                // A record is new by its uuid, whether or not it carries usage:
+                // Qwen's writer leaves `usageMetadata` out when it has no
+                // counts, and a record seen again must add no events or calls
+                // (MCR-285 review 18019, 6). A later record of the same uuid
+                // that does carry counts adds them once, and its response
+                // counts once for the context
+                let key = strv(r, "uuid");
+                let new = !self.records.contains_key(&key);
                 if r["usageMetadata"].is_object() {
+                    let responded = format!("qwen-response:{key}");
+                    let counted = self.records.contains_key(&responded);
                     let usage = Usage::from(&r["usageMetadata"], Records::Qwen);
-                    new = self.usage(strv(r, "uuid"), usage.clone(), model);
-                    if new {
+                    self.usage(key, usage.clone(), model);
+                    if !counted {
+                        self.records.insert(responded, Usage::default());
                         self.session.context.response(usage.input);
                         self.session.context.paused_response(millis(at), usage.cached, usage.input.saturating_sub(usage.cached));
                     }
                     if let Some(window) = r["contextWindowSize"].as_u64() {
                         self.session.context.window = window;
                     }
+                } else if new {
+                    self.records.insert(key, Usage::default());
                 }
                 // A record seen again says nothing new: no events, no calls
                 if new {
@@ -902,7 +917,17 @@ impl Indexed {
                     output: n("output_token_count"),
                     reasoning: n("thoughts_token_count"),
                 };
-                self.usage(strv(event, "response_id"), usage, strv(event, "model"));
+                // One response once: by its response id, else (a provider
+                // that gives none, MCR-285 review 18019, 5) by the id Qwen
+                // makes for each call (`execution_id`, a fresh UUID), scoped
+                // to the subagent; a response with neither cannot be told
+                // from a replay of itself and is not counted
+                let key = match (strv(event, "response_id"), strv(event, "execution_id")) {
+                    (id, _) if !id.is_empty() => id,
+                    (_, execution) if !execution.is_empty() => format!("subagent-execution:{}:{execution}", strv(event, "subagent_id")),
+                    _ => return,
+                };
+                self.usage(key, usage, strv(event, "model"));
             }
             _ => {}
         }
@@ -1435,7 +1460,8 @@ impl Index {
             for path in found {
                 // Qwen Code: only the person's conversations, the same rule
                 // its adapter resumes by (MCR-287)
-                if provider == "qwen" && !qwen_conversation(&path) {
+                // exactly <project>/chats/<uuid>.jsonl below the root (MCR-285 review 18019, 7)
+                if provider == "qwen" && path.strip_prefix(&root).ok().and_then(qwen_chat_id).is_none() {
                     continue;
                 }
                 let modified = path.metadata().ok().and_then(|m| m.modified().ok());
@@ -1949,6 +1975,59 @@ mod tests {
         assert_eq!(kinds, ["assistant"]);
         assert!(i.session.events.iter().all(|e| !e.text.contains("words that are never kept")));
     }
+    /// MCR-285 review 18019, 5: a subagent response without a response id is
+    /// told apart by its call's execution id (scoped to its subagent), so two
+    /// add up and a replay adds nothing; one with neither id is not counted.
+    /// 6: an assistant record without usage, seen again, calls no tool again;
+    /// a later record of the same uuid with its counts adds them once
+    #[test]
+    fn qwen_records_count_once_without_response_ids_or_usage() {
+        let mut i = Indexed::new(Path::new("q.jsonl"), "qwen");
+        let tele = |uuid: &str, ids: Value, input: u64| {
+            let mut event = json!({"event.name":"qwen-code.api_response","subagent_id":"s1","model":"qwen4-max","input_token_count":input,"output_token_count":1});
+            for (k, v) in ids.as_object().unwrap() {
+                event[k] = v.clone();
+            }
+            json!({"type":"system","subtype":"ui_telemetry","uuid":uuid,"timestamp":"2026-01-01T10:00:00Z","systemPayload":{"uiEvent":event}})
+        };
+        i.row(tele("t1", json!({"response_id":"","execution_id":"x1"}), 100));
+        i.row(tele("t2", json!({"response_id":"","execution_id":"x2"}), 200));
+        i.row(tele("t1", json!({"response_id":"","execution_id":"x1"}), 100));
+        i.row(tele("t3", json!({"execution_id":"x2", "subagent_id":"s2"}), 400));
+        assert_eq!(i.session.usage.input, 700, "two calls add up, a replay adds nothing, another subagent's call is its own");
+        i.row(tele("t4", json!({"response_id":""}), 999));
+        assert_eq!(i.session.usage.input, 700, "a response with no id at all cannot be deduplicated and is not counted");
+        let reply = |usage: Option<u64>, at: &str| {
+            let mut r = json!({"type":"assistant","uuid":"r1","timestamp":at,"cwd":"/work","model":"qwen3-coder-plus",
+                "message":{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"file_path":"/x"},"id":"call-r1"}}]}});
+            if let Some(input) = usage {
+                r["usageMetadata"] = json!({"promptTokenCount":input,"cachedContentTokenCount":0,"candidatesTokenCount":5,"thoughtsTokenCount":0,"totalTokenCount":input+5});
+            }
+            r
+        };
+        i.row(reply(None, "2026-01-01T10:00:01Z"));
+        i.row(reply(None, "2026-01-01T10:00:02Z"));
+        assert_eq!(i.session.tools.get("read_file"), Some(&1), "a record seen again without usage calls no tool again");
+        i.row(reply(Some(50), "2026-01-01T10:00:03Z"));
+        // Seen again hours later: had its response counted twice, it would
+        // look like a cold wakeup
+        i.row(reply(Some(50), "2026-01-01T19:00:00Z"));
+        assert_eq!(i.session.tools.get("read_file"), Some(&1));
+        assert_eq!((i.session.usage.input, i.session.context.now, i.session.context.cold_wakeups), (750, 50, 0), "the later counts are added once, its response counts once");
+        let kinds: Vec<&str> = i.session.events.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, ["tool"]);
+    }
+    /// MCR-285 review 18019, 8: Qwen's writer records notifications as
+    /// `type: user` with `provenance: system`: no title and no user event
+    #[test]
+    fn a_qwen_notification_is_not_the_persons_prompt() {
+        let mut i = Indexed::new(Path::new("q.jsonl"), "qwen");
+        i.row(json!({"type":"user","uuid":"n1","timestamp":"2026-01-01T10:00:00Z","provenance":"system","message":{"role":"user","parts":[{"text":"Background work completed"}]}}));
+        i.row(json!({"type":"user","uuid":"u1","timestamp":"2026-01-01T10:00:01Z","provenance":"real_user","message":{"role":"user","parts":[{"text":"Fix the login bug"}]}}));
+        assert_eq!(i.session.title, "Fix the login bug");
+        let users: Vec<&str> = i.session.events.iter().filter(|e| e.kind == "user").map(|e| e.text.as_str()).collect();
+        assert_eq!(users, ["Fix the login bug"]);
+    }
     /// MCR-287 slice 3: a compression counts once per uuid, sets the context
     /// it left (the recorded count, else the summary estimate) and marks the
     /// next response's cache miss as no cold wakeup. The usage figures are
@@ -1995,11 +2074,15 @@ mod tests {
         // The read path parses a compression too: the compaction reaches the figures
         append(&chats.join(format!("{id}.jsonl")), json!({"type":"system","subtype":"chat_compression","uuid":"c1","timestamp":"2026-01-01T10:00:02Z","systemPayload":{"info":{"originalTokenCount":500,"newTokenCount":100,"compressionStatus":1},"compressedHistory":[],"summaryPrefixLength":0}}));
         append(&chats.join("notes.jsonl"), row.clone());
-        append(&chats.join("subagents/0b8c9630-d8ae-4b6f-a765-44266a0929e0/2b8c9630-d8ae-4b6f-a765-44266a0929e0.jsonl"), row);
+        append(&chats.join("subagents/0b8c9630-d8ae-4b6f-a765-44266a0929e0/2b8c9630-d8ae-4b6f-a765-44266a0929e0.jsonl"), row.clone());
+        // MCR-285 review 18019, 7: a chats folder nested deeper under the project is no conversation of it
+        let archive = home.join(".qwen/projects/-work-app/memory/archive/chats");
+        fs::create_dir_all(&archive).unwrap();
+        append(&archive.join("3b8c9630-d8ae-4b6f-a765-44266a0929e0.jsonl"), row);
         let mut index = Index::default();
         let s = drain(&mut index, &home);
         let qwen: Vec<&Session> = s.sessions.iter().filter(|x| x.provider == "qwen").collect();
-        assert_eq!(qwen.len(), 1, "only the conversation under chats, not a note or a subagent's file");
+        assert_eq!(qwen.len(), 1, "only the conversation under chats, not a note, a subagent's file or an archive");
         assert_eq!((qwen[0].id.as_str(), qwen[0].origin.as_str(), qwen[0].title.as_str()), (id, "human", "Fix the login bug"));
         assert_eq!((qwen[0].usage.input, qwen[0].usage.output), (500, 20));
         assert_eq!((qwen[0].context.compactions, qwen[0].context.now), (1, 100));
