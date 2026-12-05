@@ -26,6 +26,22 @@ pub fn qwen_conversation(path: &Path) -> bool {
         && path.file_stem().and_then(|s| s.to_str()).is_some_and(is_uuid)
 }
 
+/// A Qwen Code chat as the person resumes it, from its whole path: it ends
+/// in exactly `.qwen/projects/<project>/chats/<uuid>.jsonl`, the shape
+/// `qwen_chat_id` takes below the projects folder (MCR-285 review 18022, 6:
+/// the resume walk also visits `.qwen/projects/chats/<uuid>.jsonl`, which
+/// the index and the context locator refuse)
+pub fn qwen_chat_file(path: &Path) -> bool {
+    use std::path::Component::Normal;
+    let parts: Vec<_> = path.components().collect();
+    let n = parts.len();
+    if n < 5 || parts[n - 5] != Normal(".qwen".as_ref()) || parts[n - 4] != Normal("projects".as_ref()) {
+        return false;
+    }
+    let rel: std::path::PathBuf = parts[n - 3..].iter().collect();
+    qwen_chat_id(&rel).is_some()
+}
+
 /// The conversation id of a Qwen Code chat, from its path below the real
 /// `~/.qwen/projects`: exactly `<project>/chats/<uuid>.jsonl`, nothing
 /// deeper or shallower (MCR-285 review 18019, 7: a recursive walk had

@@ -1350,22 +1350,106 @@ const QWEN_PLACEHOLDERS: [&str; 15] = [
     "\u{8f93}\u{5165}\u{4f60}\u{7684}\u{8bf7}\u{6c42}\u{ff0c}\u{6216} /usage",
 ];
 
-/// What Qwen Code's footer line (the last line of its box frame) says, by
-/// rules that hold in every locale 0.29.2 ships and on every platform
-/// (MCR-285 review 18019, 2). Its bundle draws, at rest, the approval mode
-/// and then the cycle hint `t("(shift + tab to cycle)")`, or on Windows
-/// `t("(tab to cycle)")`: every translation is one parenthesised group at
-/// the end of the line that names the Tab key. While a turn runs it draws
-/// `t("Enter to steer \u{b7} Ctrl+Q to queue")` first, and every translation
-/// keeps `Ctrl+Q`. `Some(false)`: at rest; `Some(true)`: a turn runs; None:
-/// any other footer (a warning, a confirmation, a hint): no frame
+/// The approval modes Qwen Code 0.29.2's `AutoAcceptIndicator` draws at
+/// rest, as its `locales/*.js` translate them (read on 5 Dec 2026): `plan
+/// mode`, `auto-accept edits`, `Auto mode`, `YOLO mode` and the default
+/// mode's `\u{23f8} ` and `Ask permissions`, in English and in each locale
+/// it ships
+const QWEN_MODES: [&str; 47] = [
+    "plan mode",
+    "auto-accept edits",
+    "Auto mode",
+    "YOLO mode",
+    "\u{23f8} Ask permissions",
+    "\u{648}\u{636}\u{639} \u{627}\u{644}\u{62a}\u{62e}\u{637}\u{64a}\u{637}",
+    "\u{642}\u{628}\u{648}\u{644} \u{627}\u{644}\u{62a}\u{639}\u{62f}\u{64a}\u{644}\u{627}\u{62a} \u{62a}\u{644}\u{642}\u{627}\u{626}\u{64a}\u{64b}\u{627}",
+    "\u{627}\u{644}\u{648}\u{636}\u{639} \u{627}\u{644}\u{62a}\u{644}\u{642}\u{627}\u{626}\u{64a}",
+    "\u{648}\u{636}\u{639} YOLO",
+    "\u{23f8} \u{637}\u{644}\u{628} \u{627}\u{644}\u{623}\u{630}\u{648}\u{646}\u{627}\u{62a}",
+    "mode de planificaci\u{f3}",
+    "acceptaci\u{f3} autom\u{e0}tica de canvis",
+    "Mode auto",
+    "Mode YOLO",
+    "\u{23f8} Demanar permisos",
+    "Planungsmodus",
+    "\u{c4}nderungen automatisch akzeptieren",
+    "Auto-Modus",
+    "YOLO-Modus",
+    "\u{23f8} Berechtigung anfragen",
+    "mode plan",
+    "acceptation automatique des modifications",
+    "\u{23f8} Demander l'autorisation",
+    "\u{30d7}\u{30e9}\u{30f3}\u{30e2}\u{30fc}\u{30c9}",
+    "\u{7de8}\u{96c6}\u{3092}\u{81ea}\u{52d5}\u{627f}\u{8a8d}",
+    "\u{81ea}\u{52d5}\u{30e2}\u{30fc}\u{30c9}",
+    "YOLO\u{30e2}\u{30fc}\u{30c9}",
+    "\u{23f8} \u{8a31}\u{53ef}\u{3092}\u{78ba}\u{8a8d}",
+    "modo planejamento",
+    "aceitar edi\u{e7}\u{f5}es automaticamente",
+    "Modo auto",
+    "Modo YOLO",
+    "\u{23f8} Pedir permiss\u{e3}o",
+    "\u{420}\u{435}\u{436}\u{438}\u{43c} \u{43f}\u{43b}\u{430}\u{43d}\u{438}\u{440}\u{43e}\u{432}\u{430}\u{43d}\u{438}\u{44f}",
+    "\u{420}\u{435}\u{436}\u{438}\u{43c} \u{43f}\u{440}\u{438}\u{43d}\u{44f}\u{442}\u{438}\u{44f} \u{43f}\u{440}\u{430}\u{432}\u{43e}\u{43a}",
+    "\u{410}\u{432}\u{442}\u{43e}\u{43c}\u{430}\u{442}\u{438}\u{447}\u{435}\u{441}\u{43a}\u{438}\u{439} \u{440}\u{435}\u{436}\u{438}\u{43c}",
+    "\u{420}\u{435}\u{436}\u{438}\u{43c} YOLO",
+    "\u{23f8} \u{417}\u{430}\u{43f}\u{440}\u{430}\u{448}\u{438}\u{432}\u{430}\u{442}\u{44c} \u{440}\u{430}\u{437}\u{440}\u{435}\u{448}\u{435}\u{43d}\u{438}\u{44f}",
+    "\u{898f}\u{5283}\u{6a21}\u{5f0f}",
+    "\u{81ea}\u{52d5}\u{63a5}\u{53d7}\u{7de8}\u{8f2f}",
+    "\u{81ea}\u{52d5}\u{6a21}\u{5f0f}",
+    "YOLO \u{6a21}\u{5f0f}",
+    "\u{23f8} \u{8acb}\u{6c42}\u{6388}\u{6b0a}",
+    "\u{89c4}\u{5212}\u{6a21}\u{5f0f}",
+    "\u{81ea}\u{52a8}\u{63a5}\u{53d7}\u{7f16}\u{8f91}",
+    "\u{81ea}\u{52a8}\u{6a21}\u{5f0f}",
+    "\u{23f8} \u{8bf7}\u{6c42}\u{6388}\u{6743}",
+];
+
+/// The cycle hint the indicator draws after the mode, one space apart:
+/// `t("(shift + tab to cycle)")`, or on Windows `t("(tab to cycle)")`, in
+/// English and in each locale it ships
+const QWEN_CYCLES: [&str; 20] = [
+    "(shift + tab to cycle)",
+    "(tab to cycle)",
+    "(shift + tab \u{644}\u{644}\u{62a}\u{628}\u{62f}\u{64a}\u{644})",
+    "(tab \u{644}\u{644}\u{62a}\u{628}\u{62f}\u{64a}\u{644})",
+    "(Shift + Tab per canviar)",
+    "(Tab per canviar)",
+    "(Shift + Tab zum Wechseln)",
+    "(Tab zum Wechseln)",
+    "(Shift + Tab pour cycler)",
+    "(Tab pour cycler)",
+    "(Shift + Tab \u{3067}\u{5207}\u{308a}\u{66ff}\u{3048})",
+    "(Tab \u{3067}\u{5207}\u{308a}\u{66ff}\u{3048})",
+    "(Shift + Tab para alternar)",
+    "(Tab para alternar)",
+    "(Shift + Tab \u{434}\u{43b}\u{44f} \u{43f}\u{435}\u{440}\u{435}\u{43a}\u{43b}\u{44e}\u{447}\u{435}\u{43d}\u{438}\u{44f})",
+    "(Tab \u{434}\u{43b}\u{44f} \u{43f}\u{435}\u{440}\u{435}\u{43a}\u{43b}\u{44e}\u{447}\u{435}\u{43d}\u{438}\u{44f})",
+    "(Shift + Tab \u{5207}\u{63db})",
+    "(\u{6309} Tab \u{5207}\u{63db})",
+    "(Shift + Tab \u{5207}\u{6362})",
+    "(\u{6309} Tab \u{5207}\u{6362})",
+];
+
+/// What Qwen Code's footer line (the last line of its box frame) says
+/// (MCR-285 reviews 18019, 2 and 18022, 4). At rest the bundle draws the
+/// mode indicator alone: a mode of `QWEN_MODES`, a space and a hint of
+/// `QWEN_CYCLES`, which holds on every platform and in every locale it
+/// ships. While a turn runs it draws `t("Enter to steer \u{b7} Ctrl+Q to
+/// queue")` and then the indicator, and every shipped translation keeps
+/// `Ctrl+Q`. `Some(false)`: the line is proved at rest; `Some(true)`: a
+/// turn runs; None: anything else (a warning, a confirmation, a hint, a
+/// locale the person added): no frame. Only a line proved at rest lets the
+/// harness type (the owner's decision of 5 Dec 2026: fail closed): a
+/// running turn whose line it cannot read, such as a steering line that
+/// spells the key `Control+Q`, is never taken for one at rest
 fn qwen_footer(line: &str) -> Option<bool> {
     let line = line.trim();
-    if line.contains("Ctrl+Q") {
-        return Some(true);
+    let at_rest = QWEN_MODES.iter().any(|mode| line.strip_prefix(mode).and_then(|rest| rest.strip_prefix(' ')).is_some_and(|hint| QWEN_CYCLES.contains(&hint)));
+    if at_rest {
+        return Some(false);
     }
-    let hint = line.strip_suffix(')').and_then(|l| l.rfind('(').map(|at| &l[at + 1..]))?;
-    hint.to_lowercase().contains("tab").then_some(false)
+    line.contains("Ctrl+Q").then_some(true)
 }
 
 /// The text after the `>` of a proved Qwen Code input box (the empty string
@@ -1684,11 +1768,13 @@ impl Adapter for Qwen {
         qwen_subagents_in(&tail, since)
     }
     /// Id, folder, time and the title of the person's first prompt, as the
-    /// other agents' resumables give it (MCR-287). Only a UUID conversation
-    /// directly under `chats` (`transcripts::qwen_conversation`, the rule the
-    /// app's index reads by too)
+    /// other agents' resumables give it (MCR-287). Only a chat at exactly
+    /// `.qwen/projects/<project>/chats/<uuid>.jsonl`
+    /// (`transcripts::qwen_chat_file`), the rule the app's index and the
+    /// context locator read by too (MCR-285 review 18022, 6); both the list
+    /// and `find_resumable` come here
     fn resumable(&self, path: &Path) -> Option<Resumable> {
-        if !crate::transcripts::qwen_conversation(path) {
+        if !crate::transcripts::qwen_chat_file(path) {
             return None;
         }
         let id = path.file_stem()?.to_str()?.to_string();
@@ -2143,14 +2229,14 @@ mod tests {
             ("\u{8f93}\u{5165}\u{60a8}\u{7684}\u{6d88}\u{606f}\u{6216} @ \u{6587}\u{4ef6}\u{8def}\u{5f84}", "\u{81ea}\u{52a8}\u{63a5}\u{53d7}\u{7f16}\u{8f91} (\u{6309} Tab \u{5207}\u{6362})".into(),
                 "Enter \u{8ffd}\u{52a0}\u{5230}\u{5f53}\u{524d}\u{4efb}\u{52a1} \u{b7} Ctrl+Q \u{6392}\u{5230}\u{4e0b}\u{4e00}\u{8f6e} \u{b7} \u{81ea}\u{52a8}\u{63a5}\u{53d7}\u{7f16}\u{8f91} (\u{6309} Tab \u{5207}\u{6362})".into()),
             // Russian, default mode, with a subscription
-            ("\u{412}\u{432}\u{435}\u{434}\u{438}\u{442}\u{435} \u{437}\u{430}\u{43f}\u{440}\u{43e}\u{441} \u{438}\u{43b}\u{438} /usage", "\u{23f8} \u{417}\u{430}\u{43f}\u{440}\u{430}\u{448}\u{438}\u{432}\u{430}\u{442}\u{44c} (Shift + Tab \u{434}\u{43b}\u{44f} \u{43f}\u{435}\u{440}\u{435}\u{43a}\u{43b}\u{44e}\u{447}\u{435}\u{43d}\u{438}\u{44f})".into(),
-                "Enter \u{2014} \u{43d}\u{430}\u{43f}\u{440}\u{430}\u{432}\u{438}\u{442}\u{44c} \u{b7} Ctrl+Q \u{2014} \u{432} \u{43e}\u{447}\u{435}\u{440}\u{435}\u{434}\u{44c} \u{b7} \u{23f8} \u{417}\u{430}\u{43f}\u{440}\u{430}\u{448}\u{438}\u{432}\u{430}\u{442}\u{44c} (Shift + Tab \u{434}\u{43b}\u{44f} \u{43f}\u{435}\u{440}\u{435}\u{43a}\u{43b}\u{44e}\u{447}\u{435}\u{43d}\u{438}\u{44f})".into()),
+            ("\u{412}\u{432}\u{435}\u{434}\u{438}\u{442}\u{435} \u{437}\u{430}\u{43f}\u{440}\u{43e}\u{441} \u{438}\u{43b}\u{438} /usage", "\u{23f8} \u{417}\u{430}\u{43f}\u{440}\u{430}\u{448}\u{438}\u{432}\u{430}\u{442}\u{44c} \u{440}\u{430}\u{437}\u{440}\u{435}\u{448}\u{435}\u{43d}\u{438}\u{44f} (Shift + Tab \u{434}\u{43b}\u{44f} \u{43f}\u{435}\u{440}\u{435}\u{43a}\u{43b}\u{44e}\u{447}\u{435}\u{43d}\u{438}\u{44f})".into(),
+                "Enter \u{2014} \u{43d}\u{430}\u{43f}\u{440}\u{430}\u{432}\u{438}\u{442}\u{44c} \u{b7} Ctrl+Q \u{2014} \u{432} \u{43e}\u{447}\u{435}\u{440}\u{435}\u{434}\u{44c} \u{b7} \u{23f8} \u{417}\u{430}\u{43f}\u{440}\u{430}\u{448}\u{438}\u{432}\u{430}\u{442}\u{44c} \u{440}\u{430}\u{437}\u{440}\u{435}\u{448}\u{435}\u{43d}\u{438}\u{44f} (Shift + Tab \u{434}\u{43b}\u{44f} \u{43f}\u{435}\u{440}\u{435}\u{43a}\u{43b}\u{44e}\u{447}\u{435}\u{43d}\u{438}\u{44f})".into()),
             // Japanese, plan mode
             ("\u{30e1}\u{30c3}\u{30bb}\u{30fc}\u{30b8}\u{3092}\u{5165}\u{529b}\u{3001}@\u{30d1}\u{30b9}/\u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{3067}\u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{3092}\u{6dfb}\u{4ed8}(D&D\u{5bfe}\u{5fdc})", "\u{30d7}\u{30e9}\u{30f3}\u{30e2}\u{30fc}\u{30c9} (Shift + Tab \u{3067}\u{5207}\u{308a}\u{66ff}\u{3048})".into(),
                 format!("{steer}\u{30d7}\u{30e9}\u{30f3}\u{30e2}\u{30fc}\u{30c9} (Shift + Tab \u{3067}\u{5207}\u{308a}\u{66ff}\u{3048})")),
             // Arabic on Windows, with a subscription
-            ("\u{627}\u{643}\u{62a}\u{628} \u{637}\u{644}\u{628}\u{643}\u{60c} \u{623}\u{648} \u{200e}/usage", "\u{642}\u{628}\u{648}\u{644} (tab \u{644}\u{644}\u{62a}\u{628}\u{62f}\u{64a}\u{644})".into(),
-                "Enter \u{644}\u{644}\u{62a}\u{648}\u{62c}\u{64a}\u{647} \u{b7} Ctrl+Q \u{644}\u{644}\u{625}\u{62f}\u{631}\u{627}\u{62c} \u{b7} \u{642}\u{628}\u{648}\u{644} (tab \u{644}\u{644}\u{62a}\u{628}\u{62f}\u{64a}\u{644})".into()),
+            ("\u{627}\u{643}\u{62a}\u{628} \u{637}\u{644}\u{628}\u{643}\u{60c} \u{623}\u{648} \u{200e}/usage", "\u{642}\u{628}\u{648}\u{644} \u{627}\u{644}\u{62a}\u{639}\u{62f}\u{64a}\u{644}\u{627}\u{62a} \u{62a}\u{644}\u{642}\u{627}\u{626}\u{64a}\u{64b}\u{627} (tab \u{644}\u{644}\u{62a}\u{628}\u{62f}\u{64a}\u{644})".into(),
+                "Enter \u{644}\u{644}\u{62a}\u{648}\u{62c}\u{64a}\u{647} \u{b7} Ctrl+Q \u{644}\u{644}\u{625}\u{62f}\u{631}\u{627}\u{62c} \u{b7} \u{642}\u{628}\u{648}\u{644} \u{627}\u{644}\u{62a}\u{639}\u{62f}\u{64a}\u{644}\u{627}\u{62a} \u{62a}\u{644}\u{642}\u{627}\u{626}\u{64a}\u{64b}\u{627} (tab \u{644}\u{644}\u{62a}\u{628}\u{62f}\u{64a}\u{644})".into()),
         ];
         for (placeholder, idle, running) in &cases {
             for prompt in [format!(">   {placeholder}"), ">".to_string()] {
@@ -2163,13 +2249,32 @@ mod tests {
                 assert!(Qwen.at_prompt(&turning) && Qwen.input_box(&turning), "{turning}");
             }
         }
-        // A locale Qwen Code does not ship: its footer is told, its
-        // placeholder is not known, so only the prompt alone proves the box
+        // MCR-285 review 18022, 4: a locale Qwen Code does not ship (the
+        // owner's decision: fail closed). A footer of its own is no frame,
+        // even with the prompt alone; where it left the indicator English, a
+        // placeholder of its own still proves nothing
         let spanish = "edici\u{f3}n autom\u{e1}tica (May\u{fa}s + Tab para cambiar)";
-        assert_eq!(Qwen.type_wait(&screen(">   Escribe tu mensaje", spanish), "Review"), Some(TypeWait::NoBox));
-        assert_eq!(Qwen.type_wait(&screen(">", spanish), "Review"), None);
+        for prompt in [">", ">   Escribe tu mensaje"] {
+            assert_eq!(Qwen.type_wait(&screen(prompt, spanish), "Review"), Some(TypeWait::NoBox), "{prompt}");
+            assert!(!Qwen.at_prompt(&screen(prompt, spanish)), "{prompt}");
+        }
+        assert_eq!(Qwen.type_wait(&screen(">   Escribe tu mensaje", "auto-accept edits (shift + tab to cycle)"), "Review"), Some(TypeWait::NoBox));
+        assert_eq!(Qwen.type_wait(&screen(">", "auto-accept edits (shift + tab to cycle)"), "Review"), None);
+        // Its running turn: a steering line that spells the key otherwise,
+        // before an indicator it translated or left English, is never at rest
+        for running in ["Control+Q para encolar \u{b7} edici\u{f3}n autom\u{e1}tica (May\u{fa}s + Tab para cambiar)", "Enter para dirigir \u{b7} Control+Q para encolar \u{b7} auto-accept edits (shift + tab to cycle)"] {
+            for prompt in [">", ">   Type your message or @path/to/file"] {
+                assert_eq!(Qwen.type_wait(&screen(prompt, running), "Review"), Some(TypeWait::NoBox), "{running}");
+            }
+        }
+        // Every mode and hint pair of every shipped locale is at rest
+        for mode in QWEN_MODES {
+            for cycle in QWEN_CYCLES {
+                assert_eq!(Qwen.type_wait(&screen(">", &format!("{mode} {cycle}")), "Review"), None, "{mode} {cycle}");
+            }
+        }
         // Footers that are no frame: a confirmation, a hint, a warning, a group without Tab
-        for footer in ["Press Ctrl+C again to exit.", "? for shortcuts", "IDE connection unavailable: refused", "auto-accept edits (shift to cycle)", "auto-accept edits (tab to cycle) extra"] {
+        for footer in ["Press Ctrl+C again to exit.", "? for shortcuts", "IDE connection unavailable: refused", "auto-accept edits (shift to cycle)", "auto-accept edits (tab to cycle) extra", "auto-accept edits  (tab to cycle)", "accept edits (tab to cycle)", "auto-accept edits (Tab zum Wechseln) (tab to cycle)"] {
             assert_eq!(Qwen.type_wait(&screen(">", footer), "Review"), Some(TypeWait::NoBox), "{footer}");
             assert!(!Qwen.at_prompt(&screen(">", footer)), "{footer}");
         }
@@ -2613,6 +2718,20 @@ mod tests {
         assert!(!crate::transcripts::qwen_conversation(&chats.join("notes.jsonl")));
         assert_eq!(crate::harness::find_resumable(&home, QWEN_ID).map(|r| r.agent), Some("qwen"));
         assert_eq!(crate::harness::resumable(&home, 0, 10).iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [QWEN_ID]);
+        // MCR-285 review 18022, 6: a chat with no project folder above its
+        // `chats` is no conversation to resume, by the list or by its id
+        let shallow_id = "33333333-2222-4333-8444-555555555555";
+        let shallow = home.join(format!(".qwen/projects/chats/{shallow_id}.jsonl"));
+        std::fs::create_dir_all(shallow.parent().unwrap()).unwrap();
+        std::fs::write(&shallow, record.replace(QWEN_ID, shallow_id)).unwrap();
+        assert!(Qwen.resumable(&shallow).is_none());
+        assert!(crate::harness::find_resumable(&home, shallow_id).is_none());
+        assert_eq!(crate::harness::resumable(&home, 0, 10).iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [QWEN_ID]);
+        // Nor one whose projects folder is not Qwen's
+        let elsewhere = home.join(format!("other/projects/-w-app/chats/{QWEN_ID}.jsonl"));
+        std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+        std::fs::write(&elsewhere, format!("{record}{user}")).unwrap();
+        assert!(Qwen.resumable(&elsewhere).is_none());
         let _ = std::fs::remove_dir_all(&home);
     }
 
