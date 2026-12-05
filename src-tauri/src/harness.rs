@@ -1225,7 +1225,8 @@ pub struct Tracked {
     /// The subagents (`agent_id`) whose permission dialog is open: the
     /// operator sees it, so the session keeps a prompt's mark (D6) until
     /// each of them sent a later hook, the session's own next turn started
-    /// (review 18038), or a new process started (MCR-285
+    /// (review 18038; not where `child_dialogs_outlive_turn`, review 18040),
+    /// or a new process started (MCR-285
     /// review 18022, 3). Kept in the file (review 18027, 3; from
     /// `STORE_SCHEMA` 2): a restart of the service does not end the agent,
     /// nor the dialog the operator still has to answer
@@ -3603,7 +3604,8 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
     // `session_interrupt` are refused while it is open; review 18022, 3):
     // the subagent counts as asking (`child_asks`) until a later hook of its
     // own says it went on, or the session's own next turn starts (review
-    // 18038), and only then does that mark go. `trim` keeps the
+    // 18038; not where `child_dialogs_outlive_turn`, review 18040), and only
+    // then does that mark go. `trim` keeps the
     // mark up and the session `waiting` while any subagent asks, whatever
     // else took them away, and then gives it back the state it waited from
     let subagent = event != "codex-notify" && payload["agent_id"].as_str().is_some_and(|a| !a.is_empty());
@@ -3694,8 +3696,12 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
         // A new turn of the session's own ends every subagent's dialog, as
         // main's prompt mark ends there: a subagent whose dialog was denied
         // may end without another hook of its own (MCR-285 review 18038). Its
-        // mark goes below (`drop_prompt`), and the session follows main's path
-        tracked.child_asks.clear();
+        // mark goes below (`drop_prompt`), and the session follows main's
+        // path. Not where a subagent's dialog outlives the turn (Qwen Code,
+        // review 18040): there only its own hook or a new process ends it
+        if !adapter(&tracked.profile).child_dialogs_outlive_turn() {
+            tracked.child_asks.clear();
+        }
     }
     match event {
         "SessionStart" => {
@@ -15032,7 +15038,9 @@ mod tests {
     }
 
     /// MCR-285 review 18038: a subagent whose dialog was denied can end
-    /// without another hook of its own. As on main, the session's own next
+    /// without another hook of its own. In Claude Code (no
+    /// `child_dialogs_outlive_turn`; Qwen Code's rule is
+    /// `a_qwen_subagents_dialog_outlives_the_foreground_turn`), as on main, the session's own next
     /// turn ends that wait: its UserPromptSubmit ends every subagent's
     /// dialog and mark, the session works, and at its Stop the pending task
     /// or notice is typed exactly once. Until that turn starts, the
@@ -15084,6 +15092,72 @@ mod tests {
             assert_eq!(writes(), 2);
             std::fs::remove_dir_all(&dir).ok();
         }
+    }
+
+    /// MCR-285 review 18040: in Qwen Code a background agent's approval
+    /// stays open in its own view while the operator submits in the main
+    /// view (`child_dialogs_outlive_turn`). The foreground's turn start and
+    /// end leave its mark, D6 and the hold: nothing is typed and the three
+    /// supervisor tools are refused. That subagent's own later hook ends it,
+    /// and the queued task is typed once. Claude Code's rule is main's
+    /// (`a_subagents_silent_end_is_ended_by_the_sessions_next_turn`)
+    #[test]
+    fn a_qwen_subagents_dialog_outlives_the_foreground_turn() {
+        let dir = socket_test_dir("mcr-child-turn-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = Listener::bind(dir.join("runner.sock")).unwrap();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let out = match req["op"].as_str().unwrap() {
+                    "stop-test" => break,
+                    "hello" => json!({"protocol": runner::PROTOCOL}),
+                    "list" => json!({"sessions": [{"id": "q", "cwd": "/tmp", "rows": 24, "cols": 80, "meta": {"profile": "qwen"}}, {"id": "root", "cwd": "/tmp", "meta": {"profile": "claude", "role": "supervisor"}}]}),
+                    _ => json!({}),
+                };
+                writeln!(stream, "{out}").unwrap();
+            }
+        });
+        let h = Harness::open(&dir);
+        *lock(&h.typed) = Some(Vec::new());
+        let conversation = "11111111-2222-4333-8444-555555555555";
+        let own = json!({"session_id": conversation});
+        h.update(|s| {
+            s.sessions.insert("q".into(), Tracked { profile: "qwen".into(), state: "idle".into(), hooked: true, precise: true, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), ..Tracked::default() });
+            s.sessions.insert("root".into(), Tracked { profile: "claude".into(), state: "idle".into(), ..Tracked::default() });
+        });
+        let d6 = |h: &Harness| {
+            let refused = |r: Result<Value, String>| r.err().is_some_and(|e| e.contains("waiting for the operator"));
+            (refused(h.tool("task_assign", &json!({"session": "q", "text": "Next step"}))), refused(h.tool("terminal_write", &json!({"session": "q", "input": "y"}))), refused(h.tool("session_interrupt", &json!({"session": "q"}))))
+        };
+        let tracked = || lock(&h.store).sessions["q"].clone();
+        let writes = || lock(&h.typed).as_ref().unwrap().len();
+        let child_mark = || tracked().attention.as_ref().is_some_and(|a| a.child);
+        // A background agent asks; its approval stays open in its own view
+        h.hook("q", "Notification", &json!({"session_id": conversation, "agent_id": "sub-1", "notification_type": "permission_prompt", "message": "Qwen Code needs your permission to use run_shell_command"}));
+        h.update(|s| s.add_task_for_test("q", "Task A"));
+        // The operator submits and finishes a turn in the main view
+        h.hook("q", "UserPromptSubmit", &own);
+        h.hook("q", "PostToolUse", &json!({"session_id": conversation, "tool_name": "read_file"}));
+        h.hook("q", "Stop", &own);
+        h.pump("q");
+        h.nudge("q");
+        assert_eq!((tracked().state.as_str(), child_mark(), tracked().child_asks.len(), writes()), ("waiting", true, 1, 0));
+        assert_eq!(d6(&h), (true, true, true));
+        // The subagent's own later hook: the wait ends, the task goes in once
+        h.hook("q", "PostToolUse", &json!({"session_id": conversation, "agent_id": "sub-1", "tool_name": "run_shell_command"}));
+        let typed: Vec<String> = lock(&h.typed).as_ref().unwrap().iter().map(|(_, d)| d.clone()).collect();
+        assert_eq!((typed.len(), typed.iter().filter(|d| d.contains("Task A")).count(), child_mark()), (2, 1, false), "{typed:?}");
+        h.pump("q");
+        h.nudge("q");
+        assert_eq!(writes(), 2);
+        let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
+        writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
+        server.join().unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// MCR-285 review 18027, 2: a subagent's dialog is not in the

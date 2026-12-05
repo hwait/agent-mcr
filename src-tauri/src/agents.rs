@@ -579,6 +579,16 @@ pub trait Adapter: Sync {
     fn sees_prompt(&self) -> bool {
         false
     }
+    /// Whether a subagent's permission dialog can stay open while the
+    /// session's own next turn runs (MCR-285 review 18040). Where not, as on
+    /// main, that turn start ends every subagent's dialog and its mark, and
+    /// a subagent that ended with no further hook (a denied dialog, MCR-310)
+    /// holds nothing past it. Where it can, only that subagent's own later
+    /// hook or a new process ends it (fails closed: D6 and the hold stay).
+    /// Default: no, main's rule for every agent whose hooks carry `agent_id`
+    fn child_dialogs_outlive_turn(&self) -> bool {
+        false
+    }
     /// Positive proof from the screen that the input box belongs to a new,
     /// empty conversation in `folder` (as the agent shows it), for an agent
     /// that does not name its conversation, before it has reported one
@@ -1510,6 +1520,12 @@ impl Adapter for Qwen {
         true
     }
     fn reports_from_start(&self) -> bool {
+        true
+    }
+    /// A background agent's approval waits in its own view, resolved by its
+    /// owner and call id, while the operator submits in the main view
+    /// (0.29.2's scheduler and approval UI; review 18040)
+    fn child_dialogs_outlive_turn(&self) -> bool {
         true
     }
     /// The box is on screen (MCR-288). Its hooks report from the start, as
