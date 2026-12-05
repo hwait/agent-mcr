@@ -922,7 +922,11 @@ impl Claude {
                     "Bash(git push * --repo=ext::**)",
                     "Bash(git push --rep=ext::**)",
                     "Bash(git push * --rep=ext::**)",
-                ] {
+                ]
+                .into_iter()
+                // A version tag is the owner's, like a release (MCR-254)
+                .chain(crate::profiles::TAG_PUSH_DENIES)
+                {
                     if !p.tools.deny.iter().any(|deny| deny == rule) {
                         w.push(rule.into());
                     }
@@ -2724,6 +2728,10 @@ mod tests {
                                         assert!(added_denies.contains(&rule), "{} missing {rule}", p.id);
                                     }
                                 }
+                            }
+                            // MCR-254: every tag-push deny, also for a pinned profile that lists none
+                            for rule in crate::profiles::TAG_PUSH_DENIES {
+                                assert!(added_denies.contains(&rule.to_string()), "{} missing {rule}", p.id);
                             }
                         } else {
                             assert!(words[end].starts_with("--"));

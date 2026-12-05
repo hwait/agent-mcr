@@ -52,6 +52,7 @@
 ### Agents working together
 
 - An agent that asks a peer can wait for the answer in the same call: `ask` takes `wait` and `timeout_seconds`, and `listen` takes `reply_to`. Only a reply from the peer that was asked, to that question, ends the wait; a timeout leaves the question open.
+- A delivering lead on Claude Code can no longer push a version tag without a prompt (MCR-254): its pre-approved `git push origin <branch>` also matched `git push origin v0.2.4`, and a pushed `v*` tag starts the release workflow. Each launch now also denies a name that starts with `v` and a digit, `refs/tags/...`, `tags/...`, `tag <name>`, `--tags` and `--follow-tags`, including for a session started from an earlier pinned profile. Ordinary branch pushes stay pre-approved, `validator-fix` included; a branch named like `v2-redesign` is pushed as `HEAD:refs/heads/v2-redesign`. The lead's role guide says a version tag is the owner's, like a release. Deny rules are best-effort: a ruleset on `v*` tags on GitHub is the owner's step (MCR-195).
 
 ### Fixes
 
