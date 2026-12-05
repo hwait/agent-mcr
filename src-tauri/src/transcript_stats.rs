@@ -54,7 +54,7 @@ fn millis(at: &str) -> u64 {
 /// string is the latest model name, cut short.
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
-    claude: bool,
+    records: crate::agents::Records,
     /// The input side of the latest main-conversation response: the context as it stands
     pub now: u64,
     /// `now` is estimated from a compaction summary's length (4 characters a token)
@@ -84,8 +84,8 @@ pub struct Stats {
 }
 
 impl Stats {
-    pub fn new(claude: bool) -> Self {
-        Self { claude, ..Self::default() }
+    pub fn new(records: crate::agents::Records) -> Self {
+        Self { records, ..Self::default() }
     }
     /// Input-token equivalents of all responses so far
     pub fn input_equivalent(&self) -> u64 {
@@ -118,10 +118,87 @@ impl Stats {
     pub fn row(&mut self, r: &Value) {
         let at = millis(r["timestamp"].as_str().unwrap_or(""));
         let kind = r["type"].as_str().unwrap_or("");
-        if self.claude {
-            self.claude_row(r, kind, at);
-        } else {
-            self.codex_row(r, kind, at);
+        match self.records {
+            crate::agents::Records::Claude => self.claude_row(r, kind, at),
+            crate::agents::Records::Codex => self.codex_row(r, kind, at),
+            crate::agents::Records::Qwen => self.qwen_row(r, kind, at),
+        }
+    }
+    /// Qwen Code (0.29, MCR-287): one assistant record per response, with
+    /// `usageMetadata`. `promptTokenCount` is the whole input side
+    /// (`cachedContentTokenCount` is part of it), `candidatesTokenCount` the
+    /// whole output side (`thoughtsTokenCount` is part of it): neither part
+    /// is added again. A response is deduplicated by its `uuid`. Subagent
+    /// responses are not written to the chat file (only to its telemetry),
+    /// so every record here is the main conversation's. A compression is a
+    /// `system`/`chat_compression` record in the same file (MCR-287 slice 3,
+    /// from the 0.29.2 writer): its `systemPayload.info` holds the token
+    /// counts before and after. No cache lifetime is recorded (the cache is
+    /// assumed, as Codex's). No input-token equivalents: the ratios of
+    /// MCR-149 are Claude's and Codex's, and no study of Qwen Code's models
+    /// has been made
+    fn qwen_row(&mut self, r: &Value, kind: &str, at: u64) {
+        if kind == "system" && r["subtype"] == "chat_compression" {
+            // One compression per record: a uuid seen again counts once, and
+            // the telemetry event of the same compression is never read here
+            let key = key_of(r["uuid"].as_str().unwrap_or(""));
+            if self.keys.contains_key(&key) {
+                return;
+            }
+            self.keys.insert(key, [0; 5]);
+            self.order.push_back(key);
+            if self.order.len() > MAX_KEYS {
+                if let Some(old) = self.order.pop_front() {
+                    self.keys.remove(&old);
+                }
+            }
+            self.compactions += 1;
+            let payload = &r["systemPayload"];
+            let info = &payload["info"];
+            let post = info["newTokenCount"].as_u64().unwrap_or(0);
+            if post > 0 {
+                self.now = post;
+                self.now_estimated = info["newTokenCountIsEstimated"].as_bool().unwrap_or(false);
+            } else {
+                // No count: an estimate from the summary's length, as
+                // Claude's (4 characters a token); the text is not kept
+                let prefix = payload["summaryPrefixLength"].as_u64().unwrap_or(0) as usize;
+                let len: usize = payload["compressedHistory"].as_array().map(|h| h.iter().take(prefix).map(|c| text_len(&c["parts"])).sum()).unwrap_or(0);
+                self.now = len as u64 / 4;
+                self.now_estimated = true;
+            }
+            return;
+        }
+        if kind != "assistant" {
+            return;
+        }
+        let u = &r["usageMetadata"];
+        if !u.is_object() {
+            return;
+        }
+        self.model(r["model"].as_str().unwrap_or(""));
+        if let Some(window) = r["contextWindowSize"].as_u64() {
+            self.window = window;
+        }
+        let n = |k: &str| u[k].as_u64().unwrap_or(0);
+        let now = [n("promptTokenCount"), n("cachedContentTokenCount"), n("candidatesTokenCount"), n("thoughtsTokenCount"), 0];
+        let key = key_of(r["uuid"].as_str().unwrap_or(""));
+        let new = !self.keys.contains_key(&key);
+        let seen = self.keys.entry(key).or_insert([0; 5]);
+        for (s, a) in seen.iter_mut().zip(now) {
+            *s = (*s).max(a);
+        }
+        if new {
+            self.order.push_back(key);
+            if self.order.len() > MAX_KEYS {
+                if let Some(old) = self.order.pop_front() {
+                    self.keys.remove(&old);
+                }
+            }
+            // One response, at its first row's time
+            self.turn(at);
+            self.size(now[0]);
+            self.last_turn_at = self.last_turn_at.max(at);
         }
     }
     fn claude_row(&mut self, r: &Value, kind: &str, at: u64) {
@@ -242,8 +319,8 @@ pub struct Follow {
 }
 
 impl Follow {
-    pub fn new(root: &Path, rel: &Path, claude: bool) -> Self {
-        Self { root: root.to_path_buf(), rel: rel.to_path_buf(), offset: 0, identity: None, modified: None, anchors: (0, 0), observed: 0, restarts: 0, stats: Stats::new(claude) }
+    pub fn new(root: &Path, rel: &Path, records: crate::agents::Records) -> Self {
+        Self { root: root.to_path_buf(), rel: rel.to_path_buf(), offset: 0, identity: None, modified: None, anchors: (0, 0), observed: 0, restarts: 0, stats: Stats::new(records) }
     }
     /// Whether what was read is no longer what the file holds: another file
     /// (inode), a shorter one, or one changed since the last read without
@@ -270,7 +347,7 @@ impl Follow {
         let meta = file.metadata().map_err(|e| e.to_string())?;
         if self.rewritten(&mut file, &meta)? {
             let restarts = self.restarts + 1;
-            *self = Self::new(&self.root, &self.rel, self.stats.claude);
+            *self = Self::new(&self.root, &self.rel, self.stats.records);
             self.restarts = restarts;
         }
         self.identity = file_identity(&meta);
@@ -293,8 +370,16 @@ impl Follow {
             struct Kind {
                 #[serde(rename = "type")]
                 kind: String,
+                #[serde(default)]
+                subtype: String,
             }
-            let wanted = !self.stats.claude || serde_json::from_slice::<Kind>(&line).is_ok_and(|k| matches!(k.kind.as_str(), "assistant" | "user" | "system"));
+            // Only the records each format's figures come from; Qwen Code's
+            // other system records (snapshots, telemetry) carry no figures
+            let wanted = match self.stats.records {
+                crate::agents::Records::Claude => serde_json::from_slice::<Kind>(&line).is_ok_and(|k| matches!(k.kind.as_str(), "assistant" | "user" | "system")),
+                crate::agents::Records::Codex => true,
+                crate::agents::Records::Qwen => serde_json::from_slice::<Kind>(&line).is_ok_and(|k| k.kind == "assistant" || (k.kind == "system" && k.subtype == "chat_compression")),
+            };
             if wanted {
                 if let Ok(r) = serde_json::from_slice::<Value>(&line) {
                     self.stats.row(&r);
@@ -333,7 +418,7 @@ fn anchors(file: &mut File, offset: u64) -> Result<(u64, u64), String> {
 /// worker reads into.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Figures {
-    pub claude: bool,
+    pub records: crate::agents::Records,
     pub now: u64,
     pub now_estimated: bool,
     pub peak: u64,
@@ -341,7 +426,9 @@ pub struct Figures {
     pub compactions: u64,
     pub cache_ttl: u64,
     pub last_turn_at: u64,
-    pub input_equivalent: u64,
+    /// Input-token equivalents; None for Qwen Code: no list-price study of
+    /// its models (the ratios of MCR-149 are Claude's and Codex's)
+    pub input_equivalent: Option<u64>,
     /// Response times, the latest `MAX_TURNS`
     pub turns: Vec<u64>,
     pub turns_dropped: u64,
@@ -350,7 +437,7 @@ pub struct Figures {
 impl Stats {
     pub fn figures(&self) -> Figures {
         Figures {
-            claude: self.claude,
+            records: self.records,
             now: self.now,
             now_estimated: self.now_estimated,
             peak: self.peak,
@@ -358,7 +445,7 @@ impl Stats {
             compactions: self.compactions,
             cache_ttl: self.cache_ttl,
             last_turn_at: self.last_turn_at,
-            input_equivalent: self.input_equivalent(),
+            input_equivalent: (self.records != crate::agents::Records::Qwen).then(|| self.input_equivalent()),
             turns: self.turns.iter().copied().collect(),
             turns_dropped: self.turns_dropped,
         }
@@ -375,7 +462,7 @@ pub struct Want {
     pub depth: usize,
     pub conversation: String,
     pub reported: Option<String>,
-    pub claude: bool,
+    pub records: crate::agents::Records,
 }
 
 /// What looking for a transcript found.
@@ -400,15 +487,22 @@ pub fn locate(want: &Want, deadline: Instant) -> Found {
         return Found::Nothing;
     }
     let Some(root) = real_root(&want.home, want.folder) else { return Found::Nothing };
-    let names = |p: &Path| p.extension().is_some_and(|e| e == "jsonl") && p.file_stem().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(id));
-    if let Some(rel) = want.reported.as_deref().map(Path::new).filter(|p| names(p)).and_then(|p| below(&root, p)) {
+    // Qwen Code names its chats `<project>/chats/<id>.jsonl` exactly (MCR-285
+    // review 18019, 7): no other shape and no other name, as the index reads
+    // them. The others keep their rule: a name that ends with the id
+    // (Codex's rollouts carry a time before it)
+    let names = |rel: &Path| match want.records {
+        crate::agents::Records::Qwen => crate::transcripts::qwen_chat_id(rel) == Some(id),
+        _ => rel.extension().is_some_and(|e| e == "jsonl") && rel.file_stem().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(id)),
+    };
+    if let Some(rel) = want.reported.as_deref().map(Path::new).and_then(|p| below(&root, p)).filter(|rel| names(rel)) {
         return Found::At(root, rel);
     }
     let mut files = Vec::new();
     if !jsonl_files_until(&root, want.depth, &mut files, deadline) {
         return Found::Unfinished;
     }
-    files.into_iter().find(|p| names(p)).and_then(|p| Some(p.strip_prefix(&root).ok()?.to_path_buf())).map_or(Found::Nothing, |rel| Found::At(root, rel))
+    files.into_iter().filter_map(|p| Some(p.strip_prefix(&root).ok()?.to_path_buf())).find(|rel| names(rel)).map_or(Found::Nothing, |rel| Found::At(root, rel))
 }
 
 /// The `.jsonl` files under `dir`, `depth` folders deep, following no
@@ -620,7 +714,7 @@ impl Contexts {
             } else {
                 looked = Some(Instant::now());
                 match locate(&want, Instant::now() + WALK) {
-                    Found::At(root, rel) => follow = Some(Box::new(Follow::new(&root, &rel, want.claude))),
+                    Found::At(root, rel) => follow = Some(Box::new(Follow::new(&root, &rel, want.records))),
                     Found::Nothing | Found::Unfinished => settled = Some(None),
                 }
             }
@@ -792,6 +886,7 @@ pub fn open_regular(path: &Path) -> Result<File, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::Records;
     use serde_json::json;
     use std::io::Write;
 
@@ -826,7 +921,7 @@ mod tests {
             reply("m1", "2026-01-01T10:30:00Z", 10, 0, 1_000, 2),
             json!({"type":"assistant","timestamp":"2026-01-01T10:00:02Z","isSidechain":true,"message":{"id":"s1","model":"claude-haiku","usage":{"input_tokens":5,"output_tokens":1},"content":[{"type":"tool_use","name":"mcp__teob-memory__memory_search","input":{"q":"plans"}}]}}),
         ]);
-        let mut f = Follow::new(&root, &rel, true);
+        let mut f = Follow::new(&root, &rel, Records::Claude);
         read_all(&mut f);
         let s = &f.stats;
         // 10 + 2×1000 + 5×2, then the subagent's 5 + 5×1
@@ -845,7 +940,7 @@ mod tests {
         let count = |at: &str, last: [u64; 3]| json!({"timestamp":at,"type":"event_msg","payload":{"type":"token_count","info":{"model_context_window":258_400,
             "last_token_usage":{"input_tokens":last[0],"cached_input_tokens":last[1],"output_tokens":last[2]}}}});
         append(&root.join(&rel), &[count("2026-01-01T10:00:00Z", [100, 80, 10]), count("2026-01-01T10:46:00Z", [100, 80, 10]), count("2026-01-01T10:47:00Z", [200, 150, 20])]);
-        let mut f = Follow::new(&root, &rel, false);
+        let mut f = Follow::new(&root, &rel, Records::Codex);
         read_all(&mut f);
         // (20 + 8 + 80) + (50 + 15 + 160)
         assert_eq!((f.stats.turn_count(), f.stats.input_equivalent(), f.stats.now, f.stats.window), (2, 333, 200, 258_400));
@@ -859,9 +954,126 @@ mod tests {
             json!({"type":"system","subtype":"compact_boundary","compactMetadata":{}}),
             json!({"type":"user","isCompactSummary":true,"message":{"content":"x".repeat(400)}}),
         ]);
-        let mut f = Follow::new(&root, &rel, true);
+        let mut f = Follow::new(&root, &rel, Records::Claude);
         read_all(&mut f);
         assert_eq!((f.stats.compactions, f.stats.now, f.stats.now_estimated), (2, 100, true));
+    }
+
+    /// Qwen Code (MCR-287): one assistant record per response. The prompt
+    /// count is the whole input side (the cached count is part of it), the
+    /// candidates count the whole output side (the thoughts count is part of
+    /// it). A repeated uuid counts once; the window is recorded; no text is
+    /// kept and no input equivalents are counted. The words are synthetic
+    fn qreply(uuid: &str, at: &str, prompt: u64, cached: u64, candidates: u64, thoughts: u64) -> Value {
+        json!({"type":"assistant","uuid":uuid,"parentUuid":null,"sessionId":"0b8c9630-d8ae-4b6f-a765-44266a0929e0",
+            "timestamp":at,"cwd":"/secret/place","version":"0.29.2","gitBranch":"main","provenance":"assistant_output",
+            "model":"qwen3-coder-plus","contextWindowSize":1_000_000,
+            "usageMetadata":{"promptTokenCount":prompt,"cachedContentTokenCount":cached,"candidatesTokenCount":candidates,"thoughtsTokenCount":thoughts,"totalTokenCount":prompt+candidates},
+            "message":{"role":"model","parts":[{"text":"reasoning about MCR-123","thought":true},{"text":"working on it"},{"functionCall":{"name":"read_file","args":{"file_path":"/secret/place/x"},"id":"call_1"}}]}})
+    }
+    #[test]
+    fn qwen_figures_come_from_usage_metadata_once_per_response() {
+        let (root, rel) = fixture("qwen");
+        let path = root.join(&rel);
+        append(&path, &[
+            json!({"type":"user","uuid":"u1","timestamp":"2026-01-01T10:00:00Z","cwd":"/secret/place","provenance":"real_user","message":{"role":"user","parts":[{"text":"Please fix MCR-123 today"}]}}),
+            qreply("r1", "2026-01-01T10:00:01Z", 100, 0, 10, 4),
+            qreply("r1", "2026-01-01T10:30:00Z", 100, 0, 10, 4),
+            qreply("r2", "2026-01-01T10:00:02Z", 200, 90, 20, 8),
+            // Telemetry and snapshots carry no figures of their own
+            json!({"type":"system","subtype":"ui_telemetry","timestamp":"2026-01-01T10:00:03Z","systemPayload":{"uiEvent":{"event.name":"qwen-code.api_response","input_token_count":999,"subagent_id":"s1"}}}),
+        ]);
+        let mut f = Follow::new(&root, &rel, Records::Qwen);
+        read_all(&mut f);
+        let s = &f.stats;
+        assert_eq!((s.turn_count(), s.now, s.peak, s.window, s.compactions, s.cache_ttl), (2, 200, 200, 1_000_000, 0, 0));
+        assert_eq!(s.last_turn_at, millis("2026-01-01T10:00:02Z"), "a repeated row moves no time");
+        assert_eq!(s.model, "qwen3-coder-plus");
+        assert_eq!(s.input_equivalent(), 0);
+        assert_eq!(s.figures().input_equivalent, None, "no list-price study of Qwen Code's models");
+        let kept = format!("{s:?}");
+        assert!(!kept.contains("MCR-123") && !kept.contains("secret") && !kept.contains("read_file") && !kept.contains("call_1"), "{kept}");
+        // An append is read on; a rewrite in place is read again from the start
+        append(&path, &[qreply("r3", "2026-01-01T10:01:00Z", 300, 190, 30, 12)]);
+        read_all(&mut f);
+        assert_eq!((f.stats.turn_count(), f.stats.now, f.restarts), (3, 300, 0));
+        rewrite_in_place(&path, "\"promptTokenCount\":300", "\"promptTokenCount\":900");
+        read_all(&mut f);
+        assert_eq!((f.stats.now, f.stats.turn_count(), f.restarts), (900, 3, 1));
+    }
+
+    /// MCR-287 slice 3: a compression is a system/chat_compression record in
+    /// the same file (the 0.29.2 writer's literals). Its info.newTokenCount
+    /// is the context it left, flagged when estimated; without a count, the
+    /// summary's length estimates it (4 characters a token). One per uuid;
+    /// the telemetry event of the same compression never counts. Words are synthetic
+    #[test]
+    fn qwen_compactions_come_from_the_chat_compression_record() {
+        let (root, rel) = fixture("qwencompact");
+        let path = root.join(&rel);
+        let compression = |uuid: &str, at: &str, info: Value, history: Value| json!({
+            "type":"system","subtype":"chat_compression","uuid":uuid,"parentUuid":null,"sessionId":"0b8c9630-d8ae-4b6f-a765-44266a0929e0",
+            "timestamp":at,"cwd":"/secret/place","version":"0.29.2",
+            "systemPayload":{"info":info,"compressedHistory":history,"contextPrefixLength":1,"summaryPrefixLength":1,"completedToolCallIds":[]}});
+        let info = json!({"originalTokenCount":9_000,"newTokenCount":1_200,"originalTokenCountIsEstimated":false,"newTokenCountIsEstimated":true,"compressionStatus":1,"triggerReason":"manual","summaryPrefixLength":1});
+        let history = json!([{"role":"user","parts":[{"text":"the summary"}]}]);
+        append(&path, &[
+            qreply("r1", "2026-01-01T10:00:00Z", 9_000, 0, 100, 20),
+            compression("c1", "2026-01-01T10:05:00Z", info.clone(), history.clone()),
+            // the same record again: counts once
+            compression("c1", "2026-01-01T10:05:00Z", info.clone(), history.clone()),
+            // the telemetry event of a compression: never counts
+            json!({"type":"system","subtype":"ui_telemetry","timestamp":"2026-01-01T10:05:01Z","systemPayload":{"uiEvent":{"event.name":"chat_compression","tokens_before":9_000,"tokens_after":1_200}}}),
+        ]);
+        let mut f = Follow::new(&root, &rel, Records::Qwen);
+        read_all(&mut f);
+        assert_eq!((f.stats.compactions, f.stats.now, f.stats.now_estimated, f.stats.peak, f.stats.turn_count()), (1, 1_200, true, 9_000, 1));
+        // the next response is the real size again; peak and turns unchanged by the compression
+        append(&path, &[qreply("r2", "2026-01-01T10:06:00Z", 1_300, 1_100, 50, 10)]);
+        read_all(&mut f);
+        assert_eq!((f.stats.now, f.stats.now_estimated, f.stats.peak, f.stats.turn_count()), (1_300, false, 9_000, 2));
+        // a second compression, without counts: the summary's length estimates it
+        let no_counts = json!({"originalTokenCount":1_300,"compressionStatus":1,"summaryPrefixLength":1});
+        let long_summary = json!([{"role":"user","parts":[{"text":"x".repeat(400)}]}]);
+        append(&path, &[compression("c2", "2026-01-01T10:10:00Z", no_counts, long_summary)]);
+        read_all(&mut f);
+        assert_eq!((f.stats.compactions, f.stats.now, f.stats.now_estimated), (2, 100, true));
+    }
+
+    /// MCR-287: a Qwen Code transcript lies one folder deeper than Claude
+    /// Code's, under `chats`; the walk finds it by the conversation id
+    #[test]
+    fn a_qwen_transcript_is_found_under_chats() {
+        let home = std::env::temp_dir().join(format!("mcr-stats-qwen-locate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let id = "0b8c9630-d8ae-4b6f-a765-44266a0929e0";
+        let path = home.join(format!(".qwen/projects/-w/chats/{id}.jsonl"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        append(&path, &[qreply("r1", "2026-01-01T10:00:00Z", 10, 0, 1, 0)]);
+        let want = Want { home: dunce::canonicalize(&home).unwrap(), folder: ".qwen/projects", depth: 2, conversation: id.into(), reported: Some(path.display().to_string()), records: Records::Qwen };
+        let root = real_root(&want.home, ".qwen/projects").unwrap();
+        assert_eq!(locate(&want, Instant::now() + Duration::from_secs(5)), Found::At(root.clone(), PathBuf::from(format!("-w/chats/{id}.jsonl"))));
+        // Without the reported path the walk finds it too
+        let walked = Want { reported: None, ..want.clone() };
+        assert_eq!(locate(&walked, Instant::now() + Duration::from_secs(5)), Found::At(root.clone(), PathBuf::from(format!("-w/chats/{id}.jsonl"))));
+        // MCR-285 review 18019, 7: only exactly <project>/chats/<id>.jsonl,
+        // with the session's id. A nested archive, a prefixed name or a
+        // sibling chat that is reported is not taken; nor found by the walk
+        let other = "1b8c9630-d8ae-4b6f-a765-44266a0929e0";
+        let bad = [format!("-w/memory/archive/chats/{id}.jsonl"), format!("-w/chats/x-{id}.jsonl"), format!("-w/chats/{other}.jsonl")];
+        for rel in &bad {
+            let file = home.join(".qwen/projects").join(rel);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            append(&file, &[qreply("r1", "2026-01-01T10:00:00Z", 10, 0, 1, 0)]);
+            let reported = Want { reported: Some(file.display().to_string()), ..want.clone() };
+            assert_eq!(locate(&reported, Instant::now() + Duration::from_secs(5)), Found::At(root.clone(), PathBuf::from(format!("-w/chats/{id}.jsonl"))), "{rel}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        for rel in &bad {
+            let reported = Want { reported: Some(home.join(".qwen/projects").join(rel).display().to_string()), ..want.clone() };
+            assert_eq!(locate(&reported, Instant::now() + Duration::from_secs(5)), Found::Nothing, "{rel}");
+        }
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// What is kept per session is bounded, and reading on after an append,
@@ -877,7 +1089,7 @@ mod tests {
                 writeln!(file, "{row}\n{row}").unwrap();
             }
         }
-        let mut f = Follow::new(&root, &rel, true);
+        let mut f = Follow::new(&root, &rel, Records::Claude);
         read_all(&mut f);
         assert_eq!((f.stats.turns.len(), f.stats.turns_dropped, f.stats.input_equivalent()), (MAX_TURNS, 5, (MAX_TURNS + 5) as u64));
         assert!(f.stats.keys.len() <= MAX_KEYS && f.stats.order.len() <= MAX_KEYS && f.stats.model.len() == MAX_MODEL);
@@ -920,7 +1132,7 @@ mod tests {
         std::fs::rename(root.join("-w"), root.join("-w-old")).unwrap();
         std::os::unix::fs::symlink(root.join("-link"), root.join("-w")).unwrap();
         assert!(open_confined(&root, &checked).is_err(), "a folder swapped for a link was followed");
-        let mut follow = Follow::new(&root, &checked, true);
+        let mut follow = Follow::new(&root, &checked, Records::Claude);
         assert!(follow.read(Duration::from_secs(5)).is_err());
         // The file itself swapped for a link to a file outside
         std::fs::remove_file(root.join("-w")).unwrap();
@@ -949,7 +1161,7 @@ mod tests {
         let id = "0b8c9630-d8ae-4b6f-a765-44266a0929e0";
         let path = home.join(format!(".claude/projects/-w/{id}.jsonl"));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let want = Want { home: dunce::canonicalize(&home).unwrap(), folder: ".claude/projects", depth: 1, conversation: id.into(), reported: None, claude: true };
+        let want = Want { home: dunce::canonicalize(&home).unwrap(), folder: ".claude/projects", depth: 1, conversation: id.into(), reported: None, records: Records::Claude };
         (want, path)
     }
 
@@ -1038,7 +1250,7 @@ mod tests {
         append(&path, &filler);
         append(&path, &[reply("m1", "2026-01-01T10:00:00Z", 100, 0, 0, 1)]);
         append(&path, &[json!({"type":"user","timestamp":"2026-01-01T10:00:01Z","message":{"content":"y".repeat(400)}})]);
-        let mut f = Follow::new(&root, &rel, true);
+        let mut f = Follow::new(&root, &rel, Records::Claude);
         read_all(&mut f);
         assert_eq!((f.stats.now, f.restarts), (100, 0));
         rewrite_in_place(&path, "\"input_tokens\":100", "\"input_tokens\":900");
@@ -1067,7 +1279,7 @@ mod tests {
     /// megabyte-long id costs what a short one does and still deduplicates.
     #[test]
     fn dedup_keys_are_fixed_size_hashes() {
-        let mut s = Stats::new(true);
+        let mut s = Stats::new(Records::Claude);
         let long = "i".repeat(1 << 20);
         let row = |id: &str, input: u64| json!({"type":"assistant","timestamp":"2026-01-01T10:00:00Z","message":{"id":id,"model":"m","usage":{"input_tokens":input,"output_tokens":0}}});
         s.row(&row(&long, 10));
@@ -1096,7 +1308,7 @@ mod tests {
             append(&path, &[reply("m1", "2026-01-01T10:00:00Z", 100, 0, 0, 1)]);
             append(&path, &filler(2));
             std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(tail.as_bytes()).unwrap();
-            let mut f = Follow::new(&root, &rel, true);
+            let mut f = Follow::new(&root, &rel, Records::Claude);
             read_all(&mut f);
             assert!(f.observed > f.offset, "{name}: bytes after the last newline");
             assert_eq!((f.stats.now, f.restarts), (100, 0), "{name}");
@@ -1111,7 +1323,7 @@ mod tests {
         let row = reply("m2", "2026-01-01T10:01:00Z", 300, 0, 0, 1).to_string();
         let (head, rest) = row.split_at(row.len() / 2);
         std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(head.as_bytes()).unwrap();
-        let mut f = Follow::new(&root, &rel, true);
+        let mut f = Follow::new(&root, &rel, Records::Claude);
         read_all(&mut f);
         assert_eq!(f.stats.turn_count(), 1);
         std::thread::sleep(Duration::from_millis(20));

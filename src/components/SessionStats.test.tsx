@@ -64,6 +64,27 @@ describe('Session usage pane', () => {
     expect(cold).toContain('writes about 120K tokens to the cache again');
   });
 
+  it('reads a Qwen Code session like the others: its context window is recorded', async () => {
+    const qwen = {
+      provider: 'qwen', id: 'q1', usageKnown: true, usage: { input: 300_000, cached: 90_000, cacheWrite: 0, output: 30_000, reasoning: 12_000 },
+      models: { 'qwen3-coder-plus': { input: 300_000, cached: 90_000, cacheWrite: 0, output: 30_000, reasoning: 12_000 } },
+      tools: { read_file: 12, skill: 1 },
+      context: { now: 120_000, first: 30_000, peak: 150_000, window: 1_000_000, compactions: 0, toolBytes: { read_file: 900_000 }, skills: { deploy: 1 } },
+    } as unknown as Session;
+    vi.mocked(sessionApi.stats).mockResolvedValue(qwen);
+    await act(async () => root.render(<SessionStats session={hosted('qwen', 'q1')} active/>)); await flush();
+    expect(sessionApi.stats).toHaveBeenCalledWith('qwen', 'q1');
+    expect(host.textContent).not.toContain('Usage is not read for Qwen Code sessions yet');
+    // The window is recorded, not assumed
+    expect(host.querySelector('.hs-stats-big')?.textContent).toBe('120K of 1M · 12%');
+    const text = host.textContent ?? '';
+    expect(text).toContain('from cache90K · 30%');
+    expect(text).toContain('reasoning12K');
+    expect(text).toContain('deploy1');
+    const rows = [...host.querySelectorAll('section:nth-of-type(3) li')].map(li => li.textContent);
+    expect(rows).toEqual(['read_file12879 KB', 'skill10 B']);
+  });
+
   it('says why there is nothing to show', async () => {
     vi.mocked(sessionApi.stats).mockRejectedValue('Enable session access first');
     await act(async () => root.render(<SessionStats session={hosted('codex', 't1')} active/>)); await flush();

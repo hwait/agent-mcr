@@ -42,12 +42,14 @@ const askAgent = (agent: string, folder: string) => Promise.resolve().then(() =>
 
 const err = (e: unknown) => e instanceof Error ? e.message : String(e);
 const PINNED_KEY = 'hs-dirs';
-const START: [string, string][] = [['claude', 'Claude Code'], ['codex', 'Codex']];
+const START: [string, string][] = [['claude', 'Claude Code'], ['codex', 'Codex'], ['qwen', 'Qwen Code']];
+/** An earlier conversation's agent, as its rows and buttons name it */
+const agentShort = (agent: string) => agent === 'claude' ? 'Claude' : agent === 'codex' ? 'Codex' : AGENT_NAMES[agent] ?? agent;
 /** Folders with only history shown before "more" is asked for. */
 const HISTORY_FOLDERS = 6;
 const BACK_KEYS = PLATFORM === 'macos' ? '⌘[' : 'Alt+Left';
 const FORWARD_KEYS = PLATFORM === 'macos' ? '⌘]' : 'Alt+Right';
-const isAgent = (h: Hosted) => !h.exit && ['claude', 'codex'].includes(h.harness?.profile || h.meta.profile || '');
+const isAgent = (h: Hosted) => !h.exit && AGENTS.includes(h.harness?.profile || h.meta.profile || '');
 const EMPTY_TITLES: Record<string, string> = {};
 /** A failed read of the earlier sessions is tried once more after this long (MCR-251 S4) */
 export const EARLIER_RETRY_MS = 3000;
@@ -673,7 +675,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const shownIds = useMemo(() => new Set(shownHosted.map(h => h.id)), [shownHosted]);
 
   /**
-   * Starts a session. A Claude Code or Codex start asks first whether its
+   * Starts a session. A Claude Code, Codex or Qwen Code start asks first whether its
    * program is there (MCR-281): if the check found it nowhere, the install
    * panel opens in the focused pane in place of a session that would die
    * with 127. A plugin's start gets an error that names the agent instead.
@@ -925,7 +927,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const selectProjectCwd = (dir: string) => { setCwd(dir); setResume(''); };
 
   const formatPastLabel = (r: Resumable) => {
-    const harnessName = r.agent === 'claude' ? 'Claude' : 'Codex';
+    const harnessName = agentShort(r.agent);
     const raw = (r.title || titles[r.id] || '').trim();
     const openTag = maybeOpenElsewhere(r, Date.now()) ? ' · open?' : '';
     let role = r.role || '';
@@ -1008,7 +1010,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     <Dialog open={newAgentOpen} onClose={closeNewAgent} title="New agent" size="lg" footerLayout="spread" footer={<>
       <Button variant="ghost" size="sm" onClick={closeNewAgent}>Cancel</Button>
       <Button variant="primary" size="sm" icon={<Play size={12}/>} disabled={!status || (!selectedResume && !status.profiles.some(p => p.id === profile)) || (!cwd && !selectedResume) || starting} onClick={() => void start(profile, cwd, selectedResume?.id ?? '')}>
-        {starting ? 'Starting…' : selectedResume ? `Resume ${selectedResume.agent === 'claude' ? 'Claude' : 'Codex'}` : `Start ${(status?.profiles ?? []).find(p => p.id === profile)?.label ?? profile}`}
+        {starting ? 'Starting…' : selectedResume ? `Resume ${agentShort(selectedResume.agent)}` : `Start ${(status?.profiles ?? []).find(p => p.id === profile)?.label ?? profile}`}
       </Button>
     </>}>
       <div className="hs-modal-body">
@@ -1157,8 +1159,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
               </button>
               {open && <ul aria-label={`Earlier sessions in ${d.path}`}>
                 {d.earlier.slice(0, 12).map(r => { const sub = subfolderTag(d.path, r.cwd); return <li key={r.id} className="hs-earlier-row">
-                  <button type="button" className="hs-item hs-resume" disabled={!status || starting} title={`Continue this ${r.agent === 'claude' ? 'Claude' : 'Codex'} session ${sub ? `in ${r.cwd}` : 'here'}${maybeOpenElsewhere(r, Date.now()) ? '. It changed minutes ago: close it in its other terminal first' : ''}\n${r.id}`} onClick={() => void start(undefined, r.cwd, r.id)}>
-                    <EarlierRow agent={r.agent} title={titles[r.id] || r.title || `${r.agent === 'claude' ? 'Claude' : 'Codex'} session`} modified={r.modified} note={maybeOpenElsewhere(r, Date.now()) ? ' · open elsewhere?' : ''}/>
+                  <button type="button" className="hs-item hs-resume" disabled={!status || starting} title={`Continue this ${agentShort(r.agent)} session ${sub ? `in ${r.cwd}` : 'here'}${maybeOpenElsewhere(r, Date.now()) ? '. It changed minutes ago: close it in its other terminal first' : ''}\n${r.id}`} onClick={() => void start(undefined, r.cwd, r.id)}>
+                    <EarlierRow agent={r.agent} title={titles[r.id] || r.title || `${agentShort(r.agent)} session`} modified={r.modified} note={maybeOpenElsewhere(r, Date.now()) ? ' · open elsewhere?' : ''}/>
                     {sub && <small className="hs-subdir-line"><span className="hs-rel subdir" title={`In ${sub.path}`}>{sub.tag}</span></small>}
                   </button>
                   <button type="button" className="hs-dir-start hs-earlier-hide" title="Hide this session from the list. Its conversation stays on disk and can still be found by search" aria-label={`Hide session ${titles[r.id] || r.title || r.id}`} onClick={() => hideSession(r.id)}><EyeOff size={11}/></button>

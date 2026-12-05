@@ -324,15 +324,22 @@ pub fn claude_file_names(supervisor: bool, memory: bool) -> (&'static str, &'sta
     }
 }
 
+/// The hooks that report a session's state, in the settings shape Claude Code
+/// and Qwen Code share: one command per event, which tells this service and
+/// prints nothing. Both agents send the same events under the same names
+pub fn report_hooks(exe: &str) -> serde_json::Map<String, Value> {
+    let hook = |event: &str| json!([{ "hooks": [{ "type": "command", "command": claude_hook_command(exe, event, cfg!(windows)), "timeout": 5 }] }]);
+    REPORT_HOOKS.iter().map(|event| (event.to_string(), hook(event))).collect()
+}
+
+/// The events `report_hooks` asks for
+pub const REPORT_HOOKS: [&str; 5] = ["SessionStart", "UserPromptSubmit", "PostToolUse", "Notification", "Stop"];
+
 /// Claude Code hooks for one launch (`--settings`): each reports to this
 /// service and prints nothing, so it never changes what the agent does.
 /// `memory`: memory is turned on (MCR-246), and its server allowed.
 pub fn claude_settings(exe: &str, supervisor: bool, memory: bool) -> Value {
-    let hook = |event: &str| json!([{ "hooks": [{ "type": "command", "command": claude_hook_command(exe, event, cfg!(windows)), "timeout": 5 }] }]);
-    let mut hooks = serde_json::Map::new();
-    for event in ["SessionStart", "UserPromptSubmit", "PostToolUse", "Notification", "Stop"] {
-        hooks.insert(event.into(), hook(event));
-    }
+    let hooks = report_hooks(exe);
     // The harness tools need no approval: they only reach other sessions' inboxes.
     // The memory tools need none either (owner's decision of 2026-11-19, MCR-49):
     // they read and write the connected memory and run nothing here. The rule names
@@ -1098,6 +1105,14 @@ pub struct Attention {
     /// writes the mark without it, and no inbox notice carries it (MCR-74)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unsaved: bool,
+    /// The mark of a subagent's dialog (`Tracked::child_asks`, MCR-285
+    /// review 18022, 3): only that subagent's later hook takes it away, and
+    /// the foreground's box and draft are not its (review 18027, 2). Kept
+    /// in the file with the subagents that ask (review 18027, 3; from
+    /// `STORE_SCHEMA` 2): the agent and its dialog outlive a restart of the
+    /// service
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub child: bool,
     /// The mark says that a notice or a task the harness typed was not taken
     /// in the wait time (MCR-292, `Store::untaken`): `notice` or `task`. Kind
     /// `assessment`, so that drafts, prompts and D6 see the session as before;
@@ -1207,6 +1222,23 @@ pub struct Tracked {
     placed: Option<Placed>,
     /// The operator was told that something waits for this draft (once per draft)
     pub held_told: bool,
+    /// The subagents (`agent_id`) whose permission dialog is open: the
+    /// operator sees it, so the session keeps a prompt's mark (D6) until
+    /// each of them sent a later hook, the session's own next turn started
+    /// (review 18038; not where `child_dialogs_outlive_turn`, review 18040),
+    /// or a new process started (MCR-285
+    /// review 18022, 3). Kept in the file (review 18027, 3; from
+    /// `STORE_SCHEMA` 2): a restart of the service does not end the agent,
+    /// nor the dialog the operator still has to answer
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    child_asks: BTreeSet<String>,
+    /// While a subagent's dialog is open the session is `waiting`, as main
+    /// makes it for any prompt, so no task or notice is typed (MCR-285
+    /// review 18036): the state the foreground would have meanwhile
+    /// (`idle`, `working`), to which it returns when the last subagent went
+    /// on (`Store::keep_child_marks`). Kept in the file with `child_asks`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    child_was: Option<String>,
     /// When the operator last pressed Enter in its terminal, by the app's
     /// word (`operator_input`). Exact while the cockpit points the operator
     /// at this session, to `SENT_STEP_MS` otherwise (MCR-103)
@@ -1263,14 +1295,26 @@ fn lenient_foreign<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Stri
     })
 }
 
+/// Whether a hook comes from a second copy of the agent that a command of the
+/// session's own agent started (MCR-285). Where the hooks reach an agent
+/// through its environment (`Adapter::nested_marker`: Qwen Code), such a
+/// copy inherits them and reports under the session's name: its start would
+/// be taken for the session's new conversation, and its turn end would end
+/// the session's task while the agent still works. An empty mark is not set
+pub fn nested_hook(profile: &str, env: impl Fn(&str) -> Option<String>) -> bool {
+    adapter(profile).nested_marker().and_then(env).is_some_and(|mark| !mark.is_empty())
+}
+
 /// The session's own name from its terminal title: without the agent's status
 /// glyph and the folder Codex appends, and nothing when the title is only the
 /// agent's or the folder's name.
 pub fn title_name(title: &str, cwd: &str) -> String {
     let text = title.trim_start_matches(|c: char| !c.is_alphanumeric()).split(" | ").next().unwrap_or("").trim();
+    // What an agent puts before the folder's name (`Qwen - folder`) names nothing
+    let text = adapters().filter_map(|a| a.title_prefix()).find_map(|prefix| text.strip_prefix(prefix)).unwrap_or(text).trim();
     let folder = cwd.rsplit('/').find(|p| !p.is_empty()).unwrap_or("");
     // Codex's title while it waits for an answer is a state, not a name
-    if text.is_empty() || text == "Action Required" || text == folder || profiles().iter().any(|p| p.label.eq_ignore_ascii_case(text)) || text.eq_ignore_ascii_case("claude") {
+    if text.is_empty() || text == "Action Required" || text == folder || profiles().iter().any(|p| p.label.eq_ignore_ascii_case(text) || p.id.eq_ignore_ascii_case(text)) {
         return String::new();
     }
     text.chars().filter(|c| !c.is_control() && *c != '"').take(80).collect()
@@ -1793,6 +1837,48 @@ impl Store {
         }
     }
 
+    /// A subagent's open dialog keeps its session's prompt mark (MCR-285
+    /// review 18022, 3), as a foreign conversation keeps its own (MCR-179):
+    /// whatever took the mark away (the foreground's turn moving on, a task
+    /// typed, the operator's prompt), it comes back while any subagent asks,
+    /// in front of the session's report, which comes back once it goes
+    /// (`raise_pending`). A mark of a subagent's whose subagents all went on
+    /// goes. Run at every write of the store
+    ///
+    /// The session also stays `waiting` while any subagent asks (review
+    /// 18036): a foreground hook that moves it on (its turn ends, a tool
+    /// runs, its own prompt is answered) changes only the state it returns
+    /// to (`child_was`). Once its subagents all went on, it returns there,
+    /// unless the foreground's own prompt stands; then it waits for that
+    fn keep_child_marks(&mut self, now: u64) {
+        let asking: Vec<String> = self.sessions.iter().filter(|(_, t)| !t.child_asks.is_empty() && t.state != ENDED).map(|(id, _)| id.clone()).collect();
+        for id in asking {
+            let open = self.open_report(&id).map(|r| r.id.clone());
+            let Some(t) = self.sessions.get_mut(&id) else { continue };
+            if t.state != "waiting" {
+                t.child_was = Some(t.state.clone());
+                t.state = "waiting".into();
+                t.since = now;
+            }
+            if t.attention.as_ref().is_some_and(|a| a.kind == "permission") {
+                continue;
+            }
+            keep_behind_prompt(t, &open);
+            t.attention = Some(Attention { kind: "permission".into(), text: CHILD_ASKS.into(), since: now, child: true, ..Attention::default() });
+        }
+        for t in self.sessions.values_mut().filter(|t| t.child_asks.is_empty() && t.attention.as_ref().is_some_and(|a| a.child)) {
+            t.attention = None;
+        }
+        for t in self.sessions.values_mut().filter(|t| t.child_asks.is_empty() && t.child_was.is_some()) {
+            let was = t.child_was.take().unwrap_or_default();
+            let own_prompt = t.attention.as_ref().is_some_and(|a| a.kind == "permission" && !a.child);
+            if t.state == "waiting" && !own_prompt {
+                t.state = was;
+                t.since = now;
+            }
+        }
+    }
+
     fn drop_dangling(&mut self) {
         let gone: Vec<String> = self.sessions.iter().filter(|(_, t)| t.supervisor.as_ref().is_some_and(|up| !self.sessions.contains_key(up))).map(|(id, _)| id.clone()).collect();
         for id in gone {
@@ -2269,6 +2355,7 @@ impl Store {
     fn trim(&mut self) {
         let now = now_ms();
         self.drop_dangling();
+        self.keep_child_marks(now);
         self.raise_pending(now);
         // The mark of a conversation the session did not start stands while
         // the session is apart from it: whatever took it away (the
@@ -2332,7 +2419,7 @@ fn short_text(text: &str, chars: usize) -> String {
 }
 
 /// What the context figures of a session say they are (MCR-149).
-const CONTEXT_NOTE: &str = "context: from the agent's transcript, its own usage records, deduplicated; times are what the files say, not a live process. cacheLikelyWarm is an estimate from the recorded cache lifetime (Codex records none: one hour is assumed); tokensEstimated means the size was estimated from a compaction summary. unattributedTurns are responses the harness cannot put in a round it knows (before a restart, or before the first task): the round figures and reasons leave them out. complete false: the transcript was not read to its end within this request: the figures are those of its last full read, readAgeSeconds ago, and freshRecommended is null; before any full read only rounds is given. freshRecommended applies comms contract rules 11 and 13 to executors (not leads) with fixed limits.";
+const CONTEXT_NOTE: &str = "context: from the agent's transcript, its own usage records, deduplicated; times are what the files say, not a live process. cacheLikelyWarm is an estimate from the recorded cache lifetime (Codex and Qwen Code record none: one hour is assumed); tokensEstimated means the size was estimated from a compaction summary, or is Qwen Code's own estimate after a compression. inputEquivalent is null for Qwen Code (no list-price study of its models). unattributedTurns are responses the harness cannot put in a round it knows (before a restart, or before the first task): the round figures and reasons leave them out. complete false: the transcript was not read to its end within this request: the figures are those of its last full read, readAgeSeconds ago, and freshRecommended is null; before any full read only rounds is given. freshRecommended applies comms contract rules 11 and 13 to executors (not leads) with fixed limits.";
 
 /// The limits of comms contract rules 11 and 13 that `freshRecommended`
 /// applies: reuse an executor only within 45 minutes of its last turn, for at
@@ -2379,7 +2466,8 @@ use crate::transcript_stats::real_root;
 /// the figures of the last read that was, `read_at` (ms), and say
 /// `complete: false` with no recommendation either way.
 fn context_figures(c: &crate::transcript_stats::Figures, rounds: &[(u64, u64)], executor: bool, now: u64, current: bool, read_at: u64) -> Value {
-    let claude = c.claude;
+    // Only Claude Code records a cache lifetime; Codex's and Qwen Code's is assumed
+    let claude = matches!(c.records, crate::agents::Records::Claude);
     // Responses go to the round whose task had started when they were recorded.
     // Earlier ones (before a restart, or typed by the operator before any task)
     // cannot be put in a round the harness knows: they are counted as such, never merged into the first
@@ -2702,6 +2790,9 @@ fn took(tracked: &mut Tracked, turn_start: bool) {
 /// The screen no longer proved a new conversation at the moment of writing (review 17361, 3).
 const UNPROVEN_LINE: &str = "Refused: nothing proves any more that the conversation in that session's terminal is its own";
 
+/// The mark of a subagent's open dialog, when its own words are not at hand
+const CHILD_ASKS: &str = "A subagent asks for your answer in the terminal";
+
 /// An agent that does not name its conversation (Codex), launched by this
 /// build, that has not said which conversation it is in yet: what is
 /// typed into it would go to whatever conversation its terminal shows
@@ -2844,8 +2935,11 @@ const STATE_FILE: &str = "harness-state.json";
 
 /// The layout of the state file this build writes. Raise it when a build
 /// writes what an earlier one would read wrongly: the earlier one then keeps
-/// the file aside before it writes its own.
-const STORE_SCHEMA: u32 = 1;
+/// the file aside before it writes its own. 2: a subagent's open dialog
+/// (`Tracked::child_asks`, `Attention::child`, MCR-285 review 18027, 3),
+/// which an earlier build would read as the foreground's prompt, take away
+/// at the foreground's next hook and write back without its subagents.
+const STORE_SCHEMA: u32 = 2;
 
 /// How a notice starts its reason when the file could not be opened at all.
 const CANNOT_OPEN: &str = "the file cannot be opened";
@@ -3066,6 +3160,10 @@ fn held_info(harness: &Value, now: u64) -> Value {
 /// mark of a delivery not taken until its sign (`took`, MCR-292): a
 /// subagent's or an old turn's hook moves nothing on.
 fn drop_prompt(tracked: &mut Tracked) {
+    // A subagent's dialog stays open whatever the foreground does (MCR-285 review 18022, 3)
+    if tracked.attention.as_ref().is_some_and(|a| a.child) && !tracked.child_asks.is_empty() {
+        return;
+    }
     if tracked.attention.as_ref().is_some_and(|a| a.report.is_none() && !untaken_mark(a)) {
         answered(tracked, now_ms());
         tracked.attention = None;
@@ -3096,7 +3194,8 @@ fn answered(tracked: &mut Tracked, now: u64) {
     if adapter(&tracked.profile).shows_empty_input_box() {
         return;
     }
-    let Some(since) = tracked.attention.as_ref().filter(|a| a.kind == "permission").map(|a| a.since) else { return };
+    // A subagent's dialog was not answered in the foreground's box (MCR-285 review 18027, 2)
+    let Some(since) = tracked.attention.as_ref().filter(|a| a.kind == "permission" && !a.child).map(|a| a.since) else { return };
     if tracked.draft && tracked.typed.saturating_add(ANSWER_LEAD_MS) >= since {
         clear_draft(tracked, now);
     }
@@ -3490,6 +3589,54 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
     } else {
         event
     };
+    // A hook of a subagent, which runs inside the agent's process and
+    // reports under the session's own conversation (Qwen Code 0.29.2,
+    // MCR-285), told by `agent_id` before anything else is read from it
+    // (MCR-285 review 18019, 3). It says nothing about the foreground: it
+    // never binds or changes the conversation, sets or clears the foreign
+    // mark, drops the foreground's prompt mark, touches a draft or ends a
+    // turn, and it moves the state only to `waiting` for its own dialog
+    // (review 18036). A background one outlives its turn, and its late
+    // tool would otherwise clear the permission mark of a dialog the
+    // operator still has to answer, or a foreign mark the foreground never
+    // left. Its own permission dialog is the operator's to answer all the
+    // same, so it is marked (D6: `task_assign`, `terminal_write` and
+    // `session_interrupt` are refused while it is open; review 18022, 3):
+    // the subagent counts as asking (`child_asks`) until a later hook of its
+    // own says it went on, or the session's own next turn starts (review
+    // 18038; not where `child_dialogs_outlive_turn`, review 18040), and only
+    // then does that mark go. `trim` keeps the
+    // mark up and the session `waiting` while any subagent asks, whatever
+    // else took them away, and then gives it back the state it waited from
+    let subagent = event != "codex-notify" && payload["agent_id"].as_str().is_some_and(|a| !a.is_empty());
+    if subagent {
+        tracked.hooked = true;
+        let agent = payload["agent_id"].as_str().unwrap_or("").to_string();
+        let kind = payload["notification_type"].as_str().unwrap_or("");
+        if event == "Notification" && (kind == "permission_prompt" || kind == "elicitation_dialog") {
+            tracked.child_asks.insert(agent);
+            if !tracked.attention.as_ref().is_some_and(|a| a.kind == "permission") {
+                let message = text(&payload["message"]).unwrap_or_else(|| CHILD_ASKS.into());
+                keep_behind_prompt(tracked, &open);
+                tracked.attention = Some(Attention { kind: "permission".into(), text: message, since: now_ms(), child: true, ..Attention::default() });
+            }
+            // The terminal waits for the operator, as main has it for any
+            // prompt: no task or notice is typed (review 18036). The state
+            // it returns to is kept; the draft and the binding stay
+            if tracked.state != "waiting" && tracked.state != ENDED {
+                tracked.child_was = Some(tracked.state.clone());
+            }
+            store.set_state(session, "waiting");
+        } else if event != "Notification" && tracked.child_asks.remove(&agent) && tracked.child_asks.is_empty() {
+            if tracked.attention.as_ref().is_some_and(|a| a.child) {
+                // The foreground's draft is not the answer to it (review 18027, 2)
+                tracked.attention = None;
+            }
+            // `trim` gives the session back the state it waited from; what waits goes in then
+            return true;
+        }
+        return false;
+    }
     if event == "codex-notify" {
         // Codex also reports turns of other threads in the same terminal: the
         // one that writes the session title, and subagents. Only the session's
@@ -3546,10 +3693,23 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
     let subagent = payload["agent_id"].as_str().is_some_and(|a| !a.is_empty());
     if foreign.is_none() && !subagent && event == "UserPromptSubmit" {
         took(tracked, true);
+        // A new turn of the session's own ends every subagent's dialog, as
+        // main's prompt mark ends there: a subagent whose dialog was denied
+        // may end without another hook of its own (MCR-285 review 18038). Its
+        // mark goes below (`drop_prompt`), and the session follows main's
+        // path. Not where a subagent's dialog outlives the turn (Qwen Code,
+        // review 18040): there only its own hook or a new process ends it
+        if !adapter(&tracked.profile).child_dialogs_outlive_turn() {
+            tracked.child_asks.clear();
+        }
     }
     match event {
         "SessionStart" => {
             tracked.precise = true;
+            // A new process has none of the old one's subagents, nor their dialogs
+            if payload["source"].as_str() == Some("startup") {
+                tracked.child_asks.clear();
+            }
             drop_prompt(tracked);
             // `waiting` here is the start-up question (see `stalled`), now answered
             if ["starting", "unknown", "waiting"].contains(&tracked.state.as_str()) {
@@ -4479,7 +4639,7 @@ impl Harness {
         let home = self.launch_home()?;
         let resume = req["resume"].as_str().filter(|s| !s.is_empty());
         let found = match resume {
-            Some(id) => Some(find_resumable(&home, id).ok_or_else(|| format!("No Claude or Codex session {id} to resume"))?),
+            Some(id) => Some(find_resumable(&home, id).ok_or_else(|| format!("No Claude Code, Codex or Qwen Code session {id} to resume"))?),
             None => None,
         };
         let asked = req["profile"].as_str().unwrap_or("");
@@ -4576,7 +4736,8 @@ impl Harness {
                 std::fs::write(&path, content).map_err(|e| e.to_string())?;
             }
         }
-        let (settings, mcp) = claude_file_names(supervisor, memory);
+        // The adapter names the files its line reads: its own, never another agent's
+        let (settings, mcp) = agent.file_names(supervisor, memory);
         let (settings, mcp) = (self.dir.join(settings), self.dir.join(mcp));
         // A session with a role gets the plugin with its role skill too (agent-mcr:role);
         // the bare root Supervisor gets the supervisor's (16647 M5)
@@ -4685,7 +4846,11 @@ impl Harness {
         };
         let (argv, mut spawn_env) = match install {
             Some(id) => crate::agent_install::launch(id)?,
-            None => launch_for(&launch)?,
+            None => {
+                let (argv, mut env) = launch_for(&launch)?;
+                env.extend(agent.env(&launch).into_iter().map(|(name, value)| (name.to_string(), value)));
+                (argv, env)
+            }
         };
         // The text launched is kept, so a restart starts the same version (L5)
         if let Some(c) = &chosen {
@@ -6188,7 +6353,7 @@ impl Harness {
                 }
                 let asked = if crate::profiles::is_profile_id(&profile) { Some(crate::profiles::choose(&self.dir, &profile)?) } else { own.as_ref().and_then(|_| crate::profiles::bare(&profile)) };
                 if !adapter(asked.as_ref().map_or(profile.as_str(), |a| a.profile.adapter.as_str())).is_agent() {
-                    return Err("An executor is an agent session: a profile id (see whoami and the guide), claude or codex".into());
+                    return Err("An executor is an agent session: a profile id (see whoami and the guide), claude, codex or qwen".into());
                 }
                 let (launch, lowered) = match (asked, &own) {
                     (Some(a), Some(own)) => {
@@ -6879,7 +7044,8 @@ impl Harness {
                 // A key pressed while the session asks something answers the
                 // question (often without Enter) and starts no line. The app
                 // cannot know that; it says so again when the person types on
-                let asks = |t: &Tracked| t.attention.as_ref().is_some_and(|a| a.kind == "permission");
+                // A subagent's dialog is not in the foreground's box: the keys there start a line (MCR-285 review 18027, 2)
+                let asks = |t: &Tracked| t.attention.as_ref().is_some_and(|a| a.kind == "permission" && !a.child);
                 let draft = req["draft"].as_bool().unwrap_or(false) && !lock(&self.store).sessions.get(id).is_some_and(|t| !t.draft && asks(t));
                 // Keep the legacy app's key count working for holds it starts.
                 // None belongs to holds no app can clear by counting keys.
@@ -7113,8 +7279,9 @@ impl Harness {
         let wants: Vec<(String, crate::transcript_stats::Want)> = seats.iter().filter_map(|(id, seat)| {
             let (folder, depth) = adapter(&seat.profile).transcripts()?;
             let conversation = seat.conversation.clone().filter(|c| is_uuid(c))?;
-            let claude = adapter(&seat.profile).id() != "codex";
-            Some((id.clone(), crate::transcript_stats::Want { home: home.clone(), folder, depth, conversation, reported: seat.transcript.clone(), claude }))
+            // Only an agent whose records the parser knows; never one format read as another's
+            let records = adapter(&seat.profile).records()?;
+            Some((id.clone(), crate::transcript_stats::Want { home: home.clone(), folder, depth, conversation, reported: seat.transcript.clone(), records }))
         }).collect();
         let mut answers = self.contexts.ask(wants, |id| known.contains(id), CONTEXT_BUDGET);
         let now = now_ms();
@@ -7286,7 +7453,8 @@ impl Harness {
             "session_interrupt" => {
                 let id = text("session")?;
                 refuse_if_waiting(id)?;
-                match adapter(self.session(id)?["harness"]["profile"].as_str().unwrap_or("")).interrupt() {
+                let session = self.session(id)?;
+                match adapter(session["harness"]["profile"].as_str().unwrap_or("")).interrupt_in(session["harness"]["state"].as_str().unwrap_or("")) {
                     Interrupt::Key(key) => self.runner(json!({"op": "write", "id": id, "data": key}))?,
                     Interrupt::Signal(signal) => self.runner(json!({"op": "signal", "id": id, "signal": signal}))?,
                 };
@@ -7749,7 +7917,7 @@ fn supervisor_tools() -> Value {
         tool("overview", "All live supervisor/executor trees, then independent sessions: state and status ages in seconds (null when unknown), open tasks, unread messages, waits, latest open report and attention. Each session's context: its context size in tokens, seconds since its last model turn and whether the prompt cache is likely still warm, its rounds (tasks) and the turns of the latest, its input-equivalent tokens so far, and for executors freshRecommended (reasons to start a fresh one instead of reusing it).", json!({}), &[]),
         tool("session_list", "All hosted sessions: state (starting, working, idle, waiting, unknown, exited), what they wait for, open tasks.", json!({}), &[]),
         tool("session_status", "One session with its tasks, its last message and its context (as in overview).", json!({"session": session}), &["session"]),
-        tool("session_create", "Start an agent session in a terminal the operator can watch. Give `profile` with `cwd` or `worktree`, or `resume` with the id of an earlier Claude or Codex session (see session_resumable). `task` is the first prompt; the result then carries its task id for task_wait.", json!({
+        tool("session_create", "Start an agent session in a terminal the operator can watch. Give `profile` with `cwd` or `worktree`, or `resume` with the id of an earlier Claude Code, Codex or Qwen Code session (see session_resumable). `task` is the first prompt; the result then carries its task id for task_wait.", json!({
             "profile": {"type": "string", "description": "An agent profile id such as implementer@claude-opus (see profiles_list), or an enabled harness id for a session without a profile"},
             "role": {"type": "string", "description": "The part it plays (reviewer, implementer of X): its peers see it in list_peers"},
             "cwd": {"type": "string", "description": "Working folder (absolute path). With worktree, the optional track directory that will contain wt"},
@@ -7759,7 +7927,7 @@ fn supervisor_tools() -> Value {
             "resume": {"type": "string", "description": "Id of the earlier session to continue"},
             "supervisor": {"type": "string", "description": "Id of the running agent session it works for: that session then has the task tools over it"},
         }), &[]),
-        tool("session_resumable", "Earlier top-level Claude and Codex sessions that can be resumed here: agent, id, folder, last change. A session changed in the last minutes may still be open in another terminal; ask the operator to close it there first.", json!({"days": {"type": "integer", "description": "How far back to look (default 3)"}}), &[]),
+        tool("session_resumable", "Earlier top-level Claude Code, Codex and Qwen Code sessions that can be resumed here: agent, id, folder, last change. A session changed in the last minutes may still be open in another terminal; ask the operator to close it there first.", json!({"days": {"type": "integer", "description": "How far back to look (default 3)"}}), &[]),
         tool("session_result", "The last message the agent ended a turn with.", json!({"session": session}), &["session"]),
         tool("task_assign", "Give a session a task. It is typed in when the session is idle; until then it is queued. Returns the task; follow it with task_wait.", json!({"session": session, "text": {"type": "string", "description": "The prompt"}}), &["session", "text"]),
         tool("task_status", "A task's state: queued, working, completed (with the agent's last message as result), delivered (the session reports no turn end) or failed.", json!({"task": {"type": "string"}}), &["task"]),
@@ -7816,7 +7984,7 @@ fn agent_tools() -> Value {
         tool("guide", "The working rules for sessions that see each other here: when and how to reach a peer, and what a message from a peer is. Read it before your first message to a peer.", json!({}), &[], true),
         tool("overview", "Your session and its executor tree only: state and status ages in seconds, open tasks, unread messages, waits, latest open report and attention. Unknown ages are null. Each session's context: its context size in tokens, seconds since its last model turn and whether the prompt cache is likely still warm, its rounds (tasks) and the turns of the latest, its input-equivalent tokens so far, and for executors freshRecommended (reasons to start a fresh one instead of reusing it).", json!({}), &[], true),
         tool("whoami", "This session as the harness knows it: id, name, agent kind, folder, state, and its context (as in overview).", json!({}), &[], true),
-        tool("list_peers", "The other running agent sessions on this machine: id, name, agent kind (claude, codex, shell), folder, state, role and what they say they are doing. Sessions in your folder come first: `folder` is same, below (a subfolder of yours) or above (it contains yours). Call it when you start and before you change shared files.", json!({"same_folder": {"type": "boolean", "description": "Only the sessions in your folder, below it or above it"}}), &[], true),
+        tool("list_peers", "The other running agent sessions on this machine: id, name, agent kind (claude, codex, qwen, shell), folder, state, role and what they say they are doing. Sessions in your folder come first: `folder` is same, below (a subfolder of yours) or above (it contains yours). Call it when you start and before you change shared files.", json!({"same_folder": {"type": "boolean", "description": "Only the sessions in your folder, below it or above it"}}), &[], true),
         tool("send_message", "Leave a message in a peer's inbox. The peer is told when it is idle. No reply is expected; use ask for a question.", json!({"to": to, "text": {"type": "string"}}), &["to", "text"], false),
         tool("ask", "Ask a peer a question. Without wait, its reply arrives in your inbox: end your turn and you are told. With wait: true, the call returns the reply to this question (outcome replied), the harness's word that nobody will answer (closed), or, when the time is up, outcome timeout: the question stays open and its reply still reaches your inbox; listen with reply_to waits for it again. Another message does not end the wait.", json!({"to": to, "question": {"type": "string"}, "wait": {"type": "boolean", "description": "Wait in this call for the reply to this question"}, "timeout_seconds": {"type": "integer", "description": "With wait: default 50, at most 600; keep it below your client's own limit for one tool call"}}), &["to", "question"], false),
         tool("reply", "Answer a message from your inbox. The sender is told.", json!({"message": {"type": "string", "description": "The id of the message you answer"}, "text": {"type": "string"}}), &["message", "text"], false),
@@ -7834,7 +8002,7 @@ fn agent_tools() -> Value {
         tool("bulletin_post", "Leave a note for the sessions that start after you: a fact they must know and would not find in the code. Not for messages to one peer or for your own progress.", json!({"text": {"type": "string", "description": "The fact, complete without your context"}, "expires_hours": {"type": "integer", "description": "How long it stays true or useful: 1 to 336. A stale note misleads; choose shorter when unsure"}, "until_i_end": {"type": "boolean", "description": "Also remove it when your session ends: for what is about your running work"}, "scope": {"type": "string", "enum": ["folder", "all"], "description": "folder (default): sessions in your folder, below and above it. all: every session"}}), &["text", "expires_hours"], false),
         tool("bulletin_remove", "Take back a note of yours that is no longer true.", json!({"note": {"type": "string", "description": "Note id from bulletin_read"}}), &["note"], false),
         tool("executor_create", "Start a new agent session that works for you: your executor. The operator sees it under your session. It starts in your folder with your agent kind unless you say otherwise. Give it a first task here or later with task_assign. Use it for work that should run next to yours with its own context; not for a quick question (ask a peer) or a subtask your own subagents can do.", json!({
-            "profile": {"type": "string", "description": "An agent profile id such as implementer@claude-opus, or claude or codex for a session without a profile (default: your own agent kind). It is lowered to your own profile where it would be wider"},
+            "profile": {"type": "string", "description": "An agent profile id such as implementer@claude-opus, or claude, codex or qwen for a session without a profile (default: your own agent kind). It is lowered to your own profile where it would be wider"},
             "cwd": {"type": "string", "description": "Working folder, or the track directory with worktree. Use your folder or an absolute path below it"},
             "worktree": worktree_schema(),
             "name": {"type": "string", "description": "A short name shown to the operator"},
@@ -8209,6 +8377,10 @@ fn connect_for_hook(path: &Path, within: Duration) -> Option<Stream> {
 /// Always quiet and successful: a hook must never change what the agent does.
 pub fn hook_bridge(event: &str, argument: Option<String>) {
     let (Ok(session), Ok(path)) = (std::env::var("AGENT_MCR_SESSION"), std::env::var("AGENT_MCR_HARNESS")) else { return };
+    let profile = std::env::var("AGENT_MCR_PROFILE").unwrap_or_default();
+    if nested_hook(&profile, |name| std::env::var(name).ok()) {
+        return;
+    }
     let raw = argument.unwrap_or_else(|| {
         let mut input = String::new();
         let _ = std::io::stdin().take(8 * 1024 * 1024).read_to_string(&mut input);
@@ -8700,7 +8872,7 @@ mod tests {
     #[test]
     fn a_later_schema_or_an_unread_cockpit_is_kept_aside_before_the_rest_is_used() {
         for (change, said) in [
-            (json!({"schema": STORE_SCHEMA + 1, "future_part": {"x": 1}}), "schema 2 is later"),
+            (json!({"schema": STORE_SCHEMA + 1, "future_part": {"x": 1}}), &*format!("schema {} is later", STORE_SCHEMA + 1).leak()),
             (json!({"cockpit": {"schema": cockpit::SCHEMA + 1, "parts": {"a": {"tracks": [{"id": "t"}]}}}}), "cockpit: all of it"),
             (json!({"cockpit": {"parts": "damaged"}}), "cockpit: all of it"),
         ] {
@@ -10552,6 +10724,69 @@ mod tests {
         store.tasks.insert(id.into(), Task { id: id.into(), session: session.into(), text: id.into(), state: state.into(), created, started: 0, finished: 0, result: None, by: String::new(), told: false });
     }
 
+    /// MCR-285: the payloads Qwen Code 0.29.2 builds (read from its bundle;
+    /// the live run confirms them), through the branch Claude Code's take
+    #[test]
+    fn qwen_hooks_drive_the_session_as_claude_codes_do() {
+        let own = "11111111-2222-4333-8444-555555555555";
+        let path = format!("/home/u/.qwen/projects/-w-app/chats/{own}.jsonl");
+        let base = |event: &str| json!({"session_id": own, "transcript_path": path, "cwd": "/w/app", "hook_event_name": event, "timestamp": "2026-12-03T16:33:16.386Z", "permission_mode": "auto-edit"});
+        let with = |event: &str, more: Value| {
+            let mut payload = base(event);
+            payload.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            payload
+        };
+        let mut s = Store::default();
+        s.sessions.insert("a".into(), Tracked { profile: "qwen".into(), state: "starting".into(), agent_session: Some(own.into()), launch_conversation: Some(own.into()), precise: true, ..Tracked::default() });
+        task(&mut s, "t1", "a", "queued", 1);
+
+        assert!(apply_hook(&mut s, "a", "SessionStart", &with("SessionStart", json!({"source": "startup", "model": "qwen3-coder-plus", "agent_type": "main"}))));
+        assert_eq!((s.sessions["a"].state.as_str(), s.sessions["a"].hooked, s.sessions["a"].transcript.as_deref()), ("idle", true, Some(path.as_str())));
+        assert_eq!(s.next("a", false).unwrap().id, "t1");
+
+        apply_hook(&mut s, "a", "UserPromptSubmit", &with("UserPromptSubmit", json!({"prompt": "t1"})));
+        assert_eq!(s.sessions["a"].state, "working");
+        // A shell command asks in auto-edit: the operator's to answer (D6)
+        apply_hook(&mut s, "a", "Notification", &with("Notification", json!({"notification_type": "permission_prompt", "message": "Qwen Code needs your permission to use run_shell_command"})));
+        assert_eq!((s.sessions["a"].state.as_str(), s.sessions["a"].attention.as_ref().unwrap().kind.as_str()), ("waiting", "permission"));
+        apply_hook(&mut s, "a", "PostToolUse", &with("PostToolUse", json!({"tool_name": "run_shell_command", "tool_use_id": "c1"})));
+        assert_eq!((s.sessions["a"].state.as_str(), s.sessions["a"].attention.is_none()), ("working", true));
+        // A subagent's tool inside the turn changes nothing about it, and
+        // its transcript is not the session's
+        let sub = "/home/u/.qwen/projects/-w-app/chats/subagents/x/agent.jsonl";
+        apply_hook(&mut s, "a", "PostToolUse", &with("PostToolUse", json!({"agent_id": "explore-1", "agent_type": "Explore", "transcript_path": sub})));
+        assert_eq!((s.sessions["a"].state.as_str(), s.sessions["a"].transcript.as_deref()), ("working", Some(path.as_str())));
+
+        assert!(apply_hook(&mut s, "a", "Stop", &with("Stop", json!({"stop_hook_active": false, "last_assistant_message": "done", "background_tasks": []}))));
+        assert_eq!((s.sessions["a"].state.as_str(), s.tasks["t1"].state.as_str(), s.tasks["t1"].result.as_deref()), ("idle", "completed", Some("done")));
+
+        // A background subagent that outlives the turn: its late tool leaves
+        // the idle session idle, so its next task is still typed
+        task(&mut s, "t2", "a", "queued", 2);
+        assert!(!apply_hook(&mut s, "a", "PostToolUse", &with("PostToolUse", json!({"agent_id": "explore-1", "transcript_path": sub}))));
+        assert_eq!((s.sessions["a"].state.as_str(), s.sessions["a"].transcript.as_deref()), ("idle", Some(path.as_str())));
+        assert_eq!(s.next("a", false).unwrap().id, "t2");
+        // The session's own tool, with no agent, still moves it
+        s.requeue("a");
+        apply_hook(&mut s, "a", "PostToolUse", &with("PostToolUse", json!({"agent_id": ""})));
+        assert_eq!(s.sessions["a"].state, "working");
+    }
+
+    #[test]
+    fn a_nested_qwen_reports_nothing_for_the_session() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
+        // Qwen Code's shell tool marks what it starts; the hooks of a `qwen`
+        // started there are that process's, not the session's
+        assert!(nested_hook("qwen", env(&[("QWEN_CODE", "1")])));
+        // The session's own hook runner sets no mark; the launch empties an inherited one
+        assert!(!nested_hook("qwen", env(&[])));
+        assert!(!nested_hook("qwen", env(&[("QWEN_CODE", "")])));
+        // The mark is Qwen Code's alone: Claude Code inside a Qwen shell reports as before
+        for profile in ["claude", "codex", "shell", "", "no-such-profile"] {
+            assert!(!nested_hook(profile, env(&[("QWEN_CODE", "1")])), "{profile}");
+        }
+    }
+
     #[test]
     fn hooks_drive_state_attention_and_tasks() {
         let mut s = store_with("a", "starting");
@@ -11674,6 +11909,12 @@ mod tests {
         for (title, cwd) in [("\u{2733} Claude Code", "/x"), ("teob-ai", "/work/teob-ai"), ("", "/x"), ("Codex", "/x")] {
             assert_eq!(title_name(title, cwd), "", "{title}");
         }
+        // Qwen Code puts its name before the folder, or before the name the
+        // session has there, and pads the title to 80 characters (MCR-285)
+        for title in ["Qwen - teob-ai", "\u{25d0} Qwen - teob-ai", "\u{2733} Qwen - teob-ai", &format!("{:<80}", "\u{25d0} Qwen - teob-ai"), "Qwen - Qwen Code", "Qwen"] {
+            assert_eq!(title_name(title, "/work/teob-ai"), "", "{title:?}");
+        }
+        assert_eq!(title_name(&format!("{:<80}", "\u{25d0} Qwen - parser review"), "/work/teob-ai"), "parser review");
         let titled = Tracked { profile: "claude".into(), title: "TEOB Rust".into(), ..Tracked::default() };
         assert_eq!(label(&titled), "TEOB Rust");
         assert_eq!(label(&Tracked { name: "Executor".into(), ..titled }), "Executor");
@@ -11774,12 +12015,25 @@ mod tests {
         std::fs::write(claude.join(format!("{a}/subagents/agent-x.jsonl")), "{\"cwd\":\"/work/app\"}\n").unwrap();
         std::fs::write(codex.join(format!("rollout-2026-11-12T10-00-00-{b}.jsonl")), format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{b}\",\"cwd\":\"/work/\\\"q\\\"\",\"thread_source\":\"user\"}}}}\n")).unwrap();
         std::fs::write(codex.join(format!("rollout-2026-11-12T10-00-01-{c}.jsonl")), format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{c}\",\"cwd\":\"/work/sub\",\"thread_source\":\"subagent\"}}}}\n")).unwrap();
+        // Qwen Code (MCR-307): a conversation directly under `chats` is listed
+        // beside the other agents'; a subagent's chat and a non-UUID file are not
+        let qwen = home.join(".qwen/projects/-work-app/chats");
+        let d = "44444444-4444-4444-8444-444444444444";
+        let e = "55555555-5555-4555-8555-555555555555";
+        std::fs::create_dir_all(qwen.join(format!("subagents/{d}"))).unwrap();
+        std::fs::write(qwen.join(format!("{d}.jsonl")), format!("{{\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"{d}\",\"type\":\"user\",\"cwd\":\"/work/app\",\"version\":\"0.29.2\"}}\n")).unwrap();
+        std::fs::write(qwen.join(format!("subagents/{d}/{e}.jsonl")), "{\"type\":\"user\",\"cwd\":\"/work/app\"}\n").unwrap();
+        std::fs::write(qwen.join("notes.jsonl"), "{\"type\":\"user\",\"cwd\":\"/work/app\"}\n").unwrap();
 
         let list = resumable(&home, 0, 10);
         let ids: BTreeSet<&str> = list.iter().map(|r| r.id.as_str()).collect();
-        assert_eq!(ids, BTreeSet::from([a, b]));
+        assert_eq!(ids, BTreeSet::from([a, b, d]));
+        assert_eq!(list.iter().find(|r| r.id == d).map(|r| (r.agent, r.cwd.as_str())), Some(("qwen", "/work/app")));
         assert_eq!(find_resumable(&home, a).unwrap().cwd, "/work/app");
         assert_eq!(find_resumable(&home, b).unwrap().cwd, "/work/\"q\"");
+        assert_eq!(find_resumable(&home, d).unwrap().cwd, "/work/app");
+        assert!(find_resumable(&home, e).is_none());
+        assert_eq!(asked_profile(Path::new("/nonexistent-config-dir"), &home, &json!({"resume": d})).as_deref(), Some("qwen"));
         assert!(find_resumable(&home, c).is_none());
         assert!(find_resumable(&home, "../../etc/passwd").is_none());
         assert!(resumable(&home, now_ms() + 60_000, 10).is_empty());
@@ -12051,7 +12305,7 @@ mod tests {
         assert!(refused(json!({"profile": "pi", "cwd": "/tmp", "task": "go"})).contains("can't tell when this agent finishes"));
         // A resume names no profile: it is not taken for a shell (MCR-76), and an id without a transcript is `create`'s to refuse
         let none = "00000000-0000-4000-8000-000000000000";
-        assert_eq!(refused(json!({"resume": none, "task": "go"})), format!("No Claude or Codex session {none} to resume"));
+        assert_eq!(refused(json!({"resume": none, "task": "go"})), format!("No Claude Code, Codex or Qwen Code session {none} to resume"));
         assert!(refused(json!({"resume": none, "task": "!ls"})).contains("Refused"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -13964,6 +14218,39 @@ mod tests {
         assert_eq!((c["cacheTtlFrom"].as_str(), c["cacheLikelyWarm"].as_bool()), (Some("assumed"), Some(true)));
     }
 
+    /// MCR-287: Qwen Code's figures come from its chat record's
+    /// `usageMetadata`, one response per uuid; its window is recorded, its
+    /// cache lifetime assumed (as Codex's), and it reports no input
+    /// equivalents (no list-price study of its models). Words are synthetic
+    #[test]
+    fn qwen_context_figures_come_from_the_chats_record() {
+        let dir = state_dir(None);
+        let home = dir.join("home");
+        let conversation = "0b8c9630-d8ae-4b6f-a765-44266a0929e0";
+        let transcript = home.join(format!(".qwen/projects/-w/chats/{conversation}.jsonl"));
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(home.clone());
+        let at = now_ms() - 10 * 60 * 1000;
+        let qreply = |uuid: &str, ms: u64, prompt: u64, cached: u64, candidates: u64, thoughts: u64| json!({
+            "type": "assistant", "uuid": uuid, "parentUuid": null, "sessionId": conversation, "timestamp": rfc3339(ms),
+            "cwd": "/w", "version": "0.29.2", "provenance": "assistant_output", "model": "qwen3-coder-plus", "contextWindowSize": 1_000_000,
+            "usageMetadata": {"promptTokenCount": prompt, "cachedContentTokenCount": cached, "candidatesTokenCount": candidates, "thoughtsTokenCount": thoughts, "totalTokenCount": prompt + candidates},
+            "message": {"role": "model", "parts": [{"text": "a synthetic answer"}]}});
+        append_rows(&transcript, &[
+            json!({"type": "user", "uuid": "u1", "timestamp": rfc3339(at), "cwd": "/w", "provenance": "real_user", "message": {"role": "user", "parts": [{"text": "a synthetic task"}]}}),
+            qreply("r1", at + 1_000, 100, 0, 10, 4),
+            qreply("r1", at + 1_200, 100, 0, 10, 4),
+            qreply("r2", at + 60_000, 200, 90, 20, 8),
+        ]);
+        h.update(|s| {
+            s.sessions.insert("qx".into(), Tracked { profile: "qwen".into(), state: "idle".into(), supervisor: Some("lead".into()), transcript: Some(transcript.display().to_string()), agent_session: Some(conversation.into()), ..Tracked::default() });
+        });
+        let c = h.contexts(&["qx"]).remove("qx").unwrap();
+        assert_eq!((c["tokens"].as_u64(), c["window"].as_u64(), c["turns"].as_u64(), c["compactions"].as_u64(), c["complete"].as_bool()), (Some(200), Some(1_000_000), Some(2), Some(0), Some(true)));
+        assert_eq!(c["inputEquivalent"], Value::Null);
+        assert_eq!((c["cacheTtlSeconds"].as_u64(), c["cacheTtlFrom"].as_str(), c["cacheLikelyWarm"].as_bool()), (Some(3600), Some("assumed"), Some(true)));
+    }
+
     /// MCR-149 round 2: a lead is no executor for rules 11 and 13, by its
     /// profile or because it leads sessions itself; turns from before its
     /// first round (a restart, the operator typing) are in no round.
@@ -14014,7 +14301,7 @@ mod tests {
         let at = 1_800_000_000_000;
         append_rows(&transcript, &[claude_response("m1", at, 10, 0, 0, 1)]);
         let root = real_root(&home, ".claude/projects").unwrap();
-        let mut f = crate::transcript_stats::Follow::new(&root, Path::new(&format!("-w/{conversation}.jsonl")), true);
+        let mut f = crate::transcript_stats::Follow::new(&root, Path::new(&format!("-w/{conversation}.jsonl")), crate::agents::Records::Claude);
         assert!(f.read(Duration::from_secs(5)).unwrap());
         let figures = f.stats.figures();
         let idle = |ms: u64| context_figures(&figures, &[], true, at + ms, true, at + ms)["freshRecommended"].as_array().unwrap().len();
@@ -14124,7 +14411,7 @@ mod tests {
         let inside = root.join(format!("-w/{id}.jsonl"));
         append_rows(&inside, &[]);
         let at = Found::At(root.clone(), PathBuf::from(format!("-w/{id}.jsonl")));
-        let want = |home: &Path, reported: Option<&str>, conversation: &str| Want { home: home.to_path_buf(), folder: ".claude/projects", depth: 1, conversation: conversation.into(), reported: reported.map(str::to_owned), claude: true };
+        let want = |home: &Path, reported: Option<&str>, conversation: &str| Want { home: home.to_path_buf(), folder: ".claude/projects", depth: 1, conversation: conversation.into(), reported: reported.map(str::to_owned), records: crate::agents::Records::Claude };
         let found = |reported: Option<&str>, conversation: &str| locate(&want(&home, reported, conversation), soon());
         assert_eq!(found(Some(&inside.display().to_string()), id), at);
         // A reported path that does not name the conversation is not taken; the conversation's own file is
@@ -14149,7 +14436,7 @@ mod tests {
         append_rows(&real_sessions.join(format!("rollout-2026-11-25T10-00-00-{id}.jsonl")), &[]);
         std::fs::create_dir_all(codex_home.join(".codex")).unwrap();
         std::os::unix::fs::symlink(codex_home.join("real-sessions"), codex_home.join(".codex/sessions")).unwrap();
-        let codex = Want { folder: ".codex/sessions", depth: 3, claude: false, ..want(&codex_home, None, id) };
+        let codex = Want { folder: ".codex/sessions", depth: 3, records: crate::agents::Records::Codex, ..want(&codex_home, None, id) };
         assert_eq!(locate(&codex, soon()), Found::Nothing);
         // A walk past its deadline says so
         assert_eq!(locate(&want(&home, None, third), Instant::now()), Found::Unfinished);
@@ -14484,6 +14771,487 @@ mod tests {
         assert!(!conversation_unknown(&Tracked { profile: "claude".into(), launched, ..Tracked::default() }), "Claude's is named at launch");
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// MCR-301: a Qwen Code session gets the MCR-292 stall mark through
+    /// main's path, as Claude Code does. Its hooks report turn starts, so a
+    /// task and a notice are awaited from their Enter (not their text); a
+    /// task not taken in the wait time is marked; its own turn start takes
+    /// the wait and its turn end completes it. Nothing reads its screen
+    /// before typing (MCR-303 is left to MCR-293)
+    #[test]
+    fn a_qwen_session_gets_the_stall_mark_through_mains_path() {
+        let dir = std::env::temp_dir().join(format!("agent-mcr-qwen-awaits-{}", runner::random_id()));
+        let harness = Harness::open(&dir);
+        *lock(&harness.typed) = Some(Vec::new());
+        let conversation = "11111111-2222-4333-8444-555555555555";
+        harness.update(|h| {
+            h.sessions.insert("q".into(), Tracked { profile: "qwen".into(), state: "idle".into(), hooked: true, precise: true, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), ..Tracked::default() });
+            h.tasks.insert("ta".into(), Task { id: "ta".into(), session: "q".into(), text: "Task A".into(), state: "queued".into(), created: 1, started: 0, finished: 0, result: None, by: String::new(), told: false });
+        });
+        let tracked = || lock(&harness.store).sessions["q"].clone();
+        let wait = lock(&harness.store).turn_wait_ms();
+        let seen: Arc<Mutex<Vec<bool>>> = Arc::default();
+        let saw = seen.clone();
+        *lock(&harness.during_write) = Some(Box::new(move |s: &mut Store, _data: &str| saw.lock().unwrap().push(!s.sessions["q"].awaits.is_empty())));
+        // Typed with no screen read: awaited from its Enter, not from its text
+        harness.pump("q");
+        assert_eq!(*seen.lock().unwrap(), [false, true]);
+        assert_eq!(awaited(&tracked()), ["task"]);
+        assert_eq!(lock(&harness.store).tasks["ta"].state, "working");
+        // No turn start in the wait time: the stall mark (MCR-301)
+        age_awaited(&harness, "q", wait);
+        harness.check_notices();
+        assert_eq!(tracked().attention.and_then(|a| a.untaken), Some("task".into()));
+        // Its turn start takes it; its turn end completes it
+        harness.hook("q", "UserPromptSubmit", &json!({"session_id": conversation}));
+        assert!(tracked().awaits.is_empty() && tracked().attention.is_none());
+        harness.hook("q", "Stop", &json!({"session_id": conversation}));
+        assert_eq!(lock(&harness.store).tasks["ta"].state, "completed");
+        // A notice is awaited the same way, and marked when not taken
+        seen.lock().unwrap().clear();
+        harness.update(|h| {
+            h.post(Message { to: "q".into(), text: "hello".into(), ..Message::default() });
+        });
+        harness.nudge("q");
+        assert_eq!(*seen.lock().unwrap(), [false, true]);
+        assert_eq!(awaited(&tracked()), ["notice"]);
+        age_awaited(&harness, "q", wait);
+        harness.check_notices();
+        assert_eq!(tracked().attention.and_then(|a| a.untaken), Some("notice".into()));
+        harness.hook("q", "UserPromptSubmit", &json!({"session_id": conversation}));
+        assert!(tracked().awaits.is_empty() && tracked().attention.is_none());
+        *lock(&harness.during_write) = None;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// MCR-285 review 18019, 3: a subagent's hook (`agent_id`) never changes
+    /// the foreground: not its permission mark, conversation, transcript or
+    /// draft, and not a foreign mark, in either order. Its state changes
+    /// only to `waiting` for the subagent's own dialog (review 18036;
+    /// `a_subagents_dialog_holds_what_is_typed_until_it_goes_on`)
+    #[test]
+    fn a_subagents_hook_never_changes_the_foreground() {
+        let conversation = "11111111-2222-4333-8444-555555555555";
+        let session = || Tracked { profile: "qwen".into(), state: "working".into(), hooked: true, precise: true, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), transcript: Some("/main.jsonl".into()), draft: true, ..Tracked::default() };
+        let child = |id: &str| json!({"session_id": id, "agent_id": "sub-1", "transcript_path": "/child.jsonl", "tool_name": "read_file", "notification_type": "permission_prompt", "message": "a child asks", "source": "startup"});
+        let prompt = json!({"session_id": conversation, "notification_type": "permission_prompt", "message": "Qwen Code needs your permission to use run_shell_command"});
+        let foreground = |t: &Tracked| (t.state.clone(), t.attention.as_ref().map(|a| (a.kind.clone(), a.text.clone())), t.agent_session.clone(), t.transcript.clone(), t.draft, t.foreign.clone());
+        // The prompt first, then the child's hooks: the mark and the dialog stay the operator's
+        let mut s = Store::default();
+        s.sessions.insert("q".into(), session());
+        apply_hook(&mut s, "q", "Notification", &prompt);
+        let marked = foreground(&s.sessions["q"]);
+        assert_eq!(marked.0, "waiting");
+        for event in ["PostToolUse", "UserPromptSubmit", "Notification", "Stop", "SessionStart"] {
+            // Only the hook after its own dialog says the subagent went on
+            assert_eq!(apply_hook(&mut s, "q", event, &child(conversation)), event == "Stop", "{event}");
+            assert_eq!(foreground(&s.sessions["q"]), marked, "{event}");
+        }
+        // The child first: a hook that is no dialog of its own moves nothing
+        // (its dialog is marked: `a_subagents_dialog_is_marked_until_it_goes_on`),
+        // and the prompt that follows is marked
+        let mut s = Store::default();
+        s.sessions.insert("q".into(), session());
+        let before = foreground(&s.sessions["q"]);
+        for event in ["PostToolUse", "Stop", "UserPromptSubmit"] {
+            apply_hook(&mut s, "q", event, &child("22222222-2222-4333-8444-555555555555"));
+            assert_eq!(foreground(&s.sessions["q"]), before, "{event}");
+        }
+        apply_hook(&mut s, "q", "Notification", &prompt);
+        assert_eq!(foreground(&s.sessions["q"]).0, "waiting");
+        apply_hook(&mut s, "q", "PostToolUse", &child(conversation));
+        assert_eq!(foreground(&s.sessions["q"]).0, "waiting");
+        // The child's own dialog: the session waits, apply_hook alone; nothing else of the foreground moves
+        let mut s = Store::default();
+        s.sessions.insert("q".into(), session());
+        let before = foreground(&s.sessions["q"]);
+        assert!(!apply_hook(&mut s, "q", "Notification", &child(conversation)));
+        let after = foreground(&s.sessions["q"]);
+        assert_eq!((after.0.as_str(), s.sessions["q"].child_was.as_deref()), ("waiting", Some("working")));
+        assert_eq!((after.2, after.3, after.4, after.5), (before.2, before.3, before.4, before.5));
+        // The foreground resumed another conversation: a late child hook that
+        // carries the session's own id does not take it back
+        let mut s = Store::default();
+        s.sessions.insert("q".into(), Tracked { draft: false, ..session() });
+        let other = "33333333-2222-4333-8444-555555555555";
+        apply_hook(&mut s, "q", "SessionStart", &json!({"session_id": other, "source": "resume", "conversation-found": {"began": 1}}));
+        let away = foreground(&s.sessions["q"]);
+        assert_eq!(away.5.as_deref(), Some(other));
+        for event in ["PostToolUse", "UserPromptSubmit", "Stop"] {
+            apply_hook(&mut s, "q", event, &child(conversation));
+            assert_eq!(foreground(&s.sessions["q"]), away, "{event}");
+        }
+        assert_eq!(s.sessions["q"].attention.as_ref().map(|a| a.text.as_str()), Some(FOREIGN_MARK));
+    }
+
+    /// MCR-285 review 18022, 3: a subagent's permission dialog is the
+    /// operator's to answer. Its Notification marks the session, so D6
+    /// refuses `task_assign`, `terminal_write` and `session_interrupt`; the
+    /// session waits (review 18036) and the conversation stays. The mark stays while the foreground
+    /// moves on or asks and is answered itself, and while another subagent
+    /// goes on; it goes with that subagent's own later hook, and D6 lets
+    /// them through again. A new process forgets the old one's dialogs
+    #[test]
+    fn a_subagents_dialog_is_marked_until_it_goes_on() {
+        let dir = socket_test_dir("mcr-child-ask-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = Listener::bind(dir.join("runner.sock")).unwrap();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let out = match req["op"].as_str().unwrap() {
+                    "stop-test" => break,
+                    "hello" => json!({"protocol": runner::PROTOCOL}),
+                    "list" => json!({"sessions": [{"id": "q", "cwd": "/tmp", "rows": 24, "cols": 80, "meta": {"profile": "qwen"}}, {"id": "root", "cwd": "/tmp", "meta": {"profile": "claude", "role": "supervisor"}}]}),
+                    _ => json!({}),
+                };
+                writeln!(stream, "{out}").unwrap();
+            }
+        });
+        let h = Harness::open(&dir);
+        *lock(&h.typed) = Some(Vec::new());
+        let conversation = "11111111-2222-4333-8444-555555555555";
+        h.update(|s| {
+            s.sessions.insert("q".into(), Tracked { profile: "qwen".into(), state: "working".into(), hooked: true, precise: true, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), ..Tracked::default() });
+            s.sessions.insert("root".into(), Tracked { profile: "claude".into(), state: "idle".into(), ..Tracked::default() });
+        });
+        let d6 = |h: &Harness| {
+            let refused = |r: Result<Value, String>| r.err().is_some_and(|e| e.contains("waiting for the operator"));
+            (refused(h.tool("task_assign", &json!({"session": "q", "text": "Next step"}))), refused(h.tool("terminal_write", &json!({"session": "q", "input": "y"}))), refused(h.tool("session_interrupt", &json!({"session": "q"}))))
+        };
+        let child = |agent: &str| json!({"session_id": conversation, "agent_id": agent, "notification_type": "permission_prompt", "message": "Qwen Code needs your permission to use run_shell_command"});
+        let mark = |h: &Harness| lock(&h.store).sessions["q"].attention.as_ref().map(|a| a.kind.clone());
+        let row = |h: &Harness| { let s = lock(&h.store); (s.sessions["q"].state.clone(), s.sessions["q"].agent_session.clone()) };
+        assert_eq!(d6(&h), (false, false, false), "nothing asks yet");
+        h.update(|s| s.tasks.clear());
+        // The child asks: marked, D6 refuses all three, the row waits in its conversation
+        h.hook("q", "Notification", &child("sub-1"));
+        assert_eq!(mark(&h).as_deref(), Some("permission"));
+        assert_eq!(row(&h), ("waiting".to_string(), Some(conversation.to_string())));
+        assert_eq!(d6(&h), (true, true, true));
+        // The foreground moves on, then asks and is answered: the child's dialog is still open
+        h.hook("q", "PostToolUse", &json!({"session_id": conversation, "tool_name": "read_file"}));
+        assert_eq!(lock(&h.store).sessions["q"].attention.as_ref().map(|a| a.text.clone()).as_deref(), Some("Qwen Code needs your permission to use run_shell_command"), "the child's own mark stays");
+        assert_eq!(d6(&h), (true, true, true));
+        h.hook("q", "Notification", &json!({"session_id": conversation, "notification_type": "permission_prompt", "message": "Qwen Code needs your permission to use edit"}));
+        h.hook("q", "PostToolUse", &json!({"session_id": conversation, "tool_name": "edit"}));
+        assert_eq!(mark(&h).as_deref(), Some("permission"), "the child's mark comes back");
+        assert_eq!(d6(&h), (true, true, true));
+        // A typed task clears no child's mark either
+        h.update(|s| s.sessions.get_mut("q").unwrap().attention = None);
+        assert_eq!(mark(&h).as_deref(), Some("permission"));
+        // Another subagent going on resolves nothing
+        h.hook("q", "PostToolUse", &json!({"session_id": conversation, "agent_id": "sub-2", "tool_name": "read_file"}));
+        assert_eq!(d6(&h), (true, true, true));
+        // The child's own later hook: answered, the mark goes, D6 lets them through
+        h.hook("q", "PostToolUse", &json!({"session_id": conversation, "agent_id": "sub-1", "tool_name": "run_shell_command"}));
+        assert_eq!(mark(&h), None);
+        assert_eq!(d6(&h), (false, false, false));
+        assert_eq!(row(&h), ("working".to_string(), Some(conversation.to_string())));
+        // Asked again; a new process of the session forgets the old one's dialogs
+        h.update(|s| s.tasks.clear());
+        h.hook("q", "Notification", &child("sub-1"));
+        assert_eq!(d6(&h), (true, true, true));
+        h.hook("q", "SessionStart", &json!({"session_id": conversation, "source": "startup"}));
+        assert_eq!(mark(&h), None);
+        assert!(!d6(&h).0);
+        let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
+        writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
+        server.join().unwrap();
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// MCR-285 review 18036: while a subagent's permission dialog is open
+    /// the session waits, as main has it for any prompt: a queued task and a
+    /// pending notice are not typed and arm no wait. A foreground hook in the
+    /// meantime (its turn ends) does not take it out of `waiting`. The
+    /// subagent's own later hook gives the session back its state, and each
+    /// is typed exactly once, through main's unchanged path. A line the
+    /// operator began during the dialog is still held after it
+    #[test]
+    fn a_subagents_dialog_holds_what_is_typed_until_it_goes_on() {
+        let conversation = "11111111-2222-4333-8444-555555555555";
+        let asks = json!({"session_id": conversation, "agent_id": "sub-1", "notification_type": "permission_prompt", "message": "a child asks"});
+        let goes_on = json!({"session_id": conversation, "agent_id": "sub-1", "tool_name": "read_file"});
+        for (profile, what) in [("claude", "task"), ("claude", "notice"), ("qwen", "task"), ("claude", "draft"), ("claude", "prompt")] {
+            let dir = std::env::temp_dir().join(format!("agent-mcr-child-holds-{}", runner::random_id()));
+            let harness = Harness::open(&dir);
+            *lock(&harness.typed) = Some(Vec::new());
+            // Qwen's foreground is still working when the child asks, and its turn ends during the dialog
+            let start = if profile == "qwen" { "working" } else { "idle" };
+            harness.update(|h| {
+                h.sessions.insert("s".into(), Tracked { profile: profile.into(), state: start.into(), hooked: true, precise: true, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), ..Tracked::default() });
+            });
+            let tracked = || lock(&harness.store).sessions["s"].clone();
+            let writes = || lock(&harness.typed).as_ref().unwrap().len();
+            let delivered = || match what {
+                "notice" => lock(&harness.store).messages.values().filter(|m| m.notified).count(),
+                _ => lock(&harness.store).tasks.values().filter(|t| t.state != "queued").count(),
+            };
+            harness.hook("s", "Notification", &asks);
+            assert_eq!(tracked().state, "waiting", "{profile} {what}");
+            if what == "draft" {
+                assert!(harness.control(&json!({"op": "operator_draft", "id": "s", "draft": true})).unwrap()["draft"].as_bool().unwrap());
+            }
+            harness.update(|h| match what {
+                "notice" => {
+                    h.post(Message { to: "s".into(), text: "hello".into(), ..Message::default() });
+                }
+                _ => h.add_task_for_test("s", "Task A"),
+            });
+            if profile == "qwen" {
+                harness.hook("s", "Stop", &json!({"session_id": conversation}));
+                assert_eq!(tracked().state, "waiting", "the foreground's turn end does not end the wait");
+            }
+            harness.pump("s");
+            harness.nudge("s");
+            assert_eq!((writes(), delivered(), tracked().awaits.len()), (0, 0, 0), "{profile} {what}: nothing typed or awaited while the dialog is open");
+            if what == "prompt" {
+                // The foreground asks too: the subagent going on leaves it waiting for that
+                harness.hook("s", "Notification", &json!({"session_id": conversation, "notification_type": "permission_prompt", "message": "the foreground asks"}));
+                harness.hook("s", "PostToolUse", &goes_on);
+                assert_eq!((tracked().state.as_str(), writes()), ("waiting", 0));
+                harness.pump("s");
+                assert_eq!(writes(), 0);
+                // Answered: the foreground's turn goes on, and the task waits for its end
+                harness.hook("s", "PostToolUse", &json!({"session_id": conversation, "tool_name": "edit"}));
+                harness.hook("s", "Stop", &json!({"session_id": conversation}));
+                assert_eq!((writes(), delivered()), (2, 1));
+                std::fs::remove_dir_all(&dir).ok();
+                continue;
+            }
+            // The subagent goes on: its hook alone lets what waited go in, once
+            harness.hook("s", "PostToolUse", &goes_on);
+            let typed: Vec<String> = lock(&harness.typed).as_ref().unwrap().iter().map(|(_, d)| d.clone()).collect();
+            if what == "draft" {
+                assert_eq!((typed.len(), tracked().draft, tracked().state.as_str()), (0, true, "idle"), "the operator's line is still held");
+            } else {
+                let text = if what == "notice" { "New message in your inbox" } else { "Task A" };
+                assert_eq!(typed.iter().filter(|d| d.contains(text)).count(), 1, "{profile} {what}: {typed:?}");
+                assert_eq!((typed.len(), delivered(), tracked().state.as_str()), (2, 1, "working"), "{profile} {what}");
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// MCR-285 review 18038: a subagent whose dialog was denied can end
+    /// without another hook of its own. In Claude Code (no
+    /// `child_dialogs_outlive_turn`; Qwen Code's rule is
+    /// `a_qwen_subagents_dialog_outlives_the_foreground_turn`), as on main, the session's own next
+    /// turn ends that wait: its UserPromptSubmit ends every subagent's
+    /// dialog and mark, the session works, and at its Stop the pending task
+    /// or notice is typed exactly once. Until that turn starts, the
+    /// foreground's tool and turn end keep the wait, also after a restart
+    #[test]
+    fn a_subagents_silent_end_is_ended_by_the_sessions_next_turn() {
+        let conversation = "11111111-2222-4333-8444-555555555555";
+        let own = json!({"session_id": conversation});
+        for (what, restart) in [("task", false), ("notice", false), ("task", true)] {
+            let dir = std::env::temp_dir().join(format!("agent-mcr-child-silent-{}", runner::random_id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut harness = Harness::open(&dir);
+            *lock(&harness.typed) = Some(Vec::new());
+            harness.update(|h| {
+                h.sessions.insert("s".into(), Tracked { profile: "claude".into(), state: "idle".into(), hooked: true, precise: true, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), ..Tracked::default() });
+            });
+            // The child asks; the operator denies it, and the child ends with no hook of its own
+            harness.hook("s", "Notification", &json!({"session_id": conversation, "agent_id": "sub-1", "notification_type": "permission_prompt", "message": "a child asks"}));
+            harness.update(|h| match what {
+                "notice" => {
+                    h.post(Message { to: "s".into(), text: "hello".into(), ..Message::default() });
+                }
+                _ => h.add_task_for_test("s", "Task A"),
+            });
+            if restart {
+                drop(harness);
+                harness = Harness::open(&dir);
+                *lock(&harness.typed) = Some(Vec::new());
+            }
+            let tracked = || lock(&harness.store).sessions["s"].clone();
+            let writes = || lock(&harness.typed).as_ref().unwrap().len();
+            let child_mark = || tracked().attention.as_ref().is_some_and(|a| a.child);
+            // The foreground's tool and turn end before a new turn: still the wait
+            harness.hook("s", "PostToolUse", &json!({"session_id": conversation, "tool_name": "read_file"}));
+            harness.hook("s", "Stop", &own);
+            harness.pump("s");
+            harness.nudge("s");
+            assert_eq!((tracked().state.as_str(), child_mark(), writes()), ("waiting", true, 0), "{what} {restart}");
+            // The session's own next turn ends it
+            harness.hook("s", "UserPromptSubmit", &own);
+            assert_eq!((tracked().state.as_str(), child_mark(), tracked().child_asks.len(), tracked().child_was.clone()), ("working", false, 0, None), "{what} {restart}");
+            harness.hook("s", "Stop", &own);
+            let typed: Vec<String> = lock(&harness.typed).as_ref().unwrap().iter().map(|(_, d)| d.clone()).collect();
+            let text = if what == "notice" { "New message in your inbox" } else { "Task A" };
+            assert_eq!((typed.len(), typed.iter().filter(|d| d.contains(text)).count()), (2, 1), "{what} {restart}: {typed:?}");
+            // Nothing more on later looks
+            harness.pump("s");
+            harness.nudge("s");
+            assert_eq!(writes(), 2);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// MCR-285 review 18040: in Qwen Code a background agent's approval
+    /// stays open in its own view while the operator submits in the main
+    /// view (`child_dialogs_outlive_turn`). The foreground's turn start and
+    /// end leave its mark, D6 and the hold: nothing is typed and the three
+    /// supervisor tools are refused. That subagent's own later hook ends it,
+    /// and the queued task is typed once. Claude Code's rule is main's
+    /// (`a_subagents_silent_end_is_ended_by_the_sessions_next_turn`)
+    #[test]
+    fn a_qwen_subagents_dialog_outlives_the_foreground_turn() {
+        let dir = socket_test_dir("mcr-child-turn-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = Listener::bind(dir.join("runner.sock")).unwrap();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let out = match req["op"].as_str().unwrap() {
+                    "stop-test" => break,
+                    "hello" => json!({"protocol": runner::PROTOCOL}),
+                    "list" => json!({"sessions": [{"id": "q", "cwd": "/tmp", "rows": 24, "cols": 80, "meta": {"profile": "qwen"}}, {"id": "root", "cwd": "/tmp", "meta": {"profile": "claude", "role": "supervisor"}}]}),
+                    _ => json!({}),
+                };
+                writeln!(stream, "{out}").unwrap();
+            }
+        });
+        let h = Harness::open(&dir);
+        *lock(&h.typed) = Some(Vec::new());
+        let conversation = "11111111-2222-4333-8444-555555555555";
+        let own = json!({"session_id": conversation});
+        h.update(|s| {
+            s.sessions.insert("q".into(), Tracked { profile: "qwen".into(), state: "idle".into(), hooked: true, precise: true, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), ..Tracked::default() });
+            s.sessions.insert("root".into(), Tracked { profile: "claude".into(), state: "idle".into(), ..Tracked::default() });
+        });
+        let d6 = |h: &Harness| {
+            let refused = |r: Result<Value, String>| r.err().is_some_and(|e| e.contains("waiting for the operator"));
+            (refused(h.tool("task_assign", &json!({"session": "q", "text": "Next step"}))), refused(h.tool("terminal_write", &json!({"session": "q", "input": "y"}))), refused(h.tool("session_interrupt", &json!({"session": "q"}))))
+        };
+        let tracked = || lock(&h.store).sessions["q"].clone();
+        let writes = || lock(&h.typed).as_ref().unwrap().len();
+        let child_mark = || tracked().attention.as_ref().is_some_and(|a| a.child);
+        // A background agent asks; its approval stays open in its own view
+        h.hook("q", "Notification", &json!({"session_id": conversation, "agent_id": "sub-1", "notification_type": "permission_prompt", "message": "Qwen Code needs your permission to use run_shell_command"}));
+        h.update(|s| s.add_task_for_test("q", "Task A"));
+        // The operator submits and finishes a turn in the main view
+        h.hook("q", "UserPromptSubmit", &own);
+        h.hook("q", "PostToolUse", &json!({"session_id": conversation, "tool_name": "read_file"}));
+        h.hook("q", "Stop", &own);
+        h.pump("q");
+        h.nudge("q");
+        assert_eq!((tracked().state.as_str(), child_mark(), tracked().child_asks.len(), writes()), ("waiting", true, 1, 0));
+        assert_eq!(d6(&h), (true, true, true));
+        // The subagent's own later hook: the wait ends, the task goes in once
+        h.hook("q", "PostToolUse", &json!({"session_id": conversation, "agent_id": "sub-1", "tool_name": "run_shell_command"}));
+        let typed: Vec<String> = lock(&h.typed).as_ref().unwrap().iter().map(|(_, d)| d.clone()).collect();
+        assert_eq!((typed.len(), typed.iter().filter(|d| d.contains("Task A")).count(), child_mark()), (2, 1, false), "{typed:?}");
+        h.pump("q");
+        h.nudge("q");
+        assert_eq!(writes(), 2);
+        let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
+        writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
+        server.join().unwrap();
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// MCR-285 review 18027, 2: a subagent's dialog is not in the
+    /// foreground's box. A line the operator began there, before the
+    /// child's mark or while it stands, is a line (MCR-85): the mark does
+    /// not discard it, and its going does not clear it. The foreground's
+    /// own prompt still takes the keys as its answer
+    #[test]
+    fn a_subagents_dialog_leaves_the_foreground_draft_alone() {
+        for profile in ["qwen", "claude"] {
+            let dir = std::env::temp_dir().join(format!("agent-mcr-child-draft-{}", runner::random_id()));
+            let harness = Harness::open(&dir);
+            let conversation = "11111111-2222-4333-8444-555555555555";
+            harness.update(|h| {
+                h.sessions.insert("s".into(), Tracked { profile: profile.into(), state: "working".into(), hooked: true, precise: true, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), ..Tracked::default() });
+            });
+            let draft = |on: bool| harness.control(&json!({"op": "operator_draft", "id": "s", "draft": on})).unwrap()["draft"].as_bool().unwrap();
+            let stored = || lock(&harness.store).sessions["s"].draft;
+            let refused = || write_refusal(lock(&harness.store).sessions.get("s")).is_some();
+            let asks = || harness.hook("s", "Notification", &json!({"session_id": conversation, "agent_id": "sub-1", "notification_type": "permission_prompt", "message": "a child asks"}));
+            let goes_on = || harness.hook("s", "PostToolUse", &json!({"session_id": conversation, "agent_id": "sub-1", "tool_name": "read_file"}));
+            let child_mark = || lock(&harness.store).sessions["s"].attention.as_ref().is_some_and(|a| a.child);
+            // A line begun before the child's mark
+            assert!(draft(true) && stored());
+            asks();
+            assert!(child_mark() && stored(), "{profile}");
+            goes_on();
+            assert!(!child_mark(), "{profile}");
+            assert!(stored() && refused(), "{profile}: the child's going does not clear the line");
+            harness.control(&json!({"op": "operator_input", "id": "s"})).unwrap();
+            assert!(!stored());
+            // A line begun while the mark stands
+            asks();
+            assert!(child_mark());
+            assert!(draft(true), "{profile}: the keys start a line");
+            assert!(stored() && refused(), "{profile}");
+            goes_on();
+            assert!(stored() && refused(), "{profile}");
+            harness.control(&json!({"op": "operator_input", "id": "s"})).unwrap();
+            // The foreground's own prompt: the keys answer it, and start no line
+            harness.hook("s", "Notification", &json!({"session_id": conversation, "notification_type": "permission_prompt", "message": "the foreground asks"}));
+            assert!(lock(&harness.store).sessions["s"].attention.as_ref().is_some_and(|a| a.kind == "permission" && !a.child));
+            assert!(!draft(true) && !stored(), "{profile}");
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// MCR-285 review 18027, 3: a subagent's open dialog outlives a restart
+    /// of the service. Its mark and the subagents that ask go through
+    /// `saved` and `read_store`; the restored mark stays through the
+    /// foreground's unrelated hook and D6 still refuses, and goes with the
+    /// subagent's own later hook. An earlier build is told by the schema
+    #[test]
+    fn a_subagents_open_dialog_outlives_a_restart_of_the_service() {
+        let conversation = "11111111-2222-4333-8444-555555555555";
+        let mut store = Store::default();
+        store.sessions.insert("s".into(), Tracked { profile: "qwen".into(), state: "working".into(), hooked: true, precise: true, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), ..Tracked::default() });
+        apply_hook(&mut store, "s", "Notification", &json!({"session_id": conversation, "agent_id": "sub-1", "notification_type": "permission_prompt", "message": "a child asks"}));
+        store.trim();
+        store.schema = STORE_SCHEMA;
+        let bytes = saved(&store).unwrap();
+        let written: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(written["schema"], json!(2));
+        assert_eq!((written["sessions"]["s"]["attention"]["child"].clone(), written["sessions"]["s"]["childAsks"].clone(), written["sessions"]["s"]["childWas"].clone()), (json!(true), json!(["sub-1"]), json!("working")));
+        let (mut back, lost) = read_store(&bytes).unwrap();
+        assert!(lost.is_empty(), "{lost:?}");
+        let t = &back.sessions["s"];
+        assert!(t.attention.as_ref().is_some_and(|a| a.child && a.kind == "permission") && t.child_asks.contains("sub-1"));
+        // The foreground's tool use is not the subagent going on
+        apply_hook(&mut back, "s", "PostToolUse", &json!({"session_id": conversation, "tool_name": "read_file"}));
+        back.trim();
+        assert!(back.sessions["s"].attention.as_ref().is_some_and(|a| a.child), "{:?}", back.sessions["s"].attention);
+        // Through a whole service restart: the mark D6 refuses on stands
+        // (`refuse_if_waiting` asks for a `permission` mark; the tools
+        // themselves, with a runner, in `a_subagents_dialog_is_marked_until_it_goes_on`)
+        let dir = std::env::temp_dir().join(format!("agent-mcr-child-restart-{}", runner::random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(STATE_FILE), saved(&back).unwrap()).unwrap();
+        let harness = Harness::open(&dir);
+        assert!(lock(&harness.store).notice.is_none(), "{:?}", lock(&harness.store).notice);
+        let state = || lock(&harness.store).sessions["s"].state.clone();
+        // It still waits, and what it returns to was kept (review 18036)
+        assert_eq!((state(), lock(&harness.store).sessions["s"].child_was.clone()), ("waiting".to_string(), Some("working".to_string())));
+        harness.hook("s", "PostToolUse", &json!({"session_id": conversation, "tool_name": "read_file"}));
+        let marked = || lock(&harness.store).sessions["s"].attention.as_ref().is_some_and(|a| a.child && a.kind == "permission");
+        assert!(marked());
+        assert_eq!(state(), "waiting");
+        // The subagent's own later hook: the mark goes
+        harness.hook("s", "PostToolUse", &json!({"session_id": conversation, "agent_id": "sub-1", "tool_name": "read_file"}));
+        assert!(!marked() && lock(&harness.store).sessions["s"].child_asks.is_empty());
+        assert_eq!(state(), "working");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
 
     /// Review 17365 (1): a Codex session without hooks of its own has said
     /// which conversation it is in, and the operator opens another session's

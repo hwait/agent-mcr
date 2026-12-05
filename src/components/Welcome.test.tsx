@@ -84,7 +84,7 @@ describe('the card', () => {
     vi.mocked(harnessApi.agentCheck).mockReturnValue(new Promise(() => {}));
     await show('new');
     expect(card()!.querySelector('strong')!.textContent).toBe('Run your coding agents here');
-    expect(card()!.textContent).toContain('On this Mac: looking for Claude Code and Codex…');
+    expect(card()!.textContent).toContain('On this Mac: looking for Claude Code, Codex and Qwen Code…');
     expect(card()!.textContent).toContain('They keep working when you close this window, and the list shows which one waits for you.');
     expect(card()!.textContent).toContain('To keep them running, Agent MCR starts two helper processes of its own. They start only when you allow it and stop by themselves ten minutes after your last session ends. macOS will show a "Background Items Added" notice for them.');
     expect(card()!.textContent).not.toContain('network');
@@ -98,16 +98,16 @@ describe('the card', () => {
     vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(true, true));
     await show('new');
     const line = card()!.querySelector('.hs-welcome-here') as HTMLElement;
-    expect(line.textContent).toBe('On this Mac: ✓ Claude Code 2.1.326 · ✓ Codex 0.172.0');
+    expect(line.textContent).toBe('On this Mac: ✓ Claude Code 2.1.326 · ✓ Codex 0.172.0 · ✗ Qwen Code not found');
     expect((line.querySelector('.hs-welcome-found') as HTMLElement).title).toBe('/Users/me/.local/bin/claude');
   });
 
   it('consent new, none found: two crosses, and step 2 after consent is the install help', async () => {
     vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(false, false));
     await show('new');
-    expect(card()!.querySelector('.hs-welcome-here')!.textContent).toBe('On this Mac: ✗ Claude Code not found · ✗ Codex not found');
+    expect(card()!.querySelector('.hs-welcome-here')!.textContent).toBe('On this Mac: ✗ Claude Code not found · ✗ Codex not found · ✗ Qwen Code not found');
     await show('allowed', false);
-    expect(card()!.querySelector('strong')!.textContent).toBe('No Claude Code or Codex found');
+    expect(card()!.querySelector('strong')!.textContent).toBe('No Claude Code, Codex or Qwen Code found');
     // The check is not asked again for step 2
     expect(harnessApi.agentCheck).toHaveBeenCalledTimes(1);
   });
@@ -185,6 +185,8 @@ describe('the card', () => {
       offer('codex-brew', 'codex', 'brew install --cask codex', 'brew', false),
       offer('codex-npm', 'codex', 'npm install -g @openai/codex', 'npm', true),
       offer('codex-script', 'codex', 'curl -fsSL https://chatgpt.com/codex/install.sh | sh', 'curl', true, false),
+      offer('qwen-brew', 'qwen', 'brew install qwen-code', 'brew', false),
+      offer('qwen-npm', 'qwen', 'npm install -g @qwen-code/qwen-code@latest', 'npm', true),
     ];
     vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(false, false, { installs }));
     useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, welcome: 'shown' } });
@@ -195,6 +197,8 @@ describe('the card', () => {
     expect(items[0]).toBe('Claude Code: curl -fsSL https://claude.ai/install.sh | bash Install for me Copy or brew install --cask claude-code Copy');
     // Codex: npm is there, brew is not; the standalone script is only copied
     expect(items[1]).toBe('Codex: npm install -g @openai/codex Install for me Copy or brew install --cask codex Copy or curl -fsSL https://chatgpt.com/codex/install.sh | sh Copy');
+    // Qwen Code (MCR-285): the same rule, npm before a Homebrew that is not there
+    expect(items[2]).toBe('Qwen Code: npm install -g @qwen-code/qwen-code@latest Install for me Copy or brew install qwen-code Copy');
     const runs = [...card()!.querySelectorAll('.hs-welcome-install button')].filter(b => b.textContent === 'Install for me') as HTMLButtonElement[];
     await act(async () => runs[1].click());
     expect(install).toHaveBeenCalledWith('codex-npm');
@@ -227,7 +231,7 @@ describe('the card', () => {
     vi.mocked(harnessApi.agentCheck).mockReturnValue(new Promise(resolve => { answer = resolve; }));
     await act(async () => button('Check again')!.click()); await flush();
     expect(harnessApi.agentCheck).toHaveBeenCalledTimes(2);
-    expect(card()!.querySelector('strong')!.textContent).toBe('No Claude Code or Codex found');
+    expect(card()!.querySelector('strong')!.textContent).toBe('No Claude Code, Codex or Qwen Code found');
     expect(card()!.getAttribute('aria-busy')).toBe('true');
     expect(button('Checking…')!.disabled).toBe(true);
     expect(button('Check again')).toBeUndefined();
@@ -319,7 +323,7 @@ describe('the earlier sessions row (MCR-251 S4)', () => {
   it('after the first session, while refused: the quiet row', async () => {
     done();
     await showOffer(true);
-    expect(offer()!.textContent).toBe('See your earlier Claude and Codex sessions and continue them here.Show earlier sessions…Not now');
+    expect(offer()!.textContent).toBe('See your earlier Claude Code, Codex and Qwen Code sessions and continue them here.Show earlier sessions…Not now');
     expect(host.querySelector('[role="alert"]')).toBeNull();
   });
 

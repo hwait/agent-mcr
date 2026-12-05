@@ -5,14 +5,14 @@ import { runningFor, type Hosted } from '../utils/harness';
 import { estimatedCost } from '../utils/sessionCost';
 import { keepSame } from '@lambda-house/ui';
 
-/** The index keys of the listed Claude and Codex conversations, running or ended, in one order */
+/** The index keys of the listed Claude, Codex and Qwen Code conversations, running or ended, in one order */
 export function hostedKeys(hosted: Hosted[]): string[] {
   const keys = new Set<string>();
   for (const h of hosted) {
     const provider = h.harness?.profile || h.meta.profile;
     const id = h.harness?.agentSession;
     // Ended rows too: they stay in the list with their figures until they are removed
-    if (id && (provider === 'claude' || provider === 'codex')) keys.add(`${provider}:${id}`);
+    if (id && (provider === 'claude' || provider === 'codex' || provider === 'qwen')) keys.add(`${provider}:${id}`);
   }
   return [...keys].sort();
 }
@@ -70,7 +70,7 @@ const STALE_MS = 5 * 60_000;
 /** The indexed conversation of a hosted session, when the Sessions index has it. */
 export function indexedSession(hosted: Hosted, data: Record<string, Session>): Session | undefined {
   const provider = hosted.harness?.profile || hosted.meta.profile;
-  if (provider !== 'claude' && provider !== 'codex') return undefined;
+  if (provider !== 'claude' && provider !== 'codex' && provider !== 'qwen') return undefined;
   return data[`${provider}:${hosted.harness?.agentSession || ''}`];
 }
 

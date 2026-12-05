@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+### Qwen Code
+
+- Qwen Code is a third agent in Live, beside Claude Code and Codex, and it is on by default. A folder's **+** menu starts it, an earlier Qwen Code conversation of the folder can be resumed there, and a session can be restarted.
+- A Qwen Code session reports its state through Qwen Code's own hooks (working, idle, waiting for you), takes tasks, and reaches the other sessions through the `mcr` tools. Agent MCR passes the hooks and the tools for each launch and writes nothing into your Qwen Code settings.
+- It starts with `--approval-mode auto-edit`: file edits pass, shell commands ask you. Auto-mode roots do not apply to it.
+- The welcome card looks for `qwen` too. When it is missing, the card offers `brew install qwen-code` or `npm install -g @qwen-code/qwen-code@latest` (Node.js 22 or newer).
+- The Usage pane of a Qwen Code session shows what it spends and what fills its context, read from its transcript like the other agents': tokens (cached input and reasoning counted as parts of input and output, never added again), the context window Qwen Code records, tool calls and the bytes each tool returned, and skills invoked.
+- When Qwen Code compresses a conversation (by `/compress` or by itself near the window's end), the compaction is counted and the context figures show the size it left, estimated when Qwen Code's own count is an estimate. The index version stays 8: Qwen Code chats are indexed for the first time by this change, and Claude Code's and Codex's parsing is unchanged, so no stored history is read again.
+- A Qwen Code session's subagents are listed in `session_status`, `overview` and `whoami`, read from a bounded tail of the session's own chat: each run by its id, with its name and kind. Qwen Code writes no end record to the chat, so a subagent is listed as active while its last line is less than 90 seconds old, then quiet with its last activity, never as finished; it leaves the list when its last line is older than the lookup's window (an hour). One whose lines all lie before the read tail is not listed. No subagent text is read.
+- A Qwen Code session's token totals include its subagents' work, read from the telemetry records Qwen Code writes for them (cached input and reasoning are parts of the totals there too, never added again). The context figures stay the main conversation's own.
+- Session access that is already on now covers Qwen Code conversations too: the same grant, no new question. Turn it off in Settings → Session access, which also deletes the index.
+- `whoami`, `session_status` and `overview` carry context figures for a Qwen Code session: tokens, window, turns and rounds, with the cache lifetime assumed (one hour, as Codex's) because Qwen Code records none. `inputEquivalent` is null for it: no list-price study of its models has been made.
+- Qwen Code conversations appear in Past (the Journal) with their titles, token figures and tool activity, and earlier Qwen Code conversations in the Live list show the title of the first prompt. The Session access dialog names Qwen Code beside Claude Code and Codex.
+- A Qwen Code session's Documents tab shows what Qwen Code reads and writes: `QWEN.md` (in your home folder and in the project), the project's `.qwen/QWEN.local.md`, its skills, and its project memory under `~/.qwen/projects/<folder>/memory`, attributed to the project its chats name. A memory whose project cannot be told is shown nowhere. Settings, sign-in and history files are never read.
+- A cockpit click places a line in a Qwen Code session's input box only when the box is proved empty from the screen (the frame at the bottom, the prompt alone or its placeholder). The session survey line on screen, or a suggestion Qwen Code draws in the box, prevents it; so do dialogs, menus and anything the harness cannot prove. A hold for your unsent line still ends at Enter or Ctrl+C.
+- Known limit: a task or a message notice typed at the very start of a restarted Qwen Code session can be lost, because Qwen Code reports its start before it reads keys (MCR-303, to be fixed later). The session then gets the same "not taken" mark as for Claude Code once the wait time in Settings → Harnesses has passed: look at its terminal and send it again.
+- A Qwen Code subagent's hooks no longer change the session's own state: a background subagent that finishes while Qwen Code asks you something no longer clears the "waiting for you" mark.
+- Qwen Code usage and history: subagent tokens are counted when the provider gives no response id; a tool call is counted once when a record is read again; notifications are no longer shown as your prompt or used as a title; only `~/.qwen/projects/<folder>/chats/<id>.jsonl` files are read as conversations; and `.qwen/QWEN.local.md` is shown in Documents only as that file.
+- Qwen Code: a subagent's permission dialog now marks the session as waiting for you, so a supervisor cannot assign a task, type into the terminal or interrupt it, and no queued task or message notice is typed into it, until the subagent goes on. The session then returns to what it was doing, and what waited goes in. Known limit (MCR-310): if the subagent ends without saying so (a dialog you denied), a Qwen Code session holds tasks and notices until that subagent acts again or Qwen Code is restarted. In Claude Code, the session's next turn ends the wait, as before this version.
+- Qwen Code: only `~/.qwen/projects/<folder>/chats/<id>.jsonl` files are offered to resume.
+- Qwen Code: a subagent's permission dialog no longer discards or clears a line you began in the session's input box.
+- Qwen Code: a subagent's open permission dialog still marks the session after the harness service restarts. The state file's layout number is now 2. If you go back to 0.2.3, it keeps the file aside once, as for any later layout, and when it writes the file again it leaves out the "not taken" marks, their wait time setting and the subagent dialogs; your sessions and their history are kept.
+- Qwen Code: a task or a notice that goes unanswered gets the same "not taken" mark as for Claude Code (MCR-301).
+- Not yet: Qwen Code as Supervisor. In the shared journal package (changed in its own repository first): a Qwen option in Past's provider filter and the assumed-cache display.
+- If you chose your harnesses in Settings → Harnesses before this version, your choice is kept: turn Qwen Code on there.
+
 ## Agent MCR 0.2.3 (2026-12-04)
 
 ### Signed and notarized (macOS)

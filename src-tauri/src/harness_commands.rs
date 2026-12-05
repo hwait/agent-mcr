@@ -695,7 +695,7 @@ pub async fn harness_clear_draft(id: String, since: u64, state: State<'_, Harnes
     }).await
 }
 
-/// Earlier Claude and Codex sessions that can continue here (ids, folders, times).
+/// Earlier Claude Code, Codex and Qwen Code sessions that can continue here (ids, folders, times).
 #[tauri::command]
 pub async fn harness_resumable(access: State<'_, AccessState>) -> Result<Value, String> {
     if !access.access.lock().map(|a| a.session_workspace).unwrap_or(false) {

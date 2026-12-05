@@ -8,7 +8,7 @@
 //! fish), from `/`, and prints its PATH after a fresh nonce. Its startup
 //! files are where installers add to PATH, so that is the PATH a session
 //! sees. Everything after that happens here, without a shell: the first
-//! `claude` and `codex` that are executable files on that PATH, then each one's
+//! `claude`, `codex` and `qwen` that are executable files on that PATH, then each one's
 //! `--version`, from which only a version number is kept. A session's line is
 //! `exec <agent> …`: no shell's `exec` runs an alias, and only zsh's runs a
 //! shell function (tried on 30 Nov 2026 in scratch shells: zsh 5.9, bash
@@ -18,7 +18,7 @@
 //! PATH entries that are empty or relative (the working folder) are skipped,
 //! and nothing but the programs' file metadata is looked at.
 //!
-//! MCR-281 asks it before a Claude Code or Codex session starts too
+//! MCR-281 asks it before a session of one of these agents starts too
 //! (`ready`, from the app, cached briefly). That check runs in the folder the
 //! session is for, as the session's own line will a moment later, and reads
 //! PATH's empty and relative entries against that folder as `exec` does
@@ -40,10 +40,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// The agents the card names, by their launch profile ids and commands
-pub const AGENTS: [&str; 2] = ["claude", "codex"];
+pub const AGENTS: [&str; 3] = ["claude", "codex", "qwen"];
 /// The shell's time to print its PATH: startup files can be slow (nvm, conda)
 pub const SHELL_DEADLINE: Duration = Duration::from_secs(4);
-/// Each `--version`'s time; both run at once
+/// Each `--version`'s time; they run at once
 pub const VERSION_DEADLINE: Duration = Duration::from_secs(3);
 /// PATH entries looked at, at most
 const MAX_ENTRIES: usize = 256;
@@ -446,7 +446,8 @@ pub fn windows_check_in(path: &str, pathext: &str, folder: Option<&Path>, places
 /// The known places on Windows: Claude Code's native installer
 /// `%USERPROFILE%\.local\bin\claude.exe`; Codex's npm shim in
 /// `%APPDATA%\npm` and its standalone installer's
-/// `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe`
+/// `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe`; Qwen Code's
+/// npm shim in `%APPDATA%\npm`
 #[cfg(any(windows, test))]
 pub fn windows_places(agent: &str, profile: Option<&Path>, appdata: Option<&Path>, local: Option<&Path>) -> Vec<PathBuf> {
     let mut places = Vec::new();
@@ -456,6 +457,7 @@ pub fn windows_places(agent: &str, profile: Option<&Path>, appdata: Option<&Path
             places.extend(appdata.map(|p| p.join("npm").join("codex.cmd")));
             places.extend(local.map(|p| p.join("Programs").join("OpenAI").join("Codex").join("bin").join("codex.exe")));
         }
+        "qwen" => places.extend(appdata.map(|p| p.join("npm").join("qwen.cmd"))),
         _ => {}
     }
     places
@@ -550,6 +552,7 @@ pub fn missing_text(agent: &str, exit: &serde_json::Value) -> String {
     let name = match agent {
         "claude" => "Claude Code",
         "codex" => "Codex",
+        "qwen" => "Qwen Code",
         other => other,
     };
     let code = exit["code"].as_i64().unwrap_or_default();
@@ -580,7 +583,7 @@ mod tests {
     fn the_script_is_one_posix_line_naming_both_agents() {
         let s = script("0123abcd");
         assert!(s.starts_with("printf '\\nAMCR-PATH %s %s\\n' 0123abcd \"$PATH\";"), "{s}");
-        assert!(s.contains("for a in claude codex;"), "{s}");
+        assert!(s.contains("for a in claude codex qwen;"), "{s}");
         assert!(!s.contains('\n') && !s.contains('\r'));
     }
 
@@ -766,7 +769,7 @@ mod tests {
             let argv = fake_shell(dir.path(), &format!("relative:{}:/usr/bin:/bin", bin.display()), "");
             let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_secs(4), Some(Duration::from_secs(3)));
             assert_eq!(check.checked, Checked::Done);
-            assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", false, None)]);
+            assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", false, None), ("qwen", false, None)]);
             assert_eq!(check.agents[0].path.as_deref(), Some(bin.join("claude").display().to_string().as_str()));
             assert_eq!((check.shell.as_str(), check.posix), ("zsh", true));
         }
@@ -794,7 +797,7 @@ mod tests {
             let argv = fake_shell(dir.path(), "/usr/bin", "exit 0");
             let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_secs(4), Some(Duration::from_secs(3)));
             assert_eq!(check.checked, Checked::NoAnswer);
-            assert_eq!(ids(&check), [("claude", false, None), ("codex", false, None)]);
+            assert_eq!(ids(&check), [("claude", false, None), ("codex", false, None), ("qwen", false, None)]);
             let gone = check_with(&["/nonexistent/shell".to_owned()], "n0nce", "/bin/zsh", None, Duration::from_secs(1), Some(Duration::from_secs(1)));
             assert_eq!(gone.checked, Checked::NoAnswer);
         }
@@ -837,7 +840,7 @@ mod tests {
             let argv = fake_shell_named(dir.path(), "zsh", &bin.display().to_string(), "", "/bin/sleep 30");
             let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_millis(600), Some(Duration::from_secs(3)));
             assert_eq!(check.checked, Checked::Done);
-            assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", false, None)]);
+            assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", false, None), ("qwen", false, None)]);
         }
 
         #[test]
@@ -855,11 +858,11 @@ mod tests {
             let path = "~/.local/bin:~:/usr/bin";
             let bash = fake_shell_named(dir.path(), "bash", path, "", "");
             let check = check_with(&bash, "n0nce", "/bin/bash", Some(&home), Duration::from_secs(4), Some(Duration::from_secs(3)));
-            assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", true, Some("0.172.0"))]);
+            assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", true, Some("0.172.0")), ("qwen", false, None)]);
             // zsh's exec reads "~" in PATH as a folder named "~": nothing is found there
             let zsh = fake_shell_named(dir.path(), "zsh", path, "", "");
             let check = check_with(&zsh, "n0nce", "/bin/zsh", Some(&home), Duration::from_secs(4), Some(Duration::from_secs(3)));
-            assert_eq!(ids(&check), [("claude", false, None), ("codex", false, None)]);
+            assert_eq!(ids(&check), [("claude", false, None), ("codex", false, None), ("qwen", false, None)]);
         }
 
         #[test]
@@ -873,7 +876,7 @@ mod tests {
             let started = Instant::now();
             let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_secs(4), Some(Duration::from_millis(500)));
             assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
-            assert_eq!(ids(&check), [("claude", true, None), ("codex", true, None)]);
+            assert_eq!(ids(&check), [("claude", true, None), ("codex", true, None), ("qwen", false, None)]);
         }
 
         #[test]
