@@ -437,7 +437,9 @@ fn git_program(timeout: Duration) -> io::Result<PathBuf> {
 }
 
 /// Major and minor version from `git version` output, such as `git version
-/// 2.54.0 (Apple Git-157)` or `git version 2.54.0.windows.1`.
+/// 2.54.0 (Apple Git-157)` or `git version 2.54.0.windows.1`. Only Unix
+/// asks it outside tests (`runs_alone`).
+#[cfg(any(unix, test))]
 pub(crate) fn parse_version(text: &str) -> Option<(u32, u32)> {
     let mut parts = text.trim().strip_prefix("git version ")?.split('.');
     let major = parts.next()?.parse().ok()?;
