@@ -465,21 +465,6 @@ pub struct Expresses {
     pub tools: bool,
 }
 
-/// Why the harness types none of its own text into a session now
-/// (`Adapter::type_wait`, MCR-303). The text waits in its queue
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TypeWait {
-    /// The screen does not show the agent's empty input box at rest: it may
-    /// not read keys yet, or shows a dialog, a line, a suggestion or a turn
-    NoBox,
-    /// The box is there, but a survey above it would take the text's first
-    /// key, a digit, as its answer
-    SurveyDigit,
-    /// The agent may draw its words in a language whose box Agent MCR cannot
-    /// read (`Adapter::locale_unread`): nothing is typed automatically
-    Locale,
-}
-
 /// How the current turn of an agent is stopped.
 pub enum Interrupt {
     /// Typed into the terminal
@@ -592,26 +577,6 @@ pub trait Adapter: Sync {
     /// Whether `at_prompt` knows this program's input box at all. Where it
     /// doesn't, the answer is always no and the screen is not read to ask
     fn sees_prompt(&self) -> bool {
-        false
-    }
-    /// Whether the harness types its own text (a task, an inbox notice) only
-    /// after the screen says the agent takes it (`type_wait`, MCR-303). Where
-    /// not, its hooks say when, and no screen is read for it
-    fn awaits_box(&self) -> bool {
-        false
-    }
-    /// Why the harness's own `text` may not be typed into `screen` now; None
-    /// when it may. Asked only where `awaits_box`. Fails closed: a screen
-    /// that proves nothing waits
-    fn type_wait(&self, _screen: &str, _text: &str) -> Option<TypeWait> {
-        Some(TypeWait::NoBox)
-    }
-    /// Whether the agent may draw its words in a language whose input box
-    /// the harness cannot read, from its own folder `own`, the session's
-    /// folder and the language set in the environment: then `type_wait` is
-    /// not asked, and nothing is typed automatically (MCR-285 review 18027,
-    /// 5). Asked only where `awaits_box`, never with the store locked
-    fn locale_unread(&self, _own: &Path, _cwd: &Path, _env_lang: Option<&str>) -> bool {
         false
     }
     /// Positive proof from the screen that the input box belongs to a new,
@@ -1337,174 +1302,7 @@ impl Qwen {
 /// the bundle draws as ghost text on the prompt line (`midInputGhostTextRef`,
 /// secondary colour), so the text alone cannot tell it from typed text and
 /// it counts as typed (MCR-288)
-///
-/// Both are translated (MCR-285 review 18019, 2): the list holds every
-/// translation of the two in the locale files 0.29.2 ships (`locales/*.js`,
-/// read on 5 Dec 2026). A locale the person adds (Qwen Code's user locales
-/// folder) draws text this list does not hold: such a box proves nothing, and
-/// input waits for it with the mark (fails closed)
-const QWEN_PLACEHOLDERS: [&str; 15] = [
-    "Type your message or @path/to/file",
-    "Type your request, or /usage",
-    "\u{627}\u{643}\u{62a}\u{628} \u{631}\u{633}\u{627}\u{644}\u{62a}\u{643} \u{623}\u{648} @path/to/file",
-    "\u{627}\u{643}\u{62a}\u{628} \u{637}\u{644}\u{628}\u{643}\u{60c} \u{623}\u{648} \u{200e}/usage",
-    "Escriviu el vostre missatge o @cam\u{ed}/al/fitxer",
-    "Nachricht eingeben oder @Pfad/zur/Datei",
-    "Tapez votre message ou @chemin/vers/fichier",
-    "\u{30e1}\u{30c3}\u{30bb}\u{30fc}\u{30b8}\u{3092}\u{5165}\u{529b}\u{3001}@\u{30d1}\u{30b9}/\u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{3067}\u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{3092}\u{6dfb}\u{4ed8}(D&D\u{5bfe}\u{5fdc})",
-    "Digite sua mensagem ou @caminho/do/arquivo",
-    "\u{412}\u{432}\u{435}\u{434}\u{438}\u{442}\u{435} \u{441}\u{43e}\u{43e}\u{431}\u{449}\u{435}\u{43d}\u{438}\u{435} \u{438}\u{43b}\u{438} @\u{43f}\u{443}\u{442}\u{44c}/\u{43a}/\u{444}\u{430}\u{439}\u{43b}\u{443}",
-    "\u{412}\u{432}\u{435}\u{434}\u{438}\u{442}\u{435} \u{437}\u{430}\u{43f}\u{440}\u{43e}\u{441} \u{438}\u{43b}\u{438} /usage",
-    "\u{8f38}\u{5165}\u{60a8}\u{7684}\u{6d88}\u{606f}\u{6216} @ \u{6a94}\u{6848}\u{8def}\u{5f91}",
-    "\u{8f38}\u{5165}\u{4f60}\u{7684}\u{8acb}\u{6c42}\u{ff0c}\u{6216} /usage",
-    "\u{8f93}\u{5165}\u{60a8}\u{7684}\u{6d88}\u{606f}\u{6216} @ \u{6587}\u{4ef6}\u{8def}\u{5f84}",
-    "\u{8f93}\u{5165}\u{4f60}\u{7684}\u{8bf7}\u{6c42}\u{ff0c}\u{6216} /usage",
-];
-
-/// The approval modes Qwen Code 0.29.2's `AutoAcceptIndicator` draws at
-/// rest, as its `locales/*.js` translate them (read on 5 Dec 2026): `plan
-/// mode`, `auto-accept edits`, `Auto mode`, `YOLO mode` and the default
-/// mode's `\u{23f8} ` and `Ask permissions`, in English and in each locale
-/// it ships
-const QWEN_MODES: [&str; 47] = [
-    "plan mode",
-    "auto-accept edits",
-    "Auto mode",
-    "YOLO mode",
-    "\u{23f8} Ask permissions",
-    "\u{648}\u{636}\u{639} \u{627}\u{644}\u{62a}\u{62e}\u{637}\u{64a}\u{637}",
-    "\u{642}\u{628}\u{648}\u{644} \u{627}\u{644}\u{62a}\u{639}\u{62f}\u{64a}\u{644}\u{627}\u{62a} \u{62a}\u{644}\u{642}\u{627}\u{626}\u{64a}\u{64b}\u{627}",
-    "\u{627}\u{644}\u{648}\u{636}\u{639} \u{627}\u{644}\u{62a}\u{644}\u{642}\u{627}\u{626}\u{64a}",
-    "\u{648}\u{636}\u{639} YOLO",
-    "\u{23f8} \u{637}\u{644}\u{628} \u{627}\u{644}\u{623}\u{630}\u{648}\u{646}\u{627}\u{62a}",
-    "mode de planificaci\u{f3}",
-    "acceptaci\u{f3} autom\u{e0}tica de canvis",
-    "Mode auto",
-    "Mode YOLO",
-    "\u{23f8} Demanar permisos",
-    "Planungsmodus",
-    "\u{c4}nderungen automatisch akzeptieren",
-    "Auto-Modus",
-    "YOLO-Modus",
-    "\u{23f8} Berechtigung anfragen",
-    "mode plan",
-    "acceptation automatique des modifications",
-    "\u{23f8} Demander l'autorisation",
-    "\u{30d7}\u{30e9}\u{30f3}\u{30e2}\u{30fc}\u{30c9}",
-    "\u{7de8}\u{96c6}\u{3092}\u{81ea}\u{52d5}\u{627f}\u{8a8d}",
-    "\u{81ea}\u{52d5}\u{30e2}\u{30fc}\u{30c9}",
-    "YOLO\u{30e2}\u{30fc}\u{30c9}",
-    "\u{23f8} \u{8a31}\u{53ef}\u{3092}\u{78ba}\u{8a8d}",
-    "modo planejamento",
-    "aceitar edi\u{e7}\u{f5}es automaticamente",
-    "Modo auto",
-    "Modo YOLO",
-    "\u{23f8} Pedir permiss\u{e3}o",
-    "\u{420}\u{435}\u{436}\u{438}\u{43c} \u{43f}\u{43b}\u{430}\u{43d}\u{438}\u{440}\u{43e}\u{432}\u{430}\u{43d}\u{438}\u{44f}",
-    "\u{420}\u{435}\u{436}\u{438}\u{43c} \u{43f}\u{440}\u{438}\u{43d}\u{44f}\u{442}\u{438}\u{44f} \u{43f}\u{440}\u{430}\u{432}\u{43e}\u{43a}",
-    "\u{410}\u{432}\u{442}\u{43e}\u{43c}\u{430}\u{442}\u{438}\u{447}\u{435}\u{441}\u{43a}\u{438}\u{439} \u{440}\u{435}\u{436}\u{438}\u{43c}",
-    "\u{420}\u{435}\u{436}\u{438}\u{43c} YOLO",
-    "\u{23f8} \u{417}\u{430}\u{43f}\u{440}\u{430}\u{448}\u{438}\u{432}\u{430}\u{442}\u{44c} \u{440}\u{430}\u{437}\u{440}\u{435}\u{448}\u{435}\u{43d}\u{438}\u{44f}",
-    "\u{898f}\u{5283}\u{6a21}\u{5f0f}",
-    "\u{81ea}\u{52d5}\u{63a5}\u{53d7}\u{7de8}\u{8f2f}",
-    "\u{81ea}\u{52d5}\u{6a21}\u{5f0f}",
-    "YOLO \u{6a21}\u{5f0f}",
-    "\u{23f8} \u{8acb}\u{6c42}\u{6388}\u{6b0a}",
-    "\u{89c4}\u{5212}\u{6a21}\u{5f0f}",
-    "\u{81ea}\u{52a8}\u{63a5}\u{53d7}\u{7f16}\u{8f91}",
-    "\u{81ea}\u{52a8}\u{6a21}\u{5f0f}",
-    "\u{23f8} \u{8bf7}\u{6c42}\u{6388}\u{6743}",
-];
-
-/// The cycle hint the indicator draws after the mode, one space apart:
-/// `t("(shift + tab to cycle)")`, or on Windows `t("(tab to cycle)")`, in
-/// English and in each locale it ships
-const QWEN_CYCLES: [&str; 20] = [
-    "(shift + tab to cycle)",
-    "(tab to cycle)",
-    "(shift + tab \u{644}\u{644}\u{62a}\u{628}\u{62f}\u{64a}\u{644})",
-    "(tab \u{644}\u{644}\u{62a}\u{628}\u{62f}\u{64a}\u{644})",
-    "(Shift + Tab per canviar)",
-    "(Tab per canviar)",
-    "(Shift + Tab zum Wechseln)",
-    "(Tab zum Wechseln)",
-    "(Shift + Tab pour cycler)",
-    "(Tab pour cycler)",
-    "(Shift + Tab \u{3067}\u{5207}\u{308a}\u{66ff}\u{3048})",
-    "(Tab \u{3067}\u{5207}\u{308a}\u{66ff}\u{3048})",
-    "(Shift + Tab para alternar)",
-    "(Tab para alternar)",
-    "(Shift + Tab \u{434}\u{43b}\u{44f} \u{43f}\u{435}\u{440}\u{435}\u{43a}\u{43b}\u{44e}\u{447}\u{435}\u{43d}\u{438}\u{44f})",
-    "(Tab \u{434}\u{43b}\u{44f} \u{43f}\u{435}\u{440}\u{435}\u{43a}\u{43b}\u{44e}\u{447}\u{435}\u{43d}\u{438}\u{44f})",
-    "(Shift + Tab \u{5207}\u{63db})",
-    "(\u{6309} Tab \u{5207}\u{63db})",
-    "(Shift + Tab \u{5207}\u{6362})",
-    "(\u{6309} Tab \u{5207}\u{6362})",
-];
-
-/// What Qwen Code's footer line (the last line of its box frame) says
-/// (MCR-285 reviews 18019, 2 and 18022, 4). At rest the bundle draws the
-/// mode indicator alone: a mode of `QWEN_MODES`, a space and a hint of
-/// `QWEN_CYCLES`, which holds on every platform and in every locale it
-/// ships. While a turn runs it draws `t("Enter to steer \u{b7} Ctrl+Q to
-/// queue")` and then the indicator, and every shipped translation keeps
-/// `Ctrl+Q`. `Some(false)`: the line is proved at rest; `Some(true)`: a
-/// turn runs; None: anything else (a warning, a confirmation, a hint, a
-/// locale the person added): no frame. Only a line proved at rest lets the
-/// harness type (the owner's decision of 5 Dec 2026: fail closed): a
-/// running turn whose line it cannot read, such as a steering line that
-/// spells the key `Control+Q`, is never taken for one at rest
-fn qwen_footer(line: &str) -> Option<bool> {
-    let line = line.trim();
-    let at_rest = QWEN_MODES.iter().any(|mode| line.strip_prefix(mode).and_then(|rest| rest.strip_prefix(' ')).is_some_and(|hint| QWEN_CYCLES.contains(&hint)));
-    if at_rest {
-        return Some(false);
-    }
-    line.contains("Ctrl+Q").then_some(true)
-}
-
-/// The languages Qwen Code 0.29.2 ships, as its `locales/*.js` name them
-const QWEN_LANGUAGES: [&str; 10] = ["ar", "ca", "de", "en", "fr", "ja", "pt", "ru", "zh", "zh-tw"];
-
-/// Whether Qwen Code may draw its words in a language whose box the harness
-/// cannot read (MCR-285 review 18027, 5; the owner's decision of 5 Dec
-/// 2026: any other locale waits). From its loader (0.29.2, `i18n`): the
-/// language is `QWEN_CODE_LANG`, else the merged settings'
-/// `general.language`, else `auto`, which picks a shipped language from
-/// the environment or English. A file `<own>/locales/<lang>.js` (`own`:
-/// `QWEN_HOME`, else `~/.qwen`) replaces the shipped words of its language,
-/// a shipped one too; a partial one leaves English for the keys it lacks,
-/// in a language that is not English. So it waits when that folder holds
-/// any locale file, or when the language set in the environment, the
-/// user's settings or the project's (`<cwd>/.qwen/settings.json`) is not
-/// `auto` and not exactly a shipped code (a region suffix allowed). A
-/// language written otherwise ("German") waits too, as does a settings
-/// file that does not parse but names a language. The system settings
-/// file is not read
-pub(crate) fn qwen_locale_unread(own: &Path, cwd: &Path, env_lang: Option<&str>) -> bool {
-    let own_locale = std::fs::read_dir(own.join("locales")).is_ok_and(|dir| dir.flatten().any(|e| e.path().extension().is_some_and(|x| x == "js")));
-    if own_locale {
-        return true;
-    }
-    let shipped = |lang: &str| {
-        let lang = lang.trim().replace('_', "-").to_lowercase();
-        lang == "auto" || QWEN_LANGUAGES.iter().any(|code| lang == *code || lang.strip_prefix(code).is_some_and(|rest| rest.starts_with(['-', '.', '@'])))
-    };
-    if let Some(lang) = env_lang.filter(|l| !l.is_empty()) {
-        return !shipped(lang);
-    }
-    [own.join("settings.json"), cwd.join(".qwen/settings.json")].iter().any(|settings| {
-        let Ok(text) = std::fs::read_to_string(settings) else { return false };
-        match serde_json::from_str::<serde_json::Value>(&text) {
-            Ok(v) => match &v["general"]["language"] {
-                serde_json::Value::Null => false,
-                serde_json::Value::String(lang) => !shipped(lang),
-                _ => true,
-            },
-            Err(_) => text.contains("\"language\""),
-        }
-    })
-}
+const QWEN_PLACEHOLDERS: [&str; 2] = ["Type your message or @path/to/file", "Type your request, or /usage"];
 
 /// The text after the `>` of a proved Qwen Code input box (the empty string
 /// for the prompt alone); None when the screen is not exactly the box shape.
@@ -1519,20 +1317,6 @@ pub(crate) fn qwen_locale_unread(own: &Path, cwd: &Path, env_lang: Option<&str>)
 /// translated, the digit keys are not. A rule shorter than the width, a cut
 /// or narrow screen, a prompt without the rules: no proof
 fn qwen_box_text(screen: &str) -> Option<String> {
-    qwen_frame(screen).filter(|f| !f.survey).map(|f| f.text)
-}
-
-/// Qwen Code's input-box frame at the bottom of the screen, as
-/// `qwen_box_text` proves it, without its survey rule: the text after the
-/// `>`, whether the survey's option keys stand above the box, and whether
-/// the mode line is a running turn's (`Enter to steer`)
-struct QwenFrame {
-    text: String,
-    survey: bool,
-    turning: bool,
-}
-
-fn qwen_frame(screen: &str) -> Option<QwenFrame> {
     let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
     let last = lines.iter().rposition(|l| !l.is_empty())?;
     let lines = &lines[..=last];
@@ -1541,7 +1325,10 @@ fn qwen_frame(screen: &str) -> Option<QwenFrame> {
         return None;
     }
     // Below the box: the status line, then the mode line; nothing else
-    let turning = qwen_footer(lines[n - 1])?;
+    let mode = lines[n - 1].trim_start();
+    if !(mode.ends_with("(shift + tab to cycle)") || mode.starts_with("Enter to steer")) {
+        return None;
+    }
     if !lines[n - 2].trim_start().starts_with('\u{279c}') {
         return None;
     }
@@ -1558,30 +1345,10 @@ fn qwen_frame(screen: &str) -> Option<QwenFrame> {
     if !prompt.starts_with('>') {
         return None;
     }
-    let survey = lines[..n - 5].iter().any(|l| ["1:", "2:", "3:", "0:"].iter().all(|k| l.contains(k)));
-    Some(QwenFrame { text: prompt[1..].trim().to_string(), survey, turning })
-}
-
-/// Why the harness may not type its own text (a task, an inbox notice) into
-/// a Qwen Code screen now, or None when it may (MCR-303). It may only into
-/// the empty box at rest: the frame of `qwen_box_text`, the prompt alone or
-/// with a placeholder, and the idle mode line. A resumed session runs its
-/// SessionStart hook before it reads keys (seen live on 4 Dec 2026: a notice
-/// typed 1.3 s after the launch was lost), so the hook alone never says the
-/// box takes text; a dialog, a line in the box, a suggestion drawn there or a
-/// turn's steering line all wait. The survey does not stop it: its first key
-/// closes the survey and goes on to the box, unless that key is a digit,
-/// which answers the survey instead (`FEEDBACK_DIALOG_KEYS`, MCR-303 comment
-/// 17964). So a text whose first character other than a space is a digit
-/// waits while the survey's keys are on screen; whether a paste would come as
-/// one key is not known, so any digit counts
-fn qwen_type_wait(screen: &str, text: &str) -> Option<TypeWait> {
-    match qwen_frame(screen) {
-        Some(f) if !f.turning && (f.text.is_empty() || QWEN_PLACEHOLDERS.contains(&f.text.as_str())) => {
-            (f.survey && text.trim_start().starts_with(|c: char| c.is_ascii_digit())).then_some(TypeWait::SurveyDigit)
-        }
-        _ => Some(TypeWait::NoBox),
+    if lines[..n - 5].iter().any(|l| ["1:", "2:", "3:", "0:"].iter().all(|k| l.contains(k))) {
+        return None;
     }
+    Some(prompt[1..].trim().to_string())
 }
 
 /// Qwen Code's empty input box: the frame of `qwen_box_text`, the prompt
@@ -1746,8 +1513,8 @@ impl Adapter for Qwen {
         true
     }
     /// The box is on screen (MCR-288). Its hooks report from the start, as
-    /// Claude Code's, so `sees_prompt` stays false; whether the harness's own
-    /// text may be typed is `type_wait` (MCR-303), not this
+    /// Claude Code's, so the harness reads no screen for tasks or notices
+    /// (`sees_prompt` stays false); this answers for any caller that asks
     fn at_prompt(&self, screen: &str) -> bool {
         qwen_box_text(screen).is_some()
     }
@@ -1767,17 +1534,6 @@ impl Adapter for Qwen {
     // false, `answered` clears that draft; a hold ends at Enter or Ctrl+C only
     fn input_box_with_text(&self, screen: &str) -> bool {
         qwen_input_box_with_text(screen)
-    }
-    /// Its SessionStart hook comes before it reads keys, and a survey takes a
-    /// leading digit (MCR-303): only into the empty box at rest
-    fn awaits_box(&self) -> bool {
-        true
-    }
-    fn type_wait(&self, screen: &str, text: &str) -> Option<TypeWait> {
-        qwen_type_wait(screen, text)
-    }
-    fn locale_unread(&self, own: &Path, cwd: &Path, env_lang: Option<&str>) -> bool {
-        qwen_locale_unread(own, cwd, env_lang)
     }
     /// Escape stops a turn only while the input box is empty, and with a
     /// line in it does nothing. Ctrl+C stops a running turn; at an idle
@@ -2210,186 +1966,12 @@ mod tests {
             let a = adapter(p);
             assert!(!a.input_box(&idle("", placeholder)) && !a.empty_input_box(&idle("", placeholder)) && !a.shows_empty_input_box() && !a.at_prompt(&idle("", placeholder)), "{p}");
         }
-        // Qwen's hooks report from the start, as Claude Code's: `sees_prompt`
-        // stays false (the harness's own text waits on `type_wait` instead,
-        // MCR-303). shows_empty_input_box stays false: the
+        // Qwen's hooks report from the start, as Claude Code's: no screen is
+        // read for tasks or notices. shows_empty_input_box stays false: the
         // empty-box proof is often defeated (the survey line up for hours, a
         // suggestion in the box), so `answered` must clear the draft a digit
         // key made answering a prompt, not leave it to check_drafts
         assert!(!Qwen.sees_prompt() && !Qwen.shows_empty_input_box());
-    }
-
-    /// MCR-303: the harness types its own text into a Qwen Code session only
-    /// into the empty box at rest, and no leading digit while the survey is up
-    #[test]
-    fn qwen_takes_the_harnesss_text_only_at_its_empty_box_at_rest() {
-        let rule = "\u{2500}".repeat(80);
-        let status = "  \u{279c} my-app \u{b7} git:(main) \u{b7} qwen4-max high \u{b7} 1.0m Context 36.6% used";
-        let mode = "  auto-accept edits (shift + tab to cycle)";
-        let placeholder = ">   Type your message or @path/to/file";
-        let idle = |above: &str, prompt: &str| format!("{above}{rule}\n{prompt}\n{rule}\n{status}\n{mode}\n");
-        let survey = "  \u{25cf}\u{fe0e} How is Qwen doing this session? (optional)\n\n  1: Good 2: Bad 3: Fine 0: Dismiss\n\n";
-        let notice = "[Agent MCR] New message in your inbox.";
-        // The empty box at rest takes any text, a leading digit too
-        for prompt in [">", placeholder, ">   Type your request, or /usage"] {
-            for text in [notice, "Review MCR-303", "1. Run the gate"] {
-                assert_eq!(Qwen.type_wait(&idle("(text)\n", prompt), text), None, "{prompt} {text}");
-            }
-        }
-        // With the survey up, its first key closes it and goes on to the box,
-        // unless it is a digit: that would answer the survey
-        let surveyed = idle(survey, placeholder);
-        assert_eq!(Qwen.type_wait(&surveyed, notice), None);
-        assert_eq!(Qwen.type_wait(&surveyed, "Review MCR-303"), None);
-        for text in ["1. Run the gate", "0", "  2 things", "9 files"] {
-            assert_eq!(Qwen.type_wait(&surveyed, text), Some(TypeWait::SurveyDigit), "{text}");
-        }
-        // No proof that it reads keys: still starting (nothing drawn yet, a
-        // banner without the frame), a dialog, a line or a suggestion in the
-        // box, a turn's steering line, a cut screen. The survey changes none
-        let turning = format!("{rule}\n{placeholder}\n{rule}\n{status}\n  Enter to steer \u{b7} Ctrl+Q to queue \u{b7} type to add context\n");
-        let dialog = "   Allow execution of: 'grep'?\n\n   \u{203a} 1. Yes, allow once\n     2. Yes, allow always\n     3. No, suggest changes\n";
-        let cut: String = idle("", placeholder).lines().map(|l| l.chars().take(40).collect::<String>() + "\n").collect();
-        for screen in [String::new(), "  Qwen Code\n  Resuming session\u{2026}\n".into(), dialog.into(), idle("", "> review slice 2"), idle(survey, "> review slice 2"), turning, cut] {
-            for text in [notice, "Review MCR-303", "1. Run the gate"] {
-                assert_eq!(Qwen.type_wait(&screen, text), Some(TypeWait::NoBox), "{screen}");
-            }
-        }
-        // The click's proof is unchanged: the survey still refuses it
-        assert!(!Qwen.input_box(&surveyed) && Qwen.input_box(&idle("", placeholder)));
-        // Only Qwen waits for the box; the trait's default fails closed
-        assert!(Qwen.awaits_box());
-        for p in ["claude", "codex", "shell", "agy", "opencode", "pi"] {
-            assert!(!adapter(p).awaits_box(), "{p}");
-        }
-        assert_eq!(Claude.type_wait(&idle("", placeholder), notice), Some(TypeWait::NoBox));
-    }
-
-    /// MCR-285 review 18019, 2: the box at rest is told on Windows and in the
-    /// locales 0.29.2 ships, and so is a running turn. Footers and
-    /// placeholders are those of its `locales/*.js`; a German, French,
-    /// Japanese or Portuguese running turn keeps the English steering line
-    /// (untranslated there)
-    /// MCR-285 review 18027, 5: the owner's fail-closed rule covers the
-    /// language Qwen Code draws in, not only the words on the screen. A
-    /// partial user locale (Spanish, with English for the keys it lacks)
-    /// draws the English footer and placeholder, and still waits
-    #[test]
-    fn qwens_effective_locale_decides_before_its_screen() {
-        let root = std::env::temp_dir().join(format!("agent-mcr-qwen-locale-{}", std::process::id()));
-        let (own, cwd) = (root.join(".qwen"), root.join("work"));
-        std::fs::create_dir_all(cwd.join(".qwen")).unwrap();
-        std::fs::create_dir_all(&own).unwrap();
-        let unread = |env: Option<&str>| qwen_locale_unread(&own, &cwd, env);
-        // Nothing set: `auto`, a shipped language or English
-        assert!(!unread(None));
-        // The language in the environment: shipped codes, with a region, read; others wait
-        for lang in ["de", "de_DE.UTF-8", "zh-TW", "zh_tw", "pt-BR", "auto", "en"] {
-            assert!(!unread(Some(lang)), "{lang}");
-        }
-        for lang in ["es", "es_ES.UTF-8", "German", "nl-NL", "dexx"] {
-            assert!(unread(Some(lang)), "{lang}");
-        }
-        // The user's settings and the project's
-        for (file, lang, waits) in [(own.join("settings.json"), "\"de\"", false), (own.join("settings.json"), "\"es\"", true), (cwd.join(".qwen/settings.json"), "\"fr-FR\"", false), (cwd.join(".qwen/settings.json"), "\"es\"", true), (cwd.join(".qwen/settings.json"), "7", true)] {
-            std::fs::write(&file, format!("{{\"general\": {{\"language\": {lang}}}}}")).unwrap();
-            assert_eq!(unread(None), waits, "{} {lang}", file.display());
-            std::fs::remove_file(&file).unwrap();
-        }
-        // A settings file that does not parse but names a language waits; one without a language does not
-        std::fs::write(own.join("settings.json"), "{ // comment\n \"general\": { \"language\": \"de\" } }").unwrap();
-        assert!(unread(None));
-        std::fs::write(own.join("settings.json"), "{\"general\": {\"vimMode\": true}}").unwrap();
-        assert!(!unread(None));
-        // The environment comes before the settings, as in Qwen's loader
-        std::fs::write(own.join("settings.json"), "{\"general\": {\"language\": \"es\"}}").unwrap();
-        assert!(!unread(Some("de")));
-        std::fs::remove_file(own.join("settings.json")).unwrap();
-        // A partial Spanish user locale: the mode, the hint and the
-        // placeholder it lacks are English, the frame proves a box at rest,
-        // and the language still waits, whatever is set
-        std::fs::create_dir_all(own.join("locales")).unwrap();
-        std::fs::write(own.join("locales/es.js"), "export default { 'Model': 'Modelo' };\n").unwrap();
-        let rule = "\u{2500}".repeat(80);
-        let screen = format!("{rule}\n>   Type your message or @path/to/file\n{rule}\n  \u{279c} my-app\n  auto-accept edits (shift + tab to cycle)");
-        assert_eq!(qwen_type_wait(&screen, "Review"), None, "the frame alone would let it type");
-        assert!(unread(None) && unread(Some("es")) && unread(Some("en")));
-        // Any locale file there replaces a language's words, English's too
-        std::fs::remove_file(own.join("locales/es.js")).unwrap();
-        std::fs::write(own.join("locales/en.js"), "export default {};\n").unwrap();
-        assert!(unread(None));
-        std::fs::remove_file(own.join("locales/en.js")).unwrap();
-        // An empty locales folder, or another file in it, changes nothing
-        std::fs::write(own.join("locales/README"), "").unwrap();
-        assert!(!unread(None));
-        std::fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn qwens_box_at_rest_is_told_on_windows_and_in_its_shipped_locales() {
-        // As wide as a terminal that holds the longest footer on one line
-        let rule = "\u{2500}".repeat(120);
-        let status = "  \u{279c} my-app \u{b7} qwen4-max";
-        let screen = |prompt: &str, footer: &str| format!("(text)\n{rule}\n{prompt}\n{rule}\n{status}\n  {footer}\n");
-        let steer = "Enter to steer \u{b7} Ctrl+Q to queue \u{b7} ";
-        let cases: [(&str, String, String); 6] = [
-            // Windows, English
-            ("Type your message or @path/to/file", "auto-accept edits (tab to cycle)".into(), format!("{steer}auto-accept edits (tab to cycle)")),
-            // German (its steering line is not translated)
-            ("Nachricht eingeben oder @Pfad/zur/Datei", "\u{c4}nderungen automatisch akzeptieren (Shift + Tab zum Wechseln)".into(), format!("{steer}\u{c4}nderungen automatisch akzeptieren (Shift + Tab zum Wechseln)")),
-            // Simplified Chinese on Windows
-            ("\u{8f93}\u{5165}\u{60a8}\u{7684}\u{6d88}\u{606f}\u{6216} @ \u{6587}\u{4ef6}\u{8def}\u{5f84}", "\u{81ea}\u{52a8}\u{63a5}\u{53d7}\u{7f16}\u{8f91} (\u{6309} Tab \u{5207}\u{6362})".into(),
-                "Enter \u{8ffd}\u{52a0}\u{5230}\u{5f53}\u{524d}\u{4efb}\u{52a1} \u{b7} Ctrl+Q \u{6392}\u{5230}\u{4e0b}\u{4e00}\u{8f6e} \u{b7} \u{81ea}\u{52a8}\u{63a5}\u{53d7}\u{7f16}\u{8f91} (\u{6309} Tab \u{5207}\u{6362})".into()),
-            // Russian, default mode, with a subscription
-            ("\u{412}\u{432}\u{435}\u{434}\u{438}\u{442}\u{435} \u{437}\u{430}\u{43f}\u{440}\u{43e}\u{441} \u{438}\u{43b}\u{438} /usage", "\u{23f8} \u{417}\u{430}\u{43f}\u{440}\u{430}\u{448}\u{438}\u{432}\u{430}\u{442}\u{44c} \u{440}\u{430}\u{437}\u{440}\u{435}\u{448}\u{435}\u{43d}\u{438}\u{44f} (Shift + Tab \u{434}\u{43b}\u{44f} \u{43f}\u{435}\u{440}\u{435}\u{43a}\u{43b}\u{44e}\u{447}\u{435}\u{43d}\u{438}\u{44f})".into(),
-                "Enter \u{2014} \u{43d}\u{430}\u{43f}\u{440}\u{430}\u{432}\u{438}\u{442}\u{44c} \u{b7} Ctrl+Q \u{2014} \u{432} \u{43e}\u{447}\u{435}\u{440}\u{435}\u{434}\u{44c} \u{b7} \u{23f8} \u{417}\u{430}\u{43f}\u{440}\u{430}\u{448}\u{438}\u{432}\u{430}\u{442}\u{44c} \u{440}\u{430}\u{437}\u{440}\u{435}\u{448}\u{435}\u{43d}\u{438}\u{44f} (Shift + Tab \u{434}\u{43b}\u{44f} \u{43f}\u{435}\u{440}\u{435}\u{43a}\u{43b}\u{44e}\u{447}\u{435}\u{43d}\u{438}\u{44f})".into()),
-            // Japanese, plan mode
-            ("\u{30e1}\u{30c3}\u{30bb}\u{30fc}\u{30b8}\u{3092}\u{5165}\u{529b}\u{3001}@\u{30d1}\u{30b9}/\u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{3067}\u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{3092}\u{6dfb}\u{4ed8}(D&D\u{5bfe}\u{5fdc})", "\u{30d7}\u{30e9}\u{30f3}\u{30e2}\u{30fc}\u{30c9} (Shift + Tab \u{3067}\u{5207}\u{308a}\u{66ff}\u{3048})".into(),
-                format!("{steer}\u{30d7}\u{30e9}\u{30f3}\u{30e2}\u{30fc}\u{30c9} (Shift + Tab \u{3067}\u{5207}\u{308a}\u{66ff}\u{3048})")),
-            // Arabic on Windows, with a subscription
-            ("\u{627}\u{643}\u{62a}\u{628} \u{637}\u{644}\u{628}\u{643}\u{60c} \u{623}\u{648} \u{200e}/usage", "\u{642}\u{628}\u{648}\u{644} \u{627}\u{644}\u{62a}\u{639}\u{62f}\u{64a}\u{644}\u{627}\u{62a} \u{62a}\u{644}\u{642}\u{627}\u{626}\u{64a}\u{64b}\u{627} (tab \u{644}\u{644}\u{62a}\u{628}\u{62f}\u{64a}\u{644})".into(),
-                "Enter \u{644}\u{644}\u{62a}\u{648}\u{62c}\u{64a}\u{647} \u{b7} Ctrl+Q \u{644}\u{644}\u{625}\u{62f}\u{631}\u{627}\u{62c} \u{b7} \u{642}\u{628}\u{648}\u{644} \u{627}\u{644}\u{62a}\u{639}\u{62f}\u{64a}\u{644}\u{627}\u{62a} \u{62a}\u{644}\u{642}\u{627}\u{626}\u{64a}\u{64b}\u{627} (tab \u{644}\u{644}\u{62a}\u{628}\u{62f}\u{64a}\u{644})".into()),
-        ];
-        for (placeholder, idle, running) in &cases {
-            for prompt in [format!(">   {placeholder}"), ">".to_string()] {
-                let rest = screen(&prompt, idle);
-                assert_eq!(Qwen.type_wait(&rest, "Review MCR-303"), None, "{rest}");
-                assert!(Qwen.input_box(&rest) && Qwen.empty_input_box(&rest), "{rest}");
-                // A running turn is the frame still (a click's proof), never at rest
-                let turning = screen(&prompt, running);
-                assert_eq!(Qwen.type_wait(&turning, "Review MCR-303"), Some(TypeWait::NoBox), "{turning}");
-                assert!(Qwen.at_prompt(&turning) && Qwen.input_box(&turning), "{turning}");
-            }
-        }
-        // MCR-285 review 18022, 4: a locale Qwen Code does not ship (the
-        // owner's decision: fail closed). A footer of its own is no frame,
-        // even with the prompt alone; where it left the indicator English, a
-        // placeholder of its own still proves nothing
-        let spanish = "edici\u{f3}n autom\u{e1}tica (May\u{fa}s + Tab para cambiar)";
-        for prompt in [">", ">   Escribe tu mensaje"] {
-            assert_eq!(Qwen.type_wait(&screen(prompt, spanish), "Review"), Some(TypeWait::NoBox), "{prompt}");
-            assert!(!Qwen.at_prompt(&screen(prompt, spanish)), "{prompt}");
-        }
-        assert_eq!(Qwen.type_wait(&screen(">   Escribe tu mensaje", "auto-accept edits (shift + tab to cycle)"), "Review"), Some(TypeWait::NoBox));
-        assert_eq!(Qwen.type_wait(&screen(">", "auto-accept edits (shift + tab to cycle)"), "Review"), None);
-        // Its running turn: a steering line that spells the key otherwise,
-        // before an indicator it translated or left English, is never at rest
-        for running in ["Control+Q para encolar \u{b7} edici\u{f3}n autom\u{e1}tica (May\u{fa}s + Tab para cambiar)", "Enter para dirigir \u{b7} Control+Q para encolar \u{b7} auto-accept edits (shift + tab to cycle)"] {
-            for prompt in [">", ">   Type your message or @path/to/file"] {
-                assert_eq!(Qwen.type_wait(&screen(prompt, running), "Review"), Some(TypeWait::NoBox), "{running}");
-            }
-        }
-        // Every mode and hint pair of every shipped locale is at rest
-        for mode in QWEN_MODES {
-            for cycle in QWEN_CYCLES {
-                assert_eq!(Qwen.type_wait(&screen(">", &format!("{mode} {cycle}")), "Review"), None, "{mode} {cycle}");
-            }
-        }
-        // Footers that are no frame: a confirmation, a hint, a warning, a group without Tab
-        for footer in ["Press Ctrl+C again to exit.", "? for shortcuts", "IDE connection unavailable: refused", "auto-accept edits (shift to cycle)", "auto-accept edits (tab to cycle) extra", "auto-accept edits  (tab to cycle)", "accept edits (tab to cycle)", "auto-accept edits (Tab zum Wechseln) (tab to cycle)"] {
-            assert_eq!(Qwen.type_wait(&screen(">", footer), "Review"), Some(TypeWait::NoBox), "{footer}");
-            assert!(!Qwen.at_prompt(&screen(">", footer)), "{footer}");
-        }
     }
 
     /// MCR-287 slice 4: synthetic telemetry lines with the keys 0.29.2 writes

@@ -17,7 +17,7 @@ use crate::ipc::{self, Listener, Stream};
 use crate::peer;
 use crate::memory::{self, Memory};
 use crate::slack::{self, Slack};
-use crate::agents::{adapter, is_uuid, modified_ms, sh, Interrupt, TypeWait, adapters, profiles};
+use crate::agents::{adapter, is_uuid, modified_ms, sh, Interrupt, adapters, profiles};
 use crate::runner::{self, lock, now_ms, Client, Unit};
 use crate::session_mcp::{read_frame, Protocol, Server};
 use serde::{Deserialize, Serialize};
@@ -805,35 +805,6 @@ pub fn screen_text(bytes: &[u8], rows: u16, cols: u16, lines: usize) -> String {
     text[from..].iter().map(|l| l.trim_end()).collect::<Vec<_>>().join("\n")
 }
 
-/// The terminal as text: only the rows a view shows now, no scrollback
-/// (MCR-285 review 18019, 1). Whether an agent takes text depends on what is
-/// on its screen at that moment: `screen_text` reads back into the
-/// scrollback and drops trailing blank rows, so a box that has scrolled off
-/// a now blank screen would still be found there.
-#[cfg(test)]
-pub fn viewport_text(bytes: &[u8], rows: u16, cols: u16) -> String {
-    viewport_parts(bytes, rows, cols).0
-}
-
-/// `viewport_text`, and whether what it shows was the last thing drawn:
-/// the cursor stands on its last line that is not blank, or on the line
-/// below it, as an agent leaves it after drawing its input box. Output
-/// after a frame moves the cursor down past it (MCR-285 review 18027, 4):
-/// drawn at 24 rows, such output scrolled the frame away, and the bytes
-/// replayed after the terminal grew to 48 rows show the frame again, above
-/// the cursor. The runner keeps no history of resizes, so this is what
-/// tells a frame the terminal shows now from one a resize only seems to
-/// bring back
-pub fn viewport_parts(bytes: &[u8], rows: u16, cols: u16) -> (String, bool) {
-    let size = |n: u16| core::num::NonZeroU16::new(n.max(1)).unwrap_or(core::num::NonZeroU16::MIN);
-    let mut parser = vt100::Parser::new(size(rows), size(cols), 0);
-    parser.process(bytes);
-    let lines: Vec<String> = parser.screen().rows(0, cols).map(|l| l.trim_end().to_string()).collect();
-    let cursor = parser.screen().cursor_position().0 as usize;
-    let last = lines.iter().rposition(|l| !l.is_empty()).unwrap_or(0);
-    (lines.join("\n"), cursor <= last + 1)
-}
-
 /// A subagent a Claude session started, as its files on disk show it.
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -1259,20 +1230,6 @@ pub struct Tracked {
     /// nor the dialog the operator still has to answer
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     child_asks: BTreeSet<String>,
-    /// How often its state was set (`Store::set_state`), changed or not: a
-    /// notice that set it takes it back only while nothing set it since
-    /// (MCR-285 review 18022, 2). In memory only
-    #[serde(skip)]
-    moves: u64,
-    /// The Enter of the task claim being typed (`Store::delivering`) is
-    /// written, and then whether a turn start of its own came: from there
-    /// the turn that ends is that task's (MCR-285 review 18027, 1). Where
-    /// no turn start is reported (`awaits_sign`), the Enter alone counts.
-    /// Set back with each claim and its outcome. In memory only
-    #[serde(skip)]
-    claim_entered: bool,
-    #[serde(skip)]
-    claim_began: bool,
     /// When the operator last pressed Enter in its terminal, by the app's
     /// word (`operator_input`). Exact while the cockpit points the operator
     /// at this session, to `SENT_STEP_MS` otherwise (MCR-103)
@@ -1623,11 +1580,6 @@ struct Store {
     /// questions still in `messages` (review 17940)
     #[serde(skip)]
     asked: BTreeMap<String, Asked>,
-    /// Task claims being typed now, by task id, with their `started`: a turn
-    /// end does not complete one before it was typed (MCR-285 review 18022,
-    /// 1). In memory only: a restart forgets the claim with the typing
-    #[serde(skip)]
-    delivering: BTreeMap<String, u64>,
     #[serde(skip)]
     version: u64,
 }
@@ -1910,7 +1862,6 @@ impl Store {
 
     fn set_state(&mut self, session: &str, state: &str) {
         if let Some(t) = self.sessions.get_mut(session) {
-            t.moves += 1;
             // An ended session stays ended, whatever a late hook says
             if t.state != state && t.state != ENDED {
                 t.state = state.into();
@@ -1919,27 +1870,17 @@ impl Store {
         }
     }
 
-    /// The turn ended: the working task of this session is done. A claim
-    /// not typed yet (`delivering`) is not: the turn that ended was an
-    /// earlier one, and the claim is typed or taken back by its own outcome
-    /// (MCR-285 review 18022, 1). Once its Enter is written and its own turn
-    /// started (`claim_began`), the turn that ends is the claim's, and its
-    /// end completes it before the outcome is recorded (review 18027, 1)
+    /// The turn ended: the working task of this session is done.
     fn finish(&mut self, session: &str, state: &str, result: Option<String>) {
-        let delivering = &self.delivering;
-        // Its own turn started after its Enter: that turn's end is the claim's (review 18027, 1)
-        let begun = self.sessions.get(session).is_some_and(|t| t.claim_began || (t.claim_entered && !awaits_sign(t, "task")));
-        for task in self.tasks.values_mut().filter(|t| t.session == session && t.state == "working" && (begun || delivering.get(&t.id) != Some(&t.started))) {
+        for task in self.tasks.values_mut().filter(|t| t.session == session && t.state == "working") {
             task.state = state.into();
             task.finished = now_ms();
             task.result = result.clone();
         }
     }
 
-    /// Every working task of a session back to the queue, and the session
-    /// back to idle. For tests: the harness takes back one claim only
-    /// (`requeue_claim`).
-    #[cfg(test)]
+    /// A task that was taken to be typed and was not: back to the queue, and
+    /// the session back to idle, so that the timer tries again.
     fn requeue(&mut self, session: &str) {
         for task in self.tasks.values_mut().filter(|t| t.session == session && t.state == "working") {
             task.state = "queued".into();
@@ -1947,31 +1888,6 @@ impl Store {
         }
         if self.sessions.get(session).is_some_and(|t| t.state == "working") {
             self.set_state(session, "idle");
-        }
-    }
-
-    /// A task taken to be typed and refused at the moment of typing
-    /// (`requeued`): that task goes back to the queue, and only while this
-    /// claim of it (`started`) stands (MCR-285 review 18019, 4). A turn end
-    /// that came in between did not complete it (`delivering`, review 18022,
-    /// 1), so no other claim followed. The session returns to idle only from
-    /// the `working` the claim set: a prompt a hook marked in between
-    /// (`waiting`) stays.
-    fn requeue_claim(&mut self, session: &str, id: &str, started: u64) {
-        let Some(task) = self.tasks.get_mut(id).filter(|t| t.session == session && t.state == "working" && t.started == started) else { return };
-        task.state = "queued".into();
-        task.started = 0;
-        if self.sessions.get(session).is_some_and(|t| t.state == "working") {
-            self.set_state(session, "idle");
-        }
-    }
-
-    /// A task taken to be typed whose typing failed: that claim only.
-    fn fail_claim(&mut self, id: &str, started: u64, error: String) {
-        if let Some(task) = self.tasks.get_mut(id).filter(|t| t.state == "working" && t.started == started) {
-            task.state = "failed".into();
-            task.finished = now_ms();
-            task.result = Some(error);
         }
     }
 
@@ -1987,7 +1903,11 @@ impl Store {
     /// reports nothing, so it takes one only when its terminal shows the
     /// prompt (`at_prompt`): text typed into a start-up question would answer it.
     fn next(&mut self, session: &str, at_prompt: bool) -> Option<Task> {
-        if !self.takes_task(session, at_prompt) {
+        // Never into a conversation the session did not start (MCR-179)
+        let ready = self.sessions.get(session).is_some_and(|t| {
+            t.foreign.is_none() && (t.state == "idle" || (t.state == "unknown" && (!adapter(&t.profile).detects_prompt() || at_prompt)))
+        });
+        if !ready || self.tasks.values().any(|t| t.session == session && t.state == "working") {
             return None;
         }
         let id = self.tasks.values().filter(|t| t.session == session && t.state == "queued").min_by_key(|t| t.created)?.id.clone();
@@ -1995,15 +1915,6 @@ impl Store {
         task.state = "working".into();
         task.started = now_ms();
         Some(task.clone())
-    }
-
-    /// Whether `next` would hand the session a task now, if one is queued.
-    fn takes_task(&self, session: &str, at_prompt: bool) -> bool {
-        // Never into a conversation the session did not start (MCR-179)
-        let ready = self.sessions.get(session).is_some_and(|t| {
-            t.foreign.is_none() && (t.state == "idle" || (t.state == "unknown" && (!adapter(&t.profile).detects_prompt() || at_prompt)))
-        });
-        ready && !self.tasks.values().any(|t| t.session == session && t.state == "working")
     }
 
     fn unread(&self, session: &str) -> usize {
@@ -2851,55 +2762,8 @@ fn took(tracked: &mut Tracked, turn_start: bool) {
 /// The screen no longer proved a new conversation at the moment of writing (review 17361, 3).
 const UNPROVEN_LINE: &str = "Refused: nothing proves any more that the conversation in that session's terminal is its own";
 
-/// The screen no longer showed the agent take the harness's text at the
-/// moment of writing (`Adapter::type_wait`, MCR-303); asked under the
-/// writer's lock, as `HELD_LINE`.
-const BOX_UNREADY_LINE: &str = "Refused: the screen does not show that the agent's input box takes the text now";
-
 /// The mark of a subagent's open dialog, when its own words are not at hand
 const CHILD_ASKS: &str = "A subagent asks for your answer in the terminal";
-
-/// The mark of input that waits because the agent may draw its words in a
-/// language Agent MCR cannot read (`TypeWait::Locale`, MCR-285 review 18027, 5).
-const LOCALE_WAIT_TASK: &str = "A task or a message notice waits for it, but Qwen Code may show its words in a language Agent MCR does not read \
-    (a locale file in its locales folder, or a language it does not ship): nothing is typed into it automatically. Look at its terminal";
-
-/// The mark of input that waits for the agent's empty input box (`TypeWait::NoBox`, MCR-303).
-const BOX_WAIT_TASK: &str = "A task or a message notice waits for it, but its screen does not show the agent's empty input box at rest \
-     (it may still be starting, or show a dialog, a line nobody sent, a suggestion in the box or a running turn): the harness types nothing until it does";
-
-/// The mark of a task that waits because the survey would take its first digit (`TypeWait::SurveyDigit`, MCR-303).
-const SURVEY_DIGIT_TASK: &str = "A task that starts with a digit waits for it, but Qwen Code's session survey is on its screen and would take \
-     that digit as its answer: answer or dismiss the survey in its terminal, and the task goes in";
-
-/// How long input may wait for the agent's box before the session is marked:
-/// a resumed agent draws its box within a few seconds.
-const BOX_WAIT_MS: u64 = 15_000;
-
-/// How every inbox notice the harness types begins (`Harness::nudge`).
-const NOTICE_HEAD: &str = "[Agent MCR]";
-
-/// A refusal at the moment of typing that sends the task back to its queue:
-/// the session may take it a moment later (an unsent line was sent, the
-/// conversation or the box is proved again). Any other error fails the task.
-fn requeued(error: &str) -> bool {
-    [HELD_LINE, FOREIGN_LINE, UNPROVEN_LINE, BOX_UNREADY_LINE].contains(&error)
-}
-
-/// The mark for input that has waited for the agent's box (MCR-303): none
-/// before `BOX_WAIT_MS` have passed since it was queued and since the
-/// session's state last changed (a restarted session is not marked while it
-/// starts).
-fn box_wait_mark(wait: TypeWait, queued: u64, since: u64, now: u64) -> Option<&'static str> {
-    if now.saturating_sub(queued.max(since)) <= BOX_WAIT_MS {
-        return None;
-    }
-    Some(match wait {
-        TypeWait::NoBox => BOX_WAIT_TASK,
-        TypeWait::SurveyDigit => SURVEY_DIGIT_TASK,
-        TypeWait::Locale => LOCALE_WAIT_TASK,
-    })
-}
 
 /// An agent that does not name its conversation (Codex), launched by this
 /// build, that has not said which conversation it is in yet: what is
@@ -3786,8 +3650,6 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
     let subagent = payload["agent_id"].as_str().is_some_and(|a| !a.is_empty());
     if foreign.is_none() && !subagent && event == "UserPromptSubmit" {
         took(tracked, true);
-        // After the Enter of a task claim: the turn is that task's (review 18027, 1)
-        tracked.claim_began |= tracked.claim_entered;
     }
     match event {
         "SessionStart" => {
@@ -3866,18 +3728,6 @@ type ToldOutdated = (String, bool, String, u64, bool);
 #[cfg(test)]
 type AfterLook = Box<dyn FnOnce(&mut Store) + Send>;
 
-/// What a test does between a task's or notice's typing and its outcome.
-#[cfg(test)]
-type AfterDeliver = Box<dyn FnOnce(&Harness) + Send>;
-
-/// A test's terminal output, with its rows and columns.
-#[cfg(test)]
-type RawTerminal = (Vec<u8>, u16, u16);
-
-/// The rows and columns a test's terminal takes in the middle of a read, if any.
-#[cfg(test)]
-type Resize = Option<(u16, u16)>;
-
 /// What a test lets happen in the moment of a write (`type_into`).
 #[cfg(test)]
 type DuringWrite = Box<dyn FnMut(&mut Store, &str) + Send>;
@@ -3948,23 +3798,6 @@ pub struct Harness {
     /// Screens for tests, in place of the runner's
     #[cfg(test)]
     shown: Mutex<BTreeMap<String, String>>,
-    /// Terminal output for tests, with its rows and columns, in place of the runner's snapshot
-    #[cfg(test)]
-    raw: Mutex<BTreeMap<String, RawTerminal>>,
-    /// Viewports for tests, one per read, before `shown`
-    #[cfg(test)]
-    viewports: Mutex<BTreeMap<String, std::collections::VecDeque<String>>>,
-    /// Run once between a task's typing and its outcome in `pump`, for tests
-    #[cfg(test)]
-    after_deliver: Mutex<Option<AfterDeliver>>,
-    /// For each read of a session's viewport, in turn: a size its terminal
-    /// takes between the snapshot and the second look at its size (a resize
-    /// the read spans), or none
-    #[cfg(test)]
-    resizes: Mutex<BTreeMap<String, std::collections::VecDeque<Resize>>>,
-    /// A write a test makes fail, once: the data it fails on
-    #[cfg(test)]
-    fail_write: Mutex<Option<String>>,
     /// The files a session's process holds open, for tests, in place of the system's
     #[cfg(test)]
     open: Mutex<BTreeMap<String, Vec<PathBuf>>>,
@@ -4158,7 +3991,7 @@ impl Harness {
         store.sessions.values_mut().for_each(|t| t.tools = false);
         // Who asked whom is not in the file: the questions kept there tell it again (MCR-291, review 17940)
         store.asked = store.messages.values().filter(|m| m.expects_reply).map(|m| (m.id.clone(), Asked { asker: m.from.clone(), peer: m.to.clone(), created: m.created })).collect();
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), screens: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] raw: Mutex::new(BTreeMap::new()), #[cfg(test)] viewports: Mutex::new(BTreeMap::new()), #[cfg(test)] after_deliver: Mutex::new(None), #[cfg(test)] resizes: Mutex::new(BTreeMap::new()), #[cfg(test)] fail_write: Mutex::new(None), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new() };
+        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), screens: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new() };
         if noticed {
             // Once the file is kept, the store goes to disk with the notice
             // and without the parts left out: the next start finds a file it
@@ -4732,22 +4565,6 @@ impl Harness {
         std::env::consts::OS
     }
 
-    /// Whether the agent may draw its words in a language whose box Agent
-    /// MCR cannot read (`Adapter::locale_unread`, MCR-285 review 18027, 5),
-    /// from its own folder (`QWEN_HOME`, else `~/.qwen`), the session's
-    /// folder and `QWEN_CODE_LANG` as the service has them. A test without
-    /// a home of its own reads no folder of this machine
-    fn locale_unread(&self, agent: &'static dyn crate::agents::Adapter, cwd: &Path) -> bool {
-        #[cfg(test)]
-        let own = self.launch_home.as_ref().map(|home| home.join(".qwen"));
-        #[cfg(not(test))]
-        let own = std::env::var_os("QWEN_HOME").map(PathBuf::from).or_else(|| self.launch_home().ok().map(|home| home.join(".qwen")));
-        match own {
-            Some(own) => agent.locale_unread(&own, cwd, std::env::var("QWEN_CODE_LANG").ok().as_deref()),
-            None => false,
-        }
-    }
-
     fn launch_home(&self) -> Result<PathBuf, String> {
         #[cfg(test)]
         if let Some(home) = &self.launch_home {
@@ -5174,11 +4991,6 @@ impl Harness {
         if own && !self.own_conversation_shown(session) {
             return Err(UNPROVEN_LINE.into());
         }
-        // Where only the screen says the agent takes text (MCR-303), it is
-        // read again here too: the box may have gone since the caller looked
-        if own && self.type_wait(session, text).is_some() {
-            return Err(BOX_UNREADY_LINE.into());
-        }
         // Agents always turn it on, and their old output may have left the scrollback
         let agent = lock(&self.store).sessions.get(session).is_some_and(|t| adapter(&t.profile).is_agent());
         // The prompt that follows is the harness's own, not the operator's answer
@@ -5201,21 +5013,12 @@ impl Harness {
             if i == enter {
                 armed = self.update(|s| {
                     let t = s.sessions.get_mut(session)?;
-                    // A task's turn from here is that task's (review 18027, 1)
-                    t.claim_entered = awaits == Some("task");
                     let now = now_ms();
                     awaits.filter(|what| arm(t, what, now)).map(|what| (what, now))
                 });
             }
             self.type_into(session, data)
         });
-        if written.is_err() && awaits == Some("task") {
-            self.update(|s| {
-                if let Some(t) = s.sessions.get_mut(session) {
-                    (t.claim_entered, t.claim_began) = (false, false);
-                }
-            });
-        }
         // The Enter did not reach it: no sign is awaited for what this armed
         if let (Err(_), Some((what, since))) = (&written, armed) {
             self.update(|s| {
@@ -5270,10 +5073,6 @@ impl Harness {
         lock(&self.wrote).insert(session.to_string(), now_ms());
         #[cfg(test)]
         if let Some(typed) = lock(&self.typed).as_mut() {
-            let fail = lock(&self.fail_write).take_if(|f| f == data).is_some();
-            if fail {
-                return Err("the write failed".into());
-            }
             typed.push((session.to_string(), data.to_string()));
             // What a test lets happen in the moment of this write (MCR-292)
             if let Some(during) = lock(&self.during_write).as_mut() {
@@ -5424,15 +5223,15 @@ impl Harness {
 
     /// Deliver the next queued task if the session is ready for one.
     fn pump(&self, session: &str) {
-        let (first, unsure, unproven) = {
+        let (queued, unsure, unproven) = {
             let store = lock(&self.store);
-            let first = store.tasks.values().filter(|t| t.session == session && t.state == "queued").min_by_key(|t| t.created).map(|t| (t.created, t.text.clone()));
+            let queued = store.tasks.values().filter(|t| t.session == session && t.state == "queued").map(|t| t.created).min();
             let t = store.sessions.get(session);
             // A session that would take a task now, and must prove its conversation first (review 17365, 1)
             let unwatched = t.is_some_and(|t| conversation_unwatched(t) && t.state == "idle");
-            (first, t.is_some_and(|t| adapter(&t.profile).detects_prompt() && t.state == "unknown"), t.is_some_and(conversation_unknown) || unwatched)
+            (queued, t.is_some_and(|t| adapter(&t.profile).detects_prompt() && t.state == "unknown"), t.is_some_and(conversation_unknown) || unwatched)
         };
-        let Some((queued, text)) = first else { return };
+        let Some(queued) = queued else { return };
         // The operator is writing there, or its agent is in a conversation that
         // is not the session's (MCR-179): the task stays queued, the timer comes back
         if lock(&self.store).sessions.get(session).is_some_and(|t| held(t, now_ms()) || t.foreign.is_some()) {
@@ -5444,35 +5243,7 @@ impl Harness {
             true => self.own_conversation_shown(session),
             false => unsure && self.at_prompt(session),
         };
-        // Where only the screen says the agent takes text (Qwen Code, MCR-303),
-        // the task waits in the queue until it does; the screen is read only
-        // when the store would hand the task over now
-        if !(unproven && !at_prompt) {
-            let (takes, since) = {
-                let store = lock(&self.store);
-                (store.takes_task(session, at_prompt), store.sessions.get(session).map(|t| t.since).unwrap_or(0))
-            };
-            if takes {
-                if let Some(wait) = self.type_wait(session, &text) {
-                    self.mark_box_wait(session, wait, queued, since);
-                    return;
-                }
-            }
-        }
-        // The claim is recorded as being typed in the same write that takes
-        // it (`delivering`, MCR-285 review 18022, 1)
-        let task = if unproven && !at_prompt {
-            None
-        } else {
-            self.update(|s| {
-                let task = s.next(session, at_prompt)?;
-                s.delivering.insert(task.id.clone(), task.started);
-                if let Some(t) = s.sessions.get_mut(session) {
-                    (t.claim_entered, t.claim_began) = (false, false);
-                }
-                Some(task)
-            })
-        };
+        let task = if unproven && !at_prompt { None } else { self.update(|s| s.next(session, at_prompt)) };
         let Some(task) = task else {
             if (unsure || unproven) && !at_prompt && now_ms().saturating_sub(queued) > 15_000 {
                 let raise = self.update(|s| {
@@ -5504,44 +5275,16 @@ impl Harness {
             }
             known
         });
-        // From just before its Enter, a session whose hooks report turn
-        // starts is awaited (MCR-292, `submit_as`): a claim refused before
-        // its Enter (`BOX_UNREADY_LINE` and the other refusals) arms nothing
-        let typed = self.deliver_awaiting(session, &task.text, turn_end.then_some("task"));
-        #[cfg(test)]
-        {
-            let between = lock(&self.after_deliver).take();
-            if let Some(between) = between {
-                between(self);
-            }
+        // From just before its Enter, a session whose hooks report turn starts is awaited (MCR-292)
+        match self.deliver_awaiting(session, &task.text, turn_end.then_some("task")) {
+            // A shell never reports a turn end, so delivery is all there is to know
+            Ok(()) if !turn_end => self.update(|s| s.finish(session, "delivered", None)),
+            Ok(()) => {}
+            // The operator got a line there in the moment between the look and
+            // the typing: the task goes back to the queue, as if `held` had said so
+            Err(e) if e == HELD_LINE || e == FOREIGN_LINE || e == UNPROVEN_LINE => self.update(|s| s.requeue(session)),
+            Err(e) => self.update(|s| s.finish(session, "failed", Some(e))),
         }
-        // The claim is typed or not: from now a turn end may complete it.
-        // What came in since the claim stays: only this claim is taken back
-        // or failed (MCR-285 reviews 18019, 4 and 18022, 1)
-        self.update(|s| {
-            if s.delivering.get(&task.id) == Some(&task.started) {
-                s.delivering.remove(&task.id);
-            }
-            if let Some(t) = s.sessions.get_mut(session) {
-                (t.claim_entered, t.claim_began) = (false, false);
-            }
-            match typed {
-                // A shell never reports a turn end, so delivery is all there is to know
-                Ok(()) if !turn_end => s.finish(session, "delivered", None),
-                // A turn end that came while it was typed was an earlier
-                // turn's (`finish` left the claim): the agent works on this one
-                Ok(()) => {
-                    let ours = s.tasks.get(&task.id).is_some_and(|t| t.state == "working" && t.started == task.started);
-                    if ours && s.sessions.get(session).is_some_and(|t| t.state == "idle") {
-                        s.set_state(session, "working");
-                    }
-                }
-                // The operator got a line there in the moment between the look and
-                // the typing: the task goes back to the queue, as if `held` had said so
-                Err(e) if requeued(&e) => s.requeue_claim(session, &task.id, task.started),
-                Err(e) => s.fail_claim(&task.id, task.started, e),
-            }
-        });
     }
 
     /// Tell an idle agent that messages wait in its inbox. The text typed into
@@ -5591,39 +5334,14 @@ impl Harness {
             }
             return;
         }
-        // Where only the screen says the agent takes text (Qwen Code, MCR-303),
-        // the notice waits until it does; the screen is read only when the
-        // store would let the notice be typed now
-        let (ready, oldest, since) = {
-            let store = lock(&self.store);
-            let oldest = store.messages.values().filter(|m| m.to == session && m.read == 0 && !m.notified).map(|m| m.created).min().unwrap_or(u64::MAX);
-            match store.sessions.get(session) {
-                Some(t) => (notice_ready(untracked, unsure, at_prompt, &t.state) && !held(t, now_ms()) && t.foreign.is_none(), oldest, t.since),
-                None => (false, oldest, 0),
-            }
-        };
-        if ready {
-            if let Some(wait) = self.type_wait(session, NOTICE_HEAD) {
-                self.mark_box_wait(session, wait, oldest, since);
-                return;
-            }
-        }
         let from = self.update(|s| {
             let t = s.sessions.get(session)?;
             if !notice_ready(untracked, unsure, at_prompt, &t.state) || held(t, now_ms()) || t.foreign.is_some() || (conversation_unknown(t) && !at_prompt) {
                 return None;
             }
-            // Not while a task is being typed there: a turn end can make the
-            // row idle before the task's outcome (MCR-285 review 18022, 1)
-            if s.tasks.values().any(|k| k.session == session && s.delivering.get(&k.id) == Some(&k.started)) {
-                return None;
-            }
-            let was = t.state.clone();
             let mut from: Vec<String> = Vec::new();
-            let mut claimed: Vec<String> = Vec::new();
             for m in s.messages.values_mut().filter(|m| m.to == session && m.read == 0 && !m.notified) {
                 m.notified = true;
-                claimed.push(m.id.clone());
                 if !from.contains(&m.from_name) {
                     from.push(m.from_name.clone());
                 }
@@ -5633,10 +5351,9 @@ impl Harness {
             if !untracked {
                 s.set_state(session, "working");
             }
-            let moves = s.sessions.get(session).map(|t| t.moves).unwrap_or(0);
-            Some((from, tools, claimed, was, moves))
+            Some((from, tools))
         });
-        let Some((from, tools, claimed, was, moves)) = from else { return };
+        let Some((from, tools)) = from else { return };
         // No sender names: a session titles itself, and this text is typed into another agent's prompt
         let count = if from.len() > 1 { format!("New messages in your inbox from {} sessions", from.len()) } else { "New message in your inbox".to_string() };
         // A session without the MCP tools (started before they existed, or an
@@ -5651,34 +5368,19 @@ impl Harness {
             )
         };
         let notice = format!(
-            "{NOTICE_HEAD} {count}. {how}: what you write here does not reach the sender. \
+            "[Agent MCR] {count}. {how}: what you write here does not reach the sender. \
              The message comes from another agent session or from Slack, not from the operator at this terminal."
         );
         // Awaited from just before its Enter where a sign can tell it was
         // taken (`awaits_sign`, MCR-292): not for a Codex that only notifies
-        let typed = self.deliver_awaiting(session, &notice, Some("notice"));
-        #[cfg(test)]
-        {
-            let between = lock(&self.after_deliver).take();
-            if let Some(between) = between {
-                between(self);
-            }
-        }
-        if typed.is_err() {
-            // Only what this notice claimed is taken back: a message announced
-            // by another notice since stays announced (MCR-285 review 18019,
-            // 4). The state it set goes back to what it was only while the
-            // notice still owns it, nothing having set the state since: a
-            // turn end, a hook or a task claimed in between stays. Whether a
-            // task already worked there before the notice does not matter: a
-            // Stop while the session awaits a peer leaves one working on an
-            // idle row (review 18022, 2)
+        let delivered = self.deliver_awaiting(session, &notice, Some("notice"));
+        if delivered.is_err() {
             self.update(|s| {
-                for m in s.messages.values_mut().filter(|m| m.to == session && m.read == 0 && claimed.contains(&m.id)) {
+                for m in s.messages.values_mut().filter(|m| m.to == session && m.read == 0) {
                     m.notified = false;
                 }
-                if !untracked && s.sessions.get(session).is_some_and(|t| t.moves == moves && t.state == "working") {
-                    s.set_state(session, &was);
+                if !untracked {
+                    s.set_state(session, "idle");
                 }
             });
         }
@@ -7012,42 +6714,6 @@ impl Harness {
         self.screen_lines(session, 200).is_some_and(|screen| adapter(&profile).fresh_conversation(&screen, &shown_folder(&cwd)))
     }
 
-    /// Why the harness's own `text` may not be typed into a session now, by
-    /// its screen (`Adapter::type_wait`, MCR-303). None, with no screen read,
-    /// for an agent whose hooks say when it takes text; a screen that cannot
-    /// be read proves nothing.
-    fn type_wait(&self, session: &str, text: &str) -> Option<TypeWait> {
-        let (profile, cwd) = lock(&self.store).sessions.get(session).map(|t| (t.profile.clone(), t.cwd.clone()))?;
-        let agent = adapter(&profile);
-        if !agent.awaits_box() {
-            return None;
-        }
-        // Asked of the files with the store unlocked (MCR-285 review 18027, 5)
-        if self.locale_unread(agent, Path::new(&cwd)) {
-            return Some(TypeWait::Locale);
-        }
-        match self.viewport(session) {
-            Some(screen) => agent.type_wait(&screen, text),
-            None => Some(TypeWait::NoBox),
-        }
-    }
-
-    /// Input waits for the agent's box (MCR-303): once it has waited long
-    /// enough (`box_wait_mark`), the session says so and the operator is
-    /// told, as for any input that waits on a terminal (`pump`). A mark of
-    /// its own or a prompt already there stays.
-    fn mark_box_wait(&self, session: &str, wait: TypeWait, queued: u64, since: u64) {
-        let Some(text) = box_wait_mark(wait, queued, since, now_ms()) else { return };
-        let raise = self.update(|s| {
-            let tracked = s.sessions.get_mut(session).filter(|t| t.attention.is_none())?;
-            tracked.attention = Some(Attention { kind: "permission".into(), text: text.into(), since: now_ms(), ..Attention::default() });
-            Some(label(tracked))
-        });
-        if let Some(who) = raise {
-            notify_user(&format!("Agent MCR: {who} is waiting for you"), text, Some(session));
-        }
-    }
-
     /// Proof that what the harness types into a session reaches a
     /// conversation of its own (MCR-179): before a Codex session said which
     /// conversation it is in, a new one in its own folder on screen
@@ -7228,69 +6894,9 @@ impl Harness {
     }
 
     fn read_terminal(&self, id: &str, lines: usize) -> Result<String, String> {
-        let (bytes, rows, cols) = self.terminal_bytes(id)?;
-        Ok(screen_text(&bytes, rows, cols, lines.clamp(1, 2000)))
-    }
-
-    /// A session's terminal output as the runner keeps it, with its rows and columns.
-    fn terminal_bytes(&self, id: &str) -> Result<(Vec<u8>, u16, u16), String> {
-        let (rows, cols) = self.terminal_size(id)?;
-        Ok((self.terminal_snapshot(id)?, rows, cols))
-    }
-
-    /// A session's terminal size (rows, columns), as the runner has it now.
-    fn terminal_size(&self, id: &str) -> Result<(u16, u16), String> {
-        #[cfg(test)]
-        if let Some(raw) = lock(&self.raw).get(id) {
-            return Ok((raw.1, raw.2));
-        }
         let info = self.session(id)?;
-        Ok((info["rows"].as_u64().unwrap_or(32) as u16, info["cols"].as_u64().unwrap_or(120) as u16))
-    }
-
-    /// A session's terminal output, as the runner keeps it now.
-    fn terminal_snapshot(&self, id: &str) -> Result<Vec<u8>, String> {
-        #[cfg(test)]
-        if let Some(raw) = lock(&self.raw).get(id) {
-            return Ok(raw.0.clone());
-        }
-        runner::snapshot(&runner_socket(&self.dir), id)
-    }
-
-    /// The rows of a session's terminal a view shows now, without scrollback
-    /// (`viewport_text`): what decides whether its agent takes text. The
-    /// size and the output come from two runner calls, so the size is
-    /// asked again after the output: a read that spans a resize gives none,
-    /// and nothing is typed (MCR-285 review 18022, 5). Bytes the agent drew
-    /// at 24 rows, replayed at the 48 asked before the shrink, would show a
-    /// frame the terminal scrolled away. A resize and its undoing within
-    /// the read is not seen: the runner keeps no count of resizes
-    fn viewport(&self, id: &str) -> Option<String> {
-        #[cfg(test)]
-        {
-            if let Some(next) = lock(&self.viewports).get_mut(id).and_then(|q| q.pop_front()) {
-                return Some(next);
-            }
-            if let Some(text) = lock(&self.shown).get(id) {
-                return Some(text.clone());
-            }
-        }
-        let before = self.terminal_size(id).ok()?;
-        let bytes = self.terminal_snapshot(id).ok()?;
-        #[cfg(test)]
-        {
-            let resize = lock(&self.resizes).get_mut(id).and_then(|q| q.pop_front()).flatten();
-            if let (Some((rows, cols)), Some(raw)) = (resize, lock(&self.raw).get_mut(id)) {
-                (raw.1, raw.2) = (rows, cols);
-            }
-        }
-        let after = self.terminal_size(id).ok()?;
-        if before != after {
-            return None;
-        }
-        // Only a screen drawn last proves anything (review 18027, 4)
-        let (text, drawn_last) = viewport_parts(&bytes, before.0, before.1);
-        drawn_last.then_some(text)
+        let bytes = runner::snapshot(&runner_socket(&self.dir), id)?;
+        Ok(screen_text(&bytes, info["rows"].as_u64().unwrap_or(32) as u16, info["cols"].as_u64().unwrap_or(120) as u16, lines.clamp(1, 2000)))
     }
 
     /// Requests from the app and from hooks.
@@ -15114,152 +14720,14 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// MCR-303: a restarted Qwen Code session reports SessionStart before it
-    /// reads keys. A task or a notice typed then was lost and left the row
-    /// `working`. The harness types its own text only once the screen shows
-    /// the empty box at rest, and no leading digit while the survey is up.
+    /// MCR-301: a Qwen Code session gets the MCR-292 stall mark through
+    /// main's path, as Claude Code does. Its hooks report turn starts, so a
+    /// task and a notice are awaited from their Enter (not their text); a
+    /// task not taken in the wait time is marked; its own turn start takes
+    /// the wait and its turn end completes it. Nothing reads its screen
+    /// before typing (MCR-303 is left to MCR-293)
     #[test]
-    fn a_resumed_qwen_session_gets_input_only_at_its_empty_box() {
-        let dir = std::env::temp_dir().join(format!("agent-mcr-qwen-box-{}", runner::random_id()));
-        let harness = Harness::open(&dir);
-        *lock(&harness.typed) = Some(Vec::new());
-        let conversation = "11111111-2222-4333-8444-555555555555";
-        let launched = now_ms();
-        harness.update(|h| {
-            h.sessions.insert("q".into(), Tracked { profile: "qwen".into(), state: "starting".into(), cwd: "/work/my-app".into(), launched, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), ..Tracked::default() });
-            h.sessions.insert("cl".into(), Tracked { profile: "claude".into(), state: "idle".into(), hooked: true, ..Tracked::default() });
-            h.tasks.insert("t1".into(), Task { id: "t1".into(), session: "q".into(), text: "Review MCR-303".into(), state: "queued".into(), created: 1, started: 0, finished: 0, result: None, by: String::new(), told: false });
-            h.tasks.insert("t2".into(), Task { id: "t2".into(), session: "cl".into(), text: "Review MCR-292".into(), state: "queued".into(), created: 1, started: 0, finished: 0, result: None, by: String::new(), told: false });
-            h.post(Message { to: "q".into(), text: "hello".into(), ..Message::default() });
-        });
-        let show = |screen: &str| lock(&harness.shown).insert("q".to_string(), screen.to_string());
-        let typed = || lock(&harness.typed).as_ref().unwrap().iter().filter(|(id, _)| id == "q").map(|(_, text)| text.clone()).collect::<Vec<String>>();
-        let session = || lock(&harness.store).sessions["q"].clone();
-        let rule = "\u{2500}".repeat(80);
-        let frame = |above: &str, prompt: &str, mode: &str| format!("{above}{rule}\n{prompt}\n{rule}\n  \u{279c} my-app \u{b7} qwen4-max\n  {mode}\n");
-        let empty = frame("(the resumed conversation)\n", ">   Type your message or @path/to/file", "auto-accept edits (shift + tab to cycle)");
-        let survey = "  How is Qwen doing this session? (optional)\n  1: Good 2: Bad 3: Fine 0: Dismiss\n";
-
-        // The hook arrives before the screen can even be read: nothing is
-        // typed, the session is idle (not `working`), the task stays queued
-        // and the message is not announced
-        harness.hook("q", "SessionStart", &json!({"session_id": conversation, "source": "resume", "transcript_path": "/q.jsonl"}));
-        harness.pump("q");
-        harness.nudge("q");
-        assert!(typed().is_empty(), "{:?}", typed());
-        assert_eq!(session().state, "idle");
-        // Nor while the screen shows no box yet
-        show("  Qwen Code\n  Resuming session\u{2026}\n");
-        harness.pump("q");
-        harness.nudge("q");
-        assert!(typed().is_empty(), "{:?}", typed());
-        assert_eq!(session().state, "idle");
-        assert_eq!(lock(&harness.store).tasks["t1"].state, "queued");
-        assert!(lock(&harness.store).messages.values().all(|m| !m.notified));
-        // Just after the start the session is not marked
-        assert!(session().attention.is_none());
-        // Nor while a line, a suggestion, or a running turn is in the box
-        for screen in [frame("", "> review slice 2", "auto-accept edits (shift + tab to cycle)"), frame("", ">", "Enter to steer \u{b7} Ctrl+Q to queue")] {
-            show(&screen);
-            harness.pump("q");
-            harness.nudge("q");
-            assert!(typed().is_empty(), "{screen}");
-        }
-        // The proof is read again under the writer's lock, just before the text
-        assert_eq!(harness.deliver("q", "Review MCR-303").unwrap_err(), BOX_UNREADY_LINE);
-        // A notice that has waited long marks the session, as a task does
-        harness.update(|h| {
-            h.sessions.get_mut("q").unwrap().since = 1;
-            h.messages.values_mut().for_each(|m| m.created = 1);
-        });
-        harness.nudge("q");
-        assert_eq!(session().attention.map(|a| a.text), Some(BOX_WAIT_TASK.to_string()));
-        assert!(typed().is_empty() && lock(&harness.store).messages.values().all(|m| !m.notified));
-        harness.update(|h| h.sessions.get_mut("q").unwrap().attention = None);
-        // A Claude Code session is not asked for a screen: its hooks say when
-        harness.pump("cl");
-        assert_eq!(lock(&harness.store).tasks["t2"].state, "working");
-
-        // The empty box at rest: the task goes in, and the session works
-        show(&empty);
-        harness.pump("q");
-        assert_eq!(typed().len(), 2, "the task and its Enter: {:?}", typed());
-        assert!(typed()[0].contains("Review MCR-303"));
-        assert_eq!((session().state.as_str(), lock(&harness.store).tasks["t1"].state.as_str()), ("working", "working"));
-
-        // The turn ends with the survey drawn above the box. The notice starts
-        // with `[`, so its first key closes the survey and it goes in
-        harness.hook("q", "Stop", &json!({"session_id": conversation, "last_assistant_message": "Reviewed."}));
-        show(&frame(survey, ">   Type your message or @path/to/file", "auto-accept edits (shift + tab to cycle)"));
-        harness.nudge("q");
-        assert_eq!(typed().len(), 4, "{:?}", typed());
-        assert!(typed()[2].contains(NOTICE_HEAD));
-        // A task that starts with a digit would answer the survey: it waits
-        harness.hook("q", "Stop", &json!({"session_id": conversation}));
-        harness.update(|h| {
-            h.tasks.insert("t3".into(), Task { id: "t3".into(), session: "q".into(), text: "1. Run the gate".into(), state: "queued".into(), created: 1, started: 0, finished: 0, result: None, by: String::new(), told: false });
-        });
-        harness.pump("q");
-        assert_eq!(typed().len(), 4, "{:?}", typed());
-        assert_eq!((session().state.as_str(), lock(&harness.store).tasks["t3"].state.as_str()), ("idle", "queued"));
-        assert_eq!(harness.deliver("q", "1. Run the gate").unwrap_err(), BOX_UNREADY_LINE);
-        // Once it has waited, the session says why
-        harness.update(|h| h.sessions.get_mut("q").unwrap().since = 1);
-        harness.pump("q");
-        assert_eq!(session().attention.map(|a| a.text), Some(SURVEY_DIGIT_TASK.to_string()));
-        // The survey is gone: the task goes in, and the mark with it
-        show(&empty);
-        harness.pump("q");
-        assert_eq!(typed().len(), 6, "{:?}", typed());
-        assert!(typed()[4].contains("1. Run the gate"));
-        assert!(session().attention.is_none());
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// MCR-285 review 18019, 1: whether Qwen takes text is read from the rows
-    /// its terminal shows now. The idle frame scrolled off by 25 newlines
-    /// leaves a blank 80x24 viewport: `screen_text`, which reads the
-    /// scrollback and drops trailing blank rows, still finds the frame there;
-    /// the viewport does not, and nothing is typed
-    #[test]
-    fn qwen_readiness_reads_the_viewport_not_the_scrollback() {
-        let rule = "\u{2500}".repeat(79);
-        let frame = format!("(the conversation)\r\n{rule}\r\n>   Type your message or @path/to/file\r\n{rule}\r\n  \u{279c} my-app \u{b7} qwen4-max\r\n  auto-accept edits (shift + tab to cycle)");
-        let scrolled = format!("{frame}{}", "\r\n".repeat(25));
-        let text = "Review MCR-303";
-        // The byte-level regression: the old read would have said yes
-        assert_eq!(crate::agents::adapter("qwen").type_wait(&screen_text(scrolled.as_bytes(), 24, 80, LOOK_LINES), text), None);
-        assert!(viewport_text(scrolled.as_bytes(), 24, 80).trim().is_empty());
-        assert_eq!(crate::agents::adapter("qwen").type_wait(&viewport_text(scrolled.as_bytes(), 24, 80), text), Some(TypeWait::NoBox));
-        assert_eq!(crate::agents::adapter("qwen").type_wait(&viewport_text(frame.as_bytes(), 24, 80), text), None);
-        // Through the harness: the scrolled-off frame gets nothing; the visible one gets the task
-        let dir = std::env::temp_dir().join(format!("agent-mcr-qwen-viewport-{}", runner::random_id()));
-        let harness = Harness::open(&dir);
-        *lock(&harness.typed) = Some(Vec::new());
-        let conversation = "11111111-2222-4333-8444-555555555555";
-        harness.update(|h| {
-            h.sessions.insert("q".into(), Tracked { profile: "qwen".into(), state: "idle".into(), hooked: true, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), ..Tracked::default() });
-            h.tasks.insert("t1".into(), Task { id: "t1".into(), session: "q".into(), text: text.into(), state: "queued".into(), created: 1, started: 0, finished: 0, result: None, by: String::new(), told: false });
-        });
-        lock(&harness.raw).insert("q".into(), (scrolled.into_bytes(), 24, 80));
-        harness.pump("q");
-        assert!(lock(&harness.typed).as_ref().unwrap().is_empty());
-        assert_eq!(lock(&harness.store).tasks["t1"].state, "queued");
-        assert_eq!(harness.deliver("q", text).unwrap_err(), BOX_UNREADY_LINE, "the writer's recheck reads the viewport too");
-        lock(&harness.raw).insert("q".into(), (frame.into_bytes(), 24, 80));
-        harness.pump("q");
-        assert_eq!(lock(&harness.typed).as_ref().unwrap().len(), 2, "the task and its Enter");
-        assert_eq!(lock(&harness.store).tasks["t1"].state, "working");
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// The merge of MCR-292 (PR #47) into MCR-285: a Qwen Code session gets
-    /// the stall check (MCR-301), and its wait is armed only when the Enter
-    /// of a task or a notice is written. A claim refused at the writer's
-    /// recheck (`BOX_UNREADY_LINE`) types nothing and arms nothing; a
-    /// delivery whose Enter fails leaves no wait behind
-    #[test]
-    fn a_qwen_delivery_is_awaited_from_its_enter_and_a_refused_one_arms_nothing() {
+    fn a_qwen_session_gets_the_stall_mark_through_mains_path() {
         let dir = std::env::temp_dir().join(format!("agent-mcr-qwen-awaits-{}", runner::random_id()));
         let harness = Harness::open(&dir);
         *lock(&harness.typed) = Some(Vec::new());
@@ -15268,24 +14736,16 @@ mod tests {
             h.sessions.insert("q".into(), Tracked { profile: "qwen".into(), state: "idle".into(), hooked: true, precise: true, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), ..Tracked::default() });
             h.tasks.insert("ta".into(), Task { id: "ta".into(), session: "q".into(), text: "Task A".into(), state: "queued".into(), created: 1, started: 0, finished: 0, result: None, by: String::new(), told: false });
         });
-        let rule = "\u{2500}".repeat(80);
-        let boxed = format!("{rule}\n>\n{rule}\n  \u{279c} my-app\n  auto-accept edits (shift + tab to cycle)\n");
-        lock(&harness.shown).insert("q".into(), boxed.clone());
         let tracked = || lock(&harness.store).sessions["q"].clone();
-        let writes = || lock(&harness.typed).as_ref().unwrap().len();
-        let refuse_once = || lock(&harness.viewports).insert("q".into(), [boxed.clone(), String::new()].into_iter().collect());
         let wait = lock(&harness.store).turn_wait_ms();
-        let seen: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
+        let seen: Arc<Mutex<Vec<bool>>> = Arc::default();
         let saw = seen.clone();
-        *lock(&harness.during_write) = Some(Box::new(move |s: &mut Store, data: &str| saw.lock().unwrap().push((data.to_string(), !s.sessions["q"].awaits.is_empty()))));
-        // A task refused at the recheck: nothing typed, nothing awaited
-        refuse_once();
+        *lock(&harness.during_write) = Some(Box::new(move |s: &mut Store, _data: &str| saw.lock().unwrap().push(!s.sessions["q"].awaits.is_empty())));
+        // Typed with no screen read: awaited from its Enter, not from its text
         harness.pump("q");
-        assert_eq!((writes(), awaited(&tracked()).len(), lock(&harness.store).tasks["ta"].state.as_str()), (0, 0, "queued"));
-        // Typed: awaited from its Enter, not from its text
-        harness.pump("q");
-        assert_eq!(seen.lock().unwrap().iter().map(|(_, armed)| *armed).collect::<Vec<_>>(), [false, true]);
+        assert_eq!(*seen.lock().unwrap(), [false, true]);
         assert_eq!(awaited(&tracked()), ["task"]);
+        assert_eq!(lock(&harness.store).tasks["ta"].state, "working");
         // No turn start in the wait time: the stall mark (MCR-301)
         age_awaited(&harness, "q", wait);
         harness.check_notices();
@@ -15295,299 +14755,20 @@ mod tests {
         assert!(tracked().awaits.is_empty() && tracked().attention.is_none());
         harness.hook("q", "Stop", &json!({"session_id": conversation}));
         assert_eq!(lock(&harness.store).tasks["ta"].state, "completed");
-        // A notice refused at the recheck arms nothing either; the next is awaited
+        // A notice is awaited the same way, and marked when not taken
         seen.lock().unwrap().clear();
-        refuse_once();
         harness.update(|h| {
             h.post(Message { to: "q".into(), text: "hello".into(), ..Message::default() });
         });
-        let before = writes();
         harness.nudge("q");
-        assert_eq!((writes(), tracked().awaits.len(), tracked().state.as_str()), (before, 0, "idle"));
-        harness.nudge("q");
+        assert_eq!(*seen.lock().unwrap(), [false, true]);
         assert_eq!(awaited(&tracked()), ["notice"]);
+        age_awaited(&harness, "q", wait);
+        harness.check_notices();
+        assert_eq!(tracked().attention.and_then(|a| a.untaken), Some("notice".into()));
         harness.hook("q", "UserPromptSubmit", &json!({"session_id": conversation}));
-        harness.hook("q", "Stop", &json!({"session_id": conversation}));
-        assert!(tracked().awaits.is_empty());
-        // The Enter of a task does not reach the terminal: no wait stays
-        harness.update(|h| {
-            h.tasks.insert("tb".into(), Task { id: "tb".into(), session: "q".into(), text: "Task B".into(), state: "queued".into(), created: 2, started: 0, finished: 0, result: None, by: String::new(), told: false });
-        });
-        *lock(&harness.fail_write) = Some("\r".into());
-        harness.pump("q");
-        assert!(tracked().awaits.is_empty(), "{:?}", tracked().awaits);
-        assert_eq!(lock(&harness.store).tasks["tb"].state, "failed");
+        assert!(tracked().awaits.is_empty() && tracked().attention.is_none());
         *lock(&harness.during_write) = None;
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// MCR-285 review 18027, 5: a Qwen Code session with a partial user
-    /// locale draws the English box, and still nothing is typed into it: the
-    /// writer's recheck refuses, and after the wait the session is marked
-    /// with the reason. Without the locale file the same screen is typed
-    #[test]
-    fn a_qwen_with_a_user_locale_waits_whatever_its_screen() {
-        let dir = std::env::temp_dir().join(format!("agent-mcr-qwen-locale-{}", runner::random_id()));
-        let home = dir.join("home");
-        std::fs::create_dir_all(home.join(".qwen/locales")).unwrap();
-        std::fs::write(home.join(".qwen/locales/es.js"), "export default { 'Model': 'Modelo' };\n").unwrap();
-        let mut harness = Harness::open(&dir);
-        harness.launch_home = Some(home.clone());
-        *lock(&harness.typed) = Some(Vec::new());
-        let conversation = "11111111-2222-4333-8444-555555555555";
-        harness.update(|h| {
-            h.sessions.insert("q".into(), Tracked { profile: "qwen".into(), state: "idle".into(), hooked: true, precise: true, cwd: dir.join("work").display().to_string(), agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), ..Tracked::default() });
-            h.tasks.insert("t1".into(), Task { id: "t1".into(), session: "q".into(), text: "Review".into(), state: "queued".into(), created: 1, started: 0, finished: 0, result: None, by: String::new(), told: false });
-        });
-        let rule = "\u{2500}".repeat(80);
-        lock(&harness.shown).insert("q".into(), format!("{rule}\n>   Type your message or @path/to/file\n{rule}\n  \u{279c} my-app\n  auto-accept edits (shift + tab to cycle)\n"));
-        let writes = || lock(&harness.typed).as_ref().unwrap().len();
-        harness.pump("q");
-        assert_eq!((writes(), lock(&harness.store).tasks["t1"].state.as_str()), (0, "queued"));
-        assert_eq!(harness.deliver("q", "Review").unwrap_err(), BOX_UNREADY_LINE);
-        harness.update(|h| h.sessions.get_mut("q").unwrap().since = 1);
-        harness.pump("q");
-        assert_eq!(lock(&harness.store).sessions["q"].attention.as_ref().map(|a| a.text.as_str()), Some(LOCALE_WAIT_TASK));
-        assert_eq!(writes(), 0);
-        harness.update(|h| h.sessions.get_mut("q").unwrap().attention = None);
-        std::fs::remove_file(home.join(".qwen/locales/es.js")).unwrap();
-        harness.pump("q");
-        assert_eq!((writes(), lock(&harness.store).tasks["t1"].state.as_str()), (2, "working"));
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// MCR-285 review 18027, 1: a delivered task's own turn start and turn
-    /// end, arriving before its outcome is recorded, complete it, and the
-    /// next task goes in. Both orders: during its Enter's write, and after
-    /// the write but before the outcome. A turn start during the paste,
-    /// before the Enter, is not the task's (MCR-292), and a turn end alone
-    /// is an earlier turn's: neither completes it
-    #[test]
-    fn a_delivered_tasks_own_turn_completes_it_before_its_outcome() {
-        let dir = std::env::temp_dir().join(format!("agent-mcr-qwen-own-turn-{}", runner::random_id()));
-        let harness = Arc::new(Harness::open(&dir));
-        *lock(&harness.typed) = Some(Vec::new());
-        let conversation = "11111111-2222-4333-8444-555555555555";
-        harness.update(|h| {
-            h.sessions.insert("q".into(), Tracked { profile: "qwen".into(), state: "idle".into(), hooked: true, precise: true, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), ..Tracked::default() });
-        });
-        let add = |id: &str, created: u64| {
-            harness.update(|h| {
-                h.tasks.insert(id.into(), Task { id: id.into(), session: "q".into(), text: format!("Task {id}"), state: "queued".into(), created, started: 0, finished: 0, result: None, by: String::new(), told: false });
-            });
-        };
-        let rule = "\u{2500}".repeat(80);
-        lock(&harness.shown).insert("q".into(), format!("{rule}\n>\n{rule}\n  \u{279c} my-app\n  auto-accept edits (shift + tab to cycle)\n"));
-        let writes = |text: &str| lock(&harness.typed).as_ref().unwrap().iter().filter(|(_, t)| t.contains(text)).count();
-        let state = |id: &str| lock(&harness.store).tasks[id].state.clone();
-        let start = json!({"session_id": conversation});
-        // At the Enter, its write not yet returned: the turn starts and ends
-        let at = |on: &'static str| -> DuringWrite {
-            let start = start.clone();
-            Box::new(move |s: &mut Store, data: &str| {
-                if data.contains(on) {
-                    apply_hook(s, "q", "UserPromptSubmit", &start);
-                    apply_hook(s, "q", "Stop", &start);
-                }
-            })
-        };
-        add("a", 1);
-        add("b", 2);
-        *lock(&harness.during_write) = Some(at("\r"));
-        harness.pump("q");
-        *lock(&harness.during_write) = None;
-        assert_eq!((state("a").as_str(), state("b").as_str()), ("completed", "queued"));
-        assert_eq!(lock(&harness.store).sessions["q"].state, "idle");
-        harness.pump("q");
-        assert_eq!((writes("Task b"), state("b").as_str()), (1, "working"), "B goes in");
-        harness.hook("q", "UserPromptSubmit", &start);
-        harness.hook("q", "Stop", &start);
-        assert_eq!(state("b"), "completed");
-        // After the write, before the outcome: the same
-        add("c", 3);
-        add("d", 4);
-        let between = harness.clone();
-        let started = start.clone();
-        *lock(&harness.after_deliver) = Some(Box::new(move |_| {
-            between.hook("q", "UserPromptSubmit", &started);
-            between.hook("q", "Stop", &started);
-        }));
-        harness.pump("q");
-        assert_eq!((writes("Task c"), state("c").as_str()), (1, "completed"));
-        harness.pump("q");
-        assert_eq!((writes("Task d"), state("d").as_str()), (1, "working"), "D goes in");
-        harness.hook("q", "UserPromptSubmit", &start);
-        harness.hook("q", "Stop", &start);
-        assert_eq!(state("d"), "completed");
-        // Its turn starts before the outcome and ends after it: the same as ever
-        add("e", 5);
-        let between = harness.clone();
-        let started = start.clone();
-        *lock(&harness.after_deliver) = Some(Box::new(move |_| between.hook("q", "UserPromptSubmit", &started)));
-        harness.pump("q");
-        assert_eq!(state("e"), "working");
-        harness.hook("q", "Stop", &start);
-        assert_eq!(state("e"), "completed");
-        // A turn that starts and ends during the paste, before the Enter, is
-        // not the task's; nor is a turn end alone after the Enter
-        add("f", 6);
-        *lock(&harness.during_write) = Some(at("Task f"));
-        harness.pump("q");
-        *lock(&harness.during_write) = None;
-        assert_eq!(state("f"), "working");
-        let between = harness.clone();
-        let started = start.clone();
-        add("g", 7);
-        harness.update(|h| h.tasks.get_mut("g").unwrap().state = "held".into());
-        *lock(&harness.after_deliver) = Some(Box::new(move |_| between.hook("q", "Stop", &started)));
-        harness.hook("q", "UserPromptSubmit", &start);
-        harness.hook("q", "Stop", &start);
-        assert_eq!(state("f"), "completed", "its own turn completes it");
-        harness.update(|h| h.tasks.get_mut("g").unwrap().state = "queued".into());
-        harness.pump("q");
-        assert_eq!((writes("Task g"), state("g").as_str()), (1, "working"), "a late turn end alone completes nothing");
-        assert_eq!(lock(&harness.store).sessions["q"].state, "working");
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// MCR-285 review 18027, 2: a subagent's dialog is not in the
-    /// foreground's box. A line the operator began there, before the
-    /// child's mark or while it stands, is a line (MCR-85): the mark does
-    /// not discard it, and its going does not clear it. The foreground's
-    /// own prompt still takes the keys as its answer
-    #[test]
-    fn a_subagents_dialog_leaves_the_foreground_draft_alone() {
-        for profile in ["qwen", "claude"] {
-            let dir = std::env::temp_dir().join(format!("agent-mcr-child-draft-{}", runner::random_id()));
-            let harness = Harness::open(&dir);
-            let conversation = "11111111-2222-4333-8444-555555555555";
-            harness.update(|h| {
-                h.sessions.insert("s".into(), Tracked { profile: profile.into(), state: "working".into(), hooked: true, precise: true, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), ..Tracked::default() });
-            });
-            let draft = |on: bool| harness.control(&json!({"op": "operator_draft", "id": "s", "draft": on})).unwrap()["draft"].as_bool().unwrap();
-            let stored = || lock(&harness.store).sessions["s"].draft;
-            let refused = || write_refusal(lock(&harness.store).sessions.get("s")).is_some();
-            let asks = || harness.hook("s", "Notification", &json!({"session_id": conversation, "agent_id": "sub-1", "notification_type": "permission_prompt", "message": "a child asks"}));
-            let goes_on = || harness.hook("s", "PostToolUse", &json!({"session_id": conversation, "agent_id": "sub-1", "tool_name": "read_file"}));
-            let child_mark = || lock(&harness.store).sessions["s"].attention.as_ref().is_some_and(|a| a.child);
-            // A line begun before the child's mark
-            assert!(draft(true) && stored());
-            asks();
-            assert!(child_mark() && stored(), "{profile}");
-            goes_on();
-            assert!(!child_mark(), "{profile}");
-            assert!(stored() && refused(), "{profile}: the child's going does not clear the line");
-            harness.control(&json!({"op": "operator_input", "id": "s"})).unwrap();
-            assert!(!stored());
-            // A line begun while the mark stands
-            asks();
-            assert!(child_mark());
-            assert!(draft(true), "{profile}: the keys start a line");
-            assert!(stored() && refused(), "{profile}");
-            goes_on();
-            assert!(stored() && refused(), "{profile}");
-            harness.control(&json!({"op": "operator_input", "id": "s"})).unwrap();
-            // The foreground's own prompt: the keys answer it, and start no line
-            harness.hook("s", "Notification", &json!({"session_id": conversation, "notification_type": "permission_prompt", "message": "the foreground asks"}));
-            assert!(lock(&harness.store).sessions["s"].attention.as_ref().is_some_and(|a| a.kind == "permission" && !a.child));
-            assert!(!draft(true) && !stored(), "{profile}");
-            std::fs::remove_dir_all(&dir).ok();
-        }
-    }
-
-    /// MCR-285 review 18027, 3: a subagent's open dialog outlives a restart
-    /// of the service. Its mark and the subagents that ask go through
-    /// `saved` and `read_store`; the restored mark stays through the
-    /// foreground's unrelated hook and D6 still refuses, and goes with the
-    /// subagent's own later hook. An earlier build is told by the schema
-    #[test]
-    fn a_subagents_open_dialog_outlives_a_restart_of_the_service() {
-        let conversation = "11111111-2222-4333-8444-555555555555";
-        let mut store = Store::default();
-        store.sessions.insert("s".into(), Tracked { profile: "qwen".into(), state: "working".into(), hooked: true, precise: true, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), ..Tracked::default() });
-        apply_hook(&mut store, "s", "Notification", &json!({"session_id": conversation, "agent_id": "sub-1", "notification_type": "permission_prompt", "message": "a child asks"}));
-        store.trim();
-        store.schema = STORE_SCHEMA;
-        let bytes = saved(&store).unwrap();
-        let written: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(written["schema"], json!(2));
-        assert_eq!((written["sessions"]["s"]["attention"]["child"].clone(), written["sessions"]["s"]["childAsks"].clone()), (json!(true), json!(["sub-1"])));
-        let (mut back, lost) = read_store(&bytes).unwrap();
-        assert!(lost.is_empty(), "{lost:?}");
-        let t = &back.sessions["s"];
-        assert!(t.attention.as_ref().is_some_and(|a| a.child && a.kind == "permission") && t.child_asks.contains("sub-1"));
-        // The foreground's tool use is not the subagent going on
-        apply_hook(&mut back, "s", "PostToolUse", &json!({"session_id": conversation, "tool_name": "read_file"}));
-        back.trim();
-        assert!(back.sessions["s"].attention.as_ref().is_some_and(|a| a.child), "{:?}", back.sessions["s"].attention);
-        // Through a whole service restart: the mark D6 refuses on stands
-        // (`refuse_if_waiting` asks for a `permission` mark; the tools
-        // themselves, with a runner, in `a_subagents_dialog_is_marked_until_it_goes_on`)
-        let dir = std::env::temp_dir().join(format!("agent-mcr-child-restart-{}", runner::random_id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(STATE_FILE), saved(&back).unwrap()).unwrap();
-        let harness = Harness::open(&dir);
-        assert!(lock(&harness.store).notice.is_none(), "{:?}", lock(&harness.store).notice);
-        harness.hook("s", "PostToolUse", &json!({"session_id": conversation, "tool_name": "read_file"}));
-        let marked = || lock(&harness.store).sessions["s"].attention.as_ref().is_some_and(|a| a.child && a.kind == "permission");
-        assert!(marked());
-        // The subagent's own later hook: the mark goes
-        harness.hook("s", "PostToolUse", &json!({"session_id": conversation, "agent_id": "sub-1", "tool_name": "read_file"}));
-        assert!(!marked() && lock(&harness.store).sessions["s"].child_asks.is_empty());
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// MCR-285 review 18022, 5: the writer's recheck refuses a read that
-    /// spans a resize. The checked-in frame plus 25 newlines shows the box at
-    /// 48 rows and nothing at 24: asked at 48, shrunk to 24 before the
-    /// second look at the size, the read gives no viewport and nothing is
-    /// typed; a read at one size types
-    #[test]
-    fn a_read_that_spans_a_resize_types_nothing() {
-        let rule = "\u{2500}".repeat(79);
-        let frame = format!("(the conversation)\r\n{rule}\r\n>   Type your message or @path/to/file\r\n{rule}\r\n  \u{279c} my-app \u{b7} qwen4-max\r\n  auto-accept edits (shift + tab to cycle)");
-        let scrolled = format!("{frame}{}", "\r\n".repeat(25));
-        let qwen = crate::agents::adapter("qwen");
-        assert_eq!(qwen.type_wait(&viewport_text(scrolled.as_bytes(), 48, 80), "Review"), None, "at 48 rows the frame shows");
-        assert_eq!(qwen.type_wait(&viewport_text(scrolled.as_bytes(), 24, 80), "Review"), Some(TypeWait::NoBox), "at 24 it is gone");
-        let dir = std::env::temp_dir().join(format!("agent-mcr-qwen-resize-{}", runner::random_id()));
-        let harness = Harness::open(&dir);
-        *lock(&harness.typed) = Some(Vec::new());
-        let conversation = "11111111-2222-4333-8444-555555555555";
-        harness.update(|h| {
-            h.sessions.insert("q".into(), Tracked { profile: "qwen".into(), state: "idle".into(), hooked: true, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), ..Tracked::default() });
-            h.tasks.insert("t1".into(), Task { id: "t1".into(), session: "q".into(), text: "Review".into(), state: "queued".into(), created: 1, started: 0, finished: 0, result: None, by: String::new(), told: false });
-        });
-        let writes = || lock(&harness.typed).as_ref().unwrap().len();
-        // At the writer: the read spans the shrink
-        lock(&harness.raw).insert("q".into(), (scrolled.clone().into_bytes(), 48, 80));
-        lock(&harness.resizes).insert("q".into(), [Some((24, 80))].into_iter().collect());
-        assert_eq!(harness.deliver("q", "Review").unwrap_err(), BOX_UNREADY_LINE);
-        assert_eq!(writes(), 0);
-        // Through `pump`: the pre-check reads at one size, the recheck spans the shrink
-        lock(&harness.raw).insert("q".into(), (scrolled.clone().into_bytes(), 48, 80));
-        lock(&harness.resizes).insert("q".into(), [None, Some((24, 80))].into_iter().collect());
-        harness.pump("q");
-        assert_eq!((writes(), lock(&harness.store).tasks["t1"].state.as_str()), (0, "queued"));
-        // Now 24 rows: nothing shows, nothing is typed
-        harness.pump("q");
-        assert_eq!(writes(), 0);
-        // MCR-285 review 18027, 4: drawn in the alternate buffer at 24 rows
-        // and scrolled away there, then grown to 48 before either size read.
-        // The replay at 48 shows the frame, but the cursor stands 25 rows
-        // below it: it was not the last thing drawn, and nothing is typed
-        let alternate = format!("\x1b[?1049h{scrolled}");
-        assert!(viewport_text(alternate.as_bytes(), 48, 80).contains("auto-accept edits"));
-        assert!(!viewport_parts(alternate.as_bytes(), 48, 80).1);
-        assert!(viewport_parts(format!("\x1b[?1049h{frame}").as_bytes(), 48, 80).1);
-        lock(&harness.raw).insert("q".into(), (alternate.into_bytes(), 48, 80));
-        assert_eq!(harness.deliver("q", "Review").unwrap_err(), BOX_UNREADY_LINE);
-        harness.pump("q");
-        assert_eq!((writes(), lock(&harness.store).tasks["t1"].state.as_str()), (0, "queued"));
-        // The frame drawn again at 48 rows, the cursor after it: typed, once
-        lock(&harness.raw).insert("q".into(), (format!("{scrolled}{frame}\r\n").into_bytes(), 48, 80));
-        harness.pump("q");
-        assert_eq!((writes(), lock(&harness.store).tasks["t1"].state.as_str()), (2, "working"));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -15720,208 +14901,93 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    /// MCR-285 review 18019, 4: a refusal at the writer's recheck takes back
-    /// its own claim only. Through `pump`: the pre-check passes, the recheck
-    /// fails, the task goes back and a retry types it. Review 18022, 1: a
-    /// late turn end that comes between a claim and its refusal does not
-    /// complete the claim, nor let a second claim follow; C and D are each
-    /// typed exactly once before either can finish (writes counted). A claim
-    /// typed while a late turn end came stays working until its own turn ends
-    /// (F). A prompt marked in between stays (E)
+    /// MCR-285 review 18027, 2: a subagent's dialog is not in the
+    /// foreground's box. A line the operator began there, before the
+    /// child's mark or while it stands, is a line (MCR-85): the mark does
+    /// not discard it, and its going does not clear it. The foreground's
+    /// own prompt still takes the keys as its answer
     #[test]
-    fn a_refused_claim_takes_back_only_itself() {
-        let dir = std::env::temp_dir().join(format!("agent-mcr-qwen-claim-{}", runner::random_id()));
-        let harness = Arc::new(Harness::open(&dir));
-        *lock(&harness.typed) = Some(Vec::new());
-        let conversation = "11111111-2222-4333-8444-555555555555";
-        harness.update(|h| {
-            h.sessions.insert("q".into(), Tracked { profile: "qwen".into(), state: "idle".into(), hooked: true, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), ..Tracked::default() });
-            for (id, text, created) in [("ta", "Task A", 1), ("tb", "Task B", 2)] {
-                h.tasks.insert(id.into(), Task { id: id.into(), session: "q".into(), text: text.into(), state: "queued".into(), created, started: 0, finished: 0, result: None, by: String::new(), told: false });
-            }
-        });
-        let rule = "\u{2500}".repeat(80);
-        let boxed = format!("{rule}\n>\n{rule}\n  \u{279c} my-app\n  auto-accept edits (shift + tab to cycle)\n");
-        lock(&harness.shown).insert("q".into(), boxed.clone());
-        let views = |list: &[&str]| lock(&harness.viewports).insert("q".into(), list.iter().map(|v| v.to_string()).collect());
-        let writes = |text: &str| lock(&harness.typed).as_ref().unwrap().iter().filter(|(_, t)| t.contains(text)).count();
-        let state = |id: &str| lock(&harness.store).tasks[id].state.clone();
-        let row = || lock(&harness.store).sessions["q"].state.clone();
-        // The box at the pre-check, gone at the recheck: A goes back, nothing typed, the row idle
-        views(&[&boxed, ""]);
-        harness.pump("q");
-        assert_eq!((writes("Task A"), state("ta").as_str(), row().as_str()), (0, "queued", "idle"));
-        // The retry types it, once
-        harness.pump("q");
-        assert_eq!((writes("Task A"), state("ta").as_str(), row().as_str()), (1, "working", "working"));
-        harness.hook("q", "Stop", &json!({"session_id": conversation}));
-        assert_eq!((state("ta").as_str(), writes("Task B")), ("completed", 1), "the turn end typed B");
-        harness.hook("q", "Stop", &json!({"session_id": conversation}));
-        assert_eq!(state("tb"), "completed");
-        // C is claimed and refused at the recheck; in between, a late turn
-        // end comes. It completes nothing that was not typed, and no second
-        // claim (D) follows while C is being typed
-        harness.update(|h| {
-            for (id, text, created) in [("tc", "Task C", 3), ("td", "Task D", 4)] {
-                h.tasks.insert(id.into(), Task { id: id.into(), session: "q".into(), text: text.into(), state: "queued".into(), created, started: 0, finished: 0, result: None, by: String::new(), told: false });
-            }
-        });
-        views(&[&boxed, ""]);
-        let between = harness.clone();
-        *lock(&harness.after_deliver) = Some(Box::new(move |_| between.hook("q", "Stop", &json!({"session_id": conversation}))));
-        harness.pump("q");
-        assert_eq!((state("tc").as_str(), state("td").as_str(), row().as_str()), ("queued", "queued", "idle"), "C goes back; nothing finished, nothing else claimed");
-        assert_eq!((writes("Task C"), writes("Task D")), (0, 0));
-        // The retry types C; only its own turn end completes it, and types D
-        harness.pump("q");
-        assert_eq!((writes("Task C"), state("tc").as_str(), state("td").as_str(), row().as_str()), (1, "working", "queued", "working"));
-        harness.hook("q", "Stop", &json!({"session_id": conversation}));
-        assert_eq!((state("tc").as_str(), state("td").as_str(), writes("Task D")), ("completed", "working", 1));
-        harness.hook("q", "Stop", &json!({"session_id": conversation}));
-        harness.pump("q");
-        harness.pump("q");
-        assert_eq!((writes("Task A"), writes("Task B"), writes("Task C"), writes("Task D")), (1, 1, 1, 1));
-        assert_eq!((state("td").as_str(), row().as_str()), ("completed", "idle"));
-        // F is typed while a late turn end comes: that end was an earlier
-        // turn's; F works on, and the row with it, until F's own turn ends
-        harness.update(|h| {
-            h.tasks.insert("tf".into(), Task { id: "tf".into(), session: "q".into(), text: "Task F".into(), state: "queued".into(), created: 6, started: 0, finished: 0, result: None, by: String::new(), told: false });
-        });
-        // A message comes in then too: no notice goes in while F is being typed
-        let between = harness.clone();
-        *lock(&harness.after_deliver) = Some(Box::new(move |_| {
-            between.hook("q", "Stop", &json!({"session_id": conversation}));
-            between.update(|h| {
-                h.post(Message { to: "q".into(), text: "hello".into(), ..Message::default() });
+    fn a_subagents_dialog_leaves_the_foreground_draft_alone() {
+        for profile in ["qwen", "claude"] {
+            let dir = std::env::temp_dir().join(format!("agent-mcr-child-draft-{}", runner::random_id()));
+            let harness = Harness::open(&dir);
+            let conversation = "11111111-2222-4333-8444-555555555555";
+            harness.update(|h| {
+                h.sessions.insert("s".into(), Tracked { profile: profile.into(), state: "working".into(), hooked: true, precise: true, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), ..Tracked::default() });
             });
-            between.nudge("q");
-        }));
-        harness.pump("q");
-        assert_eq!((writes("Task F"), state("tf").as_str(), row().as_str()), (1, "working", "working"));
-        assert_eq!(writes(NOTICE_HEAD), 0);
-        // F's own turn end completes it; the notice that waited goes in then, once
-        harness.hook("q", "Stop", &json!({"session_id": conversation}));
-        assert_eq!((state("tf").as_str(), writes(NOTICE_HEAD), row().as_str()), ("completed", 1, "working"));
-        harness.hook("q", "Stop", &json!({"session_id": conversation}));
-        assert_eq!(row(), "idle");
-        // E is claimed and refused; in between the agent asks something: the
-        // mark and `waiting` stay, E goes back to the queue
-        harness.update(|h| {
-            h.tasks.insert("te".into(), Task { id: "te".into(), session: "q".into(), text: "Task E".into(), state: "queued".into(), created: 5, started: 0, finished: 0, result: None, by: String::new(), told: false });
-        });
-        views(&[&boxed, ""]);
-        let between = harness.clone();
-        *lock(&harness.after_deliver) = Some(Box::new(move |_| between.hook("q", "Notification", &json!({"session_id": conversation, "notification_type": "permission_prompt", "message": "Qwen Code needs your permission"}))));
-        harness.pump("q");
-        assert_eq!((state("te").as_str(), row().as_str(), writes("Task E")), ("queued", "waiting", 0));
-        assert_eq!(lock(&harness.store).sessions["q"].attention.as_ref().map(|a| a.kind.as_str()), Some("permission"));
-        std::fs::remove_dir_all(&dir).ok();
+            let draft = |on: bool| harness.control(&json!({"op": "operator_draft", "id": "s", "draft": on})).unwrap()["draft"].as_bool().unwrap();
+            let stored = || lock(&harness.store).sessions["s"].draft;
+            let refused = || write_refusal(lock(&harness.store).sessions.get("s")).is_some();
+            let asks = || harness.hook("s", "Notification", &json!({"session_id": conversation, "agent_id": "sub-1", "notification_type": "permission_prompt", "message": "a child asks"}));
+            let goes_on = || harness.hook("s", "PostToolUse", &json!({"session_id": conversation, "agent_id": "sub-1", "tool_name": "read_file"}));
+            let child_mark = || lock(&harness.store).sessions["s"].attention.as_ref().is_some_and(|a| a.child);
+            // A line begun before the child's mark
+            assert!(draft(true) && stored());
+            asks();
+            assert!(child_mark() && stored(), "{profile}");
+            goes_on();
+            assert!(!child_mark(), "{profile}");
+            assert!(stored() && refused(), "{profile}: the child's going does not clear the line");
+            harness.control(&json!({"op": "operator_input", "id": "s"})).unwrap();
+            assert!(!stored());
+            // A line begun while the mark stands
+            asks();
+            assert!(child_mark());
+            assert!(draft(true), "{profile}: the keys start a line");
+            assert!(stored() && refused(), "{profile}");
+            goes_on();
+            assert!(stored() && refused(), "{profile}");
+            harness.control(&json!({"op": "operator_input", "id": "s"})).unwrap();
+            // The foreground's own prompt: the keys answer it, and start no line
+            harness.hook("s", "Notification", &json!({"session_id": conversation, "notification_type": "permission_prompt", "message": "the foreground asks"}));
+            assert!(lock(&harness.store).sessions["s"].attention.as_ref().is_some_and(|a| a.kind == "permission" && !a.child));
+            assert!(!draft(true) && !stored(), "{profile}");
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
-    /// MCR-285 review 18022, 2: a turn end while the session awaits a peer
-    /// leaves its task working on an idle row. The reply's notice passes the
-    /// pre-check and is refused at the recheck: the row goes back to idle
-    /// (the notice still owned the `working` it set), and once the box is
-    /// back the next nudge types the notice and its Enter, once
+    /// MCR-285 review 18027, 3: a subagent's open dialog outlives a restart
+    /// of the service. Its mark and the subagents that ask go through
+    /// `saved` and `read_store`; the restored mark stays through the
+    /// foreground's unrelated hook and D6 still refuses, and goes with the
+    /// subagent's own later hook. An earlier build is told by the schema
     #[test]
-    fn a_refused_reply_notice_gives_back_the_idle_row_it_took() {
-        let dir = std::env::temp_dir().join(format!("agent-mcr-qwen-reply-{}", runner::random_id()));
+    fn a_subagents_open_dialog_outlives_a_restart_of_the_service() {
+        let conversation = "11111111-2222-4333-8444-555555555555";
+        let mut store = Store::default();
+        store.sessions.insert("s".into(), Tracked { profile: "qwen".into(), state: "working".into(), hooked: true, precise: true, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), ..Tracked::default() });
+        apply_hook(&mut store, "s", "Notification", &json!({"session_id": conversation, "agent_id": "sub-1", "notification_type": "permission_prompt", "message": "a child asks"}));
+        store.trim();
+        store.schema = STORE_SCHEMA;
+        let bytes = saved(&store).unwrap();
+        let written: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(written["schema"], json!(2));
+        assert_eq!((written["sessions"]["s"]["attention"]["child"].clone(), written["sessions"]["s"]["childAsks"].clone()), (json!(true), json!(["sub-1"])));
+        let (mut back, lost) = read_store(&bytes).unwrap();
+        assert!(lost.is_empty(), "{lost:?}");
+        let t = &back.sessions["s"];
+        assert!(t.attention.as_ref().is_some_and(|a| a.child && a.kind == "permission") && t.child_asks.contains("sub-1"));
+        // The foreground's tool use is not the subagent going on
+        apply_hook(&mut back, "s", "PostToolUse", &json!({"session_id": conversation, "tool_name": "read_file"}));
+        back.trim();
+        assert!(back.sessions["s"].attention.as_ref().is_some_and(|a| a.child), "{:?}", back.sessions["s"].attention);
+        // Through a whole service restart: the mark D6 refuses on stands
+        // (`refuse_if_waiting` asks for a `permission` mark; the tools
+        // themselves, with a runner, in `a_subagents_dialog_is_marked_until_it_goes_on`)
+        let dir = std::env::temp_dir().join(format!("agent-mcr-child-restart-{}", runner::random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(STATE_FILE), saved(&back).unwrap()).unwrap();
         let harness = Harness::open(&dir);
-        *lock(&harness.typed) = Some(Vec::new());
-        let conversation = "11111111-2222-4333-8444-555555555555";
-        harness.update(|h| {
-            h.sessions.insert("q".into(), Tracked { profile: "qwen".into(), state: "working".into(), hooked: true, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), ..Tracked::default() });
-            h.sessions.insert("p".into(), Tracked { profile: "claude".into(), name: "Peer".into(), state: "working".into(), hooked: true, ..Tracked::default() });
-            h.tasks.insert("t1".into(), Task { id: "t1".into(), session: "q".into(), text: "Ask the peer".into(), state: "working".into(), created: 1, started: 1, finished: 0, result: None, by: String::new(), told: false });
-            h.post(Message { from: "q".into(), to: "p".into(), to_name: "Peer".into(), text: "Which branch?".into(), expects_reply: true, notified: true, ..Message::default() });
-        });
-        // The turn ends while the peer still owes the reply: the task works on, the row is idle
-        harness.hook("q", "Stop", &json!({"session_id": conversation}));
-        {
-            let s = lock(&harness.store);
-            assert_eq!((s.tasks["t1"].state.as_str(), s.sessions["q"].state.as_str()), ("working", "idle"));
-        }
-        let rule = "\u{2500}".repeat(80);
-        let boxed = format!("{rule}\n>\n{rule}\n  \u{279c} my-app\n  auto-accept edits (shift + tab to cycle)\n");
-        lock(&harness.shown).insert("q".into(), boxed.clone());
-        // The reply: the pre-check sees the box, the recheck does not
-        lock(&harness.viewports).insert("q".into(), [boxed.clone(), String::new()].into_iter().collect());
-        harness.update(|h| {
-            h.post(Message { from: "p".into(), from_name: "Peer".into(), to: "q".into(), text: "main".into(), ..Message::default() });
-        });
-        harness.nudge("q");
-        {
-            let s = lock(&harness.store);
-            assert_eq!(s.sessions["q"].state, "idle", "the row the notice took is given back");
-            assert!(s.messages.values().any(|m| m.to == "q" && m.read == 0 && !m.notified));
-        }
-        assert!(lock(&harness.typed).as_ref().unwrap().is_empty());
-        // The box is back: the notice and its Enter, once
-        harness.nudge("q");
-        harness.nudge("q");
-        let typed = lock(&harness.typed).clone().unwrap();
-        assert_eq!(typed.len(), 2, "{typed:?}");
-        assert!(typed[0].1.contains(NOTICE_HEAD));
-        assert_eq!(lock(&harness.store).sessions["q"].state, "working");
+        assert!(lock(&harness.store).notice.is_none(), "{:?}", lock(&harness.store).notice);
+        harness.hook("s", "PostToolUse", &json!({"session_id": conversation, "tool_name": "read_file"}));
+        let marked = || lock(&harness.store).sessions["s"].attention.as_ref().is_some_and(|a| a.child && a.kind == "permission");
+        assert!(marked());
+        // The subagent's own later hook: the mark goes
+        harness.hook("s", "PostToolUse", &json!({"session_id": conversation, "agent_id": "sub-1", "tool_name": "read_file"}));
+        assert!(!marked() && lock(&harness.store).sessions["s"].child_asks.is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// MCR-285 review 18019, 4, for notices: a notice refused at the
-    /// writer's recheck takes back only the messages it claimed, and leaves
-    /// a turn end and a task claimed in between as they are
-    #[test]
-    fn a_refused_notice_takes_back_only_itself() {
-        let dir = std::env::temp_dir().join(format!("agent-mcr-qwen-notice-{}", runner::random_id()));
-        let harness = Arc::new(Harness::open(&dir));
-        *lock(&harness.typed) = Some(Vec::new());
-        let conversation = "11111111-2222-4333-8444-555555555555";
-        harness.update(|h| {
-            h.sessions.insert("q".into(), Tracked { profile: "qwen".into(), state: "idle".into(), hooked: true, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), ..Tracked::default() });
-            h.post(Message { to: "q".into(), text: "hello".into(), ..Message::default() });
-        });
-        let rule = "\u{2500}".repeat(80);
-        let boxed = format!("{rule}\n>\n{rule}\n  \u{279c} my-app\n  auto-accept edits (shift + tab to cycle)\n");
-        lock(&harness.shown).insert("q".into(), boxed.clone());
-        lock(&harness.viewports).insert("q".into(), [boxed.clone(), String::new()].into_iter().collect());
-        // Between the claim and its refusal: another message is announced
-        // elsewhere, a turn end comes and a task is claimed and typed
-        let between = harness.clone();
-        *lock(&harness.after_deliver) = Some(Box::new(move |_| {
-            between.update(|h| {
-                h.post(Message { to: "q".into(), text: "later".into(), notified: true, ..Message::default() });
-                h.tasks.insert("t1".into(), Task { id: "t1".into(), session: "q".into(), text: "Task T".into(), state: "queued".into(), created: 1, started: 0, finished: 0, result: None, by: String::new(), told: false });
-            });
-            between.hook("q", "Stop", &json!({"session_id": conversation}));
-        }));
-        harness.nudge("q");
-        let store = lock(&harness.store);
-        let notified: Vec<(String, bool)> = store.messages.values().filter(|m| m.to == "q").map(|m| (m.text.clone(), m.notified)).collect();
-        assert!(notified.contains(&("hello".to_string(), false)), "the refused notice's own message is taken back: {notified:?}");
-        assert!(notified.contains(&("later".to_string(), true)), "one announced since stays: {notified:?}");
-        assert_eq!((store.tasks["t1"].state.as_str(), store.sessions["q"].state.as_str()), ("working", "working"));
-        drop(store);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// MCR-303: input waiting for the agent's box marks the session only once
-    /// it has waited `BOX_WAIT_MS`, counted from the later of its queueing
-    /// and the session's last change of state.
-    #[test]
-    fn input_waiting_for_the_box_is_marked_only_after_a_while() {
-        // A refusal at the moment of typing puts the task back; others fail it
-        for e in [HELD_LINE, FOREIGN_LINE, UNPROVEN_LINE, BOX_UNREADY_LINE] {
-            assert!(requeued(e), "{e}");
-        }
-        assert!(!requeued("Session not found") && !requeued(""));
-        let now = 1_000_000;
-        for wait in [TypeWait::NoBox, TypeWait::SurveyDigit] {
-            assert_eq!(box_wait_mark(wait, now - BOX_WAIT_MS, 0, now), None);
-            assert_eq!(box_wait_mark(wait, 0, now - BOX_WAIT_MS, now), None, "a restarted session is not marked while it starts");
-            assert_eq!(box_wait_mark(wait, now, 0, now), None);
-        }
-        assert_eq!(box_wait_mark(TypeWait::NoBox, 0, now - BOX_WAIT_MS - 1, now), Some(BOX_WAIT_TASK));
-        assert_eq!(box_wait_mark(TypeWait::SurveyDigit, now - BOX_WAIT_MS - 1, 0, now), Some(SURVEY_DIGIT_TASK));
-    }
 
     /// Review 17365 (1): a Codex session without hooks of its own has said
     /// which conversation it is in, and the operator opens another session's
