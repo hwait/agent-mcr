@@ -326,14 +326,26 @@ pub fn claude_file_names(supervisor: bool, memory: bool) -> (&'static str, &'sta
 
 /// The hooks that report a session's state, in the settings shape Claude Code
 /// and Qwen Code share: one command per event, which tells this service and
-/// prints nothing. Both agents send the same events under the same names
+/// prints nothing. Both agents send these events under the same names
 pub fn report_hooks(exe: &str) -> serde_json::Map<String, Value> {
+    hooks_for(exe, &REPORT_HOOKS)
+}
+
+/// `report_hooks`' shape for the events an agent names (Qwen Code's are
+/// `agents::QWEN_HOOKS`)
+pub fn hooks_for(exe: &str, events: &[&str]) -> serde_json::Map<String, Value> {
     let hook = |event: &str| json!([{ "hooks": [{ "type": "command", "command": claude_hook_command(exe, event, cfg!(windows)), "timeout": 5 }] }]);
-    REPORT_HOOKS.iter().map(|event| (event.to_string(), hook(event))).collect()
+    events.iter().map(|event| (event.to_string(), hook(event))).collect()
 }
 
 /// The events `report_hooks` asks for
 pub const REPORT_HOOKS: [&str; 5] = ["SessionStart", "UserPromptSubmit", "PostToolUse", "Notification", "Stop"];
+
+/// Events read only from a subagent (MCR-310): its tool that failed, and its
+/// end. Each says that subagent went on, so its dialog ends (`apply_hook`).
+/// The foreground's own change nothing. Qwen Code 0.29.2 sends both with the
+/// subagent's `agent_id`; a refused call sends no hook at all
+pub const CHILD_HOOKS: [&str; 2] = ["PostToolUseFailure", "SubagentStop"];
 
 /// Claude Code hooks for one launch (`--settings`): each reports to this
 /// service and prints nothing, so it never changes what the agent does.
@@ -1224,7 +1236,8 @@ pub struct Tracked {
     pub held_told: bool,
     /// The subagents (`agent_id`) whose permission dialog is open: the
     /// operator sees it, so the session keeps a prompt's mark (D6) until
-    /// each of them sent a later hook, the session's own next turn started
+    /// each of them sent a later hook (its failed tool or its end too:
+    /// `CHILD_HOOKS`, MCR-310), the session's own next turn started
     /// (review 18038; not where `child_dialogs_outlive_turn`, review 18040),
     /// or a new process started (MCR-285
     /// review 18022, 3). Kept in the file (review 18027, 3; from
@@ -3603,7 +3616,8 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
     // same, so it is marked (D6: `task_assign`, `terminal_write` and
     // `session_interrupt` are refused while it is open; review 18022, 3):
     // the subagent counts as asking (`child_asks`) until a later hook of its
-    // own says it went on, or the session's own next turn starts (review
+    // own says it went on (a tool, a failed tool, its end: `CHILD_HOOKS`,
+    // MCR-310; never another subagent's), or the session's own next turn starts (review
     // 18038; not where `child_dialogs_outlive_turn`, review 18040), and only
     // then does that mark go. `trim` keeps the
     // mark up and the session `waiting` while any subagent asks, whatever
@@ -3635,6 +3649,13 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
             // `trim` gives the session back the state it waited from; what waits goes in then
             return true;
         }
+        return false;
+    }
+    // A subagent's failed tool and end are passed for the subagent's sake
+    // (`CHILD_HOOKS`, MCR-310): one that ends after the operator refused its
+    // dialog sends no other hook, and its end, above, ends its dialog. The
+    // foreground's own change nothing, as before they were passed
+    if CHILD_HOOKS.contains(&event) {
         return false;
     }
     if event == "codex-notify" {
@@ -15158,6 +15179,190 @@ mod tests {
         writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
         server.join().unwrap();
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The payload of a Qwen Code 0.29.2 subagent's end or failed tool
+    /// (`CHILD_HOOKS`), as its hook runner builds them: `SubagentStop` sets
+    /// `agent_id` from the subagent, `PostToolUseFailure` carries it from
+    /// the tool call's owner. Without `agent`, the foreground's own
+    fn child_hook(event: &str, conversation: &str, agent: Option<&str>) -> Value {
+        let mut payload = match event {
+            "SubagentStop" => json!({"agent_type": "general-purpose", "agent_transcript_path": "/child.jsonl", "last_assistant_message": "Done.", "stop_hook_active": false}),
+            _ => json!({"tool_name": "run_shell_command", "tool_use_id": "call-7", "error": "exit 1", "is_interrupt": false}),
+        };
+        payload["session_id"] = json!(conversation);
+        payload["hook_event_name"] = json!(event);
+        if let Some(agent) = agent {
+            payload["agent_id"] = json!(agent);
+        }
+        payload
+    }
+
+    /// MCR-310, in `apply_hook` alone: a Qwen Code subagent asks, and the
+    /// operator refuses. 0.29.2 cancels a refused call unstarted and sends
+    /// no hook for it, so the subagent may end with no hook but its
+    /// `SubagentStop`; a tool it ran after the dialog that failed sends
+    /// `PostToolUseFailure`. Either, with that subagent's `agent_id`, ends
+    /// its dialog: the mark D6 refuses on goes, and the session returns to
+    /// the state it waited from. The foreground's binding, transcript,
+    /// draft and foreign mark stay. Another subagent's end or failed tool
+    /// ends nothing, and the foreground's own change nothing at all. Codex's
+    /// own hooks keep their branch
+    #[test]
+    fn a_refused_subagents_end_ends_its_dialog_alone() {
+        let conversation = "11111111-2222-4333-8444-555555555555";
+        let own = json!({"session_id": conversation});
+        let asks = |agent: &str| json!({"session_id": conversation, "agent_id": agent, "notification_type": "permission_prompt", "message": "Qwen Code needs your permission to use run_shell_command"});
+        // D6: `assign_checked` and `tool`'s `refuse_if_waiting` refuse on a `permission` mark
+        let d6 = |s: &Store| s.sessions["q"].attention.as_ref().is_some_and(|a| a.kind == "permission");
+        let foreground = |t: &Tracked| (t.agent_session.clone(), t.launch_conversation.clone(), t.transcript.clone(), t.draft, t.foreign.clone());
+        // As `update` has it: every write is trimmed
+        let hook = |s: &mut Store, event: &str, payload: &Value| {
+            let ready = apply_hook(s, "q", event, payload);
+            s.trim();
+            ready
+        };
+        for ends in CHILD_HOOKS {
+            let mut s = Store::default();
+            s.sessions.insert("q".into(), Tracked { profile: "qwen".into(), state: "idle".into(), hooked: true, precise: true, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), transcript: Some("/main.jsonl".into()), draft: true, ..Tracked::default() });
+            assert!(!d6(&s));
+            // sub-1 asks; the operator refuses, and no hook follows
+            assert!(!hook(&mut s, "Notification", &asks("sub-1")));
+            assert!(d6(&s), "{ends}");
+            assert_eq!(s.sessions["q"].state, "waiting");
+            // The operator's own turn in the main view: Qwen's dialog outlives it (review 18040)
+            hook(&mut s, "UserPromptSubmit", &own);
+            hook(&mut s, "PostToolUse", &json!({"session_id": conversation, "tool_name": "read_file"}));
+            hook(&mut s, "Stop", &own);
+            assert!(d6(&s), "{ends}");
+            assert_eq!((s.sessions["q"].state.as_str(), s.sessions["q"].child_was.as_deref()), ("waiting", Some("idle")), "{ends}");
+            // Another subagent's end and failed tool end nothing
+            for event in CHILD_HOOKS {
+                assert!(!hook(&mut s, event, &child_hook(event, conversation, Some("sub-2"))), "{ends} {event}");
+                assert!(d6(&s), "{ends} {event}");
+                assert_eq!(s.sessions["q"].child_asks.iter().collect::<Vec<_>>(), ["sub-1"], "{ends} {event}");
+            }
+            // The foreground's own change nothing at all
+            let before = serde_json::to_value(&s.sessions["q"]).unwrap();
+            for event in CHILD_HOOKS {
+                assert!(!hook(&mut s, event, &child_hook(event, conversation, None)), "{ends} {event}");
+                assert_eq!(serde_json::to_value(&s.sessions["q"]).unwrap(), before, "{ends} {event}");
+            }
+            // That subagent's own: its dialog ends, the state it waited from comes back
+            let kept = foreground(&s.sessions["q"]);
+            assert!(hook(&mut s, ends, &child_hook(ends, conversation, Some("sub-1"))), "{ends}");
+            assert!(!d6(&s), "{ends}");
+            let t = &s.sessions["q"];
+            assert_eq!((t.state.as_str(), t.attention.is_none(), t.child_asks.is_empty(), t.child_was.is_none()), ("idle", true, true, true), "{ends}");
+            assert_eq!(foreground(t), kept, "{ends}");
+            // Once is enough: a second one is no sign of anything
+            assert!(!hook(&mut s, ends, &child_hook(ends, conversation, Some("sub-1"))), "{ends}");
+            // Two subagents ask: the first one's end leaves the second's dialog
+            hook(&mut s, "Notification", &asks("sub-1"));
+            hook(&mut s, "Notification", &asks("sub-2"));
+            assert!(!hook(&mut s, ends, &child_hook(ends, conversation, Some("sub-1"))), "{ends}");
+            assert!(d6(&s) && s.sessions["q"].state == "waiting", "{ends}");
+            assert!(hook(&mut s, ends, &child_hook(ends, conversation, Some("sub-2"))), "{ends}");
+            assert!(!d6(&s) && s.sessions["q"].state == "idle", "{ends}");
+        }
+        // Codex's own hooks: a subagent's end or failed tool goes through
+        // Codex's branch, which keeps its approval mark as before
+        let mut s = Store::default();
+        s.sessions.insert("q".into(), Tracked { profile: "codex".into(), state: "working".into(), hooked: true, precise: true, agent_session: Some(conversation.into()), ..Tracked::default() });
+        apply_hook(&mut s, "q", crate::agents::CODEX_HOOK, &json!({"hook_event_name": "PermissionRequest", "session_id": conversation, "tool_name": "Bash"}));
+        let before = serde_json::to_value(&s.sessions["q"]).unwrap();
+        assert!(d6(&s));
+        for event in CHILD_HOOKS {
+            for agent in [Some("sub-1"), None] {
+                assert!(!apply_hook(&mut s, "q", crate::agents::CODEX_HOOK, &child_hook(event, conversation, agent)), "{event}");
+                assert_eq!(serde_json::to_value(&s.sessions["q"]).unwrap(), before, "{event}");
+            }
+        }
+        // The foreground resumed another conversation: its own failed tool
+        // or end, under either id, neither takes the session back nor marks it
+        let mut s = Store::default();
+        s.sessions.insert("q".into(), Tracked { profile: "qwen".into(), state: "working".into(), hooked: true, precise: true, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), ..Tracked::default() });
+        let other = "33333333-2222-4333-8444-555555555555";
+        apply_hook(&mut s, "q", "SessionStart", &json!({"session_id": other, "source": "resume", "conversation-found": {"began": 1}}));
+        assert_eq!(s.sessions["q"].foreign.as_deref(), Some(other));
+        let away = serde_json::to_value(&s.sessions["q"]).unwrap();
+        for event in CHILD_HOOKS {
+            for id in [conversation, other] {
+                assert!(!apply_hook(&mut s, "q", event, &child_hook(event, id, None)), "{event} {id}");
+                assert_eq!(serde_json::to_value(&s.sessions["q"]).unwrap(), away, "{event} {id}");
+            }
+        }
+    }
+
+    /// MCR-310, with the real supervisor tools (a fake runner): a Qwen
+    /// subagent's dialog is refused and the subagent ends without another
+    /// tool. Before its end, through the operator's own turn, another
+    /// subagent's end and the foreground's own failed tool, nothing is typed
+    /// and D6 refuses `task_assign`, `terminal_write` and
+    /// `session_interrupt`. Its `SubagentStop` (or a failed tool of its own)
+    /// lets the queued task in once, and D6 no longer refuses
+    #[test]
+    fn a_qwen_subagents_end_releases_its_refused_dialog() {
+        for ends in CHILD_HOOKS {
+            let dir = socket_test_dir("mcr-child-end-");
+            std::fs::create_dir_all(&dir).unwrap();
+            let listener = Listener::bind(dir.join("runner.sock")).unwrap();
+            let server = std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    let mut line = String::new();
+                    BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    let out = match req["op"].as_str().unwrap() {
+                        "stop-test" => break,
+                        "hello" => json!({"protocol": runner::PROTOCOL}),
+                        "list" => json!({"sessions": [{"id": "q", "cwd": "/tmp", "rows": 24, "cols": 80, "meta": {"profile": "qwen"}}, {"id": "root", "cwd": "/tmp", "meta": {"profile": "claude", "role": "supervisor"}}]}),
+                        _ => json!({}),
+                    };
+                    writeln!(stream, "{out}").unwrap();
+                }
+            });
+            let h = Harness::open(&dir);
+            *lock(&h.typed) = Some(Vec::new());
+            let conversation = "11111111-2222-4333-8444-555555555555";
+            let own = json!({"session_id": conversation});
+            h.update(|s| {
+                s.sessions.insert("q".into(), Tracked { profile: "qwen".into(), state: "idle".into(), hooked: true, precise: true, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), ..Tracked::default() });
+                s.sessions.insert("root".into(), Tracked { profile: "claude".into(), state: "idle".into(), ..Tracked::default() });
+            });
+            let d6 = |h: &Harness| {
+                let refused = |r: Result<Value, String>| r.err().is_some_and(|e| e.contains("waiting for the operator"));
+                (refused(h.tool("task_assign", &json!({"session": "q", "text": "Next step"}))), refused(h.tool("terminal_write", &json!({"session": "q", "input": "y"}))), refused(h.tool("session_interrupt", &json!({"session": "q"}))))
+            };
+            let tracked = || lock(&h.store).sessions["q"].clone();
+            let writes = || lock(&h.typed).as_ref().unwrap().len();
+            let child_mark = || tracked().attention.as_ref().is_some_and(|a| a.child);
+            // sub-1 asks, a task is queued, and the operator refuses: no hook follows
+            h.hook("q", "Notification", &json!({"session_id": conversation, "agent_id": "sub-1", "notification_type": "permission_prompt", "message": "Qwen Code needs your permission to use run_shell_command"}));
+            h.update(|s| s.add_task_for_test("q", "Task A"));
+            h.hook("q", "UserPromptSubmit", &own);
+            h.hook("q", "Stop", &own);
+            for event in CHILD_HOOKS {
+                h.hook("q", event, &child_hook(event, conversation, Some("sub-2")));
+                h.hook("q", event, &child_hook(event, conversation, None));
+            }
+            h.pump("q");
+            h.nudge("q");
+            assert_eq!((tracked().state.as_str(), child_mark(), writes()), ("waiting", true, 0), "{ends}");
+            assert_eq!(d6(&h), (true, true, true), "{ends}");
+            // sub-1's own end (or failed tool): the task goes in once
+            h.hook("q", ends, &child_hook(ends, conversation, Some("sub-1")));
+            let typed: Vec<String> = lock(&h.typed).as_ref().unwrap().iter().map(|(_, d)| d.clone()).collect();
+            assert_eq!((typed.len(), typed.iter().filter(|d| d.contains("Task A")).count(), child_mark()), (2, 1, false), "{ends} {typed:?}");
+            h.pump("q");
+            h.nudge("q");
+            assert_eq!(writes(), 2, "{ends}");
+            assert_eq!(d6(&h), (false, false, false), "{ends}");
+            let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
+            writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
+            server.join().unwrap();
+            std::fs::remove_dir_all(dir).ok();
+        }
     }
 
     /// MCR-285 review 18027, 2: a subagent's dialog is not in the
