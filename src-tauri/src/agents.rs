@@ -475,6 +475,9 @@ pub enum TypeWait {
     /// The box is there, but a survey above it would take the text's first
     /// key, a digit, as its answer
     SurveyDigit,
+    /// The agent may draw its words in a language whose box Agent MCR cannot
+    /// read (`Adapter::locale_unread`): nothing is typed automatically
+    Locale,
 }
 
 /// How the current turn of an agent is stopped.
@@ -602,6 +605,14 @@ pub trait Adapter: Sync {
     /// that proves nothing waits
     fn type_wait(&self, _screen: &str, _text: &str) -> Option<TypeWait> {
         Some(TypeWait::NoBox)
+    }
+    /// Whether the agent may draw its words in a language whose input box
+    /// the harness cannot read, from its own folder `own`, the session's
+    /// folder and the language set in the environment: then `type_wait` is
+    /// not asked, and nothing is typed automatically (MCR-285 review 18027,
+    /// 5). Asked only where `awaits_box`, never with the store locked
+    fn locale_unread(&self, _own: &Path, _cwd: &Path, _env_lang: Option<&str>) -> bool {
+        false
     }
     /// Positive proof from the screen that the input box belongs to a new,
     /// empty conversation in `folder` (as the agent shows it), for an agent
@@ -1452,6 +1463,49 @@ fn qwen_footer(line: &str) -> Option<bool> {
     line.contains("Ctrl+Q").then_some(true)
 }
 
+/// The languages Qwen Code 0.29.2 ships, as its `locales/*.js` name them
+const QWEN_LANGUAGES: [&str; 10] = ["ar", "ca", "de", "en", "fr", "ja", "pt", "ru", "zh", "zh-tw"];
+
+/// Whether Qwen Code may draw its words in a language whose box the harness
+/// cannot read (MCR-285 review 18027, 5; the owner's decision of 5 Dec
+/// 2026: any other locale waits). From its loader (0.29.2, `i18n`): the
+/// language is `QWEN_CODE_LANG`, else the merged settings'
+/// `general.language`, else `auto`, which picks a shipped language from
+/// the environment or English. A file `<own>/locales/<lang>.js` (`own`:
+/// `QWEN_HOME`, else `~/.qwen`) replaces the shipped words of its language,
+/// a shipped one too; a partial one leaves English for the keys it lacks,
+/// in a language that is not English. So it waits when that folder holds
+/// any locale file, or when the language set in the environment, the
+/// user's settings or the project's (`<cwd>/.qwen/settings.json`) is not
+/// `auto` and not exactly a shipped code (a region suffix allowed). A
+/// language written otherwise ("German") waits too, as does a settings
+/// file that does not parse but names a language. The system settings
+/// file is not read
+pub(crate) fn qwen_locale_unread(own: &Path, cwd: &Path, env_lang: Option<&str>) -> bool {
+    let own_locale = std::fs::read_dir(own.join("locales")).is_ok_and(|dir| dir.flatten().any(|e| e.path().extension().is_some_and(|x| x == "js")));
+    if own_locale {
+        return true;
+    }
+    let shipped = |lang: &str| {
+        let lang = lang.trim().replace('_', "-").to_lowercase();
+        lang == "auto" || QWEN_LANGUAGES.iter().any(|code| lang == *code || lang.strip_prefix(code).is_some_and(|rest| rest.starts_with(['-', '.', '@'])))
+    };
+    if let Some(lang) = env_lang.filter(|l| !l.is_empty()) {
+        return !shipped(lang);
+    }
+    [own.join("settings.json"), cwd.join(".qwen/settings.json")].iter().any(|settings| {
+        let Ok(text) = std::fs::read_to_string(settings) else { return false };
+        match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(v) => match &v["general"]["language"] {
+                serde_json::Value::Null => false,
+                serde_json::Value::String(lang) => !shipped(lang),
+                _ => true,
+            },
+            Err(_) => text.contains("\"language\""),
+        }
+    })
+}
+
 /// The text after the `>` of a proved Qwen Code input box (the empty string
 /// for the prompt alone); None when the screen is not exactly the box shape.
 /// Recorded from real 0.29.2 screens on 2026-12-04 (MCR-288): a rule of
@@ -1721,6 +1775,9 @@ impl Adapter for Qwen {
     }
     fn type_wait(&self, screen: &str, text: &str) -> Option<TypeWait> {
         qwen_type_wait(screen, text)
+    }
+    fn locale_unread(&self, own: &Path, cwd: &Path, env_lang: Option<&str>) -> bool {
+        qwen_locale_unread(own, cwd, env_lang)
     }
     /// Escape stops a turn only while the input box is empty, and with a
     /// line in it does nothing. Ctrl+C stops a running turn; at an idle
@@ -2213,6 +2270,61 @@ mod tests {
     /// placeholders are those of its `locales/*.js`; a German, French,
     /// Japanese or Portuguese running turn keeps the English steering line
     /// (untranslated there)
+    /// MCR-285 review 18027, 5: the owner's fail-closed rule covers the
+    /// language Qwen Code draws in, not only the words on the screen. A
+    /// partial user locale (Spanish, with English for the keys it lacks)
+    /// draws the English footer and placeholder, and still waits
+    #[test]
+    fn qwens_effective_locale_decides_before_its_screen() {
+        let root = std::env::temp_dir().join(format!("agent-mcr-qwen-locale-{}", std::process::id()));
+        let (own, cwd) = (root.join(".qwen"), root.join("work"));
+        std::fs::create_dir_all(cwd.join(".qwen")).unwrap();
+        std::fs::create_dir_all(&own).unwrap();
+        let unread = |env: Option<&str>| qwen_locale_unread(&own, &cwd, env);
+        // Nothing set: `auto`, a shipped language or English
+        assert!(!unread(None));
+        // The language in the environment: shipped codes, with a region, read; others wait
+        for lang in ["de", "de_DE.UTF-8", "zh-TW", "zh_tw", "pt-BR", "auto", "en"] {
+            assert!(!unread(Some(lang)), "{lang}");
+        }
+        for lang in ["es", "es_ES.UTF-8", "German", "nl-NL", "dexx"] {
+            assert!(unread(Some(lang)), "{lang}");
+        }
+        // The user's settings and the project's
+        for (file, lang, waits) in [(own.join("settings.json"), "\"de\"", false), (own.join("settings.json"), "\"es\"", true), (cwd.join(".qwen/settings.json"), "\"fr-FR\"", false), (cwd.join(".qwen/settings.json"), "\"es\"", true), (cwd.join(".qwen/settings.json"), "7", true)] {
+            std::fs::write(&file, format!("{{\"general\": {{\"language\": {lang}}}}}")).unwrap();
+            assert_eq!(unread(None), waits, "{} {lang}", file.display());
+            std::fs::remove_file(&file).unwrap();
+        }
+        // A settings file that does not parse but names a language waits; one without a language does not
+        std::fs::write(own.join("settings.json"), "{ // comment\n \"general\": { \"language\": \"de\" } }").unwrap();
+        assert!(unread(None));
+        std::fs::write(own.join("settings.json"), "{\"general\": {\"vimMode\": true}}").unwrap();
+        assert!(!unread(None));
+        // The environment comes before the settings, as in Qwen's loader
+        std::fs::write(own.join("settings.json"), "{\"general\": {\"language\": \"es\"}}").unwrap();
+        assert!(!unread(Some("de")));
+        std::fs::remove_file(own.join("settings.json")).unwrap();
+        // A partial Spanish user locale: the mode, the hint and the
+        // placeholder it lacks are English, the frame proves a box at rest,
+        // and the language still waits, whatever is set
+        std::fs::create_dir_all(own.join("locales")).unwrap();
+        std::fs::write(own.join("locales/es.js"), "export default { 'Model': 'Modelo' };\n").unwrap();
+        let rule = "\u{2500}".repeat(80);
+        let screen = format!("{rule}\n>   Type your message or @path/to/file\n{rule}\n  \u{279c} my-app\n  auto-accept edits (shift + tab to cycle)");
+        assert_eq!(qwen_type_wait(&screen, "Review"), None, "the frame alone would let it type");
+        assert!(unread(None) && unread(Some("es")) && unread(Some("en")));
+        // Any locale file there replaces a language's words, English's too
+        std::fs::remove_file(own.join("locales/es.js")).unwrap();
+        std::fs::write(own.join("locales/en.js"), "export default {};\n").unwrap();
+        assert!(unread(None));
+        std::fs::remove_file(own.join("locales/en.js")).unwrap();
+        // An empty locales folder, or another file in it, changes nothing
+        std::fs::write(own.join("locales/README"), "").unwrap();
+        assert!(!unread(None));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     #[test]
     fn qwens_box_at_rest_is_told_on_windows_and_in_its_shipped_locales() {
         // As wide as a terminal that holds the longest footer on one line

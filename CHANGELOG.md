@@ -28,6 +28,12 @@
 - Qwen Code: a subagent's permission dialog now marks the session as waiting for you, so a supervisor cannot assign a task, type into the terminal or interrupt it until the subagent goes on.
 - Qwen Code: input waits whenever the footer is not one Qwen Code draws at rest in a language it ships, including a running turn in a language you added.
 - Qwen Code: whether the input box takes text is not judged from a screen read during a terminal resize, and only `~/.qwen/projects/<folder>/chats/<id>.jsonl` files are offered to resume.
+- Qwen Code: a task whose turn starts and ends while it is still being typed is completed, and the next task goes in.
+- Qwen Code: a subagent's permission dialog no longer discards or clears a line you began in the session's input box.
+- Qwen Code: a subagent's open permission dialog still marks the session after the harness service restarts. The state file's layout number is now 2, so an earlier build keeps the file aside before it writes.
+- Qwen Code: after a terminal resize, a frame that the terminal no longer shows no longer counts as the input box.
+- Qwen Code: input waits, and the session is marked after 15 seconds, when Qwen Code may show its words in a language Agent MCR cannot read: any language file in `~/.qwen/locales` (also a partial one that leaves English words), or a language set in `QWEN_CODE_LANG` or in `general.language` that Qwen Code does not ship.
+- Qwen Code: a task or a notice that goes unanswered gets the same "not taken" mark as for Claude Code (MCR-301).
 - Not yet: Qwen Code as Supervisor. In the shared journal package (changed in its own repository first): a Qwen option in Past's provider filter and the assumed-cache display.
 - If you chose your harnesses in Settings → Harnesses before this version, your choice is kept: turn Qwen Code on there.
 

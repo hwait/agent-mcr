@@ -810,11 +810,28 @@ pub fn screen_text(bytes: &[u8], rows: u16, cols: u16, lines: usize) -> String {
 /// on its screen at that moment: `screen_text` reads back into the
 /// scrollback and drops trailing blank rows, so a box that has scrolled off
 /// a now blank screen would still be found there.
+#[cfg(test)]
 pub fn viewport_text(bytes: &[u8], rows: u16, cols: u16) -> String {
+    viewport_parts(bytes, rows, cols).0
+}
+
+/// `viewport_text`, and whether what it shows was the last thing drawn:
+/// the cursor stands on its last line that is not blank, or on the line
+/// below it, as an agent leaves it after drawing its input box. Output
+/// after a frame moves the cursor down past it (MCR-285 review 18027, 4):
+/// drawn at 24 rows, such output scrolled the frame away, and the bytes
+/// replayed after the terminal grew to 48 rows show the frame again, above
+/// the cursor. The runner keeps no history of resizes, so this is what
+/// tells a frame the terminal shows now from one a resize only seems to
+/// bring back
+pub fn viewport_parts(bytes: &[u8], rows: u16, cols: u16) -> (String, bool) {
     let size = |n: u16| core::num::NonZeroU16::new(n.max(1)).unwrap_or(core::num::NonZeroU16::MIN);
     let mut parser = vt100::Parser::new(size(rows), size(cols), 0);
     parser.process(bytes);
-    parser.screen().rows(0, cols).map(|l| l.trim_end().to_string()).collect::<Vec<_>>().join("\n")
+    let lines: Vec<String> = parser.screen().rows(0, cols).map(|l| l.trim_end().to_string()).collect();
+    let cursor = parser.screen().cursor_position().0 as usize;
+    let last = lines.iter().rposition(|l| !l.is_empty()).unwrap_or(0);
+    (lines.join("\n"), cursor <= last + 1)
 }
 
 /// A subagent a Claude session started, as its files on disk show it.
@@ -1118,9 +1135,12 @@ pub struct Attention {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unsaved: bool,
     /// The mark of a subagent's dialog (`Tracked::child_asks`, MCR-285
-    /// review 18022, 3): only that subagent's later hook takes it away. In
-    /// memory only: after a service restart it is a prompt's mark like any
-    #[serde(skip)]
+    /// review 18022, 3): only that subagent's later hook takes it away, and
+    /// the foreground's box and draft are not its (review 18027, 2). Kept
+    /// in the file with the subagents that ask (review 18027, 3; from
+    /// `STORE_SCHEMA` 2): the agent and its dialog outlive a restart of the
+    /// service
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub child: bool,
     /// The mark says that a notice or a task the harness typed was not taken
     /// in the wait time (MCR-292, `Store::untaken`): `notice` or `task`. Kind
@@ -1234,14 +1254,25 @@ pub struct Tracked {
     /// The subagents (`agent_id`) whose permission dialog is open: the
     /// operator sees it, so the session keeps a prompt's mark (D6) until
     /// each of them sent a later hook, or a new process started (MCR-285
-    /// review 18022, 3). In memory only
-    #[serde(skip)]
+    /// review 18022, 3). Kept in the file (review 18027, 3; from
+    /// `STORE_SCHEMA` 2): a restart of the service does not end the agent,
+    /// nor the dialog the operator still has to answer
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     child_asks: BTreeSet<String>,
     /// How often its state was set (`Store::set_state`), changed or not: a
     /// notice that set it takes it back only while nothing set it since
     /// (MCR-285 review 18022, 2). In memory only
     #[serde(skip)]
     moves: u64,
+    /// The Enter of the task claim being typed (`Store::delivering`) is
+    /// written, and then whether a turn start of its own came: from there
+    /// the turn that ends is that task's (MCR-285 review 18027, 1). Where
+    /// no turn start is reported (`awaits_sign`), the Enter alone counts.
+    /// Set back with each claim and its outcome. In memory only
+    #[serde(skip)]
+    claim_entered: bool,
+    #[serde(skip)]
+    claim_began: bool,
     /// When the operator last pressed Enter in its terminal, by the app's
     /// word (`operator_input`). Exact while the cockpit points the operator
     /// at this session, to `SENT_STEP_MS` otherwise (MCR-103)
@@ -1891,10 +1922,14 @@ impl Store {
     /// The turn ended: the working task of this session is done. A claim
     /// not typed yet (`delivering`) is not: the turn that ended was an
     /// earlier one, and the claim is typed or taken back by its own outcome
-    /// (MCR-285 review 18022, 1)
+    /// (MCR-285 review 18022, 1). Once its Enter is written and its own turn
+    /// started (`claim_began`), the turn that ends is the claim's, and its
+    /// end completes it before the outcome is recorded (review 18027, 1)
     fn finish(&mut self, session: &str, state: &str, result: Option<String>) {
         let delivering = &self.delivering;
-        for task in self.tasks.values_mut().filter(|t| t.session == session && t.state == "working" && delivering.get(&t.id) != Some(&t.started)) {
+        // Its own turn started after its Enter: that turn's end is the claim's (review 18027, 1)
+        let begun = self.sessions.get(session).is_some_and(|t| t.claim_began || (t.claim_entered && !awaits_sign(t, "task")));
+        for task in self.tasks.values_mut().filter(|t| t.session == session && t.state == "working" && (begun || delivering.get(&t.id) != Some(&t.started))) {
             task.state = state.into();
             task.finished = now_ms();
             task.result = result.clone();
@@ -2819,9 +2854,15 @@ const UNPROVEN_LINE: &str = "Refused: nothing proves any more that the conversat
 /// The screen no longer showed the agent take the harness's text at the
 /// moment of writing (`Adapter::type_wait`, MCR-303); asked under the
 /// writer's lock, as `HELD_LINE`.
+const BOX_UNREADY_LINE: &str = "Refused: the screen does not show that the agent's input box takes the text now";
+
 /// The mark of a subagent's open dialog, when its own words are not at hand
 const CHILD_ASKS: &str = "A subagent asks for your answer in the terminal";
-const BOX_UNREADY_LINE: &str = "Refused: the screen does not show that the agent's input box takes the text now";
+
+/// The mark of input that waits because the agent may draw its words in a
+/// language Agent MCR cannot read (`TypeWait::Locale`, MCR-285 review 18027, 5).
+const LOCALE_WAIT_TASK: &str = "A task or a message notice waits for it, but Qwen Code may show its words in a language Agent MCR does not read \
+    (a locale file in its locales folder, or a language it does not ship): nothing is typed into it automatically. Look at its terminal";
 
 /// The mark of input that waits for the agent's empty input box (`TypeWait::NoBox`, MCR-303).
 const BOX_WAIT_TASK: &str = "A task or a message notice waits for it, but its screen does not show the agent's empty input box at rest \
@@ -2856,6 +2897,7 @@ fn box_wait_mark(wait: TypeWait, queued: u64, since: u64, now: u64) -> Option<&'
     Some(match wait {
         TypeWait::NoBox => BOX_WAIT_TASK,
         TypeWait::SurveyDigit => SURVEY_DIGIT_TASK,
+        TypeWait::Locale => LOCALE_WAIT_TASK,
     })
 }
 
@@ -3001,8 +3043,11 @@ const STATE_FILE: &str = "harness-state.json";
 
 /// The layout of the state file this build writes. Raise it when a build
 /// writes what an earlier one would read wrongly: the earlier one then keeps
-/// the file aside before it writes its own.
-const STORE_SCHEMA: u32 = 1;
+/// the file aside before it writes its own. 2: a subagent's open dialog
+/// (`Tracked::child_asks`, `Attention::child`, MCR-285 review 18027, 3),
+/// which an earlier build would read as the foreground's prompt, take away
+/// at the foreground's next hook and write back without its subagents.
+const STORE_SCHEMA: u32 = 2;
 
 /// How a notice starts its reason when the file could not be opened at all.
 const CANNOT_OPEN: &str = "the file cannot be opened";
@@ -3257,7 +3302,8 @@ fn answered(tracked: &mut Tracked, now: u64) {
     if adapter(&tracked.profile).shows_empty_input_box() {
         return;
     }
-    let Some(since) = tracked.attention.as_ref().filter(|a| a.kind == "permission").map(|a| a.since) else { return };
+    // A subagent's dialog was not answered in the foreground's box (MCR-285 review 18027, 2)
+    let Some(since) = tracked.attention.as_ref().filter(|a| a.kind == "permission" && !a.child).map(|a| a.since) else { return };
     if tracked.draft && tracked.typed.saturating_add(ANSWER_LEAD_MS) >= since {
         clear_draft(tracked, now);
     }
@@ -3679,7 +3725,7 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
                 tracked.attention = Some(Attention { kind: "permission".into(), text: message, since: now_ms(), child: true, ..Attention::default() });
             }
         } else if event != "Notification" && tracked.child_asks.remove(&agent) && tracked.child_asks.is_empty() && tracked.attention.as_ref().is_some_and(|a| a.child) {
-            answered(tracked, now_ms());
+            // The foreground's draft is not the answer to it (review 18027, 2)
             tracked.attention = None;
         }
         return false;
@@ -3740,6 +3786,8 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
     let subagent = payload["agent_id"].as_str().is_some_and(|a| !a.is_empty());
     if foreign.is_none() && !subagent && event == "UserPromptSubmit" {
         took(tracked, true);
+        // After the Enter of a task claim: the turn is that task's (review 18027, 1)
+        tracked.claim_began |= tracked.claim_entered;
     }
     match event {
         "SessionStart" => {
@@ -4684,6 +4732,22 @@ impl Harness {
         std::env::consts::OS
     }
 
+    /// Whether the agent may draw its words in a language whose box Agent
+    /// MCR cannot read (`Adapter::locale_unread`, MCR-285 review 18027, 5),
+    /// from its own folder (`QWEN_HOME`, else `~/.qwen`), the session's
+    /// folder and `QWEN_CODE_LANG` as the service has them. A test without
+    /// a home of its own reads no folder of this machine
+    fn locale_unread(&self, agent: &'static dyn crate::agents::Adapter, cwd: &Path) -> bool {
+        #[cfg(test)]
+        let own = self.launch_home.as_ref().map(|home| home.join(".qwen"));
+        #[cfg(not(test))]
+        let own = std::env::var_os("QWEN_HOME").map(PathBuf::from).or_else(|| self.launch_home().ok().map(|home| home.join(".qwen")));
+        match own {
+            Some(own) => agent.locale_unread(&own, cwd, std::env::var("QWEN_CODE_LANG").ok().as_deref()),
+            None => false,
+        }
+    }
+
     fn launch_home(&self) -> Result<PathBuf, String> {
         #[cfg(test)]
         if let Some(home) = &self.launch_home {
@@ -5137,12 +5201,21 @@ impl Harness {
             if i == enter {
                 armed = self.update(|s| {
                     let t = s.sessions.get_mut(session)?;
+                    // A task's turn from here is that task's (review 18027, 1)
+                    t.claim_entered = awaits == Some("task");
                     let now = now_ms();
                     awaits.filter(|what| arm(t, what, now)).map(|what| (what, now))
                 });
             }
             self.type_into(session, data)
         });
+        if written.is_err() && awaits == Some("task") {
+            self.update(|s| {
+                if let Some(t) = s.sessions.get_mut(session) {
+                    (t.claim_entered, t.claim_began) = (false, false);
+                }
+            });
+        }
         // The Enter did not reach it: no sign is awaited for what this armed
         if let (Err(_), Some((what, since))) = (&written, armed) {
             self.update(|s| {
@@ -5394,6 +5467,9 @@ impl Harness {
             self.update(|s| {
                 let task = s.next(session, at_prompt)?;
                 s.delivering.insert(task.id.clone(), task.started);
+                if let Some(t) = s.sessions.get_mut(session) {
+                    (t.claim_entered, t.claim_began) = (false, false);
+                }
                 Some(task)
             })
         };
@@ -5445,6 +5521,9 @@ impl Harness {
         self.update(|s| {
             if s.delivering.get(&task.id) == Some(&task.started) {
                 s.delivering.remove(&task.id);
+            }
+            if let Some(t) = s.sessions.get_mut(session) {
+                (t.claim_entered, t.claim_began) = (false, false);
             }
             match typed {
                 // A shell never reports a turn end, so delivery is all there is to know
@@ -6938,10 +7017,14 @@ impl Harness {
     /// for an agent whose hooks say when it takes text; a screen that cannot
     /// be read proves nothing.
     fn type_wait(&self, session: &str, text: &str) -> Option<TypeWait> {
-        let profile = lock(&self.store).sessions.get(session).map(|t| t.profile.clone())?;
+        let (profile, cwd) = lock(&self.store).sessions.get(session).map(|t| (t.profile.clone(), t.cwd.clone()))?;
         let agent = adapter(&profile);
         if !agent.awaits_box() {
             return None;
+        }
+        // Asked of the files with the store unlocked (MCR-285 review 18027, 5)
+        if self.locale_unread(agent, Path::new(&cwd)) {
+            return Some(TypeWait::Locale);
         }
         match self.viewport(session) {
             Some(screen) => agent.type_wait(&screen, text),
@@ -7202,7 +7285,12 @@ impl Harness {
             }
         }
         let after = self.terminal_size(id).ok()?;
-        (before == after).then(|| viewport_text(&bytes, before.0, before.1))
+        if before != after {
+            return None;
+        }
+        // Only a screen drawn last proves anything (review 18027, 4)
+        let (text, drawn_last) = viewport_parts(&bytes, before.0, before.1);
+        drawn_last.then_some(text)
     }
 
     /// Requests from the app and from hooks.
@@ -7298,7 +7386,8 @@ impl Harness {
                 // A key pressed while the session asks something answers the
                 // question (often without Enter) and starts no line. The app
                 // cannot know that; it says so again when the person types on
-                let asks = |t: &Tracked| t.attention.as_ref().is_some_and(|a| a.kind == "permission");
+                // A subagent's dialog is not in the foreground's box: the keys there start a line (MCR-285 review 18027, 2)
+                let asks = |t: &Tracked| t.attention.as_ref().is_some_and(|a| a.kind == "permission" && !a.child);
                 let draft = req["draft"].as_bool().unwrap_or(false) && !lock(&self.store).sessions.get(id).is_some_and(|t| !t.draft && asks(t));
                 // Keep the legacy app's key count working for holds it starts.
                 // None belongs to holds no app can clear by counting keys.
@@ -9125,7 +9214,7 @@ mod tests {
     #[test]
     fn a_later_schema_or_an_unread_cockpit_is_kept_aside_before_the_rest_is_used() {
         for (change, said) in [
-            (json!({"schema": STORE_SCHEMA + 1, "future_part": {"x": 1}}), "schema 2 is later"),
+            (json!({"schema": STORE_SCHEMA + 1, "future_part": {"x": 1}}), &*format!("schema {} is later", STORE_SCHEMA + 1).leak()),
             (json!({"cockpit": {"schema": cockpit::SCHEMA + 1, "parts": {"a": {"tracks": [{"id": "t"}]}}}}), "cockpit: all of it"),
             (json!({"cockpit": {"parts": "damaged"}}), "cockpit: all of it"),
         ] {
@@ -15232,6 +15321,222 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// MCR-285 review 18027, 5: a Qwen Code session with a partial user
+    /// locale draws the English box, and still nothing is typed into it: the
+    /// writer's recheck refuses, and after the wait the session is marked
+    /// with the reason. Without the locale file the same screen is typed
+    #[test]
+    fn a_qwen_with_a_user_locale_waits_whatever_its_screen() {
+        let dir = std::env::temp_dir().join(format!("agent-mcr-qwen-locale-{}", runner::random_id()));
+        let home = dir.join("home");
+        std::fs::create_dir_all(home.join(".qwen/locales")).unwrap();
+        std::fs::write(home.join(".qwen/locales/es.js"), "export default { 'Model': 'Modelo' };\n").unwrap();
+        let mut harness = Harness::open(&dir);
+        harness.launch_home = Some(home.clone());
+        *lock(&harness.typed) = Some(Vec::new());
+        let conversation = "11111111-2222-4333-8444-555555555555";
+        harness.update(|h| {
+            h.sessions.insert("q".into(), Tracked { profile: "qwen".into(), state: "idle".into(), hooked: true, precise: true, cwd: dir.join("work").display().to_string(), agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), ..Tracked::default() });
+            h.tasks.insert("t1".into(), Task { id: "t1".into(), session: "q".into(), text: "Review".into(), state: "queued".into(), created: 1, started: 0, finished: 0, result: None, by: String::new(), told: false });
+        });
+        let rule = "\u{2500}".repeat(80);
+        lock(&harness.shown).insert("q".into(), format!("{rule}\n>   Type your message or @path/to/file\n{rule}\n  \u{279c} my-app\n  auto-accept edits (shift + tab to cycle)\n"));
+        let writes = || lock(&harness.typed).as_ref().unwrap().len();
+        harness.pump("q");
+        assert_eq!((writes(), lock(&harness.store).tasks["t1"].state.as_str()), (0, "queued"));
+        assert_eq!(harness.deliver("q", "Review").unwrap_err(), BOX_UNREADY_LINE);
+        harness.update(|h| h.sessions.get_mut("q").unwrap().since = 1);
+        harness.pump("q");
+        assert_eq!(lock(&harness.store).sessions["q"].attention.as_ref().map(|a| a.text.as_str()), Some(LOCALE_WAIT_TASK));
+        assert_eq!(writes(), 0);
+        harness.update(|h| h.sessions.get_mut("q").unwrap().attention = None);
+        std::fs::remove_file(home.join(".qwen/locales/es.js")).unwrap();
+        harness.pump("q");
+        assert_eq!((writes(), lock(&harness.store).tasks["t1"].state.as_str()), (2, "working"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// MCR-285 review 18027, 1: a delivered task's own turn start and turn
+    /// end, arriving before its outcome is recorded, complete it, and the
+    /// next task goes in. Both orders: during its Enter's write, and after
+    /// the write but before the outcome. A turn start during the paste,
+    /// before the Enter, is not the task's (MCR-292), and a turn end alone
+    /// is an earlier turn's: neither completes it
+    #[test]
+    fn a_delivered_tasks_own_turn_completes_it_before_its_outcome() {
+        let dir = std::env::temp_dir().join(format!("agent-mcr-qwen-own-turn-{}", runner::random_id()));
+        let harness = Arc::new(Harness::open(&dir));
+        *lock(&harness.typed) = Some(Vec::new());
+        let conversation = "11111111-2222-4333-8444-555555555555";
+        harness.update(|h| {
+            h.sessions.insert("q".into(), Tracked { profile: "qwen".into(), state: "idle".into(), hooked: true, precise: true, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), ..Tracked::default() });
+        });
+        let add = |id: &str, created: u64| {
+            harness.update(|h| {
+                h.tasks.insert(id.into(), Task { id: id.into(), session: "q".into(), text: format!("Task {id}"), state: "queued".into(), created, started: 0, finished: 0, result: None, by: String::new(), told: false });
+            });
+        };
+        let rule = "\u{2500}".repeat(80);
+        lock(&harness.shown).insert("q".into(), format!("{rule}\n>\n{rule}\n  \u{279c} my-app\n  auto-accept edits (shift + tab to cycle)\n"));
+        let writes = |text: &str| lock(&harness.typed).as_ref().unwrap().iter().filter(|(_, t)| t.contains(text)).count();
+        let state = |id: &str| lock(&harness.store).tasks[id].state.clone();
+        let start = json!({"session_id": conversation});
+        // At the Enter, its write not yet returned: the turn starts and ends
+        let at = |on: &'static str| -> DuringWrite {
+            let start = start.clone();
+            Box::new(move |s: &mut Store, data: &str| {
+                if data.contains(on) {
+                    apply_hook(s, "q", "UserPromptSubmit", &start);
+                    apply_hook(s, "q", "Stop", &start);
+                }
+            })
+        };
+        add("a", 1);
+        add("b", 2);
+        *lock(&harness.during_write) = Some(at("\r"));
+        harness.pump("q");
+        *lock(&harness.during_write) = None;
+        assert_eq!((state("a").as_str(), state("b").as_str()), ("completed", "queued"));
+        assert_eq!(lock(&harness.store).sessions["q"].state, "idle");
+        harness.pump("q");
+        assert_eq!((writes("Task b"), state("b").as_str()), (1, "working"), "B goes in");
+        harness.hook("q", "UserPromptSubmit", &start);
+        harness.hook("q", "Stop", &start);
+        assert_eq!(state("b"), "completed");
+        // After the write, before the outcome: the same
+        add("c", 3);
+        add("d", 4);
+        let between = harness.clone();
+        let started = start.clone();
+        *lock(&harness.after_deliver) = Some(Box::new(move |_| {
+            between.hook("q", "UserPromptSubmit", &started);
+            between.hook("q", "Stop", &started);
+        }));
+        harness.pump("q");
+        assert_eq!((writes("Task c"), state("c").as_str()), (1, "completed"));
+        harness.pump("q");
+        assert_eq!((writes("Task d"), state("d").as_str()), (1, "working"), "D goes in");
+        harness.hook("q", "UserPromptSubmit", &start);
+        harness.hook("q", "Stop", &start);
+        assert_eq!(state("d"), "completed");
+        // Its turn starts before the outcome and ends after it: the same as ever
+        add("e", 5);
+        let between = harness.clone();
+        let started = start.clone();
+        *lock(&harness.after_deliver) = Some(Box::new(move |_| between.hook("q", "UserPromptSubmit", &started)));
+        harness.pump("q");
+        assert_eq!(state("e"), "working");
+        harness.hook("q", "Stop", &start);
+        assert_eq!(state("e"), "completed");
+        // A turn that starts and ends during the paste, before the Enter, is
+        // not the task's; nor is a turn end alone after the Enter
+        add("f", 6);
+        *lock(&harness.during_write) = Some(at("Task f"));
+        harness.pump("q");
+        *lock(&harness.during_write) = None;
+        assert_eq!(state("f"), "working");
+        let between = harness.clone();
+        let started = start.clone();
+        add("g", 7);
+        harness.update(|h| h.tasks.get_mut("g").unwrap().state = "held".into());
+        *lock(&harness.after_deliver) = Some(Box::new(move |_| between.hook("q", "Stop", &started)));
+        harness.hook("q", "UserPromptSubmit", &start);
+        harness.hook("q", "Stop", &start);
+        assert_eq!(state("f"), "completed", "its own turn completes it");
+        harness.update(|h| h.tasks.get_mut("g").unwrap().state = "queued".into());
+        harness.pump("q");
+        assert_eq!((writes("Task g"), state("g").as_str()), (1, "working"), "a late turn end alone completes nothing");
+        assert_eq!(lock(&harness.store).sessions["q"].state, "working");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// MCR-285 review 18027, 2: a subagent's dialog is not in the
+    /// foreground's box. A line the operator began there, before the
+    /// child's mark or while it stands, is a line (MCR-85): the mark does
+    /// not discard it, and its going does not clear it. The foreground's
+    /// own prompt still takes the keys as its answer
+    #[test]
+    fn a_subagents_dialog_leaves_the_foreground_draft_alone() {
+        for profile in ["qwen", "claude"] {
+            let dir = std::env::temp_dir().join(format!("agent-mcr-child-draft-{}", runner::random_id()));
+            let harness = Harness::open(&dir);
+            let conversation = "11111111-2222-4333-8444-555555555555";
+            harness.update(|h| {
+                h.sessions.insert("s".into(), Tracked { profile: profile.into(), state: "working".into(), hooked: true, precise: true, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), ..Tracked::default() });
+            });
+            let draft = |on: bool| harness.control(&json!({"op": "operator_draft", "id": "s", "draft": on})).unwrap()["draft"].as_bool().unwrap();
+            let stored = || lock(&harness.store).sessions["s"].draft;
+            let refused = || write_refusal(lock(&harness.store).sessions.get("s")).is_some();
+            let asks = || harness.hook("s", "Notification", &json!({"session_id": conversation, "agent_id": "sub-1", "notification_type": "permission_prompt", "message": "a child asks"}));
+            let goes_on = || harness.hook("s", "PostToolUse", &json!({"session_id": conversation, "agent_id": "sub-1", "tool_name": "read_file"}));
+            let child_mark = || lock(&harness.store).sessions["s"].attention.as_ref().is_some_and(|a| a.child);
+            // A line begun before the child's mark
+            assert!(draft(true) && stored());
+            asks();
+            assert!(child_mark() && stored(), "{profile}");
+            goes_on();
+            assert!(!child_mark(), "{profile}");
+            assert!(stored() && refused(), "{profile}: the child's going does not clear the line");
+            harness.control(&json!({"op": "operator_input", "id": "s"})).unwrap();
+            assert!(!stored());
+            // A line begun while the mark stands
+            asks();
+            assert!(child_mark());
+            assert!(draft(true), "{profile}: the keys start a line");
+            assert!(stored() && refused(), "{profile}");
+            goes_on();
+            assert!(stored() && refused(), "{profile}");
+            harness.control(&json!({"op": "operator_input", "id": "s"})).unwrap();
+            // The foreground's own prompt: the keys answer it, and start no line
+            harness.hook("s", "Notification", &json!({"session_id": conversation, "notification_type": "permission_prompt", "message": "the foreground asks"}));
+            assert!(lock(&harness.store).sessions["s"].attention.as_ref().is_some_and(|a| a.kind == "permission" && !a.child));
+            assert!(!draft(true) && !stored(), "{profile}");
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// MCR-285 review 18027, 3: a subagent's open dialog outlives a restart
+    /// of the service. Its mark and the subagents that ask go through
+    /// `saved` and `read_store`; the restored mark stays through the
+    /// foreground's unrelated hook and D6 still refuses, and goes with the
+    /// subagent's own later hook. An earlier build is told by the schema
+    #[test]
+    fn a_subagents_open_dialog_outlives_a_restart_of_the_service() {
+        let conversation = "11111111-2222-4333-8444-555555555555";
+        let mut store = Store::default();
+        store.sessions.insert("s".into(), Tracked { profile: "qwen".into(), state: "working".into(), hooked: true, precise: true, agent_session: Some(conversation.into()), launch_conversation: Some(conversation.into()), launched: now_ms(), ..Tracked::default() });
+        apply_hook(&mut store, "s", "Notification", &json!({"session_id": conversation, "agent_id": "sub-1", "notification_type": "permission_prompt", "message": "a child asks"}));
+        store.trim();
+        store.schema = STORE_SCHEMA;
+        let bytes = saved(&store).unwrap();
+        let written: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(written["schema"], json!(2));
+        assert_eq!((written["sessions"]["s"]["attention"]["child"].clone(), written["sessions"]["s"]["childAsks"].clone()), (json!(true), json!(["sub-1"])));
+        let (mut back, lost) = read_store(&bytes).unwrap();
+        assert!(lost.is_empty(), "{lost:?}");
+        let t = &back.sessions["s"];
+        assert!(t.attention.as_ref().is_some_and(|a| a.child && a.kind == "permission") && t.child_asks.contains("sub-1"));
+        // The foreground's tool use is not the subagent going on
+        apply_hook(&mut back, "s", "PostToolUse", &json!({"session_id": conversation, "tool_name": "read_file"}));
+        back.trim();
+        assert!(back.sessions["s"].attention.as_ref().is_some_and(|a| a.child), "{:?}", back.sessions["s"].attention);
+        // Through a whole service restart: the mark D6 refuses on stands
+        // (`refuse_if_waiting` asks for a `permission` mark; the tools
+        // themselves, with a runner, in `a_subagents_dialog_is_marked_until_it_goes_on`)
+        let dir = std::env::temp_dir().join(format!("agent-mcr-child-restart-{}", runner::random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(STATE_FILE), saved(&back).unwrap()).unwrap();
+        let harness = Harness::open(&dir);
+        assert!(lock(&harness.store).notice.is_none(), "{:?}", lock(&harness.store).notice);
+        harness.hook("s", "PostToolUse", &json!({"session_id": conversation, "tool_name": "read_file"}));
+        let marked = || lock(&harness.store).sessions["s"].attention.as_ref().is_some_and(|a| a.child && a.kind == "permission");
+        assert!(marked());
+        // The subagent's own later hook: the mark goes
+        harness.hook("s", "PostToolUse", &json!({"session_id": conversation, "agent_id": "sub-1", "tool_name": "read_file"}));
+        assert!(!marked() && lock(&harness.store).sessions["s"].child_asks.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// MCR-285 review 18022, 5: the writer's recheck refuses a read that
     /// spans a resize. The checked-in frame plus 25 newlines shows the box at
     /// 48 rows and nothing at 24: asked at 48, shrunk to 24 before the
@@ -15267,8 +15572,20 @@ mod tests {
         // Now 24 rows: nothing shows, nothing is typed
         harness.pump("q");
         assert_eq!(writes(), 0);
-        // At 48 rows with no resize: typed, once
-        lock(&harness.raw).insert("q".into(), (scrolled.into_bytes(), 48, 80));
+        // MCR-285 review 18027, 4: drawn in the alternate buffer at 24 rows
+        // and scrolled away there, then grown to 48 before either size read.
+        // The replay at 48 shows the frame, but the cursor stands 25 rows
+        // below it: it was not the last thing drawn, and nothing is typed
+        let alternate = format!("\x1b[?1049h{scrolled}");
+        assert!(viewport_text(alternate.as_bytes(), 48, 80).contains("auto-accept edits"));
+        assert!(!viewport_parts(alternate.as_bytes(), 48, 80).1);
+        assert!(viewport_parts(format!("\x1b[?1049h{frame}").as_bytes(), 48, 80).1);
+        lock(&harness.raw).insert("q".into(), (alternate.into_bytes(), 48, 80));
+        assert_eq!(harness.deliver("q", "Review").unwrap_err(), BOX_UNREADY_LINE);
+        harness.pump("q");
+        assert_eq!((writes(), lock(&harness.store).tasks["t1"].state.as_str()), (0, "queued"));
+        // The frame drawn again at 48 rows, the cursor after it: typed, once
+        lock(&harness.raw).insert("q".into(), (format!("{scrolled}{frame}\r\n").into_bytes(), 48, 80));
         harness.pump("q");
         assert_eq!((writes(), lock(&harness.store).tasks["t1"].state.as_str()), (2, "working"));
         std::fs::remove_dir_all(&dir).ok();
