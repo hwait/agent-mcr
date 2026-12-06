@@ -81,8 +81,9 @@ export function ReportsPanel() {
   const onOpen = useSessionsView.getState().openLive;
   const running = useMemo(() => new Set(hosted.filter(h => !h.exit).map(h => h.id)), [hosted]);
   const open = useMemo(() => openReports(board?.reports ?? [], hosted), [board, hosted]);
-  // A plan waits while its session stands at a prompt and the agent has not said it went through (MCR-318)
-  const asking = useMemo(() => new Set(hosted.filter(h => !h.exit && h.harness?.attention?.kind === 'permission').map(h => h.id)), [hosted]);
+  // A plan waits while its session stands at the plan dialog, as the service says (`attention.plan`), and the
+  // agent has not said it went through (MCR-318). Another prompt of the session is not the plan's
+  const asking = useMemo(() => new Set(hosted.filter(h => !h.exit && h.harness?.attention?.kind === 'permission' && h.harness.attention.plan).map(h => h.id)), [hosted]);
   const waits = (r: Report) => r.kind === 'plan' ? !r.approved && asking.has(r.session) : open.has(r.id);
   const [whole, setWhole] = useState<Set<string>>(new Set());
   const toggleWhole = (id: string) => setWhole(w => { const next = new Set(w); if (!next.delete(id)) next.add(id); return next; });

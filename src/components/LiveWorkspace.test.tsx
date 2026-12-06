@@ -936,6 +936,11 @@ describe('Live workspace', () => {
       await act(async () => check()!.click());
       await act(async () => inDialog('Start Claude Code').click()); await flush();
       expect(harnessApi.spawn).toHaveBeenLastCalledWith('claude', '/Users/me/new', 120, 32, undefined, undefined, false);
+      // That was for the one session: the next dialog offers it on again
+      await open();
+      expect(check()?.checked).toBe(true);
+      await act(async () => inDialog('Start Claude Code').click()); await flush();
+      expect(harnessApi.spawn).toHaveBeenLastCalledWith('claude', '/Users/me/new', 120, 32, undefined, undefined, true);
       // A harness without it is not asked, and nothing is sent for it
       await open();
       await act(async () => ([...document.querySelectorAll('[role="radio"]')].find(b => b.textContent === 'Codex') as HTMLButtonElement).click());

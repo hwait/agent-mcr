@@ -24,7 +24,9 @@ export interface Attention { kind: 'permission' | 'assessment' | 'notification';
   /** Read from the terminal by the harness, not reported by the agent */
   guess?: boolean;
   /** A notice or a task the harness typed was not taken in the wait time (MCR-292) */
-  untaken?: 'notice' | 'task' }
+  untaken?: 'notice' | 'task';
+  /** The prompt is the plan dialog (MCR-318): the session's plan report is the one to answer */
+  plan?: boolean }
 /** What the harness service knows about a session (`harness::Tracked`). */
 export interface Tracked {
   name: string; profile: string; state: 'starting' | 'working' | 'idle' | 'waiting' | 'unknown' | 'exited';

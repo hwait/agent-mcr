@@ -66,7 +66,8 @@ describe('Board view', () => {
 
   it('shows the plan a session asked to approve: its start first, waiting at its prompt, and when it was approved (MCR-318)', async () => {
     const long = Array.from({ length: 20 }, (_, i) => `${i + 1}. step`).join('\n');
-    vi.mocked(harnessApi.list).mockResolvedValue([{ ...session, harness: { ...session.harness!, attention: { kind: 'permission', text: 'It asks you to approve its plan', since: 1 } } }]);
+    const atPlan = { ...session, harness: { ...session.harness!, attention: { kind: 'permission' as const, text: 'It asks you to approve its plan', since: 1, plan: true } } };
+    vi.mocked(harnessApi.list).mockResolvedValue([atPlan]);
     vi.mocked(harnessApi.board).mockResolvedValue({ ...board, reports: [
       { id: 'p0', session: 'gone', name: 'Old one', cwd: '/Users/me/repo', kind: 'plan', text: 'Short plan', created: 1, approved: 2 },
       { id: 'r1', session: 's1', name: 'Fixing tests', cwd: '/Users/me/repo', kind: 'done', text: 'Tests pass', created: 2 },
@@ -95,6 +96,17 @@ describe('Board view', () => {
     const plans = [...host.querySelectorAll('.hs-board-filter button')].find(b => b.textContent === 'Plan') as HTMLButtonElement;
     await act(async () => plans.click());
     expect(rows().map(li => li.className)).toEqual(['open plan', 'plan']);
+  });
+
+  it('does not show a plan as the one to answer while its session stands at another prompt (MCR-318)', async () => {
+    // The operator declined the plan, and the session now asks to run a tool
+    vi.mocked(harnessApi.list).mockResolvedValue([{ ...session, harness: { ...session.harness!, attention: { kind: 'permission', text: 'Claude needs your permission to use Read', since: 2 } } }]);
+    vi.mocked(harnessApi.board).mockResolvedValue({ ...board, reports: [{ id: 'p1', session: 's1', name: 'Fixing tests', cwd: '/Users/me/repo', kind: 'plan', text: 'Declined plan', created: 1 }] });
+    await act(async () => renderBoard()); await flush();
+    const row = host.querySelector('section[aria-label="Reports"] li')!;
+    expect(row.className).toBe('plan');
+    expect(row.textContent).not.toContain('waiting for you');
+    expect(row.querySelector('.hs-board-go')?.textContent).toBe('Open');
   });
 
   it('groups reports by supervisor, with the status first and the executors under it', async () => {

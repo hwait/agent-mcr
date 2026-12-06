@@ -302,6 +302,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const [copied, setCopied] = useState(false);
   const [referenced, setReferenced] = useState('');
   const [newAgentOpen, setNewAgentOpen] = useState(false);
+  // Each New agent dialog starts with it on: turning it off is for the one session
+  useEffect(() => { if (newAgentOpen) setPlanFirst(true); }, [newAgentOpen]);
   const [projectFilter, setProjectFilter] = useState('');
   const [pinned, setPinned] = useState<string[]>(() => { try { return JSON.parse(localStorage.getItem(PINNED_KEY) || '[]') as string[]; } catch { return []; } });
   const pin = (next: string[]) => { setPinned(next); try { localStorage.setItem(PINNED_KEY, JSON.stringify(next)); } catch { /* not kept */ } };
