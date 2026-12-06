@@ -14,7 +14,7 @@ import TaskCopyDialog from './TaskCopyDialog';
 import { MAX_KEPT, TerminalKeep } from '../utils/terminalKeep';
 import { disableOutputScrollbarReveal, tryWebgl } from '../utils/terminalRenderer';
 import { isBannerRefusal, isHeldRefusal, madeByTerminal, useBannerHold } from '../utils/bannerHold';
-import { attachCounts } from '../utils/attachCount';
+import { attachCounts, type AttachCounter } from '../utils/attachCount';
 
 /** How long the pane's size must stay the same before the terminal is fitted to it. */
 export const RESIZE_SETTLE_MS = 200;
@@ -59,6 +59,8 @@ class TerminalView {
   private closed = false;
   /** The session whose count this view holds in `attachCounts` (MCR-155) */
   private counted: string | null = null;
+  /** This view's attach count, ended when the view closes (review 18379) */
+  private counter: AttachCounter | null = null;
 
   listen(receiver: ViewReceiver) {
     this.receiver = receiver;
@@ -75,6 +77,7 @@ class TerminalView {
   open(id: string, since: number | null) {
     // What this attach got, for the Usage pane (MCR-155): numbers only, shown once the runner answered
     const counter = attachCounts.begin(since);
+    this.counter = counter;
     this.counted = id;
     attachCounts.hold(id);
     void harnessApi.attach(id, since, {
@@ -86,6 +89,7 @@ class TerminalView {
       },
       data: bytes => {
         if (this.closed) return;
+        // An empty frame is the stream's end: it ends a replay still arriving
         if (counter.data(bytes.length, performance.now())) attachCounts.changed();
         if (this.receiver) this.receiver.data(bytes);
         else this.queued.push(bytes);
@@ -100,6 +104,9 @@ class TerminalView {
   dispose() {
     if (this.closed) return;
     this.closed = true;
+    // A replay still arriving stops here: its count says so, with the bytes that came
+    if (this.counter?.end('closed')) attachCounts.changed();
+    this.counter = null;
     if (this.counted !== null) attachCounts.release(this.counted);
     this.counted = null;
     this.pause();

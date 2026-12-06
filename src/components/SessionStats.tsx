@@ -22,7 +22,8 @@ const sameCount = (a: AttachCount | null, b: AttachCount | null) =>
 /**
  * The debug lines of MCR-155: what this session's last terminal attach got
  * (`utils/attachCount.ts`), and the app process's own counts. Numbers only,
- * read in this window; nothing is sent anywhere.
+ * read in this window; nothing is sent anywhere. The app's counts are read
+ * only while `active`: the Live view shown and the pane body on screen.
  */
 export function TerminalCounts({ id, active }: { id: string; active: boolean }) {
   const [count, setCount] = useState<AttachCount | null>(() => attachCounts.get(id));
@@ -67,7 +68,11 @@ export function TerminalCounts({ id, active }: { id: string; active: boolean }) 
  * model response behind). Tool output is shown in bytes: transcripts record
  * no tokens per tool.
  */
-export default function SessionStats({ session, active }: { session: Hosted; active: boolean }) {
+export default function SessionStats({ session, active, onScreen = true }: {
+  session: Hosted; active: boolean;
+  /** The pane body is on screen with some size (review 18379): the app's counts are read only then */
+  onScreen?: boolean;
+}) {
   const provider = session.harness?.profile || session.meta.profile || '';
   const id = session.harness?.agentSession || '';
   const [stats, setStats] = useState<Session | null>(null);
@@ -158,5 +163,5 @@ export default function SessionStats({ session, active }: { session: Hosted; act
     </>;
   };
 
-  return <aside className="hs-stats" aria-label="Session usage">{body()}<TerminalCounts id={session.id} active={active}/></aside>;
+  return <aside className="hs-stats" aria-label="Session usage">{body()}<TerminalCounts id={session.id} active={active && onScreen}/></aside>;
 }

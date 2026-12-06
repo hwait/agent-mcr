@@ -11,7 +11,7 @@ import TerminalPane, { keep } from './TerminalPane';
 import { harnessApi, type Hosted } from '../utils/harness';
 import { MAX_KEPT } from '../utils/terminalKeep';
 import { useSessionsLayout } from '../sessionsLayout';
-import { attachCounts, attachKind } from '../utils/attachCount';
+import { attachCounts, attachKind, attachLine, attachTitle } from '../utils/attachCount';
 
 const made = vi.hoisted(() => ({ terms: [] as unknown[] }));
 vi.mock('@xterm/xterm', async () => {
@@ -510,6 +510,41 @@ describe('the attach counter of a pane (MCR-155)', () => {
       attachCounts.publish(`other-${i}`, other);
     }
     expect(counted('shown-1')).toMatchObject({ kind: 'fresh', from: 0, replay: 5 });
+  });
+
+  it('ends the count when the stream ends: an estimate complete, a said replay short of its length cut off (review 18379)', async () => {
+    let now = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    // A runner before MCR-155 replays an ended session's 12 bytes, then closes the stream
+    await show('eof-1');
+    act(() => { views[0].on.start(0, null); views[0].on.data(bytes('ended tail\r\n')); });
+    now = 100;
+    act(() => { views[0].on.data(new Uint8Array(0)); });
+    await parsed();
+    expect(counted('eof-1')).toEqual({ kind: 'fresh', since: null, from: 0, said: null, replay: 12, done: true });
+    expect(attachCounts.get('eof-1')?.cut).toBeNull();
+    expect(attachLine(attachCounts.get('eof-1')!)).toBe('fresh · from 0 · replay ~12 B (not said by runner)');
+    expect(attachTitle(attachCounts.get('eof-1')!)).not.toContain('still arriving');
+    // A stream that ends before the bytes the runner said
+    await show('eof-2');
+    const asked = views[views.length - 1];
+    act(() => { asked.on.start(0, 400); asked.on.data(bytes('abcdef')); asked.on.data(new Uint8Array(0)); });
+    await parsed();
+    expect(counted('eof-2')).toMatchObject({ said: 400, replay: 6, done: true });
+    expect(attachCounts.get('eof-2')?.cut).toBe('ended');
+  });
+
+  it('ends the count of a view closed mid-replay as cut off, keeps its bytes against a late frame and a refused next attach (review 18379)', async () => {
+    await show('closed-1');
+    act(() => { views[0].on.start(0, 400); views[0].on.data(bytes('abcdef')); });
+    await hide();
+    act(() => { views[0].on.data(bytes('x'.repeat(394))); });
+    vi.mocked(harnessApi.attach).mockImplementationOnce(() => Promise.reject('Runner unavailable'));
+    await show('closed-1');
+    await parsed();
+    expect(counted('closed-1')).toEqual({ kind: 'fresh', since: null, from: 0, said: 400, replay: 6, done: true });
+    expect(attachCounts.get('closed-1')?.cut).toBe('closed');
+    expect(attachTitle(attachCounts.get('closed-1')!)).toBe('since not asked, from 0, replay 6 bytes of 400 the runner said, cut off: the view closed first');
   });
 
   it('marks the replay as not said by a runner before MCR-155, and estimates it from the first burst', async () => {

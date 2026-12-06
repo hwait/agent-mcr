@@ -25,8 +25,13 @@ export type AttachCount = {
   said: number | null;
   /** Replay bytes received before the first live byte */
   replay: number;
-  /** The replay has all arrived (said), or a pause ended it (estimated) */
+  /** The replay has all arrived (said), or a pause or the stream's end ended it (estimated), or receipt stopped (`cut`) */
   done: boolean;
+  /**
+   * Receipt stopped before the replay's end: the stream ended short of the
+   * bytes the runner said, or the view closed. `replay` holds what came.
+   */
+  cut: 'ended' | 'closed' | null;
   /** This session's attaches in this window, this one included */
   n: number;
   /** When it attached (ms since 1970) */
@@ -48,7 +53,7 @@ export class AttachCounter {
   private started = false;
 
   constructor(since: number | null, at: number) {
-    this.count = { since, from: null, said: null, replay: 0, done: false, n: 0, at };
+    this.count = { since, from: null, said: null, replay: 0, done: false, cut: null, n: 0, at };
   }
 
   /** The start frame. Returns whether the count changed. */
@@ -60,10 +65,11 @@ export class AttachCounter {
     return true;
   }
 
-  /** A data frame of `length` bytes. Returns whether the count changed. */
+  /** A data frame of `length` bytes; an empty one is the end of the stream. Returns whether the count changed. */
   data(length: number, now: number): boolean {
+    if (length === 0) return this.end('ended');
     const c = this.count;
-    if (c.done || length === 0) return false;
+    if (c.done) return false;
     if (c.said !== null) {
       c.replay += Math.min(length, c.said - c.replay);
       c.done = c.replay >= c.said;
@@ -77,6 +83,20 @@ export class AttachCounter {
     } else {
       c.replay += length;
     }
+    return true;
+  }
+
+  /**
+   * Receipt stopped: the stream ended, or the view closed. A replay still
+   * arriving is done from now on. An estimate the stream's end closed got
+   * all there was; any other stop came before the replay's end. Returns
+   * whether the count changed.
+   */
+  end(why: 'ended' | 'closed'): boolean {
+    const c = this.count;
+    if (!this.started || c.done) return false;
+    c.done = true;
+    if (c.said !== null || why === 'closed') c.cut = why;
     return true;
   }
 }
@@ -150,7 +170,8 @@ export function attachTitle(c: AttachCount): string {
   const replay = c.said !== null
     ? `replay ${c.replay} bytes of ${c.said} the runner said`
     : `replay ${c.replay} bytes, estimated: the runner did not say`;
-  return `since ${c.since ?? 'not asked'}, from ${c.from ?? 'not said'}, ${replay}${c.done ? '' : ', still arriving'}`;
+  const state = c.cut ? `, cut off: the ${c.cut === 'closed' ? 'view closed' : 'stream ended'} first` : c.done ? '' : ', still arriving';
+  return `since ${c.since ?? 'not asked'}, from ${c.from ?? 'not said'}, ${replay}${state}`;
 }
 
 /** One line for the Usage pane: kind, `since` and `from`, and the replay. */
@@ -159,8 +180,9 @@ export function attachLine(c: AttachCount): string {
   const where = c.since === null
     ? `from ${c.from ?? 'not said'}`
     : `since ${c.since} → from ${c.from ?? 'not said'}`;
+  const cut = c.cut ? ', cut off' : '';
   const replay = c.said !== null
-    ? `replay ${bytes(c.replay)}${c.done ? '' : ` of ${bytes(c.said)}`}`
-    : `replay ~${bytes(c.replay)}${c.done ? '' : '+'} (not said by runner)`;
+    ? `replay ${bytes(c.replay)}${c.done && !c.cut ? '' : ` of ${bytes(c.said)}`}${cut}`
+    : `replay ~${bytes(c.replay)}${c.done ? '' : '+'}${cut} (not said by runner)`;
   return `${kind} · ${where} · ${replay}`;
 }
