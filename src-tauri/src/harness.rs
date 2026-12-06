@@ -17505,18 +17505,21 @@ mod tests {
 
     /// MCR-335: a change is on disk when `update` returns, also a change that
     /// only `trim` makes after the closure (a note that expired since the
-    /// last write): the image is serialised after `trim`.
+    /// last write): the image is serialised after `trim`. The note's expiry
+    /// is set in the past on the locked store, not through `update`, so no
+    /// clock decides the steps. `read_store` keeps an expired note, so a
+    /// reopen tells whether the file still holds it.
     #[test]
     fn a_changed_store_is_on_disk_when_the_update_returns() {
         let dir = state_dir(None);
         let h = Harness::open(&dir);
         let notes = || lock(&Harness::open(&dir).store).notes.len();
-        h.update(|s| { s.notes.insert("n".into(), Note { id: "n".into(), text: "t".into(), expires: now_ms() + 1000, ..Note::default() }); });
+        h.update(|s| { s.notes.insert("n".into(), Note { id: "n".into(), text: "t".into(), expires: now_ms() + 3_600_000, ..Note::default() }); });
         assert_eq!(notes(), 1);
         // Unchanged while the note lasts: nothing written
         h.update(|_| ());
         assert_eq!(h.control(&json!({"op": "stats"})).unwrap()["stats"]["store"]["writes"], 1);
-        std::thread::sleep(Duration::from_millis(1100));
+        lock(&h.store).notes.get_mut("n").unwrap().expires = 1;
         // The closure changes nothing; `trim` drops the note, and that is written
         h.update(|_| ());
         assert!(lock(&h.store).notes.is_empty() && lock(&h.store).on_disk);
@@ -17541,6 +17544,9 @@ mod tests {
             let writes = || h.control(&json!({"op": "stats"})).unwrap()["stats"]["store"]["writes"].as_u64().unwrap();
             let on_disk = || lock(&h.store).on_disk;
             let block = || {
+                // For STATE_FILE this deletes the real file, and the skip below
+                // still counts as on disk: the documented limit, a deletion from
+                // outside is not noticed until the image changes
                 let _ = std::fs::remove_file(dir.join(blocked));
                 std::fs::create_dir_all(dir.join(blocked).join("in")).unwrap();
             };
