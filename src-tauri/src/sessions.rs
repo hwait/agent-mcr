@@ -1212,26 +1212,41 @@ pub struct Snapshot {
     pub bytes_read: u64,
     pub current_directory: String,
 }
+/// Lists the transcripts below `root`. Whatever could not be listed (a
+/// folder, an entry, an entry's type) is an error, so the scan prunes
+/// nothing (MCR-370). A subfolder gone since its parent was listed is
+/// empty, not an error.
 fn walk(root: &Path, depth: usize, out: &mut Vec<PathBuf>, errors: &mut Vec<String>) {
     if depth == 0 {
         return;
     }
-    if !root.exists() {
-        return;
-    }
     let entries = match fs::read_dir(root) {
         Ok(v) => v,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
         Err(e) => {
             errors.push(format!("{}: {e}", root.display()));
             return;
         }
     };
-    for entry in entries.flatten() {
-        let Ok(t) = entry.file_type() else { continue };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                errors.push(format!("{}: {e}", root.display()));
+                continue;
+            }
+        };
+        let p = entry.path();
+        let t = match entry.file_type() {
+            Ok(t) => t,
+            Err(e) => {
+                errors.push(format!("{}: {e}", p.display()));
+                continue;
+            }
+        };
         if t.is_symlink() {
             continue;
         }
-        let p = entry.path();
         if t.is_dir() {
             walk(&p, depth - 1, out, errors);
         } else if t.is_file() && p.extension().is_some_and(|x| x == "jsonl") {
@@ -1452,9 +1467,20 @@ impl Index {
         for (relative, provider) in [(".codex/sessions", "codex"), (".claude/projects", "claude"), (".qwen/projects", "qwen")] {
             let root = home.join(relative);
             let mut found = vec![];
-            if fs::symlink_metadata(&root).is_ok_and(|m| m.file_type().is_symlink()) {
-                errors.push(format!("{} is a symlink; skipped", root.display()));
-                continue;
+            // Only a root that is not there is empty: a lookup that failed
+            // (an ancestor without search permission) is an error, and an
+            // error keeps the history (MCR-370)
+            match fs::symlink_metadata(&root) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    errors.push(format!("{} is a symlink; skipped", root.display()));
+                    continue;
+                }
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => continue,
+                Err(e) => {
+                    errors.push(format!("{}: {e}", root.display()));
+                    continue;
+                }
+                Ok(_) => {}
             }
             walk(&root, 8, &mut found, &mut errors);
             for path in found {
@@ -2222,5 +2248,48 @@ mod tests {
             let _ = tx.send((index.read(&pipe, None).is_err(), events_before(&pipe, "claude", 1).is_err()));
         });
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the index waited on a pipe"), (true, true));
+    }
+    /// A folder that cannot be listed, or a root whose lookup fails, is an
+    /// error, and a walk with an error prunes nothing: main took both for
+    /// empty and deleted their history (MCR-370).
+    #[cfg(unix)]
+    #[test]
+    fn an_enumeration_error_keeps_the_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let (home, path, cache) = persistent_fixture("enumeration");
+        let other = home.join(".claude/projects/other/session-2.jsonl");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        for p in [&path, &other] {
+            append(p, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s","message":{"content":"kept"}}));
+        }
+        let mut index = Index::default();
+        index.open_cache(&cache).unwrap();
+        assert_eq!(drain(&mut index, &home).sessions.len(), 2);
+        let folder = other.parent().unwrap();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).unwrap();
+        let failed = index.scan(&home, None);
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!failed.errors.is_empty(), "the folder could be read");
+        assert_eq!(failed.sessions.len(), 2);
+        // An ancestor of a root without search permission: the root's lookup
+        // fails, which is not a root that is absent (MCR-370)
+        let ancestor = home.join(".claude");
+        fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o000)).unwrap();
+        let failed = index.scan(&home, None);
+        fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(failed.errors.iter().any(|e| e.contains(".claude/projects")), "{:?}", failed.errors);
+        assert_eq!(failed.sessions.len(), 2);
+        assert_eq!(index.cached_events("claude", "s", 10).unwrap().unwrap().len(), 1);
+        drop(index);
+        let mut reopened = Index::default();
+        reopened.open_cache(&cache).unwrap();
+        assert_eq!(reopened.files.len(), 2);
+        // A root that is not there is empty, not an error: its files go
+        fs::remove_dir_all(&ancestor).unwrap();
+        let gone = reopened.scan(&home, None);
+        assert!(gone.errors.is_empty(), "{:?}", gone.errors);
+        assert!(gone.sessions.is_empty());
+        drop(reopened);
+        fs::remove_dir_all(home).unwrap();
     }
 }
