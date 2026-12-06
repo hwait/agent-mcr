@@ -2431,7 +2431,7 @@ mod tests {
     }
     /// A kept walk is reused only while the wall clock agrees: a Mac that
     /// slept (its `Instant` stood still) or a clock set back walks again;
-    /// clearing the cache drops it (MCR-332).
+    /// opening or clearing the cache drops it (MCR-332).
     #[test]
     fn a_kept_walk_ends_with_sleep_a_clock_set_back_or_a_cleared_cache() {
         let (home, path, cache) = persistent_fixture("kept");
@@ -2439,14 +2439,17 @@ mod tests {
         let mut index = Index::shared();
         // A window no scheduling delay closes
         index.reuse = Duration::from_secs(3600);
-        index.open_cache(&cache).unwrap();
-        index.scan(&home, None);
         // The walks one scan made
         let walked = |index: &mut Index| {
             let before = index.counters().walks;
             index.scan(&home, None);
             index.counters().walks - before
         };
+        // A walk kept before the cache was opened is not reused after it
+        assert_eq!(walked(&mut index), 1, "walked");
+        assert_eq!(walked(&mut index), 0, "reused before the cache");
+        index.open_cache(&cache).unwrap();
+        assert_eq!(walked(&mut index), 1, "walked after opening the cache");
         assert_eq!(walked(&mut index), 0, "reused");
         // Asleep for two hours: the wall clock moved, the `Instant` did not
         index.walked.as_mut().unwrap().wall -= Duration::from_secs(7200);
@@ -2712,6 +2715,32 @@ mod tests {
         index.scan(&home, None);
         assert_eq!(index.counters().walks, walks + 1);
         drop(index);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// A walk with a listing error is not reused, though it left nothing
+    /// pending and no row to save: the folder's files are not listed (MCR-370),
+    /// and a reused answer would say no error (MCR-332).
+    #[cfg(unix)]
+    #[test]
+    fn a_walk_with_a_listing_error_is_not_reused() {
+        use std::os::unix::fs::PermissionsExt;
+        let (home, path, _) = persistent_fixture("listing");
+        let other = home.join(".claude/projects/other/session-2.jsonl");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        for p in [&path, &other] {
+            append(p, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s","message":{"content":"one"}}));
+        }
+        let mut index = Index::shared();
+        index.reuse = Duration::from_secs(3600);
+        let folder = other.parent().unwrap();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).unwrap();
+        let first = index.scan(&home, None);
+        let second = index.scan(&home, None);
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!((first.pending_files, second.pending_files), (0, 0));
+        assert!(!first.errors.is_empty(), "the folder could be listed");
+        assert_eq!(index.counters().walks, 2, "reused a walk with an error");
+        assert!(!second.errors.is_empty(), "{:?}", second.errors);
         fs::remove_dir_all(home).unwrap();
     }
     /// The index file of 0.2.3 opens, and what this build writes is what
