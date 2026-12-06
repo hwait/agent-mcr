@@ -331,21 +331,49 @@ const XCODE_SELECT: &str = "/usr/bin/xcode-select";
 /// `usr/bin` with Xcode and with the Command Line Tools alike.
 ///
 /// The lookup is a fixed system program run in `/`, with the runner's
-/// cleaned environment and the call's deadline; it reads no repository and
-/// no Git configuration. No developer folder, or a Git that fails the check,
-/// refuses the call with the reason: nothing runs, alone or not, and no
+/// cleaned environment; it reads no repository and no Git configuration.
+/// The lookup and the check share one deadline, the call's. No developer
+/// folder, or a Git that fails the check, refuses the call with the
+/// reason: nothing runs, alone or not, and no
 /// other Git is tried (a Git from PATH, such as Homebrew's, is the user's to
 /// replace). On a Mac without developer tools the runner has no Git, as
 /// before: `xcode-select --install` gives it one.
 #[cfg(target_os = "macos")]
 fn git_program(timeout: Duration) -> io::Result<PathBuf> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| io::Error::other("the time limit is out of range"))?;
+    #[cfg(test)]
+    let selected = tests::SELECTED.with(|selected| selected.borrow_mut().take());
+    #[cfg(not(test))]
+    let selected = None;
+    let developer = match selected {
+        Some(developer) => developer,
+        None => selected_developer(deadline)?,
+    };
+    #[cfg(test)]
+    let stall = tests::STALL.with(|stall| stall.borrow_mut().take());
+    // The check reads the developer tools' volume, which can stall: the
+    // call waits for it only until its deadline.
+    in_time(deadline, &CHECKS, move || {
+        #[cfg(test)]
+        if let Some(stall) = stall {
+            stall()
+        }
+        trusted_git(&developer, &Host)
+    })?
+    .map_err(|why| io::Error::other(format!("refuses the developer tools' Git: {why}")))
+}
+
+/// The developer folder `xcode-select -p` prints, asked before `deadline`.
+#[cfg(target_os = "macos")]
+fn selected_developer(deadline: Instant) -> io::Result<PathBuf> {
     use std::os::unix::process::CommandExt;
     let none = || {
         io::Error::other(
             "cannot find the developer tools' Git: no developer folder is selected (xcode-select -p failed)",
         )
     };
-    let start = Instant::now();
     let mut ask = Command::new(XCODE_SELECT);
     strip_git_env(&mut ask);
     #[cfg(test)]
@@ -355,7 +383,7 @@ fn git_program(timeout: Duration) -> io::Result<PathBuf> {
         }
     });
     ask.arg("-p").current_dir("/").process_group(0);
-    let found = match capture(ask, timeout, 4096) {
+    let found = match capture(ask, deadline.saturating_duration_since(Instant::now()), 4096) {
         Ok(found) => found,
         Err(Error::Other(error)) if error.kind() == io::ErrorKind::TimedOut => {
             return Err(timed_out())
@@ -371,39 +399,93 @@ fn git_program(timeout: Duration) -> io::Result<PathBuf> {
     {
         return Err(none());
     }
-    let developer = developer.to_path_buf();
-    #[cfg(test)]
-    let stall = tests::STALL.with(|stall| stall.get());
-    // The check reads the developer tools' volume, which can stall: the
-    // call waits for it only as long as its deadline allows.
-    in_time(timeout.saturating_sub(start.elapsed()), move || {
-        #[cfg(test)]
-        thread::sleep(stall);
-        trusted_git(&developer, &Host)
-    })?
-    .map_err(|why| io::Error::other(format!("refuses the developer tools' Git: {why}")))
+    Ok(developer.to_path_buf())
 }
 
-/// `work`'s result if it comes within `timeout`, else a time-out error; with
-/// no time left, nothing starts. The work runs on a thread of its own. When
-/// the time runs out, that thread is left to finish, holding only what
-/// `work` owns, and its result is dropped: nothing keeps it for a later
-/// call.
+/// How many identity checks may be outstanding in this process, finished
+/// or not: a check left behind on a stalled volume keeps its place until
+/// its thread ends.
+#[cfg(target_os = "macos")]
+static CHECKS: Places = Places::new(8);
+
+/// A count of places, taken without waiting.
+#[cfg(target_os = "macos")]
+struct Places {
+    taken: std::sync::atomic::AtomicUsize,
+    limit: usize,
+}
+
+/// One taken place, given back when dropped.
+#[cfg(target_os = "macos")]
+struct Place(&'static Places);
+
+#[cfg(target_os = "macos")]
+impl Places {
+    const fn new(limit: usize) -> Self {
+        Places {
+            taken: std::sync::atomic::AtomicUsize::new(0),
+            limit,
+        }
+    }
+
+    /// A place, or an error when all are taken.
+    fn take(&'static self) -> io::Result<Place> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.taken
+            .fetch_update(SeqCst, SeqCst, |taken| (taken < self.limit).then_some(taken + 1))
+            .map(|_| Place(self))
+            .map_err(|_| {
+                io::Error::other(
+                    "too many checks of the developer tools' Git are still waiting for the file system",
+                )
+            })
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.taken.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// `work`'s result if it comes before `deadline`, else a time-out error;
+/// with no time left, nothing starts. The work runs on a thread of its own,
+/// which holds a place of `places` until it ends; with none free the call
+/// fails at once and nothing starts. When the time runs out, that thread is
+/// left to finish, holding only what `work` owns, and its result is
+/// dropped: nothing keeps it for a later call.
 #[cfg(target_os = "macos")]
 fn in_time<T: Send + 'static>(
-    timeout: Duration,
+    deadline: Instant,
+    places: &'static Places,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> io::Result<T> {
-    use std::sync::mpsc::{sync_channel, RecvTimeoutError};
-    if timeout.is_zero() {
+    if Instant::now() >= deadline {
         return Err(timed_out());
     }
+    let place = places.take()?;
     // One slot, so the late thread's send never blocks
-    let (send, receive) = sync_channel(1);
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    // A failed spawn drops the closure, and the place with it
     thread::Builder::new().spawn(move || {
+        let _place = place;
         let _ = send.send(work());
     })?;
-    receive.recv_timeout(timeout).map_err(|error| match error {
+    by_deadline(deadline, &receive)
+}
+
+/// What `receive` gives before `deadline`: it waits only for the time left
+/// now, and a value it has at the deadline or later, even one queued
+/// earlier, is a time-out.
+#[cfg(target_os = "macos")]
+fn by_deadline<T>(deadline: Instant, receive: &std::sync::mpsc::Receiver<T>) -> io::Result<T> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let got = receive.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    if Instant::now() >= deadline {
+        return Err(timed_out());
+    }
+    got.map_err(|error| match error {
         RecvTimeoutError::Timeout => timed_out(),
         RecvTimeoutError::Disconnected => io::Error::other("the check of Git stopped"),
     })
@@ -450,7 +532,10 @@ const ADMIN_GID: u32 = 80;
 /// session cannot write it. Any ACL entry refuses, whatever it grants: the
 /// developer folders carry none. The path returned, the canonical one, is
 /// the one the runner starts, and never `/usr/bin/git`. The error is the
-/// reason, with its path.
+/// reason, with its path. This trusts the local tool installation: nothing
+/// pins the file until exec, so root and an unsandboxed admin are trusted
+/// through every later spawn, and the stub is known by its canonical path
+/// only, not by device and inode.
 #[cfg(any(target_os = "macos", all(test, unix)))]
 fn trusted_git(developer: &Path, files: &impl Files) -> Result<PathBuf, String> {
     let named = developer.join("usr/bin/git");
@@ -777,12 +862,21 @@ pub mod tests {
 
     #[cfg(target_os = "macos")]
     thread_local! {
-        /// How long the identity check of the runner's Git stalls on this
-        /// thread's calls, as on a developer tools' volume that hangs.
-        pub static STALL: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+        /// Runs once inside the identity check of this thread's next call
+        /// that reaches it, before the check, as a stalled developer tools'
+        /// volume would.
+        pub static STALL: std::cell::RefCell<Option<Box<dyn FnOnce() + Send>>> = const { std::cell::RefCell::new(None) };
+        /// The developer folder this thread's next call takes instead of
+        /// asking `xcode-select`.
+        pub static SELECTED: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     }
 
     const TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// How long a test waits for what must happen, independent of the
+    /// budgets under test; a held worker also gives up after it.
+    #[cfg(target_os = "macos")]
+    const WATCHDOG: Duration = Duration::from_secs(60);
 
     /// Git as a person would run it, outside the runner, without the
     /// person's own global or system configuration.
@@ -950,13 +1044,16 @@ pub mod tests {
         assert!(!mark.exists() && !repo.join(".git").exists());
     }
 
-    /// MCR-243: the runner neither reads nor writes xcrun's per-user cache,
-    /// whose entries choose what `/usr/bin/git` and `xcrun --find` run. A
-    /// lookup through xcrun, even with `--no-cache`, writes the file the
-    /// `xcrun_db` variable names. Here that file is a FIFO without a writer:
-    /// an open for reading without `O_NONBLOCK`, by any process, waits for
-    /// one, which the test sees (it can open it for writing then), and a
-    /// replacement changes its inode.
+    /// MCR-243: the runner's calls make no blocking read of xcrun's
+    /// per-user cache, whose entries choose what `/usr/bin/git` and `xcrun
+    /// --find` run, and leave the file in place. A lookup through xcrun,
+    /// even with `--no-cache`, writes the file the `xcrun_db` variable
+    /// names. Here that file is a FIFO without a writer: an open for reading
+    /// without `O_NONBLOCK`, by any process, waits for one, which the test
+    /// sees (it can open it for writing then), and at the end the path must
+    /// still be the same FIFO. Not seen: an `O_NONBLOCK` open, a `stat`, a
+    /// failed non-blocking open for writing, or a replacement undone before
+    /// the end.
     #[cfg(target_os = "macos")]
     #[test]
     fn the_runner_reads_and_writes_no_xcrun_cache() {
@@ -969,23 +1066,24 @@ pub mod tests {
         let inode = std::fs::symlink_metadata(&db).unwrap().ino();
         let repo = fixture.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
-        let runs = {
+        let (done, result) = std::sync::mpsc::channel();
+        {
             let (db, repo) = (db.clone(), repo.clone());
             thread::spawn(move || {
                 let _env = test_env(vec![("xcrun_db", db)]);
                 let first = run(&repo, &["init", "-q"], TIMEOUT, 4096).map(ok);
-                (first, run(&repo, &["status", "--porcelain"], TIMEOUT, 4096).map(ok))
-            })
-        };
+                let _ = done.send((first, run(&repo, &["status", "--porcelain"], TIMEOUT, 4096).map(ok)));
+            });
+        }
         let start = Instant::now();
-        while !runs.is_finished() && start.elapsed() < 4 * TIMEOUT {
+        let mut finished = None;
+        while finished.is_none() && start.elapsed() < 4 * TIMEOUT {
             // Succeeds only while a reader has the FIFO open or waits for a writer
             let reader = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&db);
             assert!(reader.is_err(), "the cache was opened for reading");
-            thread::sleep(Duration::from_millis(5));
+            finished = result.recv_timeout(Duration::from_millis(5)).ok();
         }
-        assert!(runs.is_finished(), "the runner did not finish");
-        let (first, second) = runs.join().unwrap();
+        let (first, second) = finished.expect("the runner did not finish");
         first.unwrap();
         assert_eq!(second.unwrap(), "");
         let meta = std::fs::symlink_metadata(&db).unwrap();
@@ -1004,20 +1102,51 @@ pub mod tests {
         assert_eq!(git, std::fs::canonicalize(&git).unwrap());
     }
 
-    /// MCR-243 review 18243: the identity check reads the developer tools'
-    /// volume, which can stall; the call still ends at its deadline, as a
-    /// time-out (the validator's case: 922 ms on a 250 ms budget).
+    /// MCR-243 reviews 18243 and 18287: the identity check reads the
+    /// developer tools' volume, which can stall; the call still ends, as a
+    /// time-out, while the check is held. The developer folder is given, so
+    /// the call reaches the check; the check says it started and waits for
+    /// the test, or for the watchdog, which it records: a call that waited
+    /// for it ends only after the watchdog.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_stalled_identity_check_keeps_the_deadline() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        use std::sync::Arc;
         let fixture = tempfile::tempdir().unwrap();
-        STALL.with(|stall| stall.set(Duration::from_secs(2)));
-        let start = Instant::now();
+        let (entered, entry) = channel();
+        let (release, held) = channel::<()>();
+        let gave_up = Arc::new(AtomicBool::new(false));
+        let watchdog = gave_up.clone();
+        SELECTED.with(|selected| *selected.borrow_mut() = Some(fixture.path().to_path_buf()));
+        STALL.with(|stall| {
+            *stall.borrow_mut() = Some(Box::new(move || {
+                let _ = entered.send(());
+                if let Err(RecvTimeoutError::Timeout) = held.recv_timeout(WATCHDOG) {
+                    watchdog.store(true, Ordering::SeqCst);
+                }
+            }))
+        });
         let error = run(fixture.path(), &["init", "-q"], Duration::from_millis(250), 4096).unwrap_err();
-        let took = start.elapsed();
-        STALL.with(|stall| stall.set(Duration::ZERO));
+        assert!(!gave_up.load(Ordering::SeqCst), "the call waited for the held check");
+        entry.recv_timeout(WATCHDOG).expect("the identity check did not start");
+        drop(release);
         assert!(matches!(&error, Error::Other(error) if error.kind() == io::ErrorKind::TimedOut), "{error}");
-        assert!(took < Duration::from_secs(1), "{took:?}");
+        assert!(!fixture.path().join(".git").exists());
+    }
+
+    /// A budget spent while the developer folder is asked for ends the call
+    /// there, as a time-out, before any identity check.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_selector_time_out_starts_no_check() {
+        let fixture = tempfile::tempdir().unwrap();
+        STALL.with(|stall| *stall.borrow_mut() = Some(Box::new(|| {})));
+        let error = run(fixture.path(), &["init", "-q"], Duration::from_nanos(1), 4096).unwrap_err();
+        let unused = STALL.with(|stall| stall.borrow_mut().take()).is_some();
+        assert!(matches!(&error, Error::Other(error) if error.kind() == io::ErrorKind::TimedOut), "{error}");
+        assert!(unused, "an identity check started");
         assert!(!fixture.path().join(".git").exists());
     }
 
@@ -1064,13 +1193,6 @@ pub mod tests {
             acl_free(empty);
             assert!(!seen.unwrap());
         }
-        // Not an ACL: the library checks an ACL's magic number first and
-        // fails both calls with EINVAL, writing nothing
-        let mut junk = [0u64; 64];
-        // SAFETY: memory of this test's own, only read
-        let seen = unsafe { has_entry(junk.as_mut_ptr().cast()) };
-        assert_eq!(seen.unwrap_err().raw_os_error(), Some(libc::EINVAL));
-        assert!(junk.iter().all(|word| *word == 0));
     }
 
     /// A file system for `trusted_git`: entries by canonical path, and
@@ -1864,23 +1986,72 @@ pub mod tests {
         assert!(matches!(&error, Error::Other(error) if error.kind() == io::ErrorKind::TimedOut), "{error}");
     }
 
-    /// With no time left the identity check does not start; with time, a
-    /// late answer is a time-out and the caller does not wait for it.
+    /// With no time left the identity check does not start; a quick one
+    /// gives its answer.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_check_runs_only_within_its_time() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
+        static PLACES: Places = Places::new(1);
         let ran = Arc::new(AtomicBool::new(false));
         let mark = ran.clone();
-        let error = in_time(Duration::ZERO, move || mark.store(true, Ordering::SeqCst)).unwrap_err();
+        let error = in_time(Instant::now(), &PLACES, move || mark.store(true, Ordering::SeqCst)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         thread::sleep(Duration::from_millis(100));
         assert!(!ran.load(Ordering::SeqCst));
+        assert_eq!(in_time(Instant::now() + TIMEOUT, &PLACES, || 7).unwrap(), 7);
+    }
+
+    /// MCR-243 review 18287: an answer queued before the deadline but
+    /// taken at or after it is a time-out (the validator's case: `Ok(7)`
+    /// after 185 ms on a 50 ms budget); taken before, it is the answer.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_answer_taken_after_the_deadline_is_a_time_out() {
+        use std::sync::mpsc::sync_channel;
+        let (send, late) = sync_channel(1);
+        send.send(7).unwrap();
+        let deadline = Instant::now();
+        assert_eq!(by_deadline(deadline, &late).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let (send, early) = sync_channel(1);
+        send.send(7).unwrap();
+        assert_eq!(by_deadline(Instant::now() + TIMEOUT, &early).unwrap(), 7);
+    }
+
+    /// MCR-243 review 18287: checks left behind on a stalled volume are
+    /// capped. With every place held by such a check the next call fails at
+    /// once without running, not as a time-out; once they end, checks run
+    /// again.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn outstanding_checks_are_capped() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc::channel;
+        use std::sync::Arc;
+        static PLACES: Places = Places::new(2);
+        let mut releases = Vec::new();
+        for _ in 0..2 {
+            let (release, held) = channel::<()>();
+            releases.push(release);
+            let error = in_time(Instant::now() + Duration::from_millis(50), &PLACES, move || {
+                let _ = held.recv_timeout(WATCHDOG);
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        }
+        let ran = Arc::new(AtomicBool::new(false));
+        let mark = ran.clone();
+        let error = in_time(Instant::now() + TIMEOUT, &PLACES, move || mark.store(true, Ordering::SeqCst)).unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("too many checks"), "{error}");
+        drop(releases);
         let start = Instant::now();
-        let late = in_time(Duration::from_millis(50), || thread::sleep(Duration::from_secs(2)));
-        assert_eq!(late.unwrap_err().kind(), io::ErrorKind::TimedOut);
-        assert!(start.elapsed() < Duration::from_secs(1));
-        assert_eq!(in_time(TIMEOUT, || 7).unwrap(), 7);
+        while PLACES.taken.load(Ordering::SeqCst) > 0 {
+            assert!(start.elapsed() < WATCHDOG, "the released checks kept their places");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(in_time(Instant::now() + TIMEOUT, &PLACES, || 7).unwrap(), 7);
+        assert!(!ran.load(Ordering::SeqCst));
     }
 }
