@@ -763,7 +763,7 @@ impl Adapter for Claude {
     #[cfg(any(unix, test))]
     fn command_line(&self, base: &str, l: &Launch) -> Result<String, String> {
         let mut cmd = if l.agent.is_some() || l.auto_root.is_some() {
-            format!("exec {} {}", base.split(' ').next().unwrap_or(base), self.launch_words(l).iter().map(|w| sh(w)).collect::<Vec<_>>().join(" "))
+            format!("exec {} {}", base.split(' ').next().unwrap_or(base), self.launch_words(l, false).iter().map(|w| sh(w)).collect::<Vec<_>>().join(" "))
         } else {
             format!("exec {base}")
         };
@@ -860,7 +860,7 @@ impl Adapter for Claude {
         }
     }
     fn profile_words(&self, p: &crate::profiles::AgentProfile) -> Result<Vec<String>, String> {
-        Ok(self.profile_launch_words(p, p.permissions.mode.as_deref().unwrap_or("acceptEdits")))
+        Ok(self.profile_launch_words(p, p.permissions.mode.as_deref().unwrap_or("acceptEdits"), false))
     }
     fn takes_mcp(&self) -> bool {
         true
@@ -871,8 +871,9 @@ impl Claude {
     /// The mode first, in place of the bare `--permission-mode acceptEdits`.
     /// The tool lists are variadic flags: each rule is a word of its own, and
     /// the harness's own flags (`--settings` always) follow them, so nothing
-    /// after a list is taken as a rule. A rule never starts with `-`
-    fn profile_launch_words(&self, p: &crate::profiles::AgentProfile, mode: &str) -> Vec<String> {
+    /// after a list is taken as a rule. A rule never starts with `-`.
+    /// `cmd_exe`: the words go through `cmd_line`, which refuses `"`
+    fn profile_launch_words(&self, p: &crate::profiles::AgentProfile, mode: &str, cmd_exe: bool) -> Vec<String> {
         let mut w = vec!["--permission-mode".into(), mode.into()];
         let i = &p.inference;
         for (flag, value) in [("--model", &i.model), ("--fallback-model", &i.fallback_model), ("--effort", &i.effort)] {
@@ -922,9 +923,14 @@ impl Claude {
                     "Bash(git push * --repo=ext::**)",
                     "Bash(git push --rep=ext::**)",
                     "Bash(git push * --rep=ext::**)",
-                ] {
-                    if !p.tools.deny.iter().any(|deny| deny == rule) {
-                        w.push(rule.into());
+                ]
+                .map(String::from)
+                .into_iter()
+                // A version tag is the owner's, like a release (MCR-254)
+                .chain(crate::profiles::tag_push_denies(cmd_exe))
+                {
+                    if !p.tools.deny.contains(&rule) {
+                        w.push(rule);
                     }
                 }
             }
@@ -937,10 +943,10 @@ impl Claude {
         w
     }
 
-    fn launch_words(&self, l: &Launch) -> Vec<String> {
+    fn launch_words(&self, l: &Launch, cmd_exe: bool) -> Vec<String> {
         let mode = l.claude_mode();
         let mut words = match l.agent {
-            Some(p) => self.profile_launch_words(p, mode),
+            Some(p) => self.profile_launch_words(p, mode, cmd_exe),
             None => vec!["--permission-mode".into(), mode.into()],
         };
         if l.claude_uses_auto() {
@@ -1781,7 +1787,7 @@ pub fn windows_args(l: &Launch) -> Result<Vec<String>, String> {
         }
         "claude" => {
             args.push("claude".into());
-            args.extend(Claude.launch_words(l));
+            args.extend(Claude.launch_words(l, true));
             if !l.mcp.is_empty() {
                 args.extend(["--mcp-config".into(), l.mcp.to_owned()]);
             }
@@ -2685,7 +2691,7 @@ mod tests {
                 let unix = shell_words(&command_line(&l).unwrap());
                 let win = windows_args(&l).unwrap();
                 assert!(cmd_line(&win).is_ok(), "{}", p.id);
-                for words in [&unix[1..], &win[..]] {
+                for (words, cmd_exe) in [(&unix[1..], false), (&win[..], true)] {
                     let refused = refused_words(words);
                     if p.adapter == "claude" && p.delivers() {
                         assert_eq!(refused, ["--allowedTools"], "{}", p.id);
@@ -2725,6 +2731,12 @@ mod tests {
                                     }
                                 }
                             }
+                            // MCR-254: every tag-push deny, also for a pinned profile that lists none;
+                            // the double-quoted ones only where the line does not go through cmd.exe
+                            for rule in crate::profiles::tag_push_denies(cmd_exe) {
+                                assert!(added_denies.contains(&rule), "{} missing {rule}", p.id);
+                            }
+                            assert_eq!(added_denies.iter().any(|r| r.contains('"')), !cmd_exe, "{}", p.id);
                         } else {
                             assert!(words[end].starts_with("--"));
                         }
