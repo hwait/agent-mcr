@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_LINE: u64 = 16 * 1024 * 1024;
 const MAX_EVENTS: usize = 300;
@@ -1247,6 +1247,10 @@ pub struct Index {
 /// scans within `reuse` of it answer from it (MCR-332).
 struct Walked {
     at: Instant,
+    /// The wall clock at the same moment: `Instant` does not count the time
+    /// a Mac sleeps, so a walk is reused only while both say it is recent
+    /// (a clock set back walks too).
+    wall: SystemTime,
     /// The home it walked: another home walks.
     home: PathBuf,
     scanned: usize,
@@ -1271,8 +1275,9 @@ pub struct ScanCounters {
 }
 /// The app index's counters after its last scan, for `app_counters` (MCR-332).
 /// A leaf lock, held only to copy them: no other lock is taken while it is
-/// held. A scan takes it under the index lock (and the scanner's grant);
-/// `app_counters` takes it alone, never the index lock.
+/// held. A scan takes it under the index lock, and also under the scanner's
+/// grant lock or `sessions_journal_since`'s journal lock; `app_counters`
+/// takes it alone, never the index lock.
 static PUBLISHED: std::sync::Mutex<Option<ScanCounters>> = std::sync::Mutex::new(None);
 /// The app index's counters, if it has scanned.
 pub fn published() -> Option<ScanCounters> {
@@ -1294,10 +1299,16 @@ pub struct Snapshot {
     #[serde(skip)]
     pub revisions: Vec<u64>,
 }
-/// Lists the transcripts below `root`. Whatever could not be listed (a
-/// folder, an entry, an entry's type) is an error, so the scan prunes
-/// nothing (MCR-370). A subfolder gone since its parent was listed is
-/// empty, not an error.
+/// Lists the transcripts below `root` (MCR-370). Absent, so empty and no
+/// error: a folder whose `read_dir` fails with `NotFound`, which is a
+/// subfolder that vanished after its parent was listed (the root itself,
+/// absent or below a file, `NotFound` or `NotADirectory`, is told apart
+/// before by `scan_where`). Every other failure is an error, so the scan
+/// prunes nothing: a folder that cannot be listed (no permission, or no
+/// search permission on its parent), an entry the listing could not give,
+/// and an entry whose type is unknown, including one that vanished before
+/// `file_type()` asked for it where the file system gives no type in the
+/// listing.
 fn walk(root: &Path, depth: usize, out: &mut Vec<PathBuf>, errors: &mut Vec<String>) {
     if depth == 0 {
         return;
@@ -1558,7 +1569,8 @@ impl Index {
         self.counters.scans += 1;
         // Within `reuse` of a complete walk of this home: no transcript is
         // opened or asked, nothing is pruned (MCR-332)
-        if let Some(walked) = self.walked.as_ref().filter(|w| w.at.elapsed() < self.reuse && w.home == home) {
+        let recent = |w: &&Walked| w.at.elapsed() < self.reuse && w.wall.elapsed().is_ok_and(|d| d < self.reuse);
+        if let Some(walked) = self.walked.as_ref().filter(|w| recent(w) && w.home == home) {
             let scanned = walked.scanned;
             self.counters.reused += 1;
             return self.summarise(home, workspace, keep, Vec::new(), scanned, 0, 0);
@@ -1566,6 +1578,7 @@ impl Index {
         let mut errors = vec![];
         let mut paths = vec![];
         let began = std::time::Instant::now();
+        let began_wall = SystemTime::now();
         let mut discovered = vec![];
         for (relative, provider) in [(".codex/sessions", "codex"), (".claude/projects", "claude"), (".qwen/projects", "qwen")] {
             let root = home.join(relative);
@@ -1695,7 +1708,7 @@ impl Index {
         self.counters.walks += 1;
         self.counters.bytes_read += bytes_read;
         self.counters.walk_micros += began.elapsed().as_micros() as u64;
-        self.walked = (errors.is_empty() && pending_files == 0).then(|| Walked { at: began, home: home.to_path_buf(), scanned: paths.len() });
+        self.walked = (errors.is_empty() && pending_files == 0).then(|| Walked { at: began, wall: began_wall, home: home.to_path_buf(), scanned: paths.len() });
         self.summarise(home, workspace, keep, errors, paths.len(), pending_files, bytes_read)
     }
 
@@ -2402,8 +2415,10 @@ mod tests {
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the index waited on a pipe"), (true, true));
     }
     /// A folder that cannot be listed, or a root whose lookup fails, is an
-    /// error, and a walk with an error prunes nothing: main took both for
-    /// empty and deleted their history (MCR-370).
+    /// error, and a walk with an error prunes nothing (MCR-370). Main took a
+    /// folder that can be read but not searched, and a root below a folder
+    /// without search permission, for empty and deleted their history; a
+    /// folder that cannot be read at all was an error on main too.
     #[cfg(unix)]
     #[test]
     fn an_enumeration_error_keeps_the_files() {
@@ -2417,6 +2432,15 @@ mod tests {
         let mut index = Index::default();
         index.open_cache(&cache).unwrap();
         assert_eq!(drain(&mut index, &home).sessions.len(), 2);
+        // The root can be read but not searched: its folders are listed and
+        // their lookup fails (main's `exists()` said false, with no error)
+        let projects = home.join(".claude/projects");
+        fs::set_permissions(&projects, fs::Permissions::from_mode(0o644)).unwrap();
+        let failed = index.scan(&home, None);
+        fs::set_permissions(&projects, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!failed.errors.is_empty(), "a folder without search permission was taken for empty");
+        assert_eq!(failed.sessions.len(), 2);
+        // A folder that cannot be read: an error on main too
         let folder = other.parent().unwrap();
         fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).unwrap();
         let failed = index.scan(&home, None);
@@ -2442,6 +2466,37 @@ mod tests {
         assert!(gone.errors.is_empty(), "{:?}", gone.errors);
         assert!(gone.sessions.is_empty());
         drop(reopened);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// A kept walk is reused only while the wall clock agrees: a Mac that
+    /// slept (its `Instant` stood still) or a clock set back walks again;
+    /// clearing the cache drops it (MCR-332).
+    #[test]
+    fn a_kept_walk_ends_with_sleep_a_clock_set_back_or_a_cleared_cache() {
+        let (home, path, cache) = persistent_fixture("kept");
+        append(&path, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s","message":{"content":"one"}}));
+        let mut index = Index::shared();
+        // A window no scheduling delay closes
+        index.reuse = Duration::from_secs(3600);
+        index.open_cache(&cache).unwrap();
+        index.scan(&home, None);
+        // The walks one scan made
+        let walked = |index: &mut Index| {
+            let before = index.counters().walks;
+            index.scan(&home, None);
+            index.counters().walks - before
+        };
+        assert_eq!(walked(&mut index), 0, "reused");
+        // Asleep for two hours: the wall clock moved, the `Instant` did not
+        index.walked.as_mut().unwrap().wall -= Duration::from_secs(7200);
+        assert_eq!(walked(&mut index), 1, "walked after sleep");
+        // A clock set back: the walk lies in the future
+        index.walked.as_mut().unwrap().wall += Duration::from_secs(7200);
+        assert_eq!(walked(&mut index), 1, "walked after the clock went back");
+        assert_eq!(walked(&mut index), 0, "reused again");
+        index.clear_cache().unwrap();
+        assert_eq!(walked(&mut index), 1, "walked after clearing the cache");
+        drop(index);
         fs::remove_dir_all(home).unwrap();
     }
     fn claude_usage(id: &str, input: u64) -> Value {
