@@ -1220,8 +1220,9 @@ pub struct Index {
     #[cfg(test)]
     pub(crate) after_read: Option<(PathBuf, Box<dyn Fn() + Send>)>,
 }
-/// The last walk, when it was complete (no error, nothing pending, no row
-/// left to save): the scans within `reuse` of it answer from it (MCR-332).
+/// The last walk, when it was complete (no error, nothing pending, every
+/// listed transcript read, no row left to save): the scans within `reuse` of
+/// it answer from it (MCR-332).
 struct Walked {
     at: Instant,
     /// The wall clock at the same moment: `Instant` does not count the time
@@ -1587,6 +1588,10 @@ impl Index {
         discovered.sort_by_key(|(_, _, m)| std::cmp::Reverse(*m));
         let mut pending_files = 0;
         let mut bytes_read = 0;
+        // A listed transcript the read budget left without its read turn
+        // (MCR-332 review 18556): main's pending count does not see one that
+        // was caught up, so the walk is not kept for reuse
+        let mut skipped = false;
         for (path, provider, _) in discovered {
             let item = self
                 .files
@@ -1626,6 +1631,8 @@ impl Index {
                         Err(e) => errors.push(format!("Persist {}: {e}", path.display())),
                     }
                 }
+            } else {
+                skipped = true;
             }
             let item = &self.files[&path];
             if item.parser_version != PARSER_VERSION
@@ -1667,10 +1674,11 @@ impl Index {
         self.counters.walks += 1;
         self.counters.bytes_read += bytes_read;
         self.counters.walk_micros += began.elapsed().as_micros() as u64;
-        // Kept only with nothing left to do: no error, nothing pending, and no
-        // row whose save is outstanding (`dirty`, which `analysis_coverage`
-        // counts as pending and main's pending count does not)
-        let complete = errors.is_empty() && pending_files == 0 && !self.files.values().any(|i| i.dirty);
+        // Kept only with nothing left to do: no error, nothing pending, every
+        // listed transcript read in its turn, and no row whose save is
+        // outstanding (`dirty`, which `analysis_coverage` counts as pending
+        // and main's pending count does not)
+        let complete = errors.is_empty() && pending_files == 0 && !skipped && !self.files.values().any(|i| i.dirty);
         self.walked = complete.then(|| Walked { at: began, wall: began_wall, home: home.to_path_buf(), scanned: paths.len() });
         self.summarise(home, workspace, keep, errors, paths.len(), pending_files, bytes_read)
     }
@@ -2658,6 +2666,46 @@ mod tests {
         assert_eq!(reopened.files[&path].session.event_count, 2);
         assert_eq!(reopened.cached_events("claude", "s1", 10).unwrap().unwrap().len(), 2);
         drop(reopened);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// A walk whose read budget ran out before a listed transcript is not
+    /// reused, though nothing is pending: a caught-up transcript replaced by
+    /// one of the same length and time adds nothing to main's pending count
+    /// (MCR-332 review 18556). The next scan, inside the production window,
+    /// walks and shows the new title.
+    #[test]
+    fn a_walk_that_skipped_a_transcript_is_not_reused() {
+        let (home, first, _) = persistent_fixture("skipped");
+        let second = home.join(".claude/projects/other/second.jsonl");
+        fs::create_dir_all(second.parent().unwrap()).unwrap();
+        append(&first, json!({"type":"user","cwd":home.join("repo"),"sessionId":"a","message":{"content":"the newer one"}}));
+        let line = |title: &str| format!("{}\n", json!({"type":"user","cwd":home.join("repo"),"sessionId":"b","message":{"content":title}}));
+        fs::write(&second, line("alpha title text")).unwrap();
+        let older = std::time::SystemTime::now() - Duration::from_secs(60);
+        fs::File::options().append(true).open(&second).unwrap().set_modified(older).unwrap();
+        let mut index = Index::shared();
+        assert_eq!(index.reuse, SCAN_REUSE);
+        let title = |s: &Snapshot| s.sessions.iter().find(|s| s.id == "b").unwrap().title.clone();
+        assert_eq!(title(&index.scan(&home, None)), "alpha title text");
+        // Replaced by another file of the same length, its time kept
+        let replacement = second.with_extension("new");
+        fs::write(&replacement, line("bravo title text")).unwrap();
+        fs::File::options().append(true).open(&replacement).unwrap().set_modified(older).unwrap();
+        fs::rename(&replacement, &second).unwrap();
+        // Past the window of the first walk; the newer transcript spends the
+        // read budget, so the walk reaches the replaced one after it
+        index.walked = None;
+        index.after_read = Some((first.clone(), Box::new(|| std::thread::sleep(Duration::from_millis(800)))));
+        let skipping = index.scan(&home, None);
+        index.after_read = None;
+        assert!(skipping.errors.is_empty(), "{:?}", skipping.errors);
+        assert_eq!(skipping.pending_files, 0, "main's pending count");
+        assert_eq!(title(&skipping), "alpha title text", "not read");
+        // At once, inside the production window: a walk, with the new title
+        let walks = index.counters().walks;
+        let next = index.scan(&home, None);
+        assert_eq!(index.counters().walks, walks + 1, "reused a walk that skipped a transcript");
+        assert_eq!(title(&next), "bravo title text");
         fs::remove_dir_all(home).unwrap();
     }
     /// A walk that leaves a row to save is not reused, though it had no error
