@@ -1273,8 +1273,10 @@ pub struct ScanCounters {
     pub bytes_read: u64,
     pub walk_micros: u64,
 }
-/// The app index's counters after its last scan, for `app_counters`: the
-/// lock is held only to copy them, never with another (MCR-332).
+/// The app index's counters after its last scan, for `app_counters` (MCR-332).
+/// A leaf lock, held only to copy them: no other lock is taken while it is
+/// held. A scan takes it under the index lock (and the scanner's grant);
+/// `app_counters` takes it alone, never the index lock.
 static PUBLISHED: std::sync::Mutex<Option<ScanCounters>> = std::sync::Mutex::new(None);
 /// The app index's counters, if it has scanned.
 pub fn published() -> Option<ScanCounters> {
