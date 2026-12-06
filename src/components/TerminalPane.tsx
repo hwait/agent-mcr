@@ -57,6 +57,8 @@ class TerminalView {
   private from?: number | null;
   private queued: Uint8Array[] = [];
   private closed = false;
+  /** The session whose count this view holds in `attachCounts` (MCR-155) */
+  private counted: string | null = null;
 
   listen(receiver: ViewReceiver) {
     this.receiver = receiver;
@@ -71,12 +73,14 @@ class TerminalView {
   pause() { this.receiver = undefined; }
 
   open(id: string, since: number | null) {
-    // What this attach got, for the Usage pane (MCR-155): numbers only
-    const counter = attachCounts.begin(id, since);
+    // What this attach got, for the Usage pane (MCR-155): numbers only, shown once the runner answered
+    const counter = attachCounts.begin(since);
+    this.counted = id;
+    attachCounts.hold(id);
     void harnessApi.attach(id, since, {
       start: (from, replay) => {
         if (this.closed) return;
-        if (counter.start(from, replay ?? null, performance.now())) attachCounts.changed();
+        if (counter.start(from, replay ?? null, performance.now())) attachCounts.publish(id, counter);
         this.from = from;
         this.receiver?.start(from);
       },
@@ -96,6 +100,8 @@ class TerminalView {
   dispose() {
     if (this.closed) return;
     this.closed = true;
+    if (this.counted !== null) attachCounts.release(this.counted);
+    this.counted = null;
     this.pause();
     this.queued = [];
     if (this.handle !== null) void harnessApi.detach(this.handle);

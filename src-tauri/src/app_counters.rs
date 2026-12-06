@@ -101,9 +101,18 @@ fn parts() -> Vec<(&'static str, Value)> {
     vec![
         ("liveList", LIVE_LIST.read()),
         ("attach", ATTACH.read()),
-        // MCR-332: the sessions index's scan counts, from its getter in sessions.rs
+        // MCR-332: the sessions index's scan counts, from its getter in sessions.rs,
+        // as `part(&index.counters())`
         ("index", Value::Null),
     ]
+}
+
+/// A part kept as a struct of plain numbers (`Serialize`, as MCR-332's
+/// `ScanCounters`): its fields as they serialise; null if it cannot. Unused
+/// outside tests until MCR-332 fills the `index` slot.
+#[allow(dead_code)]
+pub fn part(counts: &impl serde::Serialize) -> Value {
+    serde_json::to_value(counts).unwrap_or(Value::Null)
 }
 
 fn answer(parts: Vec<(&'static str, Value)>) -> Value {
@@ -168,6 +177,23 @@ mod tests {
         ] {
             assert!(!text.contains("profiling") && !text.contains("devtools"), "{file} names the profiling build");
         }
+    }
+
+    /// The `index` slot takes the sessions index's counters as MCR-332 keeps
+    /// them: a `Serialize` struct of plain numbers, camelCase.
+    #[test]
+    fn a_struct_of_plain_numbers_fills_a_part() {
+        #[derive(serde::Serialize, Default)]
+        #[serde(rename_all = "camelCase")]
+        struct ScanLike {
+            scans: u64,
+            walks: u64,
+            bytes_read: u64,
+        }
+        let scans = ScanLike { scans: 3, walks: 1, bytes_read: 4096 };
+        let all = answer(vec![("liveList", LIVE_LIST.read()), ("index", part(&scans))]);
+        assert_eq!(all["index"], json!({"scans": 3, "walks": 1, "bytesRead": 4096}));
+        assert!(all["index"].as_object().unwrap().values().all(Value::is_u64));
     }
 
     #[test]

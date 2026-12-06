@@ -1972,15 +1972,59 @@ mod tests {
         assert_eq!((reply["from"].as_u64(), reply["replay"].as_u64()), (Some(ring - 2), Some(2)));
         assert_eq!(exact(&mut tail, 2).len(), 2);
         drop(tail);
-        // A stale `since`: the full ring again, from where it starts
+        // A `since` beyond the output: the full ring again, from where it starts
         let (_stale, _w, reply) = open_stream_reply(&socket, json!({"op": "attach", "id": "r1", "since": ring + 1_000_000})).unwrap();
         assert_eq!((reply["from"].as_u64(), reply["replay"].as_u64()), (Some(0), Some(ring)));
         // Up to date: no replay, and output after the reply is live, not counted
         let (mut live, mut input, reply) = open_stream_reply(&socket, json!({"op": "attach", "id": "r1", "since": ring})).unwrap();
         assert_eq!((reply["from"].as_u64(), reply["replay"].as_u64()), (Some(ring), Some(0)));
         input.write_all(b"x\n").unwrap();
-        read_until(&mut live, "two");
+        // `read_until` also returns at the end of the stream
+        assert!(read_until(&mut live, "two").contains("two"));
         control.call(json!({"op": "signal", "id": "r1", "signal": "KILL"})).unwrap();
+    }
+
+    /// A `since` the ring no longer holds, because more than `SCROLLBACK`
+    /// came after it: the reply starts at the ring's start, above zero, and
+    /// its `replay` is the ring, which is what the stream then carries
+    /// (MCR-155, review 18311).
+    #[cfg(unix)]
+    #[test]
+    fn a_since_evicted_from_the_ring_gets_the_ring_from_where_it_starts() {
+        let socket = temp_socket("evicted");
+        serve_in_background(&socket);
+        let mut control = Client::connect(&socket).unwrap();
+        let script = "printf 'one\\n'; read line; head -c 5000000 /dev/zero | tr '\\0' a; printf 'end\\n'; read line";
+        control.call(json!({"op": "spawn", "id": "e1", "argv": ["/bin/sh", "-c", script], "cwd": "/tmp", "cols": 80, "rows": 24})).unwrap();
+        let (mut first, mut input, _) = open_stream_reply(&socket, json!({"op": "attach", "id": "e1"})).unwrap();
+        assert!(read_until(&mut first, "one").contains("one"));
+        // The offset of a byte of "one", soon pushed out of the ring
+        let since = 1;
+        drop(first);
+        input.write_all(b"x\n").unwrap();
+        drop(input);
+        // Wait until the output is all there: the end of it stays put
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut seen = 0;
+        loop {
+            assert!(Instant::now() < deadline, "the output did not settle; at {seen}");
+            let (_r, _w, reply) = open_stream_reply(&socket, json!({"op": "attach", "id": "e1"})).unwrap();
+            let end = reply["from"].as_u64().unwrap() + reply["replay"].as_u64().unwrap();
+            if end > 5_000_000 && end == seen {
+                break;
+            }
+            seen = end;
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let (mut stale, _w, reply) = open_stream_reply(&socket, json!({"op": "attach", "id": "e1", "since": since})).unwrap();
+        let (from, replay) = (reply["from"].as_u64().unwrap(), reply["replay"].as_u64().unwrap());
+        assert!(from > since, "the ring starts past {since}: from {from}");
+        assert_eq!((from + replay, replay), (seen, SCROLLBACK as u64));
+        let mut bytes = vec![0u8; replay as usize];
+        stale.read_exact(&mut bytes).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains("one") && text.trim_end().ends_with("aend"), "{:?}", &text[text.len().saturating_sub(40)..]);
+        control.call(json!({"op": "signal", "id": "e1", "signal": "KILL"})).unwrap();
     }
 
     #[cfg(unix)]

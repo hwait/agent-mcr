@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { cacheState, compact, contextWindow, sessionApi, type Session } from '../utils/sessions';
 import { harnessApi, runningFor, type AppCounters, type Hosted } from '../utils/harness';
-import { attachCounts, attachLine, type AttachCount } from '../utils/attachCount';
+import { attachCounts, attachLine, attachTitle, type AttachCount } from '../utils/attachCount';
 import { keepSame } from '@lambda-house/ui';
 
 const err = (e: unknown) => e instanceof Error ? e.message : String(e);
@@ -27,6 +27,8 @@ const sameCount = (a: AttachCount | null, b: AttachCount | null) =>
 export function TerminalCounts({ id, active }: { id: string; active: boolean }) {
   const [count, setCount] = useState<AttachCount | null>(() => attachCounts.get(id));
   const [app, setApp] = useState<AppCounters | null>(null);
+  // The last answer as text: an equal one sets nothing
+  const shown = useRef('');
   useEffect(() => {
     const read = () => { const next = attachCounts.get(id); setCount(held => sameCount(held, next) ? held : next); };
     read();
@@ -35,14 +37,22 @@ export function TerminalCounts({ id, active }: { id: string; active: boolean }) 
   useEffect(() => {
     if (!active) return;
     let live = true;
-    const load = () => harnessApi.appCounters().then(c => { if (live) setApp(held => keepSame(held, c)); }).catch(() => {});
-    void load();
-    const timer = setInterval(() => { if (!document.hidden) void load(); }, 10_000);
+    const load = () => {
+      if (document.hidden) return;
+      harnessApi.appCounters().then(c => {
+        const text = JSON.stringify(c);
+        if (!live || text === shown.current) return;
+        shown.current = text;
+        setApp(c);
+      }).catch(() => {});
+    };
+    load();
+    const timer = setInterval(load, 10_000);
     return () => { live = false; clearInterval(timer); };
   }, [active]);
   return <section className="hs-stats-debug">
     <h4 title="What the terminal got when this pane last attached in this window: fresh (the whole scrollback), since (only what it missed) or fell back (the runner no longer held where it left off), and the replay bytes before live output">Terminal attach</h4>
-    <p className="hs-stats-note">{count ? `#${count.n} · ${attachLine(count)}` : 'Not attached in this window yet.'}</p>
+    <p className="hs-stats-note" title={count ? attachTitle(count) : undefined}>{count ? `#${count.n} · ${attachLine(count)}` : 'Not attached in this window yet.'}</p>
     {app && <dl>
       <dt title="Live list polls of this app: the full list sent, and its bytes">Live list, full</dt><dd>{app.liveList.full} · {size(app.liveList.fullBytes)}</dd>
       <dt title="Live list polls answered unchanged">unchanged</dt><dd>{app.liveList.unchanged}</dd>

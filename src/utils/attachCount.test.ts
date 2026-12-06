@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import { AttachCounter, AttachCounts, attachKind, attachLine, BURST_GAP_MS } from './attachCount';
+import { AttachCounter, AttachCounts, attachKind, attachLine, attachTitle, BURST_GAP_MS } from './attachCount';
 
 describe('one attach counted (MCR-155)', () => {
   it('counts the replay the runner said, and nothing of the live output after it, also in the same frame', () => {
-    const c = new AttachCounter(null, 1, 0);
+    const c = new AttachCounter(null, 0);
     expect(c.start(0, 30, 0)).toBe(true);
     expect(c.data(20, 1)).toBe(true);
     // The gatherer may put the replay's end and the first live bytes in one frame
@@ -15,7 +15,7 @@ describe('one attach counted (MCR-155)', () => {
   });
 
   it('is done at once when the runner says there is no replay', () => {
-    const c = new AttachCounter(500, 2, 0);
+    const c = new AttachCounter(500, 0);
     c.start(500, 0, 0);
     expect(c.count).toMatchObject({ replay: 0, done: true });
     expect(c.data(100, 1)).toBe(false);
@@ -23,7 +23,7 @@ describe('one attach counted (MCR-155)', () => {
   });
 
   it('estimates the replay of a runner that does not say it: the frames before the first pause', () => {
-    const c = new AttachCounter(500, 1, 0);
+    const c = new AttachCounter(500, 0);
     c.start(500, null, 1000);
     c.data(10, 1001);
     c.data(20, 1001 + BURST_GAP_MS);
@@ -35,14 +35,14 @@ describe('one attach counted (MCR-155)', () => {
   });
 
   it('estimates no replay when the first frame comes after a pause', () => {
-    const c = new AttachCounter(500, 1, 0);
+    const c = new AttachCounter(500, 0);
     c.start(500, null, 0);
     c.data(40, BURST_GAP_MS + 1);
     expect(c.count).toMatchObject({ replay: 0, done: true });
   });
 
   it('takes only the first start frame, and no end-of-stream frame', () => {
-    const c = new AttachCounter(null, 1, 0);
+    const c = new AttachCounter(null, 0);
     c.start(0, 10, 0);
     expect(c.start(99, 99, 1)).toBe(false);
     expect(c.data(0, 1)).toBe(false);
@@ -66,23 +66,62 @@ describe('one attach counted (MCR-155)', () => {
 });
 
 describe('the last attach of each session', () => {
-  it('numbers the attaches of a session, tells listeners, and keeps a bounded number of sessions', () => {
-    const counts = new AttachCounts(2);
+  const answered = (counts: AttachCounts, id: string, since: number | null, from: number, said: number) => {
+    const c = counts.begin(since);
+    c.start(from, said, 0);
+    counts.publish(id, c);
+    return c;
+  };
+
+  it('shows an attach only once the runner answered, numbered, and tells listeners then', () => {
+    const counts = new AttachCounts();
     const told = vi.fn();
     const stop = counts.subscribe(told);
-    counts.begin('a', null, 1);
-    const again = counts.begin('a', 10, 2);
-    expect(told).toHaveBeenCalledTimes(2);
-    again.start(10, 3, 0); again.data(3, 0);
+    answered(counts, 'a', null, 0, 10);
+    // A since attach that never got its answer (refused, or its view let go): nothing changes
+    counts.begin(10);
+    expect(told).toHaveBeenCalledTimes(1);
+    expect(counts.get('a')).toMatchObject({ n: 1, since: null, from: 0 });
+    expect(attachKind(counts.get('a')!)).toBe('fresh');
+    const again = answered(counts, 'a', 10, 10, 3);
+    again.data(3, 0);
     expect(counts.get('a')).toMatchObject({ n: 2, since: 10, replay: 3, done: true });
     // A copy: what a reader holds does not change under it
     const held = counts.get('a');
-    counts.begin('b', null); counts.begin('c', null);
-    expect(counts.get('a')).toBeNull();
-    expect(held?.n).toBe(2);
-    expect(counts.get('c')?.n).toBe(1);
+    again.data(5, 1);
+    expect(held?.replay).toBe(3);
     stop();
-    counts.begin('d', null);
-    expect(told).toHaveBeenCalledTimes(4);
+    answered(counts, 'b', null, 0, 1);
+    expect(told).toHaveBeenCalledTimes(2);
+  });
+
+  it('never evicts the count of a session with an open view; past the cap the oldest without one go', () => {
+    const counts = new AttachCounts(64);
+    counts.hold('open');
+    answered(counts, 'open', null, 0, 10);
+    answered(counts, 'closed', null, 0, 10);
+    for (let i = 0; i < 64; i++) answered(counts, `s${i}`, null, 0, 1);
+    expect(counts.get('open')).toMatchObject({ n: 1, from: 0 });
+    expect(counts.get('closed')).toBeNull();
+    expect(counts.get('s0')).toBeNull();
+    expect(counts.get('s63')).not.toBeNull();
+    // Two views of one session: the count may go only after both closed
+    counts.hold('open');
+    counts.release('open');
+    answered(counts, 's64', null, 0, 1);
+    expect(counts.get('open')).not.toBeNull();
+    counts.release('open');
+    // Closed, it is the oldest: kept while the table is within the cap, the first to go past it
+    expect(counts.get('open')).not.toBeNull();
+    answered(counts, 's65', null, 0, 1);
+    expect(counts.get('open')).toBeNull();
+    expect(counts.get('s2')).not.toBeNull();
+  });
+
+  it('gives the exact bytes in the tooltip, which the line rounds', () => {
+    const at = 0;
+    expect(attachLine({ since: 7, from: 7, said: 1537, replay: 1537, done: true, n: 1, at })).toContain('1.5 KB');
+    expect(attachTitle({ since: 7, from: 7, said: 1537, replay: 1537, done: true, n: 1, at })).toBe('since 7, from 7, replay 1537 bytes of 1537 the runner said');
+    expect(attachTitle({ since: null, from: null, said: null, replay: 1536, done: false, n: 1, at })).toBe('since not asked, from not said, replay 1536 bytes, estimated: the runner did not say, still arriving');
   });
 });

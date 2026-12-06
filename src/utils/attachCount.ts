@@ -13,7 +13,7 @@
 
 /** A pause between frames that ends an estimated replay. */
 export const BURST_GAP_MS = 50;
-/** Sessions whose last attach is kept; the oldest goes first. */
+/** Sessions whose last attach is kept: past it the oldest of those with no open view goes first. */
 export const MAX_COUNTED = 64;
 
 export type AttachCount = {
@@ -47,8 +47,8 @@ export class AttachCounter {
   private last = 0;
   private started = false;
 
-  constructor(since: number | null, n: number, at: number) {
-    this.count = { since, from: null, said: null, replay: 0, done: false, n, at };
+  constructor(since: number | null, at: number) {
+    this.count = { since, from: null, said: null, replay: 0, done: false, n: 0, at };
   }
 
   /** The start frame. Returns whether the count changed. */
@@ -81,22 +81,50 @@ export class AttachCounter {
   }
 }
 
-/** The last attach of each session, for the Usage pane. */
+/**
+ * The last completed attach of each session, for the Usage pane. An attach
+ * counts from its start frame on (`publish`): one that failed, or whose view
+ * was let go before the runner answered, never replaces the last count, so
+ * it is never shown as fresh, since or fell back. A session with an open view
+ * (`hold`) keeps its count; past `max`, the oldest of the others go.
+ */
 export class AttachCounts {
   private bySession = new Map<string, AttachCount>();
+  private held = new Map<string, number>();
   private listeners = new Set<() => void>();
 
   constructor(private max = MAX_COUNTED) {}
 
-  /** A new attach of `id`: its counter, whose changes are told through `changed`. */
-  begin(id: string, since: number | null, at = Date.now()): AttachCounter {
-    const n = (this.bySession.get(id)?.n ?? 0) + 1;
-    const counter = new AttachCounter(since, n, at);
+  /** A new attach: its counter, not shown until `publish`. */
+  begin(since: number | null, at = Date.now()): AttachCounter {
+    return new AttachCounter(since, at);
+  }
+
+  /** The runner answered `counter`'s attach of `id`: it is the session's count from now on. */
+  publish(id: string, counter: AttachCounter) {
+    counter.count.n = (this.bySession.get(id)?.n ?? 0) + 1;
     this.bySession.delete(id);
     this.bySession.set(id, counter.count);
-    while (this.bySession.size > this.max) this.bySession.delete(this.bySession.keys().next().value as string);
+    this.trim();
     this.changed();
-    return counter;
+  }
+
+  /** A view of `id` is open: its count stays until `release`. */
+  hold(id: string) { this.held.set(id, (this.held.get(id) ?? 0) + 1); }
+
+  /** A view of `id` closed. */
+  release(id: string) {
+    const n = (this.held.get(id) ?? 0) - 1;
+    if (n > 0) this.held.set(id, n);
+    else this.held.delete(id);
+    this.trim();
+  }
+
+  private trim() {
+    for (const id of [...this.bySession.keys()]) {
+      if (this.bySession.size <= this.max) return;
+      if (!this.held.has(id)) this.bySession.delete(id);
+    }
   }
 
   /** A copy, so React sees a new object when it changed. */
@@ -116,6 +144,14 @@ export class AttachCounts {
 export const attachCounts = new AttachCounts();
 
 const bytes = (n: number) => n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : n >= 1024 ? `${(n / 1024).toFixed(1)} KB` : `${n} B`;
+
+/** The exact figures, for the line's tooltip: the line rounds bytes. */
+export function attachTitle(c: AttachCount): string {
+  const replay = c.said !== null
+    ? `replay ${c.replay} bytes of ${c.said} the runner said`
+    : `replay ${c.replay} bytes, estimated: the runner did not say`;
+  return `since ${c.since ?? 'not asked'}, from ${c.from ?? 'not said'}, ${replay}${c.done ? '' : ', still arriving'}`;
+}
 
 /** One line for the Usage pane: kind, `since` and `from`, and the replay. */
 export function attachLine(c: AttachCount): string {

@@ -473,6 +473,45 @@ describe('the attach counter of a pane (MCR-155)', () => {
     expect(lines(last())).toEqual(['new line']);
   });
 
+  it('keeps the last completed count when a since attach is let go before the runner answered, also against a late answer (review 18311)', async () => {
+    await show('gone-1');
+    ring('one\r\n')(views[0]);
+    await hide(); await parsed();
+    await show('gone-1');
+    const asked = views[views.length - 1];
+    expect(asked.since).toBe(5);
+    // Hidden before the reply; the answer comes after the view was let go
+    await hide();
+    act(() => { asked.on.start(0, 5); asked.on.data(bytes('one\r\n')); });
+    expect(counted('gone-1')).toEqual({ kind: 'fresh', since: null, from: 0, said: 5, replay: 5, done: true });
+    expect(attachCounts.get('gone-1')?.n).toBe(1);
+  });
+
+  it('keeps the last completed count when a since attach is refused, and shows none for a first attach refused (review 18311)', async () => {
+    await show('refused-1');
+    ring('one\r\n')(views[0]);
+    await hide(); await parsed();
+    vi.mocked(harnessApi.attach).mockImplementationOnce(() => Promise.reject('Runner unavailable'));
+    await show('refused-1');
+    await parsed();
+    expect(counted('refused-1')).toEqual({ kind: 'fresh', since: null, from: 0, said: 5, replay: 5, done: true });
+    vi.mocked(harnessApi.attach).mockImplementationOnce(() => Promise.reject('Runner unavailable'));
+    await show('refused-2');
+    await parsed();
+    expect(attachCounts.get('refused-2')).toBeNull();
+  });
+
+  it('keeps the count of a shown pane while 64 other sessions attach (review 18311)', async () => {
+    await show('shown-1');
+    ring('one\r\n')(views[0]);
+    for (let i = 0; i < 64; i++) {
+      const other = attachCounts.begin(null);
+      other.start(0, 1, 0);
+      attachCounts.publish(`other-${i}`, other);
+    }
+    expect(counted('shown-1')).toMatchObject({ kind: 'fresh', from: 0, replay: 5 });
+  });
+
   it('marks the replay as not said by a runner before MCR-155, and estimates it from the first burst', async () => {
     let now = 0;
     vi.spyOn(performance, 'now').mockImplementation(() => now);
