@@ -3157,8 +3157,9 @@ const STATE_FILE: &str = "harness-state.json";
 /// 3: plan first (MCR-318; reviews of 6fa0edb and 1977b84, 5). An earlier
 /// build counts a report of kind `plan` against the session's own report
 /// limit, cannot read a pinned profile that has `permissions.start`, and
-/// writes the file back without `Tracked::planning`, `Attention::plan` and
-/// a report's `approved` and `toolUse`.
+/// writes the file back without `Tracked::planning`, `Attention::plan`,
+/// `Attention::ahead` and a report's `approved`. (A plan's call id is in
+/// no file: `Report::tool_use` is kept in memory only.)
 const STORE_SCHEMA: u32 = 3;
 
 /// How a notice starts its reason when the file could not be opened at all.
