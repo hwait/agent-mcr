@@ -268,6 +268,10 @@ pub fn run_from(
             ]);
             #[cfg(unix)]
             confine(&mut config);
+            #[cfg(test)]
+            if let Some(hook) = tests::BEFORE_SCAN.with(|hook| hook.borrow_mut().take()) {
+                hook(deadline)
+            }
             let found = capture_git(config, deadline, 64 * 1024)?;
             match found.status.code() {
                 Some(0) => {
@@ -1018,6 +1022,9 @@ pub mod tests {
         /// Runs once, after the call took its deadline and before it looks
         /// up the Git program, as a thread descheduled there would.
         pub static BEFORE_RESOLVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+        /// Runs once, right before the guard's first configuration scan,
+        /// with the call's deadline, as a thread descheduled there would.
+        pub static BEFORE_SCAN: std::cell::RefCell<Option<Scan>> = const { std::cell::RefCell::new(None) };
         /// Each process `capture` started on this thread, in order: its
         /// program and the time it had left, read right before its spawn.
         pub static BUDGETS: std::cell::RefCell<Vec<(std::ffi::OsString, Duration)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1039,6 +1046,9 @@ pub mod tests {
         /// asking `xcode-select`.
         pub static SELECTED: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     }
+
+    /// A `BEFORE_SCAN` hook, given the call's deadline.
+    pub type Scan = Box<dyn FnOnce(Instant)>;
 
     const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -1834,6 +1844,42 @@ pub mod tests {
         ok(run(&repo, &["rev-parse", "HEAD"], TIMEOUT, 4096).unwrap());
         let events = std::fs::read_to_string(&trace).unwrap();
         assert!(events.contains("\"event\":\"cmd_name\",") && events.contains("\"name\":\"config\""), "{events}");
+    }
+
+    /// MCR-204 with MCR-243: the guard's configuration scan takes the
+    /// call's one deadline, so a scan reached after it starts no Git. The
+    /// version read of a `worktree add` goes through the same start point.
+    #[test]
+    fn a_config_scan_after_the_deadline_starts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        committed(&repo, &[("file", "text")]);
+        let trace = repo.join("trace");
+        let _env = test_env(vec![("GIT_TRACE2_EVENT", trace.clone())]);
+        let late = |deadline: Instant| thread::sleep(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(10));
+        for args in [&["rev-parse", "HEAD"][..], &["worktree", "list"]] {
+            BEFORE_SCAN.with(|hook| *hook.borrow_mut() = Some(Box::new(late)));
+            BUDGETS.with(|budgets| budgets.borrow_mut().clear());
+            let error = run(&repo, args, Duration::from_secs(2), 4096).unwrap_err();
+            // No spawn of Git got past `capture`'s check (a Git killed at
+            // once may write no trace).
+            let started: Vec<_> = BUDGETS.with(|budgets| budgets.borrow().clone());
+            assert!(
+                started.iter().all(|(program, _)| Path::new(program).file_stem() != Some(OsStr::new("git"))),
+                "{args:?}: {started:?}"
+            );
+            assert!(BEFORE_SCAN.with(|hook| hook.borrow().is_none()), "{args:?}: the scan was not reached");
+            assert!(matches!(&error, Error::Other(error) if error.kind() == io::ErrorKind::TimedOut), "{args:?}: {error}");
+            assert!(!trace.exists(), "{args:?}: a Git started: {}", std::fs::read_to_string(&trace).unwrap());
+        }
+        // The control: in time, the scan and the operation start.
+        BUDGETS.with(|budgets| budgets.borrow_mut().clear());
+        BEFORE_SCAN.with(|hook| *hook.borrow_mut() = Some(Box::new(|_| ())));
+        ok(run(&repo, &["rev-parse", "HEAD"], TIMEOUT, 4096).unwrap());
+        let events = std::fs::read_to_string(&trace).unwrap();
+        assert!(events.contains("\"name\":\"config\"") && events.contains("\"name\":\"rev-parse\""), "{events}");
+        let started = BUDGETS.with(|budgets| budgets.borrow().iter().filter(|(program, _)| Path::new(program).file_stem() == Some(OsStr::new("git"))).count());
+        assert_eq!(started, 2, "the control's scan and operation");
     }
 
     #[test]
