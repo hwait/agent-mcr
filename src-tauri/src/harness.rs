@@ -1712,7 +1712,8 @@ struct Store {
     /// Whether the image of the last `write` is on disk: true after a
     /// successful or skipped write, false after a failed one, in a `frozen`
     /// run, and before the first write of a run. Read under the store lock
-    /// (MCR-293, "published means written")
+    /// (MCR-293, "published means written"). Assumes one service per state
+    /// folder: a second writer of the file makes it wrong (MCR-385)
     #[serde(skip)]
     #[cfg_attr(not(test), allow(dead_code))]
     on_disk: bool,
@@ -17460,7 +17461,8 @@ mod tests {
     /// MCR-335: an update that leaves the store's image as last written
     /// writes no file, and still raises `version` and wakes a waiter. Every
     /// write renames a new file into place, so the file's inode tells a
-    /// write. The waiter says it is ready under the store guard, so the
+    /// write; sentinel bytes at the temporary file's path tell a temporary
+    /// file written without a rename (review 18613, 2). The waiter says it is ready under the store guard, so the
     /// update can only come once it waits. `wait_for` looks once more when
     /// its time is up, so the test asserts that the waiter returned long
     /// before that: only a notification ends its wait in time.
@@ -17476,6 +17478,8 @@ mod tests {
         h.update(|s| s.outside_supervisors = true);
         let first = inode();
         assert_eq!(writes(), 1);
+        let tmp = dir.join("harness-state.json.tmp");
+        std::fs::write(&tmp, b"sentinel").unwrap();
         let seen = lock(&h.store).version;
         let (ready, waiting) = std::sync::mpsc::channel();
         std::thread::scope(|s| {
@@ -17495,6 +17499,7 @@ mod tests {
             assert!(updated.elapsed() < Duration::from_secs(20), "woken by the update, not by the time limit");
         });
         assert_eq!((inode(), writes()), (first, 1), "no file was written");
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"sentinel", "no temporary file was written");
         assert!(lock(&h.store).on_disk, "a skipped write counts as on disk");
         // A change is a new file again
         h.update(|s| s.outside_supervisors = false);
@@ -17505,9 +17510,11 @@ mod tests {
 
     /// MCR-335: a change is on disk when `update` returns, also a change that
     /// only `trim` makes after the closure (a note that expired since the
-    /// last write): the image is serialised after `trim`. The note's expiry
-    /// is set in the past on the locked store, not through `update`, so no
-    /// clock decides the steps. `read_store` keeps an expired note, so a
+    /// last write): the image is serialised after `trim`. The final update
+    /// starts from a clean baseline (review 18613, 3): an expired note is put
+    /// in under the store guard and written by the real `write`, so the file
+    /// and `Store.written` both hold it, and only `trim` changes the image.
+    /// No clock decides the steps. `read_store` keeps an expired note, so a
     /// reopen tells whether the file still holds it.
     #[test]
     fn a_changed_store_is_on_disk_when_the_update_returns() {
@@ -17519,11 +17526,17 @@ mod tests {
         // Unchanged while the note lasts: nothing written
         h.update(|_| ());
         assert_eq!(h.control(&json!({"op": "stats"})).unwrap()["stats"]["store"]["writes"], 1);
-        lock(&h.store).notes.get_mut("n").unwrap().expires = 1;
-        // The closure changes nothing; `trim` drops the note, and that is written
+        {
+            let mut store = lock(&h.store);
+            store.notes.insert("old".into(), Note { id: "old".into(), text: "t".into(), expires: 1, ..Note::default() });
+            h.write(&mut store);
+            assert!(store.on_disk);
+        }
+        assert_eq!(notes(), 2, "the file and the baseline hold the expired note");
+        // The closure changes nothing; `trim` drops the expired note, and that is written
         h.update(|_| ());
-        assert!(lock(&h.store).notes.is_empty() && lock(&h.store).on_disk);
-        assert_eq!(notes(), 0);
+        assert!(!lock(&h.store).notes.contains_key("old") && lock(&h.store).on_disk);
+        assert_eq!(notes(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
