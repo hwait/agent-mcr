@@ -1211,8 +1211,8 @@ pub fn replay_from(total: u64, held: usize, since: Option<u64>) -> (u64, usize) 
 }
 
 /// A session's scrollback bytes (what a new view would be replayed). The
-/// runner's reply says how many follow (`len`, in every runner since the
-/// first): fewer, more, or no length is an error and never a screen
+/// runner's reply says how many follow (`len`, since the op came in
+/// 29c8694): fewer, more, or no length is an error and never a screen
 /// (MCR-362). A screen cut short can show an empty input box where the
 /// operator has a line, and callers decide typing and holds on it (MCR-85).
 pub fn snapshot(socket: &Path, id: &str) -> Result<Vec<u8>, String> {
@@ -1985,8 +1985,8 @@ mod tests {
         let replay = read_until(&mut late, "got hello runner");
         assert!(replay.contains("ready"));
 
-        // The runner's own snapshot reply (its header unchanged since the first
-        // runner, so also an N-1 runner's) passes the length check whole (MCR-362)
+        // The runner's own snapshot reply (its header unchanged since the op
+        // came in 29c8694, so also an N-1 runner's) passes the length check whole (MCR-362)
         let shot = String::from_utf8(snapshot(&socket, "t1").unwrap()).unwrap();
         assert!(shot.contains("ready") && shot.contains("got hello runner"), "{shot:?}");
 
