@@ -397,6 +397,14 @@ impl Launch<'_> {
         }
     }
 
+    /// The agent starts in plan mode: by `plan_first`, or by a profile
+    /// whose own mode is plan. What `Tracked.planning` begins as, so a
+    /// restart before the first hook that names a mode goes by the start
+    /// that was (review of 4e6c87d, 2)
+    pub fn starts_in_plan(&self) -> bool {
+        adapter(self.profile).expresses().plan_first && self.claude_mode() == "plan"
+    }
+
     /// A root applies to this Claude session: it starts in auto, or with
     /// `plan_first` in plan with the root's allow rules and folder trust
     /// already in place for the mode the operator chooses after the plan

@@ -2283,9 +2283,11 @@ impl Store {
     /// is written inside `apply_hook`, which is pure and runs with the
     /// store locked, and `random_id` opens a file (review of 1d53d87, 6).
     /// It names a row; nothing is granted by knowing it. The count makes
-    /// each one of this process differ, also from a row that is gone, so a
-    /// reader's `since` does not come to mean a later plan (review of
-    /// a4a325a, 6); the time sets them apart from an earlier process's
+    /// the input of each one of this process differ, also from a row that
+    /// is gone (review of a4a325a, 6), and the time sets them apart from an
+    /// earlier process's. The id is 40 bits of a hash and is compared with
+    /// the rows kept only: by a collision, which was never seen, a reader's
+    /// `since` could name a later plan, as with any report's id
     fn plan_id(&mut self, session: &str) -> String {
         use std::hash::{Hash, Hasher};
         let now = now_ms();
@@ -4011,7 +4013,8 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
                 // another prompt: one that followed a plan the operator
                 // declined with no hook in between (review of 6fa0edb)
                 // Either way the mark is a prompt's and the session waits: the rule decides the words only
-                let plan = tracked.attention.as_ref().is_some_and(|a| a.kind == "permission" && a.plan) && said.as_ref().is_some_and(|m| names_plan(m));
+                // The whole notice is asked, not what `text` keeps of a long one (review of 4e6c87d, 6)
+                let plan = tracked.attention.as_ref().is_some_and(|a| a.kind == "permission" && a.plan) && payload["message"].as_str().is_some_and(names_plan);
                 let message = if plan { PLAN_ASKS.into() } else { said.unwrap_or_else(|| "The agent is waiting for your answer".into()) };
                 keep_behind_prompt(tracked, &open);
                 tracked.attention = Some(Attention { kind: "permission".into(), text: message, since: now_ms(), plan, ..Attention::default() });
@@ -5118,9 +5121,12 @@ impl Harness {
         // bare session the operator starts by hand with nothing to do yet:
         // that one explores. Never the root Supervisor, which acts on the
         // operator's requests, and never an executor given its task
+        // Nor a profile whose tools leave the plan tool out: in plan mode it
+        // could not present its plan (review of 4e6c87d, 1)
         let plan_first = agent.expresses().plan_first
             && !supervisor
             && install.is_none()
+            && chosen.as_ref().is_none_or(|c| c.profile.presents_plans())
             && match req["plan"].as_bool() {
                 Some(asked) => asked,
                 None => resume.is_none() && match &chosen {
@@ -5150,6 +5156,8 @@ impl Harness {
             network_off_checked,
             memory,
         };
+        // What the session's plan bit begins as: the mode this start is in
+        let planning = install.is_none() && launch.starts_in_plan();
         let (argv, mut spawn_env) = match install {
             Some(id) => crate::agent_install::launch(id)?,
             None => {
@@ -5275,7 +5283,7 @@ impl Harness {
                     worktree,
                     agent_profile: chosen.as_ref().map(|c| c.reference()),
                     effective_mode,
-                    planning: plan_first,
+                    planning,
                     ..Tracked::default()
                 },
             );

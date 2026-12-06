@@ -33,6 +33,8 @@ export interface Tracked {
   since: number; precise: boolean; agentSession: string | null;
   /** The agent profile it was launched with (MCR-126); absent for a bare launch */
   agentProfile?: { id: string } | null;
+  /** It started in plan mode, or last reported that mode (MCR-318); absent when not */
+  planning?: boolean;
   /** The agent has reported through a hook: with `precise`, the state is the hooks' word */
   hooked?: boolean; attention: Attention | null; lastMessage: string | null;
   /** When its last turn ended with `lastMessage` */

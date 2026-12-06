@@ -1415,8 +1415,9 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                 const installStrip = !parked && h.meta.install
                   ? <InstallRun session={h} onStart={target ? () => startAgain(target) : undefined} onInstalled={() => setInstalled(n => n + 1)}/>
                   : null;
-                // The backstop: an agent that ended at once because its program was not found
-                const again: MissingStart | null = h.missingAgent ? { agent: h.missingAgent, profile: h.harness?.agentProfile?.id ?? h.missingAgent, cwd: h.cwd, resume: '' } : null;
+                // The backstop: an agent that ended at once because its program was not found. The start after it is
+                // in plan mode or not as that one was (`planning`: it ended before it could report another mode)
+                const again: MissingStart | null = h.missingAgent ? { agent: h.missingAgent, profile: h.harness?.agentProfile?.id ?? h.missingAgent, cwd: h.cwd, resume: '', plan: !!h.harness?.planning } : null;
                 const ended = !parked && h.exit && again
                   ? <AgentInstall agent={again.agent} why="ended" code={h.exit.code} folder={tildePath(h.cwd, status?.home ?? '')} cwd={h.cwd} installing={installing}
                     onInstall={id => void runInstall(id, again)} onStart={() => startAgain(again)} onStartAnyway={() => startAgain(again, false)}/>

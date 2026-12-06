@@ -433,12 +433,19 @@ mod tests {
             let plain = Launch { plan_first: false, ..launch };
             let mode = if root.is_some() { "auto" } else { "acceptEdits" };
             assert_eq!(&windows_args(&plain).unwrap()[1..3], ["--permission-mode", mode]);
+            // What the session's plan bit begins as
+            assert!(launch.starts_in_plan() && !plain.starts_in_plan());
         }
         // A profile whose mode is plan already says nothing new
         let custom = crate::profiles::parse("id = \"custom@mode\"\nversion = 1\nrole = \"custom\"\nadapter = \"claude\"\n[permissions]\nmode = \"plan\"\nstart = \"plan\"", crate::profiles::Origin::Operator).unwrap();
         let launch = Launch { profile: "claude", agent: Some(&custom), auto_root: Some("~/work"), plan_first: true, settings: "claude-hooks.json", ..Default::default() };
         assert!(!launch.claude_uses_auto());
         assert_eq!(launch.effective_mode(&[]).unwrap(), "plan (at start, profile mode kept under root ~/work)");
+        // Its mode alone starts it in plan, and the plan bit says so from
+        // the start (review of 4e6c87d, 2); another agent never is
+        let by_mode = Launch { plan_first: false, ..launch };
+        assert!(by_mode.starts_in_plan() && windows_args(&by_mode).unwrap()[1..3] == ["--permission-mode", "plan"]);
+        assert!(!Launch { profile: "codex", plan_first: true, ..Default::default() }.starts_in_plan());
     }
 
     #[test]

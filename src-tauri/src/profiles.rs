@@ -383,6 +383,14 @@ impl AgentProfile {
         self.permissions.start.as_deref() == Some("plan")
     }
 
+    /// Its tools let it present a plan: the plan tool is neither left out
+    /// of a tool list nor denied. Without it a session in plan mode has no
+    /// way to show its plan and leave the mode (review of 4e6c87d, 1)
+    pub fn presents_plans(&self) -> bool {
+        let tool = crate::harness::PLAN_TOOL;
+        self.tools.only.as_ref().is_none_or(|only| only.iter().any(|t| t == tool)) && !self.tools.deny.iter().any(|t| t == tool)
+    }
+
     /// Pushes and merges its own track's work (MCR-136)
     pub fn delivers(&self) -> bool {
         self.permissions.push == Push::Delivery
@@ -777,6 +785,7 @@ pub fn check(p: &AgentProfile, origin: Origin) -> Result<(), String> {
     }
     match p.permissions.start.as_deref() {
         None => {}
+        Some("plan") if can.plan_first && !p.presents_plans() => return Err(format!("permissions.start: plan needs the tool {}, which tools.only leaves out or tools.deny denies", crate::harness::PLAN_TOOL)),
         Some("plan") if can.plan_first => {}
         Some("plan") => return Err(format!("permissions.start: {} cannot start in plan mode apart from its mode", p.adapter)),
         Some(_) => return Err("permissions.start: only plan, or leave it out".into()),
@@ -1157,6 +1166,11 @@ pub fn lower_of(asked: &Launchable, caller: &AgentProfile) -> Result<(Launchable
             p.tools.only = Some(narrowed);
         }
     }
+    // Your limits stand; a plan it could not present is not asked of it (review of 4e6c87d, 1)
+    if p.plans_first() && !p.presents_plans() {
+        notes.push(format!("permissions.start is dropped: with your tool limits it has no {} to present a plan with, so it starts in its mode", crate::harness::PLAN_TOOL));
+        p.permissions.start = None;
+    }
     let min = |a: Option<u64>, b: Option<u64>| match (a, b) {
         (Some(x), Some(y)) => Some(x.min(y)),
         (x, None) => x,
@@ -1470,6 +1484,11 @@ mod tests {
         for start in ["auto", "acceptEdits", "manual", ""] {
             assert!(refused(&with("claude", "acceptEdits", start)).contains("permissions.start: only plan"), "{start}");
         }
+        // A profile that plans first has the tool that presents a plan (review of 4e6c87d, 1)
+        for tools in ["[tools]\nonly = [\"Read\", \"Grep\"]\n", "[tools]\ndeny = [\"ExitPlanMode\"]\n"] {
+            assert!(refused(&format!("{}{tools}", with("claude", "acceptEdits", "plan"))).contains("permissions.start: plan needs the tool ExitPlanMode"), "{tools}");
+        }
+        assert!(parse(&format!("{}[tools]\nonly = [\"Read\", \"ExitPlanMode\"]\n", with("claude", "acceptEdits", "plan")), Origin::Operator).unwrap().plans_first());
         // Qwen Code has a plan mode, and Codex a read-only sandbox, but neither starts in plan apart from its mode
         for (adapter, mode) in [("qwen", "auto-edit"), ("codex", "workspace-write")] {
             assert!(refused(&with(adapter, mode, "plan")).contains("permissions.start"), "{adapter}");
@@ -2398,6 +2417,18 @@ mod tests {
         assert!(lower_of(&get("lead@codex"), &only).unwrap_err().contains("cannot take"));
         let (low, _) = lower_of(&get("implementer@claude-opus"), &only).unwrap();
         assert_eq!(low.profile.tools.only, Some(vec!["Read".to_string(), "Grep".to_string()]));
+        // A lead below such a creator keeps the creator's list, and with no
+        // plan tool in it is not started in plan, where it could present
+        // nothing (MCR-318; review of 4e6c87d, 1). It is told so
+        let (low, notes) = lower_of(&get("lead@claude-opus"), &only).unwrap();
+        assert_eq!((low.profile.tools.only.clone(), low.profile.plans_first()), (Some(vec!["Read".to_string(), "Grep".to_string()]), false));
+        assert!(notes.iter().any(|n| n.contains("permissions.start is dropped") && n.contains("ExitPlanMode")), "{notes:?}");
+        assert_eq!(parse(&low.text, Origin::Operator).unwrap(), low.profile);
+        // With the plan tool in the creator's list, or denied by the creator
+        only.tools.only = Some(vec!["Read".into(), "ExitPlanMode".into()]);
+        assert!(lower_of(&get("lead@claude-opus"), &only).unwrap().0.profile.plans_first());
+        only.tools.deny.push("ExitPlanMode".into());
+        assert!(!lower_of(&get("lead@claude-opus"), &only).unwrap().0.profile.plans_first());
     }
 
     #[test]

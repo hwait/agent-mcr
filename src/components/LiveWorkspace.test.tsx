@@ -1733,4 +1733,20 @@ describe('a missing agent (MCR-281)', () => {
     await act(async () => byText('Install for me').click()); await flush();
     expect(harnessApi.install).toHaveBeenCalledWith('claude-native', '/Users/me', 120, 32);
   });
+
+  it('starts again after such an end in plan mode or not, as the ended session was started (MCR-318)', async () => {
+    for (const planning of [true, false]) {
+      vi.mocked(harnessApi.spawn).mockClear();
+      vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: false, check: without });
+      const ended = { ...running, harness: { ...running.harness!, ...(planning ? { planning } : {}) }, exit: { code: 127, signal: null, at: 900 }, missingAgent: 'claude' };
+      vi.mocked(harnessApi.list).mockResolvedValue([running]);
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+      await act(async () => rows().find(r => r.textContent?.includes('Fixing tests'))!.querySelector('button')!.click()); await flush();
+      vi.mocked(harnessApi.list).mockResolvedValue([ended]);
+      await focus();
+      await act(async () => byText('Start anyway').click()); await flush();
+      expect(harnessApi.spawn).toHaveBeenLastCalledWith('claude', '/work/repo', 120, 32, undefined, undefined, planning);
+      await act(async () => root.render(<></>));
+    }
+  });
 });
