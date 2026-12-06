@@ -129,6 +129,12 @@ impl Perf {
         site.changed += u64::from(changed);
     }
 
+    /// The site table held, as a `stats` reader holds it while it answers
+    #[cfg(test)]
+    pub(crate) fn hold_sites(&self) -> std::sync::MutexGuard<'_, BTreeMap<u32, Site>> {
+        lock(&self.sites)
+    }
+
     /// Starts the record of `step`s.
     #[cfg(test)]
     pub(crate) fn observe(&self) {

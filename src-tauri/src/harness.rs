@@ -16464,4 +16464,67 @@ mod tests {
         assert_eq!(h.perf.steps_of(updater), ["notified", "counting"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// MCR-330 review 18372 and the bar of 18373: the waiter itself shows
+    /// that it was woken, and could take the store, while the update's
+    /// counting was still blocked on the site table, as a `stats` reader
+    /// would block it. The test holds the site table; the waiter says it is
+    /// ready from its first look under the store guard (the old version), so
+    /// the update can only come once it waits in `wait_for`; the update then
+    /// blocks in the counting. When the waiter sees the new version it reads
+    /// `released`, which the test sets only just before it lets the site
+    /// table go, and records whether that was still false. The marker test
+    /// above rejects M1 to M3 of 18373 whatever the scheduling; this one also
+    /// rejects M4 (the real `notify_all` after the counting) and M5 (the
+    /// store guard dropped after the counting), and M1 and M2.
+    ///
+    /// Accepted residual (18373): this test can pass wrongly only if the
+    /// waiter wakes without a notification while the site lock is held: a
+    /// spurious condvar wake, or the test thread paused for longer than the
+    /// waiter's timeout. The marker test does not have that weakness for M1
+    /// to M3.
+    #[test]
+    fn a_waiter_wakes_while_the_counting_is_blocked() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let dir = state_dir(None);
+        let h = Harness::open(&dir);
+        let seen = lock(&h.store).version;
+        let released = AtomicBool::new(false);
+        let finished = AtomicBool::new(false);
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let (woke, record) = std::sync::mpsc::channel();
+        let sites = h.perf.hold_sites();
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| {
+                let mut first = Some(ready);
+                // Far longer than the test: only a notification can end this wait in time
+                h.wait_for(Duration::from_secs(300), |store| {
+                    if let Some(ready) = first.take() {
+                        assert_eq!(store.version, seen, "the first look finds the old version");
+                        ready.send(()).unwrap();
+                    }
+                    (store.version != seen).then(|| {
+                        let blocked = !released.load(SeqCst);
+                        let _ = woke.send(blocked);
+                        blocked
+                    })
+                })
+            });
+            waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+            let updater = s.spawn(|| {
+                h.update(|_| ());
+                finished.store(true, SeqCst);
+            });
+            let recorded = record.recv_timeout(Duration::from_secs(10));
+            let finished_before = finished.load(SeqCst);
+            released.store(true, SeqCst);
+            drop(sites);
+            updater.join().unwrap();
+            let returned = waiter.join().unwrap();
+            assert_eq!(recorded, Ok(true), "the waiter woke and took the store while the counting was blocked");
+            assert_eq!(returned, Some(true));
+            assert!(!finished_before, "the update had not finished before the site table was released");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
