@@ -257,6 +257,8 @@ export interface Report {
   kind: 'needs_human' | 'done' | 'status' | 'plan';
   /** A plan: when the agent said it went through, which is the person's approval in the terminal */
   approved?: number;
+  /** A plan: its session stands at the plan dialog with this plan, as the board said with the row */
+  asked?: boolean;
   /** The session it worked for when it reported (id) */
   supervisor?: string;
   /** On a status report of a supervising session */

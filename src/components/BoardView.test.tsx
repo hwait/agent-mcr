@@ -71,7 +71,7 @@ describe('Board view', () => {
     vi.mocked(harnessApi.board).mockResolvedValue({ ...board, reports: [
       { id: 'p0', session: 'gone', name: 'Old one', cwd: '/Users/me/repo', kind: 'plan', text: 'Short plan', created: 1, approved: 2 },
       { id: 'r1', session: 's1', name: 'Fixing tests', cwd: '/Users/me/repo', kind: 'done', text: 'Tests pass', created: 2 },
-      { id: 'p1', session: 's1', name: 'Fixing tests', cwd: '/Users/me/repo', kind: 'plan', text: long, created: 3 },
+      { id: 'p1', session: 's1', name: 'Fixing tests', cwd: '/Users/me/repo', kind: 'plan', text: long, created: 3, asked: true },
     ] });
     const onOpen = vi.fn();
     await act(async () => renderBoard(onOpen)); await flush();
@@ -99,9 +99,10 @@ describe('Board view', () => {
     expect(rows().map(li => li.className)).toEqual(['open plan', 'plan']);
   });
 
-  it('does not show a plan as the one to answer while its session stands at another prompt (MCR-318)', async () => {
-    // The operator declined the plan, and the session now asks to run a tool
-    vi.mocked(harnessApi.list).mockResolvedValue([{ ...session, harness: { ...session.harness!, attention: { kind: 'permission', text: 'Claude needs your permission to use Read', since: 2 } } }]);
+  it('shows a plan as the one to answer only when the board says so with the row (MCR-318)', async () => {
+    // The board was read with the declined plan, and the session list a moment later, at its next plan's
+    // dialog: the text here is not the plan that waits
+    vi.mocked(harnessApi.list).mockResolvedValue([{ ...session, harness: { ...session.harness!, attention: { kind: 'permission', text: 'It asks you to approve its plan', since: 2, plan: true } } }]);
     vi.mocked(harnessApi.board).mockResolvedValue({ ...board, reports: [{ id: 'p1', session: 's1', name: 'Fixing tests', cwd: '/Users/me/repo', kind: 'plan', text: 'Declined plan', created: 1 }] });
     await act(async () => renderBoard()); await flush();
     const row = host.querySelector('section[aria-label="Reports"] li')!;

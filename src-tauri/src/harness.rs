@@ -1176,6 +1176,13 @@ pub struct Attention {
     /// text, says so; an earlier build reads the mark as any prompt's
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plan: bool,
+    /// The mark was set at the plan tool's start, ahead of the dialog, and
+    /// the agent has not yet said that it asks (MCR-318; review of
+    /// a4a325a, 1). D6 holds from here on. A key the operator presses is
+    /// not yet taken for an answer: it starts a line, as before this mark
+    /// was known, and the screen ends the hold of one that was an answer
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ahead: bool,
 }
 
 /// A notice or a task the harness typed into a session, waiting for the
@@ -1656,6 +1663,9 @@ struct Store {
     /// Sessions being ended to start again: their exit is not an abandonment
     #[serde(skip)]
     restarting: BTreeSet<String>,
+    /// How many plan reports this process wrote: a part of their ids (`plan_id`)
+    #[serde(skip)]
+    plan_seq: u64,
     /// Who asked whom, by question id, apart from `messages` (MCR-291,
     /// review 17936): the correlated wait checks a reply's sender against
     /// it after `trim` removed the question, and a restart moves it along.
@@ -2209,20 +2219,23 @@ impl Store {
     /// session. Text that looks like a credential is not kept (`withheld`:
     /// the hook process found that in the whole text), and no plan's text
     /// is written to disk (`saved`)
-    fn plan_report(&mut self, session: &str, plan: Option<&str>, withheld: bool, tool_use: Option<&str>) {
+    fn plan_report(&mut self, session: &str, plan: Option<&str>, withheld: bool, cut: bool, tool_use: Option<&str>) {
+        let id = self.plan_id(session);
         let Some(tracked) = self.sessions.get(session) else { return };
         let clean: String = plan.unwrap_or("").trim().chars().map(|c| if c == '\t' { ' ' } else { c }).filter(|c| !c.is_control() || *c == '\n').collect();
+        // `cut`: the hook process left some of it out. Said by the one that
+        // cut, since what is counted here is what remained (review of a4a325a, 5)
         let text = if withheld || crate::secret_shape::looks_secret(&clean) {
             PLAN_WITHHELD.to_string()
         } else if clean.is_empty() {
             PLAN_UNREAD.to_string()
-        } else if clean.chars().count() > MAX_PLAN {
+        } else if cut || clean.chars().count() > MAX_PLAN {
             clean.chars().take(MAX_PLAN).chain(PLAN_CUT.chars()).collect()
         } else {
             clean
         };
         let report = Report {
-            id: self.plan_id(session),
+            id,
             session: session.into(),
             name: label(tracked),
             cwd: tracked.cwd.clone(),
@@ -2242,19 +2255,21 @@ impl Store {
     /// An id for a plan's report, made without a random source: the report
     /// is written inside `apply_hook`, which is pure and runs with the
     /// store locked, and `random_id` opens a file (review of 1d53d87, 6).
-    /// It names a row; nothing is granted by knowing it
-    fn plan_id(&self, session: &str) -> String {
+    /// It names a row; nothing is granted by knowing it. The count makes
+    /// each one of this process differ, also from a row that is gone, so a
+    /// reader's `since` does not come to mean a later plan (review of
+    /// a4a325a, 6); the time sets them apart from an earlier process's
+    fn plan_id(&mut self, session: &str) -> String {
         use std::hash::{Hash, Hasher};
         let now = now_ms();
-        let mut nonce = self.reports.len() as u64;
         loop {
+            self.plan_seq += 1;
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            (session, now, nonce).hash(&mut hasher);
+            (session, now, self.plan_seq).hash(&mut hasher);
             let id = format!("r{:010x}", hasher.finish() & 0xff_ffff_ffff);
             if !self.reports.iter().any(|r| r.id == id) {
                 return id;
             }
-            nonce += 1;
         }
     }
 
@@ -2332,7 +2347,20 @@ impl Store {
                 shown
             })
             .collect();
-        json!({ "reports": self.board_reports(), "notes": notes })
+        // Whether a plan is the one asked now comes with its row, from the
+        // same moment as its text (review of a4a325a, 4)
+        let reports: Vec<Value> = self
+            .board_reports()
+            .into_iter()
+            .map(|r| {
+                let mut row = json!(r);
+                if r.kind == "plan" && self.plan_asked(r) {
+                    row["asked"] = json!(true);
+                }
+                row
+            })
+            .collect();
+        json!({ "reports": reports, "notes": notes })
     }
 
     /// Notes this session has not read yet.
@@ -3682,6 +3710,18 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
     // A hook that arrives after the end changes nothing: no mark, no state, no task typed
     let Some(tracked) = store.sessions.get_mut(session).filter(|t| t.state != ENDED) else { return false };
     let text = |v: &Value| v.as_str().map(|s| s.chars().take(MAX_TEXT).collect::<String>());
+    // A tool's start is asked of Claude for its plan tool alone (MCR-318),
+    // and is taken only as that: the foreground's, in the session's own
+    // conversation, of an agent the harness asks for it. Any other, and one
+    // whose input could not be read, says nothing at all: it is no sign
+    // that the session reports (`hooked`), binds no conversation and ends
+    // no subagent's dialog (review of a4a325a, 2 and 3)
+    if event == "PreToolUse" {
+        let child = payload["agent_id"].as_str().is_some_and(|a| !a.is_empty());
+        if payload["tool_name"].as_str() != Some(PLAN_TOOL) || child || foreign.is_some() || !adapter(&tracked.profile).expresses().plan_first {
+            return false;
+        }
+    }
     // Codex's own hooks (MCR-74), which run once the person trusted them. They
     // arrive under one name; which hook it was is in the payload
     let event = if event == crate::agents::CODEX_HOOK {
@@ -3924,16 +3964,13 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
         // The plan dialog is about to open (MCR-318): a prompt only the
         // operator answers (D6), so the session waits as at any other. The
         // plan goes to the Board as a report; the mark has fixed text
+        // The plan tool's start (the check is at the top): the dialog follows
         "PreToolUse" => {
-            // Only of an agent the harness asks for it (Claude's matcher)
-            if payload["tool_name"].as_str() != Some(PLAN_TOOL) || !adapter(&tracked.profile).expresses().plan_first {
-                return false;
-            }
             tracked.precise = true;
             keep_behind_prompt(tracked, &open);
-            tracked.attention = Some(Attention { kind: "permission".into(), text: PLAN_ASKS.into(), since: now_ms(), plan: true, ..Attention::default() });
+            tracked.attention = Some(Attention { kind: "permission".into(), text: PLAN_ASKS.into(), since: now_ms(), plan: true, ahead: true, ..Attention::default() });
             store.set_state(session, "waiting");
-            store.plan_report(session, payload["plan"].as_str(), payload["plan_withheld"] == true, call_id(&payload["tool_use_id"]));
+            store.plan_report(session, payload["plan"].as_str(), payload["plan_withheld"] == true, payload["plan_cut"] == true, call_id(&payload["tool_use_id"]));
             false
         }
         "Notification" => {
@@ -7287,7 +7324,8 @@ impl Harness {
                 // question (often without Enter) and starts no line. The app
                 // cannot know that; it says so again when the person types on
                 // A subagent's dialog is not in the foreground's box: the keys there start a line (MCR-285 review 18027, 2)
-                let asks = |t: &Tracked| t.attention.as_ref().is_some_and(|a| a.kind == "permission" && !a.child);
+                // Nor is a dialog there yet for a mark set ahead of it (MCR-318)
+                let asks = |t: &Tracked| t.attention.as_ref().is_some_and(|a| a.kind == "permission" && !a.child && !a.ahead);
                 let draft = req["draft"].as_bool().unwrap_or(false) && !lock(&self.store).sessions.get(id).is_some_and(|t| !t.draft && asks(t));
                 // Keep the legacy app's key count working for holds it starts.
                 // None belongs to holds no app can clear by counting keys.
@@ -8578,6 +8616,7 @@ fn trim_hook(event: &str, payload: &mut Value) {
     // Only what is put there below is a plan
     obj.remove("plan");
     obj.remove("plan_withheld");
+    obj.remove("plan_cut");
     // Of the plan tool, the plan: what the agent wrote for the operator to
     // read (MCR-318), cut short. Claude Code fills it in from its plan file;
     // no path the payload names is read here. The whole text is looked at
@@ -8588,8 +8627,14 @@ fn trim_hook(event: &str, payload: &mut Value) {
             if crate::secret_shape::looks_secret(plan) {
                 obj.insert("plan_withheld".into(), json!(true));
             } else {
-                let cut: String = plan.chars().take(MAX_PLAN + 1).collect();
-                obj.insert("plan".into(), json!(cut));
+                // Cut after the blank ends are off, and said (`plan_cut`): the
+                // service cannot tell from what it gets (review of a4a325a, 5)
+                let plan = plan.trim();
+                let kept: String = plan.chars().take(MAX_PLAN).collect();
+                if kept.len() < plan.len() {
+                    obj.insert("plan_cut".into(), json!(true));
+                }
+                obj.insert("plan".into(), json!(kept));
             }
         }
     }
@@ -11095,7 +11140,7 @@ mod tests {
     #[test]
     fn a_plan_is_a_prompt_and_a_report_on_the_board() {
         // What leaves the hook process
-        let mut first = json!({"hook_event_name": "PreToolUse", "tool_name": "ExitPlanMode", "tool_use_id": "toolu_A", "permission_mode": "plan", "plan": "forged", "plan_withheld": true, "tool_input": {"plan": "# Plan\n\n1. Read\n2. Change", "planFilePath": "/home/x/.claude/plans/p.md", "allowedPrompts": []}});
+        let mut first = json!({"hook_event_name": "PreToolUse", "tool_name": "ExitPlanMode", "tool_use_id": "toolu_A", "permission_mode": "plan", "plan": "forged", "plan_withheld": true, "plan_cut": true, "tool_input": {"plan": "# Plan\n\n1. Read\n2. Change\n", "planFilePath": "/home/x/.claude/plans/p.md", "allowedPrompts": []}});
         trim_hook("PreToolUse", &mut first);
         assert_eq!(first, json!({"hook_event_name": "PreToolUse", "tool_name": "ExitPlanMode", "tool_use_id": "toolu_A", "permission_mode": "plan", "plan": "# Plan\n\n1. Read\n2. Change"}));
         let mut other = json!({"hook_event_name": "PreToolUse", "tool_name": "Bash", "plan": "forged", "plan_withheld": true, "tool_input": {"plan": "x", "command": "rm -rf /"}});
@@ -11106,7 +11151,16 @@ mod tests {
         assert_eq!(end, json!({"hook_event_name": "PostToolUse", "tool_name": "ExitPlanMode"}));
         let mut long = json!({"tool_name": "ExitPlanMode", "tool_input": {"plan": "é".repeat(MAX_PLAN + 500)}});
         trim_hook("PreToolUse", &mut long);
-        assert_eq!(long["plan"].as_str().unwrap().chars().count(), MAX_PLAN + 1);
+        assert_eq!((long["plan"].as_str().unwrap().chars().count(), &long["plan_cut"]), (MAX_PLAN, &json!(true)));
+        // The cut is said by the one that cut: a last line after the limit
+        // is gone, and what remains is no longer than a whole plan (review
+        // of a4a325a, 5). Blank ends are not a cut
+        let mut tail = json!({"tool_name": "ExitPlanMode", "tool_input": {"plan": format!("{}\nThen delete the folder", "x".repeat(MAX_PLAN))}});
+        trim_hook("PreToolUse", &mut tail);
+        assert_eq!((tail["plan"].as_str().unwrap(), &tail["plan_cut"]), ("x".repeat(MAX_PLAN).as_str(), &json!(true)));
+        let mut blank = json!({"tool_name": "ExitPlanMode", "tool_input": {"plan": format!("  {}\n\n", "x".repeat(MAX_PLAN))}});
+        trim_hook("PreToolUse", &mut blank);
+        assert_eq!(blank, json!({"tool_name": "ExitPlanMode", "plan": "x".repeat(MAX_PLAN)}));
         let mut none = json!({"tool_name": "ExitPlanMode", "tool_input": {}});
         trim_hook("PreToolUse", &mut none);
         assert_eq!(none, json!({"tool_name": "ExitPlanMode"}));
@@ -11141,19 +11195,19 @@ mod tests {
 
         assert!(!apply_hook(&mut s, "a", "PreToolUse", &first));
         let mark = s.sessions["a"].attention.clone().unwrap();
-        assert_eq!((mark.kind.as_str(), mark.text.as_str(), mark.unsaved, mark.report), ("permission", PLAN_ASKS, false, None));
+        assert_eq!((mark.kind.as_str(), mark.text.as_str(), mark.unsaved, mark.report, mark.ahead), ("permission", PLAN_ASKS, false, None, true));
         assert_eq!((s.sessions["a"].state.as_str(), s.sessions["a"].planning), ("waiting", true));
         assert!(s.next("a", false).is_none(), "no task is typed into the plan dialog");
         let shown = plans(&s);
         assert_eq!(shown.len(), 1);
         assert_eq!((shown[0].name.as_str(), shown[0].text.as_str(), shown[0].supervisor.as_deref(), shown[0].approved), ("Lead", "# Plan\n\n1. Read\n2. Change", Some("up"), None));
-        assert_eq!(s.board()["reports"][0]["kind"], "plan");
+        assert_eq!((&s.board()["reports"][0]["kind"], &s.board()["reports"][0]["asked"]), (&json!("plan"), &json!(true)));
         // It is no report of the agent's: nothing is open, and no mark of its own
         assert!(s.open_report("a").is_none());
         // Claude's own notice of the same dialog keeps the plan's mark
         apply_hook(&mut s, "a", "Notification", &json!({"notification_type": "permission_prompt", "message": "Claude Code needs your approval for the plan"}));
         let mark = s.sessions["a"].attention.clone().unwrap();
-        assert_eq!((mark.text.as_str(), mark.plan, shown[0].tool_use.as_deref()), (PLAN_ASKS, true, Some("toolu_A")));
+        assert_eq!((mark.text.as_str(), mark.plan, mark.ahead, shown[0].tool_use.as_deref()), (PLAN_ASKS, true, false, Some("toolu_A")));
 
         // "Keep planning": the agent goes on, and its next plan replaces this one
         apply_hook(&mut s, "a", "UserPromptSubmit", &json!({"permission_mode": "plan"}));
@@ -11177,6 +11231,7 @@ mod tests {
         // own again, and the plan is not approved
         assert!(!apply_hook(&mut s, "a", "PostToolUse", &json!({"tool_name": "Read", "tool_use_id": "toolu_R", "permission_mode": "plan"})));
         assert_eq!((s.sessions["a"].state.as_str(), s.sessions["a"].attention.is_none(), plans(&s)[0].approved, open(&s, true)), ("working", true, None, 0));
+        assert!(s.board()["reports"][0]["asked"].is_null(), "the Board's row says the same");
         // The operator declined it, and the next plan came without its text
         // (review of 6fa0edb): the report is of the plan now asked, so the
         // approval that follows is not the declined one's
@@ -11240,6 +11295,45 @@ mod tests {
         apply_hook(&mut s, "a", "PreToolUse", &json!({"tool_name": "ExitPlanMode", "plan": "x".repeat(MAX_PLAN + 1)}));
         let text = plans(&s)[0].text.clone();
         assert!(text.ends_with(PLAN_CUT) && text.chars().count() == MAX_PLAN + PLAN_CUT.chars().count());
+        // What the hook process cut says so, whatever length is left of it
+        apply_hook(&mut s, "a", "PreToolUse", &tail);
+        assert_eq!(plans(&s)[0].text, format!("{}{PLAN_CUT}", "x".repeat(MAX_PLAN)));
+        apply_hook(&mut s, "a", "PreToolUse", &blank);
+        assert_eq!(plans(&s)[0].text, "x".repeat(MAX_PLAN));
+        // An id of a row that is gone does not come back for a later plan
+        let mut ids = BTreeSet::new();
+        for _ in 0..50 {
+            apply_hook(&mut s, "a", "PreToolUse", &json!({"tool_name": "ExitPlanMode", "plan": "Again"}));
+            assert!(ids.insert(plans(&s)[0].id.clone()));
+        }
+        apply_hook(&mut s, "a", "Stop", &json!({}));
+
+        // A tool's start is taken only as the foreground's plan start
+        // (review of a4a325a, 2 and 3). A subagent's does not end its open
+        // dialog, whatever tool it names
+        apply_hook(&mut s, "a", "Notification", &json!({"agent_id": "sub1", "notification_type": "permission_prompt", "message": "Allow Bash?"}));
+        assert!(s.sessions["a"].child_asks.contains("sub1") && s.sessions["a"].attention.as_ref().is_some_and(|a| a.child));
+        for tool in ["ExitPlanMode", "Bash"] {
+            assert!(!apply_hook(&mut s, "a", "PreToolUse", &json!({"agent_id": "sub1", "tool_name": tool, "plan": "A subagent's"})));
+            let t = &s.sessions["a"];
+            assert!(t.child_asks.contains("sub1") && t.attention.as_ref().is_some_and(|a| a.child && !a.plan) && t.state == "waiting", "{tool}");
+        }
+        assert_eq!(plans(&s)[0].text, "Again");
+        apply_hook(&mut s, "a", "PostToolUse", &json!({"agent_id": "sub1", "tool_name": "Bash"}));
+        assert!(s.sessions["a"].child_asks.is_empty());
+        // One the hook process could not read, as the session's first hook,
+        // is no sign that the session reports: the screen is still asked
+        // for its prompt
+        s.sessions.insert("fresh".into(), Tracked { profile: "claude".into(), state: "working".into(), ..Tracked::default() });
+        for unread in [hook_payload("PreToolUse", "{\"tool_name\": \"ExitPlanMode\", \"tool_input\": {\"plan\": \"cut"), json!({"tool_name": "Bash"}), json!({})] {
+            assert!(!apply_hook(&mut s, "fresh", "PreToolUse", &unread));
+            let t = &s.sessions["fresh"];
+            assert!(!t.hooked && !t.precise && t.attention.is_none() && t.state == "working" && t.agent_session.is_none(), "{unread}");
+        }
+        apply_hook(&mut s, "fresh", "PreToolUse", &json!({"tool_name": "ExitPlanMode", "session_id": "c1", "plan": "Its own"}));
+        assert!(s.sessions["fresh"].hooked && s.sessions["fresh"].state == "waiting");
+        s.sessions.remove("fresh");
+        s.reports.retain(|r| r.session != "fresh");
 
         // The mode is what the session's own hooks say, from the start of
         // its process on: a conversation resumed in plan still plans
@@ -11266,11 +11360,11 @@ mod tests {
         assert_eq!(serde_json::to_value(&stored).unwrap(), written);
         // To a session that lists reports the row comes without the plan's
         // text: what a tool returns is in its reader's transcript, on disk
-        assert!(plans(&s)[0].text.starts_with("xxx"));
+        assert_eq!(plans(&s)[0].text, "Again");
         let listed = s.list_reports(&json!({"kind": "plan"}), now_ms()).unwrap();
         assert_eq!((listed["reports"].as_array().unwrap().len(), listed["reports"][0]["session"].as_str(), listed["reports"][0]["text"].as_str()), (1, Some("a"), Some(PLAN_LISTED)));
-        assert!(!s.list_reports(&json!({}), now_ms()).unwrap().to_string().contains("xxx"));
-        assert_eq!(s.board()["reports"][0]["text"].as_str().map(|t| t.starts_with("xxx")), Some(true), "the operator's Board has it");
+        assert!(!s.list_reports(&json!({}), now_ms()).unwrap().to_string().contains("Again"));
+        assert_eq!(s.board()["reports"][0]["text"], "Again", "the operator's Board has it");
         assert_eq!((open(&s, true), open(&s, false)), (0, 1));
         assert!(s.list_reports(&json!({"kind": "other"}), now_ms()).unwrap_err().contains("status or plan"));
         // It is the harness's record and takes none of the session's own reports
@@ -13058,6 +13152,21 @@ mod tests {
         // A key at a question the service knows of: no draft, and the app is told so
         harness.update(|s| ask(s, "codex", now_ms()));
         assert_eq!(word("codex", true)["draft"], false);
+        // A plan's mark set at the tool's start, ahead of the dialog (MCR-318;
+        // review of a4a325a, 1): the session is at a prompt for D6, and a
+        // key is still a line the operator began, until the agent says it
+        // asks. Nothing is typed over it
+        harness.update(|s| {
+            for id in ["plan-ahead", "plan-shown"] {
+                s.sessions.insert(id.into(), Tracked { profile: "claude".into(), state: "working".into(), hooked: true, precise: true, ..Tracked::default() });
+                apply_hook(s, id, "PreToolUse", &json!({"tool_name": "ExitPlanMode", "plan": "P"}));
+            }
+            apply_hook(s, "plan-shown", "Notification", &json!({"notification_type": "permission_prompt", "message": "Claude Code needs your approval for the plan"}));
+        });
+        assert_eq!((word("plan-ahead", true)["draft"].clone(), word("plan-shown", true)["draft"].clone()), (json!(true), json!(false)));
+        let ahead = tracked("plan-ahead");
+        assert!(ahead.draft && ahead.attention.as_ref().is_some_and(|a| a.kind == "permission" && a.ahead) && held(&ahead, now_ms()));
+        assert!(!tracked("plan-shown").draft);
         // A prompt the harness read from the screen and then saw go
         harness.update(|s| {
             apply_look(s, "guessed", Seen::Asking("Run this?".into()), now);

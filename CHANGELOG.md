@@ -11,7 +11,7 @@
 - The state file's layout number is 3. A downgrade to an earlier build keeps a copy of the file aside before it writes its own.
 - While a plan waits for your answer, no task or notice is typed into the session, and a supervisor cannot assign, type or interrupt there.
 - Under an auto-mode root, a session that plans first is trusted and allowed as any other session there. Which mode it works in after the plan is your choice in Claude Code's plan dialog.
-- A restart puts a session back into plan mode only if the mode it last reported was plan.
+- A restart puts a session back into plan mode if the mode it last reported was plan, or if it started in plan mode and has reported no mode since.
 - Codex, Qwen Code and the other agents start as before: plan first is Claude Code's only.
 - A plan that looks as if it held a credential is not shown under Reports and never leaves the session; read it in the terminal.
 
