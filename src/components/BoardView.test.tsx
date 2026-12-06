@@ -81,6 +81,7 @@ describe('Board view', () => {
     expect(waiting.textContent).toContain('waiting for you');
     expect(waiting.querySelector('.hs-board-go')?.textContent).toBe('Answer');
     expect(waiting.querySelector('.hs-board-text')?.className).toBe('hs-board-text clamped');
+    expect(waiting.querySelector('.hs-board-text')?.textContent).toBe(long);
     const more = waiting.querySelector('.hs-board-more') as HTMLButtonElement;
     expect([more.textContent, more.getAttribute('aria-expanded')]).toEqual(['Show whole plan', 'false']);
     // The whole plan, without leaving the pane

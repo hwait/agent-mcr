@@ -6,12 +6,12 @@
 
 - A Claude Code session you start by hand now starts in plan mode: it looks around and shows you its plan before it changes anything. The New agent dialog has **Start in plan mode**, on by default; turn it off to start as before. A folder's **+** menu follows the default.
 - The built-in `lead@claude-opus` profile (version 3) starts in plan mode too: a lead plans its track, and starts its executors once you approved the plan. Its implementers start as before, in auto under an auto-mode root.
-- The plan reaches the Board: when a session presents its plan, Reports shows it under **Plan** (a long one with **Show whole plan**), the session is marked as waiting for you, and you get a notification. You answer the plan in the session's terminal, as before. The session's next plan replaces it; an approved one says so, with the text as the session first presented it.
+- The plan reaches the Board: when a session presents its plan, Reports shows it under **Plan** (a long one with **Show whole plan**), the session is marked as waiting for you, and you get a notification when it starts to wait (a second plan presented while it already waits sends none). You answer the plan in the session's terminal, as before. The session's next plan replaces it; an approved one says so, with the text as the session first presented it.
 - A plan's text is kept in memory only, never in the state file, and is shown to you alone: after a restart of the harness service the Plan row sends you to the terminal, and `reports_list` gives other sessions the row without the text.
 - The state file's layout number is 3. A downgrade to an earlier build keeps a copy of the file aside before it writes its own.
 - While a plan waits for your answer, no task or notice is typed into the session, and a supervisor cannot assign, type or interrupt there.
 - Under an auto-mode root, a session that plans first is trusted and allowed as any other session there. Which mode it works in after the plan is your choice in Claude Code's plan dialog.
-- A restart keeps a session in plan mode only while it is still planning.
+- A restart puts a session back into plan mode only if the mode it last reported was plan.
 - Codex, Qwen Code and the other agents start as before: plan first is Claude Code's only.
 - A plan that looks as if it held a credential is not shown under Reports and never leaves the session; read it in the terminal.
 
