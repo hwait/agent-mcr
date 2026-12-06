@@ -34,7 +34,8 @@ pub const PROTOCOL: u32 = 1;
 pub const SERVICE: Unit = Unit { label: "cc.lambdahouse.agent-mcr.harness", flag: "--harness", name: "harness service" };
 const IDLE_EXIT: Duration = Duration::from_secs(600);
 const MAX_LIVE: usize = 40;
-/// How often the harness tries to remove an ended Codex session's own temporary folder (MCR-243)
+/// How often one run of the service tries to mark or remove an ended Codex
+/// session's own temporary folder (MCR-243); the next run tries again
 const TMP_TRIES: u8 = 3;
 /// Levels of supervisor above a session, and executors one session may have
 const MAX_DEPTH: usize = 5;
@@ -3808,6 +3809,31 @@ type AfterLook = Box<dyn FnOnce(&mut Store) + Send>;
 #[cfg(test)]
 type DuringWrite = Box<dyn FnMut(&mut Store, &str) + Send>;
 
+/// What one run of the service did with Codex sessions' own temporary
+/// folders (MCR-243): the ids it marked ended, the tries that failed by id,
+/// and whether a sweep has read the root yet. A restart loses it and costs
+/// only tries again: the folders' names say which sessions ended
+#[derive(Clone, Default)]
+struct SessionTmp {
+    marked: BTreeSet<String>,
+    failures: BTreeMap<String, u8>,
+    swept: bool,
+}
+
+impl SessionTmp {
+    /// Whether `id` may still be tried in this run
+    fn tries(&self, id: &str) -> bool {
+        self.failures.get(id).is_none_or(|n| *n < TMP_TRIES)
+    }
+
+    fn failed(&mut self, id: String, what: &str, e: &std::io::Error) {
+        let n = self.failures.entry(id.clone()).or_default();
+        *n = n.saturating_add(1);
+        let again = if *n < TMP_TRIES { "tried again later" } else { "not tried again until the service restarts" };
+        eprintln!("harness: the temporary folder of session {id} was not {what} ({n} of {TMP_TRIES}, {again}): {e}");
+    }
+}
+
 pub struct Harness {
     /// Serialize launches, restarts and managed cleanup so a hosted session
     /// cannot take over a checkout while it is being removed.
@@ -3843,18 +3869,9 @@ pub struct Harness {
     /// here too
     #[cfg(test)]
     launch_os: Option<&'static str>,
-    /// Codex sessions' own temporary folders (MCR-243, `session_tmp`) that
-    /// this service removes when the runner shows the session ended, by
-    /// session id, with when each was recorded: after its spawn returned, so
-    /// a runner list asked earlier never removes a starting session's; and
-    /// how often its removal failed (review 18202: kept to be tried again
-    /// at the next list, up to `TMP_TRIES` times)
-    session_tmp: Mutex<BTreeMap<String, (Instant, u8)>>,
-    /// The sessions the store held when this service started, until the
-    /// first runner list looks at the folders an earlier run left: taken
-    /// before reconciling with the runner can drop one that ended while the
-    /// service was down (review 18202)
-    session_tmp_known: Mutex<Option<BTreeSet<String>>>,
+    /// What this run of the service did with Codex sessions' own temporary
+    /// folders (MCR-243, `session_tmp`); the folders' names hold the rest
+    session_tmp: Mutex<SessionTmp>,
     /// Cockpit entries whose publisher was told that they are behind (`tell_outdated`)
     outdated_told: Mutex<BTreeSet<ToldOutdated>>,
     dir: PathBuf,
@@ -4079,8 +4096,7 @@ impl Harness {
         store.sessions.values_mut().for_each(|t| t.tools = false);
         // Who asked whom is not in the file: the questions kept there tell it again (MCR-291, review 17940)
         store.asked = store.messages.values().filter(|m| m.expects_reply).map(|m| (m.id.clone(), Asked { asker: m.from.clone(), peer: m.to.clone(), created: m.created })).collect();
-        let known: BTreeSet<String> = store.sessions.keys().cloned().collect();
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, session_tmp: Mutex::new(BTreeMap::new()), session_tmp_known: Mutex::new(Some(known)), outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), screens: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new() };
+        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, session_tmp: Mutex::default(), outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), screens: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new() };
         if noticed {
             // Once the file is kept, the store goes to disk with the notice
             // and without the parts left out: the next start finds a file it
@@ -4263,9 +4279,11 @@ impl Harness {
     /// Reconcile the store with the runner without building the enriched Live rows.
     fn runner_sessions(&self) -> Result<Vec<Value>, String> {
         let mut list = self.runner(json!({"op": "list"}))?;
+        // Anything but a list is no list: nothing is reconciled with it
+        // (review 18225: `null` read as no session dropped them all)
         let infos = match list["sessions"].take() {
             Value::Array(infos) => infos,
-            _ => Vec::new(),
+            _ => return Err("The runner did not return its session list".into()),
         };
         let ids: BTreeSet<&str> = infos.iter().filter_map(|i| i["id"].as_str()).collect();
         // A session being restarted keeps its record while the runner has none
@@ -4311,9 +4329,8 @@ impl Harness {
     }
 
     fn sessions(&self) -> Result<Vec<Value>, String> {
-        let asked = Instant::now();
         let infos = self.runner_sessions()?;
-        self.sweep_session_tmp(asked, &infos);
+        self.session_tmp_ended(infos.iter().filter(|i| !i["exit"].is_null()).filter_map(|i| i["id"].as_str()));
         let ids: BTreeSet<&str> = infos.iter().filter_map(|i| i["id"].as_str()).collect();
         let processes = self.processes();
         lock(&self.activity).retain(|pid, _| processes.iter().any(|p| p.pid == *pid));
@@ -4674,60 +4691,52 @@ impl Harness {
         Err(std::io::ErrorKind::Unsupported.into())
     }
 
-    /// Removes the temporary folders of these ended sessions (MCR-243), with
-    /// no lock held: the folders are local, but nothing waits for them. One
-    /// that could not be removed is recorded again, for the next list to
-    /// try, until it failed `TMP_TRIES` times (review 18202)
-    fn remove_session_tmp(&self, ended: Vec<(String, u8)>) {
-        if ended.is_empty() {
+    /// The runner showed these sessions ended, by its exit event or by a
+    /// list that shows their exit (MCR-243): the own temporary folder of each
+    /// is marked ended (renamed `<id>.ended`), and every folder marked so is
+    /// removed, whichever run of the service marked it. Only that word of the
+    /// runner's marks a folder: never a session's absence from a list (its
+    /// spawn may still be under way), a failed or malformed list, or an end
+    /// the harness records itself (review 18225). Done once per id and run,
+    /// with no lock held; a mark or a sweep that fails is tried again at the
+    /// next list or end, `TMP_TRIES` times, and by the next run.
+    fn session_tmp_ended<'a>(&self, ended: impl Iterator<Item = &'a str>) {
+        let Ok(root) = self.session_tmp_root() else { return };
+        let (new, sweep): (Vec<String>, bool) = {
+            let state = lock(&self.session_tmp);
+            let new: Vec<String> = ended.filter(|id| !state.marked.contains(*id) && state.tries(id)).map(str::to_owned).collect();
+            let sweep = !new.is_empty() || !state.swept;
+            (new, sweep)
+        };
+        for id in new {
+            let marked = crate::session_tmp::ended(&root, &id);
+            let mut state = lock(&self.session_tmp);
+            match marked {
+                Ok(()) => {
+                    state.marked.insert(id);
+                }
+                Err(e) => state.failed(id, "marked ended", &e),
+            }
+        }
+        if !sweep {
             return;
         }
-        let Ok(root) = self.session_tmp_root() else { return };
-        for (id, failed) in ended {
-            if let Err(e) = crate::session_tmp::remove(&root, &id) {
-                let failed = failed.saturating_add(1);
-                let again = if failed < TMP_TRIES { "tried again at the next list" } else { "given up" };
-                eprintln!("harness: the temporary folder of session {id} was not removed ({failed} of {TMP_TRIES}, {again}): {e}");
-                if failed < TMP_TRIES {
-                    lock(&self.session_tmp).insert(id, (Instant::now(), failed));
+        let state = lock(&self.session_tmp).clone();
+        match crate::session_tmp::sweep(&root, |id| !state.tries(id)) {
+            Ok(tried) => {
+                let mut state = lock(&self.session_tmp);
+                state.swept = true;
+                for (id, removed) in tried {
+                    match removed {
+                        Ok(()) => {
+                            state.failures.remove(&id);
+                        }
+                        Err(e) => state.failed(id, "removed", &e),
+                    }
                 }
             }
+            Err(e) => eprintln!("harness: the temporary folders of ended Codex sessions were not looked at (tried again at the next list): {e}"),
         }
-    }
-
-    /// After a runner list asked at `asked`: the recorded temporary folders
-    /// of sessions it does not show running are removed. The first time, the
-    /// folders an earlier run of the service left are looked at too: a
-    /// running session's is recorded, one of a session the store or the
-    /// list shows ended is removed, and so is one of a session the store
-    /// held when the service started that the runner no longer shows
-    /// running: it ended while the service was down or restarting. An
-    /// unknown one (another instance's, or a launch of this run still
-    /// starting) is left alone.
-    fn sweep_session_tmp(&self, asked: Instant, infos: &[Value]) {
-        let running: BTreeSet<&str> = infos.iter().filter(|i| i["exit"].is_null()).filter_map(|i| i["id"].as_str()).collect();
-        let mut ended: Vec<(String, u8)> = {
-            let mut recorded = lock(&self.session_tmp);
-            let ended: Vec<(String, u8)> = recorded.iter().filter(|(id, (at, _))| *at < asked && !running.contains(id.as_str())).map(|(id, (_, failed))| (id.clone(), *failed)).collect();
-            for (id, _) in &ended {
-                recorded.remove(id);
-            }
-            ended
-        };
-        let known = lock(&self.session_tmp_known).take();
-        if let (Some(known), Ok(root)) = (known, self.session_tmp_root()) {
-            let found = crate::session_tmp::ids(&root);
-            let listed: BTreeSet<&str> = infos.iter().filter_map(|i| i["id"].as_str()).collect();
-            let mut recorded = lock(&self.session_tmp);
-            for id in found {
-                if running.contains(id.as_str()) {
-                    recorded.entry(id).or_insert((asked, 0));
-                } else if (listed.contains(id.as_str()) || known.contains(&id)) && !recorded.contains_key(&id) && !ended.iter().any(|(e, _)| *e == id) {
-                    ended.push((id, 0));
-                }
-            }
-        }
-        self.remove_session_tmp(ended);
     }
 
     fn launch_home(&self) -> Result<PathBuf, String> {
@@ -4921,13 +4930,13 @@ impl Harness {
         // own as TMPDIR, so its sandbox no longer writes the per-user one
         // (xcrun's cache); made before the socket check, which runs with it,
         // and removed again if the launch stops before its spawn
-        let tmp = match profile.as_str() {
-            "codex" if install.is_none() && self.launch_os() == "macos" => Some(
+        let tmp = match agent.private_tmpdir() && install.is_none() && self.launch_os() == "macos" {
+            true => Some(
                 self.session_tmp_root()
                     .and_then(|root| crate::session_tmp::Made::create(&root, &id))
                     .map_err(|e| format!("Codex's temporary folder could not be made: {e}"))?,
             ),
-            _ => None,
+            false => None,
         };
         // The socket profile only after Codex itself showed its policy for
         // this folder (review 17269 P1); decided here, before a restart hangs
@@ -5040,6 +5049,11 @@ impl Harness {
         if let Some(id) = replacing.filter(|id| live.clone().any(|s| s["id"] == *id)) {
             self.stop_for_restart(id)?;
         }
+        // The path the sandbox takes when it starts still leads to the folder
+        // made for it (review 18225); refused, the folder goes again
+        if let Some(made) = &tmp {
+            made.still_named().map_err(|e| format!("Codex's temporary folder changed before its launch: {e}"))?;
+        }
         // Before the process exists: any conversation it creates is younger (MCR-179)
         let launched = now_ms();
         let spawn = self.runner(json!({
@@ -5052,10 +5066,10 @@ impl Harness {
             "cols": req["cols"].as_u64().unwrap_or(120),
             "rows": req["rows"].as_u64().unwrap_or(32),
         }));
-        // Whether or not the spawn answered: the runner's list decides when it goes
+        // Whether or not the spawn answered (a spawn that timed out may still
+        // start): it goes once the runner shows the session ended
         if let Some(made) = tmp {
             made.keep();
-            lock(&self.session_tmp).insert(id.clone(), (Instant::now(), 0));
         }
         if let Err(reason) = spawn {
             if pending.is_none() {
@@ -6754,15 +6768,20 @@ impl Harness {
         }
     }
 
+    /// An event the runner itself sent: an exit there is the process's end,
+    /// so the session's own temporary folder goes (MCR-243); the ends the
+    /// harness records itself (`give_up`) go to `runner_event` alone
+    fn runner_said(&self, event: &Value) {
+        if event["event"] == "exited" {
+            self.session_tmp_ended(event["id"].as_str().into_iter());
+        }
+        self.runner_event(event);
+    }
+
     /// Terminal events from the runner: exits, and notifications of sessions
     /// whose agent has no hook for them.
     fn runner_event(&self, event: &Value) {
         let Some(id) = event["id"].as_str() else { return };
-        // Its process ended: its own temporary folder goes (MCR-243)
-        let recorded = if event["event"] == "exited" { lock(&self.session_tmp).remove(id) } else { None };
-        if let Some((_, failed)) = recorded {
-            self.remove_session_tmp(vec![(id.to_string(), failed)]);
-        }
         match event["event"].as_str() {
             Some("exited") => self.update(|s| {
                 // A restart keeps the queue and the open questions for the new process
@@ -7066,7 +7085,7 @@ impl Harness {
                 for line in reader.lines() {
                     let Ok(line) = line else { break };
                     if let Ok(event) = serde_json::from_str::<Value>(&line) {
-                        self.runner_event(&event);
+                        self.runner_said(&event);
                     }
                 }
             }
@@ -10090,6 +10109,9 @@ mod tests {
         let seen = spawned.clone();
         let server = std::thread::spawn(move || {
             let mut sessions = BTreeMap::<String, Value>::new();
+            // MCR-243 review 18225: what the next list answers in place of the
+            // sessions, and spawns that fail for the caller and start later
+            let (mut list_once, mut spawn_fails, mut late) = (None::<Value>, false, BTreeMap::<String, Value>::new());
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
                 let mut line = String::new();
@@ -10097,8 +10119,29 @@ mod tests {
                 let req: Value = serde_json::from_str(&line).unwrap();
                 let out = match req["op"].as_str().unwrap() {
                     "stop-test" => break,
+                    "test-list-once" => {
+                        list_once = Some(req["sessions"].clone());
+                        json!({})
+                    }
+                    "test-spawn-fails" => {
+                        spawn_fails = true;
+                        json!({})
+                    }
+                    "test-register" => {
+                        let id = req["id"].as_str().unwrap();
+                        sessions.insert(id.into(), late.remove(id).unwrap());
+                        json!({})
+                    }
                     "hello" => json!({"protocol": runner::PROTOCOL}),
-                    "list" => json!({"sessions": sessions.values().collect::<Vec<_>>()}),
+                    "list" => match list_once.take() {
+                        Some(instead) => json!({"sessions": instead}),
+                        None => json!({"sessions": sessions.values().collect::<Vec<_>>()}),
+                    },
+                    "spawn" if std::mem::take(&mut spawn_fails) => {
+                        lock(&events).push(format!("spawn-failed {}", req["id"].as_str().unwrap()));
+                        late.insert(req["id"].as_str().unwrap().into(), req);
+                        json!({"error": "the runner did not answer in time"})
+                    }
                     "spawn" => {
                         lock(&events).push(format!("spawn {}", req["id"].as_str().unwrap()));
                         lock(&seen).push(req.clone());
@@ -10300,93 +10343,171 @@ mod tests {
             let mode = |p: &Path| std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(p).unwrap().permissions()) & 0o777;
             assert_eq!(mode(&root), 0o700);
             // The sessions the restarts replaced have ended in the runner: a
-            // list removes their folders and keeps the running sessions'
+            // list that shows their exit removes their folders and keeps the
+            // running sessions'
             h.tool("session_list", &json!({})).unwrap();
-            let left: BTreeSet<String> = crate::session_tmp::ids(&root).into_iter().collect();
+            let left = tmp_left(&root);
             assert!(!left.contains(&executor_id) && !left.contains(&replacement_id), "{left:?}");
             for id in [&lead_id, &restarted["id"].as_str().unwrap().to_string()] {
                 assert!(left.contains(id.as_str()), "{id}: {left:?}");
                 assert_eq!(mode(&root.join(id)), 0o700);
             }
             // The runner's own exit event removes a folder at once
-            h.runner_event(&json!({"id": lead_id, "event": "exited"}));
+            h.runner_said(&json!({"id": lead_id, "event": "exited", "exit": {"code": 0}}));
             assert!(!root.join(&lead_id).exists());
-            // A removal that fails (here: a root others may enter, which
-            // removal refuses) is tried again at the next list (review 18202)
-            let set = |p: &Path, m: u32| std::fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap();
-            let restarted_id = restarted["id"].as_str().unwrap().to_string();
-            let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
-            writeln!(stream, "{}", json!({"op": "signal", "id": restarted_id})).unwrap();
-            BufReader::new(stream).read_line(&mut String::new()).unwrap();
-            set(&root, 0o755);
-            h.tool("session_list", &json!({})).unwrap();
-            set(&root, 0o700);
-            assert!(root.join(&restarted_id).is_dir());
-            assert_eq!(lock(&h.session_tmp).get(&restarted_id).map(|(_, failed)| *failed), Some(1));
-            h.tool("session_list", &json!({})).unwrap();
-            assert!(!root.join(&restarted_id).exists());
-            assert!(!lock(&h.session_tmp).contains_key(&restarted_id));
-            // One that keeps failing is given up after TMP_TRIES tries
-            crate::session_tmp::create(&root, "stuck").unwrap();
-            lock(&h.session_tmp).insert("stuck".into(), (Instant::now(), 0));
-            set(&root, 0o755);
-            for failed in 1..=TMP_TRIES {
-                h.tool("session_list", &json!({})).unwrap();
-                let recorded = lock(&h.session_tmp).get("stuck").map(|(_, failed)| *failed);
-                assert_eq!(recorded, (failed < TMP_TRIES).then_some(failed));
-            }
-            set(&root, 0o700);
-            h.tool("session_list", &json!({})).unwrap();
-            assert!(root.join("stuck").is_dir());
         }
         stop_test_runner(&dir, server);
     }
 
-    /// Review 18202 (4): a Codex session that ended while the service was
-    /// down (the runner no longer lists it, so reconciling drops its record)
-    /// has its folder removed at the service's first list; so has one the
-    /// runner lists ended. A running session's folder stays, and so does one
-    /// this store never knew (another instance's, or a launch in flight)
+    /// The entries below a test's root of Codex sessions' folders
+    #[cfg(unix)]
+    fn tmp_left(root: &Path) -> BTreeSet<String> {
+        std::fs::read_dir(root).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect()
+    }
+
+    #[cfg(unix)]
+    fn runner_call(dir: &Path, req: Value) {
+        let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
+        writeln!(stream, "{req}").unwrap();
+        BufReader::new(stream).read_line(&mut String::new()).unwrap();
+    }
+
+    /// MCR-243 review 18225 (2, 3, 5): a Codex session's own folder goes
+    /// only once the runner itself showed the session ended, by its exit
+    /// event or a list with its exit. Not on an end the harness records
+    /// itself (a failed restart), not on a list that is no list, not on a
+    /// spawn that failed for the caller (it may still start), not on a
+    /// session's absence from a list; and a folder whose end was seen goes
+    /// after a root that could not be read, and across a restart of the
+    /// service after a removal that failed.
     #[test]
     #[cfg(unix)]
-    fn a_folder_left_across_a_service_restart_is_removed() {
+    fn a_codex_folder_goes_only_on_the_runners_word() {
+        use crate::upgrade::RunnerRestart;
         let fixture = tempfile::Builder::new().prefix("mcr243-").tempdir_in(crate::ipc::test_socket_base()).unwrap();
         let dir = dunce::canonicalize(fixture.path()).unwrap();
-        let (_, server) = codex_root_runner(&dir, Arc::default());
+        let home = dir.join("home");
+        let work = home.join("elsewhere");
+        std::fs::create_dir_all(&work).unwrap();
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (_, server) = codex_root_runner(&dir, events.clone());
+        let open = || {
+            let mut h = Harness::open(&dir);
+            h.launch_home = Some(home.clone());
+            h.launch_os = Some("macos");
+            h
+        };
+        let h = open();
         let root = dir.join(crate::session_tmp::ROOT);
-        let ids = ["gone", "ended", "listed", "running", "unknown"];
-        for id in ids {
-            crate::session_tmp::create(&root, id).unwrap();
-            std::fs::write(root.join(id).join("left"), "x").unwrap();
-        }
-        // The runner lists `listed` (ended, which the store never heard of)
-        // and `running`
-        for (id, exit) in [("listed", json!(0)), ("running", Value::Null)] {
-            let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
-            writeln!(stream, "{}", json!({"op": "spawn", "id": id})).unwrap();
-            BufReader::new(stream).read_line(&mut String::new()).unwrap();
-            if !exit.is_null() {
-                let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
-                writeln!(stream, "{}", json!({"op": "signal", "id": id})).unwrap();
-                BufReader::new(stream).read_line(&mut String::new()).unwrap();
-            }
-        }
-        {
-            let before = Harness::open(&dir);
-            before.update(|s| {
-                for (id, state) in [("gone", "working"), ("ended", ENDED), ("running", "working")] {
-                    s.sessions.insert(id.into(), Tracked { profile: "codex".into(), state: state.into(), ..Tracked::default() });
-                }
-            });
-        }
-        let h = Harness::open(&dir);
+        let set = |p: &Path, m: u32| std::fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap();
+        let launch = || h.tool("session_create", &json!({"profile": "codex", "cwd": work}));
+
+        // (2) A restart that failed ends the session in the store only: its
+        // process may run on, so its folder stays
+        let a = launch().unwrap()["id"].as_str().unwrap().to_string();
+        assert!(root.join(&a).is_dir());
+        h.give_up(&a);
+        assert!(root.join(&a).is_dir(), "a failed restart is no exit");
+        // A list that is no list is an error, reconciles nothing and removes nothing
+        runner_call(&dir, json!({"op": "test-list-once", "sessions": null}));
+        assert!(h.sessions().is_err());
+        assert!(lock(&h.store).sessions.contains_key(&a), "the store keeps its sessions");
+        assert!(root.join(&a).is_dir());
         h.sessions().unwrap();
-        let left: BTreeSet<String> = crate::session_tmp::ids(&root).into_iter().collect();
-        assert_eq!(left, BTreeSet::from(["running".to_string(), "unknown".to_string()]));
-        assert!(root.join("running/left").is_file() && root.join("unknown/left").is_file());
-        // The running one is recorded now: its exit removes it
-        h.runner_event(&json!({"id": "running", "event": "exited"}));
-        assert!(!root.join("running").exists());
+        assert!(root.join(&a).is_dir());
+
+        // (3) A spawn that failed for the caller (a lost reply, a time limit)
+        // may still start: its folder stays while the runner lists nothing
+        // for it, and while it runs once it does
+        let before = tmp_left(&root);
+        runner_call(&dir, json!({"op": "test-spawn-fails"}));
+        assert!(launch().is_err());
+        let b = tmp_left(&root).difference(&before).next().cloned().expect("the failed launch's folder");
+        h.sessions().unwrap();
+        assert!(root.join(&b).is_dir(), "absence from a list is no end");
+        runner_call(&dir, json!({"op": "test-register", "id": b}));
+        h.sessions().unwrap();
+        assert!(root.join(&b).is_dir());
+        runner_call(&dir, json!({"op": "signal", "id": b}));
+        h.sessions().unwrap();
+        assert!(!root.join(&b).exists() && !root.join(format!("{b}.ended")).exists(), "a list with its exit removes it");
+        // The runner's own exit event removes a's
+        h.runner_said(&json!({"id": a, "event": "exited", "exit": {"code": 0}}));
+        assert!(!root.join(&a).exists());
+
+        // (5) A root that cannot be read when the end is seen: the mark and
+        // the sweep are tried again at the next list
+        let c = launch().unwrap()["id"].as_str().unwrap().to_string();
+        runner_call(&dir, json!({"op": "signal", "id": c}));
+        set(&root, 0o755);
+        h.sessions().unwrap();
+        set(&root, 0o700);
+        assert!(root.join(&c).is_dir());
+        h.sessions().unwrap();
+        assert!(!root.join(&c).exists());
+
+        // A removal that fails leaves the folder marked; tries stop after
+        // TMP_TRIES in this run
+        let d = launch().unwrap()["id"].as_str().unwrap().to_string();
+        std::fs::create_dir_all(root.join(&d).join("closed/inside")).unwrap();
+        set(&root.join(&d).join("closed"), 0o000);
+        runner_call(&dir, json!({"op": "signal", "id": d}));
+        h.sessions().unwrap();
+        let marked = root.join(format!("{d}.ended"));
+        assert!(marked.is_dir());
+        assert_eq!(lock(&h.session_tmp).failures.get(&d), Some(&1));
+        for end in 2..=TMP_TRIES + 1 {
+            // Each new end sweeps again, until the tries are used up
+            h.runner_said(&json!({"id": format!("other{end}"), "event": "exited", "exit": {"code": 0}}));
+        }
+        assert_eq!(lock(&h.session_tmp).failures.get(&d), Some(&TMP_TRIES));
+        // The runner forgets the session; the service restarts with the
+        // folder's own permission back: its first list removes it
+        // and of the ended sessions it lists none: only the mark tells
+        for id in [&b, &c, &d] {
+            runner_call(&dir, json!({"op": "forget", "id": id}));
+        }
+        set(&marked.join("closed"), 0o700);
+        drop(h);
+        let h = open();
+        h.sessions().unwrap();
+        assert!(!marked.exists(), "{:?}", tmp_left(&root));
+        drop(h);
+        stop_test_runner(&dir, server);
+    }
+
+    /// MCR-243 review 18225 (4): the folder a Codex session's TMPDIR names is
+    /// checked right before the spawn: swapped for a link to an outside
+    /// folder after it was made (here during the launch check), the launch
+    /// is refused, nothing is spawned, and the outside folder is untouched
+    #[test]
+    #[cfg(unix)]
+    fn a_codex_folder_swapped_before_the_spawn_refuses_the_launch() {
+        let fixture = tempfile::Builder::new().prefix("mcr243-").tempdir_in(crate::ipc::test_socket_base()).unwrap();
+        let dir = dunce::canonicalize(fixture.path()).unwrap();
+        let home = dir.join("home");
+        std::fs::create_dir_all(home.join("work/repo")).unwrap();
+        std::fs::write(dir.join("auto-mode.json"), br#"{"roots":["~/work"]}"#).unwrap();
+        let outside = dir.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("sentinel"), "keep").unwrap();
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (_, server) = codex_root_runner(&dir, events.clone());
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(home.clone());
+        h.launch_os = Some("macos");
+        let (stash, target) = (dir.join("stash"), outside.clone());
+        *lock(&h.sockets_check) = Some(Box::new(move |env: &[(String, String)]| {
+            let tmp = env.iter().find(|(k, _)| k == "TMPDIR").map(|(_, v)| PathBuf::from(v.trim_end_matches('/'))).unwrap();
+            std::fs::rename(&tmp, &stash).unwrap();
+            std::os::unix::fs::symlink(&target, &tmp).unwrap();
+            Ok((false, None))
+        }));
+        let refused = h.tool("session_create", &json!({"profile": "codex", "cwd": home.join("work/repo")})).unwrap_err();
+        assert!(refused.contains("changed before its launch"), "{refused}");
+        assert!(!lock(&events).iter().any(|e| e.starts_with("spawn")), "{:?}", lock(&events));
+        assert_eq!(std::fs::read_to_string(outside.join("sentinel")).unwrap(), "keep");
+        assert!(tmp_left(&dir.join(crate::session_tmp::ROOT)).is_empty(), "the link in its place goes, as a link");
         stop_test_runner(&dir, server);
     }
 

@@ -639,6 +639,12 @@ pub trait Adapter: Sync {
     fn takes_note(&self, _home: &Path) -> bool {
         true
     }
+    /// Whether a session gets a temporary folder of its own as `TMPDIR` on
+    /// macOS (MCR-243): an agent whose OS sandbox may write its `TMPDIR`
+    /// must not be given the per-user one, where xcrun's cache is
+    fn private_tmpdir(&self) -> bool {
+        false
+    }
     /// Where its transcripts are under the home folder, and how deep
     fn transcripts(&self) -> Option<(&'static str, usize)> {
         None
@@ -1072,6 +1078,10 @@ impl Adapter for Codex {
     /// Codex takes one `developer_instructions` value: the operator's own, if set, stays
     fn takes_note(&self, home: &Path) -> bool {
         !std::fs::read_to_string(home.join(".codex/config.toml")).is_ok_and(|c| c.lines().any(|l| l.trim_start().starts_with("developer_instructions")))
+    }
+    /// Its workspace-write sandbox writes `TMPDIR` (MCR-243, `session_tmp`)
+    fn private_tmpdir(&self) -> bool {
+        true
     }
     fn records(&self) -> Option<Records> {
         Some(Records::Codex)
