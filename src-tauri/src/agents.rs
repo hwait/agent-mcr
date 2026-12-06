@@ -318,6 +318,11 @@ pub struct Launch<'a> {
     /// server and its allow rule. Off, it gets neither, so a person's own
     /// server of that name is never pre-approved (MCR-80)
     pub memory: bool,
+    /// Set only by the harness, for an agent whose adapter asks for it
+    /// (`Adapter::private_tmpdir`, MCR-243): the session's own `TMPDIR`,
+    /// set again right before the line (`harness::session_argv`)
+    #[cfg_attr(windows, allow(dead_code))]
+    pub tmpdir: Option<&'a str>,
 }
 
 // The root override promotes acceptEdits and manual. Plan keeps its mode (MCR-160).
