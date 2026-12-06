@@ -17929,4 +17929,41 @@ mod tests {
         }
     }
 
+    /// MCR-362 with MCR-354: a click ends a stale hold only on the screen's
+    /// proof of an empty box. A snapshot cut short where an empty box was
+    /// drawn before the operator's text proves nothing: the hold stays and
+    /// the click gets the hold's own refusal. The control: the whole screen
+    /// of an empty box ends it and places the line.
+    #[test]
+    #[cfg(unix)]
+    fn a_short_snapshot_ends_no_stale_hold() {
+        let empty = claude_idle_screen();
+        let with_line = claude_idle_screen().replace("\u{276f}\n", "\u{276f} half a line\n");
+        let (all, prefix) = redrawn(&empty, &with_line);
+        for (reply, ends) in [(Reply::Short(all, prefix), false), (Reply::Whole(screen_bytes(&empty)), true)] {
+            let dir = socket_test_dir("mcr362-");
+            std::fs::create_dir_all(&dir).unwrap();
+            let fake = snapshot_runner(&dir);
+            let mut h = Harness::open(&dir);
+            h.launch_home = Some(dir.join("home"));
+            *lock(&h.typed) = Some(Vec::new());
+            let typed = now_ms() - DRAFT_QUIET_MS - 1_000;
+            h.update(|s| { s.sessions.insert("cp".into(), Tracked { profile: "claude".into(), state: "idle".into(), hooked: true, precise: true, agent_session: Some("c1".into()), draft: true, typed, ..Tracked::default() }); });
+            *lock(&fake.list) = vec![runner_row("cp")];
+            lock(&fake.replies).insert("cp".into(), reply);
+            let placed = h.place("cp", "yes", Placed::of(cockpit::Act::Place, now_ms()));
+            let t = lock(&h.store).sessions["cp"].clone();
+            if ends {
+                assert!(placed.is_ok(), "{placed:?}");
+                assert!(t.draft && t.typed > typed && t.placed.is_some(), "the placed line holds from here");
+                assert_eq!(typed_so_far(&h).len(), 1);
+            } else {
+                assert!(placed.unwrap_err().contains("an unsent line is in its input box"));
+                assert!(t.draft && t.typed == typed && t.placed.is_none(), "the stale hold stands");
+                assert!(typed_so_far(&h).is_empty());
+            }
+            stop_test_runner(&dir, fake.server);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
