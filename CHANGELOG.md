@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Security: xcrun's cache (MCR-243)
+
+- Agent MCR's own Git runner no longer goes through xcrun: it takes `usr/bin/git` of the developer folder `xcode-select -p` names, and runs it only when, as it checks, root alone can change it and every folder above it (no group or other write, no ACL; `/Applications` may be writable by the `admin` group, as macOS makes it). It trusts your installed developer tools: root, and an admin outside a sandbox, can still change them afterwards. Otherwise the Git operation fails with the reason. An Xcode you unpacked yourself is owned by you and is refused: select the Command Line Tools or reinstall Xcode from the App Store.
+- Not changed yet: a Codex session can still rewrite xcrun's cache, which sits in the per-user temporary folder its sandbox may write, and so can anything unsandboxed. That cache decides what `/usr/bin/git`, `clang`, `make` and the other developer-tool commands run for you and every session; your own Terminal and every session's commands still trust it, only Agent MCR's own Git runner no longer does. A temporary folder of its own for each Codex session follows in a second change (MCR-243).
+
 ### Plan first
 
 - A Claude Code session you start by hand now starts in plan mode: it looks around and shows you its plan before it changes anything. The New agent dialog has **Start in plan mode**, on by default; turn it off to start as before. A folder's **+** menu follows the default.

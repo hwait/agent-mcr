@@ -6,10 +6,16 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 
-#[derive(Default)]
 pub struct SessionState {
     pub index: Arc<Mutex<sessions::Index>>,
     journal: Arc<Mutex<JournalStamps>>,
+}
+impl Default for SessionState {
+    /// The app's one index: its commands and the analysis scanner share a
+    /// walk younger than `sessions::SCAN_REUSE` (MCR-332).
+    fn default() -> Self {
+        Self { index: Arc::new(Mutex::new(sessions::Index::shared())), journal: Arc::default() }
+    }
 }
 fn allowed(access: &AccessState) -> Result<(), String> {
     if access
