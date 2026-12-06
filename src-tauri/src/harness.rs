@@ -4137,7 +4137,10 @@ pub struct Harness {
     /// Per session: when `look` last tried a screen read that has not
     /// succeeded (in flight or failed). No other read is tried for
     /// `LOOK_AGAIN_MS` after it; a whole read removes its own. Apart from the
-    /// output time in `screens` (MCR-362)
+    /// output time in `screens` (MCR-362). Not a full guard: `stalled`'s
+    /// cleanup with a list taken before the session started can remove it,
+    /// and a read open past `LOOK_AGAIN_MS` lets another in (review 18604,
+    /// one extra request each; MCR-383)
     look_tried: Mutex<BTreeMap<String, u64>>,
     /// Sessions whose title was seen asking while a prompt their agent
     /// announced itself was up (see `Seen::Answered`)
@@ -7312,8 +7315,10 @@ impl Harness {
         // because it failed or because one was tried for `LOOK_AGAIN_MS`, by
         // this look or another (the title watcher's and the timer's run on
         // their own threads): the check and the stamp are one step under the
-        // lock, so overlapping looks make one read. A whole read removes the
-        // stamp; a failed one keeps it. `Some(None)`: read, no question on it
+        // lock, so overlapping looks usually make one read (not after an
+        // older list's cleanup in `stalled` or past `LOOK_AGAIN_MS`: review
+        // 18604, MCR-383). A whole read removes its own stamp; a failed one
+        // keeps it. `Some(None)`: read, no question on it
         let screen_question = || -> Option<Option<String>> {
             {
                 let mut tried = lock(&self.look_tried);
@@ -17896,7 +17901,8 @@ mod tests {
 
     /// MCR-362 review 18557, 2: the timer's look and the title watcher's run
     /// on their own threads. A title event that comes while the timer's read
-    /// is in flight makes no read of its own (one snapshot request), and it
+    /// is in flight, within `LOOK_AGAIN_MS`, makes no read of its own (one
+    /// snapshot request; the exceptions are review 18604's, MCR-383), and it
     /// still raises the title's mark, with the generic words, as on main.
     #[test]
     #[cfg(unix)]
