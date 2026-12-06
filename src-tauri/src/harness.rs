@@ -4136,7 +4136,7 @@ pub struct Harness {
     screens: Mutex<BTreeMap<String, Screen>>,
     /// Per session: when `look` last tried a screen read that has not
     /// succeeded (in flight or failed). No other read is tried for
-    /// `LOOK_AGAIN_MS` after it; a whole read removes it. Apart from the
+    /// `LOOK_AGAIN_MS` after it; a whole read removes its own. Apart from the
     /// output time in `screens` (MCR-362)
     look_tried: Mutex<BTreeMap<String, u64>>,
     /// Sessions whose title was seen asking while a prompt their agent
@@ -7323,7 +7323,13 @@ impl Harness {
                 tried.insert(id.into(), now);
             }
             let screen = self.screen_read(id, LOOK_LINES).ok()?;
-            lock(&self.look_tried).remove(id);
+            // Its own stamp only: a read slower than `LOOK_AGAIN_MS` leaves a
+            // newer attempt's stamp in place
+            let mut tried = lock(&self.look_tried);
+            if tried.get(id) == Some(&now) {
+                tried.remove(id);
+            }
+            drop(tried);
             Some(agent.question(&screen).map(|q| format!("Seen in its terminal: {q}")))
         };
         // The words are the terminal's, and the mark says where they are from
@@ -17912,6 +17918,30 @@ mod tests {
         let t = lock(&h.store).sessions["cx"].clone();
         assert_eq!((t.state.as_str(), t.attention.map(|a| a.text)), ("waiting", Some(UNREAD_PROMPT.to_string())));
         assert!(typed_so_far(&h).is_empty());
+        stop_test_runner(&dir, fake.server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-362 ruling 18558: a whole read removes its own attempt's stamp
+    /// only. A newer attempt stamped while a slow read was in flight stays.
+    #[test]
+    #[cfg(unix)]
+    fn a_whole_read_leaves_a_newer_attempts_stamp() {
+        let dir = socket_test_dir("mcr362-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = snapshot_runner(&dir);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        *lock(&h.typed) = Some(Vec::new());
+        h.update(|s| { s.sessions.insert("cx".into(), Tracked { profile: "codex".into(), state: "working".into(), ..Tracked::default() }); });
+        *lock(&fake.list) = vec![runner_row("cx")];
+        lock(&fake.replies).insert("cx".into(), Reply::Whole(screen_bytes("\u{203a} \n\n  ? for shortcuts\n")));
+        // A newer attempt's stamp, set while this look's read is in flight
+        let newer = now_ms() + LOOK_AGAIN_MS;
+        *lock(&h.on_screen) = Some(Box::new(move |h: &Harness| { lock(&h.look_tried).insert("cx".into(), newer); }));
+        h.look("cx", "", Some(now_ms() - 60_000));
+        assert_eq!(fake.asked.load(Ordering::SeqCst), 1);
+        assert_eq!(lock(&h.look_tried).get("cx"), Some(&newer));
         stop_test_runner(&dir, fake.server);
         let _ = std::fs::remove_dir_all(&dir);
     }
