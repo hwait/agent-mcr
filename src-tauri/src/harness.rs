@@ -17,6 +17,7 @@ use crate::ipc::{self, Listener, Stream};
 use crate::peer;
 use crate::memory::{self, Memory};
 use crate::slack::{self, Slack};
+use crate::harness_perf::Perf;
 use crate::agents::{adapter, is_uuid, modified_ms, sh, Interrupt, adapters, profiles};
 use crate::runner::{self, lock, now_ms, Client, Unit};
 use crate::session_mcp::{read_frame, Protocol, Server};
@@ -4145,6 +4146,8 @@ pub struct Harness {
     /// The transcripts followed for the context figures (MCR-149), numbers
     /// only and in memory only, read by their own worker thread
     contexts: Arc<crate::transcript_stats::Contexts>,
+    /// The service's own counters (MCR-330), read with the control op `stats`
+    perf: Perf,
 }
 
 fn runner_socket(dir: &Path) -> PathBuf {
@@ -4324,7 +4327,19 @@ impl Harness {
         store.sessions.values_mut().for_each(|t| t.tools = false);
         // Who asked whom is not in the file: the questions kept there tell it again (MCR-291, review 17940)
         store.asked = store.messages.values().filter(|m| m.expects_reply).map(|m| (m.id.clone(), Asked { asker: m.from.clone(), peer: m.to.clone(), created: m.created })).collect();
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), screens: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new() };
+        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), screens: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
+        // What the first update is compared with (MCR-330): the store as read
+        // and set up above, serialised as it would be written, so an update
+        // that changes nothing after a start is no change. Before anything
+        // can lock the store; no file is asked. Not for a store with a notice:
+        // its write below is the baseline. Not in a frozen run: nothing is
+        // serialised there and no update counts as a change
+        if !noticed && !frozen {
+            let bytes = saved(&lock(&harness.store));
+            if let Ok(bytes) = bytes {
+                harness.perf.baseline(bytes);
+            }
+        }
         if noticed {
             // Once the file is kept, the store goes to disk with the notice
             // and without the parts left out: the next start finds a file it
@@ -4338,35 +4353,60 @@ impl Harness {
     /// The store to its file: a temporary file, then a rename over it. Not
     /// in a run that could not keep an unread file aside (`frozen`): that
     /// file is the only copy of what it holds.
-    fn write(&self, store: &Store) {
+    ///
+    /// Returns whether what was serialised differs from the store serialised before
+    /// (`Perf::saved`, MCR-330); None when nothing was serialised. Counted
+    /// only: the file is written either way.
+    fn write(&self, store: &Store) -> Option<bool> {
         if self.frozen {
-            return;
+            return None;
         }
-        if let Ok(bytes) = saved(store) {
-            let tmp = self.dir.join("harness-state.json.tmp");
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let written = opts.open(&tmp).and_then(|mut f| f.write_all(&bytes));
-            if written.is_ok() {
-                let _ = std::fs::rename(&tmp, self.dir.join(STATE_FILE));
-            }
+        let serialising = Instant::now();
+        let bytes = saved(store).ok()?;
+        let serialised = serialising.elapsed();
+        let writing = Instant::now();
+        let tmp = self.dir.join("harness-state.json.tmp");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
+        let written = opts.open(&tmp).and_then(|mut f| f.write_all(&bytes));
+        if written.is_ok() {
+            let _ = std::fs::rename(&tmp, self.dir.join(STATE_FILE));
+            self.perf.written(bytes.len(), writing.elapsed());
+        }
+        Some(self.perf.saved(bytes, serialised))
     }
 
+    /// A change of the store, written to its file. Counted per source line
+    /// of its caller (`#[track_caller]`, MCR-330).
+    #[track_caller]
     fn update<T>(&self, f: impl FnOnce(&mut Store) -> T) -> T {
+        let line = std::panic::Location::caller().line();
         let mut store = lock(&self.store);
+        let held = Instant::now();
         let out = f(&mut store);
         store.trim();
         store.version += 1;
-        self.write(&store);
+        let changed = self.write(&store);
+        let held = held.elapsed();
         drop(store);
-        self.changed.notify_all();
+        // Waiters first: a `stats` reader may hold the site table a while
+        self.wake_waiters();
+        self.perf.update(line, changed, held);
         out
+    }
+
+    /// Wakes the store's waiters (`wait_for`). Under `cfg(test)` it also
+    /// records the wake on this thread (`Perf::step`), in the same call, so
+    /// the record cannot be moved apart from the wake (MCR-330 review 18369).
+    fn wake_waiters(&self) {
+        self.changed.notify_all();
+        #[cfg(test)]
+        self.perf.step("notified");
     }
 
     /// `cockpit_patch` as a hosted session's, on the store alone: the tool itself asks the runner first.
@@ -4485,6 +4525,7 @@ impl Harness {
     fn processes(&self) -> Arc<Vec<Process>> {
         let mut cached = lock(&self.processes);
         if cached.0.is_none_or(|at| at.elapsed() > Duration::from_secs(2)) {
+            self.perf.process_table();
             *cached = (Some(Instant::now()), Arc::new(process_table()));
         }
         cached.1.clone()
@@ -4555,6 +4596,7 @@ impl Harness {
     }
 
     fn sessions(&self) -> Result<Vec<Value>, String> {
+        let _timer = self.perf.session_build();
         let infos = self.runner_sessions()?;
         let ids: BTreeSet<&str> = infos.iter().filter_map(|i| i["id"].as_str()).collect();
         let processes = self.processes();
@@ -5367,7 +5409,7 @@ impl Harness {
                 t.injected = now_ms();
             }
         });
-        let bracketed = agent || runner::snapshot(&runner_socket(&self.dir), session).is_ok_and(|bytes| wants_bracketed_paste(&bytes));
+        let bracketed = agent || self.snapshot(session).is_ok_and(|bytes| wants_bracketed_paste(&bytes));
         let writes = submit_writes(text, bracketed);
         let enter = writes.len() - 1;
         let mut armed = None;
@@ -6872,6 +6914,7 @@ impl Harness {
     }
 
     fn hook(&self, session: &str, event: &str, payload: &Value) {
+        self.perf.hook();
         // Whether a Codex turn end is the session's own thread or a subagent's
         let mut payload = payload.clone();
         let thread = match event {
@@ -7244,6 +7287,7 @@ impl Harness {
                 for line in reader.lines() {
                     let Ok(line) = line else { break };
                     if let Ok(event) = serde_json::from_str::<Value>(&line) {
+                        self.perf.runner_event();
                         self.runner_event(&event);
                     }
                 }
@@ -7261,9 +7305,16 @@ impl Harness {
             .collect())
     }
 
+    /// A session's scrollback from the runner, counted (MCR-330).
+    fn snapshot(&self, id: &str) -> Result<Vec<u8>, String> {
+        let bytes = runner::snapshot(&runner_socket(&self.dir), id)?;
+        self.perf.screen_read(bytes.len());
+        Ok(bytes)
+    }
+
     fn read_terminal(&self, id: &str, lines: usize) -> Result<String, String> {
         let info = self.session(id)?;
-        let bytes = runner::snapshot(&runner_socket(&self.dir), id)?;
+        let bytes = self.snapshot(id)?;
         Ok(screen_text(&bytes, info["rows"].as_u64().unwrap_or(32) as u16, info["cols"].as_u64().unwrap_or(120) as u16, lines.clamp(1, 2000)))
     }
 
@@ -7294,6 +7345,8 @@ impl Harness {
                 "build": crate::upgrade::build(),
                 "exe": std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
             })),
+            // The service's own counters (MCR-330): numbers and line numbers only
+            "stats" => Ok(json!({ "stats": self.perf.stats() })),
             "sessions" => Ok(json!({ "sessions": self.sessions()? })),
             "create" => self.create(req, Origin::Operator),
             // The operator connects a session to a supervising one, or detaches it
@@ -7424,8 +7477,15 @@ impl Harness {
             }
             // What the app shows of the reports and the bulletin board
             "board" => Ok(lock(&self.store).board()),
-            // The whole cockpit, joined with what the service knows (MCR-95)
-            "cockpit" => self.cockpit_tool(None, "cockpit_read", &json!({})),
+            // The whole cockpit, joined with what the service knows (MCR-95). With
+            // `session`, a session board: that session's part and those of the sessions
+            // below it, as the session itself reads it; the root Supervisor's id reads it all.
+            // The id only narrows what the app reads in full anyway: it names no caller,
+            // and only the read is reached from here
+            "cockpit" => match req["session"].as_str().filter(|id| !id.is_empty()) {
+                Some(id) => self.cockpit_tool(Some(id), "cockpit_read", &json!({})),
+                None => self.cockpit_tool(None, "cockpit_read", &json!({})),
+            },
             // A click in the panel (MCR-97). The app names the action and
             // what was clicked; every text comes from the store
             "cockpit_act" => {
@@ -7944,7 +8004,8 @@ impl Harness {
                 return self.memory_mcp(reader, writer, || self.who(&peer));
             }
             let op = req["op"].as_str().unwrap_or("");
-            let reply = if op == "hello" {
+            // Numbers only, for any caller, as `hello` (MCR-330)
+            let reply = if op == "hello" || op == "stats" {
                 self.control(&req)
             } else {
                 match (op, &*who.get_or_insert_with(|| self.who(&peer))) {
@@ -9139,6 +9200,9 @@ mod tests {
         let mut state = full_state();
         state.as_object_mut().unwrap().remove("schema");
         state.as_object_mut().unwrap().remove("notice");
+        // A note that has not expired, so that `trim` keeps it: the first
+        // update below then changes nothing but what `open` set up (MCR-330)
+        state["notes"]["n1"]["expires"] = json!(now_ms() + 3_600_000);
         let dir = state_dir(Some(state.to_string().as_bytes()));
         let h = Harness::open(&dir);
         {
@@ -9148,8 +9212,10 @@ mod tests {
             assert!(s.notice.is_none());
         }
         assert!(kept_aside(&dir).is_empty() && !h.frozen);
-        // And a file this build wrote
+        // And a file this build wrote, with the schema `open` set: a call,
+        // a write and no change counted (MCR-330)
         h.update(|_| ());
+        assert_eq!(h.control(&json!({"op": "stats"})).unwrap()["stats"]["store"].as_object().map(|s| (s["updates"].clone(), s["writes"].clone(), s["changed"].clone())), Some((json!(1), json!(1), json!(0))));
         let again = Harness::open(&dir);
         assert!(lock(&again.store).notice.is_none() && lock(&again.store).messages.contains_key("m1"));
         assert!(kept_aside(&dir).is_empty());
@@ -9277,6 +9343,8 @@ mod tests {
         assert!(notice.frozen && notice.kept.is_empty() && notice.why.starts_with(CANNOT_OPEN), "{notice:?}");
         assert!(notice.line(&file).contains("is left as it is"));
         h.update(|s| s.outside_supervisors = true);
+        // Counted as a call, with no write and no change known (MCR-330)
+        assert_eq!(h.control(&json!({"op": "stats"})).unwrap()["stats"]["store"].as_object().map(|s| (s["updates"].clone(), s["writes"].clone(), s["changed"].clone())), Some((json!(1), json!(0), json!(0))));
         assert_eq!(std::fs::read(&file).unwrap(), good);
         // Readable again, the next start has all of it and no notice
         drop(h);
@@ -10757,6 +10825,11 @@ mod tests {
         let all = h.control(&json!({"op": "cockpit"})).unwrap();
         assert!(lock(&h.processes).0.is_none(), "cockpit reads need no process table");
         assert_eq!((&all["version"], &all["tracks"][0]["by"], &all["actions"][0]["by"]), (&json!(2), &json!("a"), &json!("supervisor")));
+        // A session board: the lead sees its own part, the session below it only its own; the root's id reads it all
+        let board = |id: &str| h.control(&json!({"op": "cockpit", "session": id})).unwrap();
+        assert_eq!((&board("a")["tracks"][0]["by"], board("a")["actions"].as_array().unwrap().len()), (&json!("a"), 0));
+        assert!(board("b")["tracks"].as_array().unwrap().is_empty());
+        assert_eq!((&board("root")["tracks"], &board("root")["actions"]), (&all["tracks"], &all["actions"]));
         assert_eq!(h.tool("cockpit_read", &json!({})).unwrap()["tracks"], all["tracks"]);
         assert_eq!(h.agent_tool("a", "cockpit_read", &json!({})).unwrap()["tracks"][0]["lead"], "b");
         assert!(h.agent_tool("a", "cockpit_read", &json!({})).unwrap()["actions"].as_array().unwrap().is_empty());
@@ -17032,6 +17105,172 @@ mod tests {
         assert!(wait(json!({"op": "settings", "turnWaitSeconds": "600"})).is_err());
         assert_eq!(wait(json!({"op": "settings"})), Ok(600));
         assert_eq!(wait(json!({"op": "settings", "turnWaitSeconds": 0})), Ok(TURN_WAIT_DEFAULT_S));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-330: an update that changes nothing is counted as a call and not
+    /// as a change; one that changes the store as both, each at the source
+    /// line it was called from. The `stats` answer holds numbers and source
+    /// line numbers only.
+    #[test]
+    fn store_updates_are_counted_per_line_and_a_no_op_is_no_change() {
+        let dir = state_dir(None);
+        let h = Harness::open(&dir);
+        let site = |line: u32| {
+            let stats = h.control(&json!({"op": "stats"})).unwrap();
+            stats["stats"]["store"]["sites"].as_array().unwrap().iter().find(|s| s["line"] == line).map(|s| (s["calls"].as_u64().unwrap(), s["changed"].as_u64().unwrap()))
+        };
+        // A change from the empty store opened
+        h.update(|s| { s.sessions.insert("a".into(), Tracked { profile: "claude".into(), state: "idle".into(), ..Tracked::default() }); });
+        let (nothing, change) = (line!() + 2, line!() + 3);
+        for state in ["idle", "idle", "working"] {
+            h.update(|s| s.sessions.get_mut("a").unwrap().state = "idle".into());
+            h.update(|s| s.sessions.get_mut("a").unwrap().state = state.into());
+        }
+        // The same value again changes nothing; "working" after "idle" does
+        assert_eq!(site(nothing), Some((3, 0)));
+        assert_eq!(site(change), Some((3, 1)));
+        let stats = h.control(&json!({"op": "stats"})).unwrap();
+        assert!(crate::harness_perf::fixed_numbers_only(&stats["stats"]), "{stats}");
+        let store = &stats["stats"]["store"];
+        assert_eq!((store["updates"].as_u64(), store["changed"].as_u64(), store["writes"].as_u64()), (Some(7), Some(2), Some(7)), "every update still writes: {stats}");
+        assert_eq!(store["lastBytes"].as_u64(), Some(std::fs::metadata(dir.join(STATE_FILE)).unwrap().len()));
+        assert_eq!(store["bytesWritten"].as_u64(), Some(7 * store["lastBytes"].as_u64().unwrap() - 6 * 3), "six files with \"idle\", three bytes shorter than \"working\": {stats}");
+        // A hook is counted, whatever it does: here, for no session, nothing
+        h.hook("nobody", "PostToolUse", &json!({}));
+        assert_eq!(h.control(&json!({"op": "stats"})).unwrap()["stats"]["hooks"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-330: `stats` is answered on the socket as `hello` is, before the
+    /// caller is asked who it is, and with numbers only.
+    #[cfg(unix)]
+    #[test]
+    fn stats_are_answered_on_the_socket_with_numbers_only() {
+        let dir = state_dir(None);
+        let harness = Arc::new(Harness::open(&dir));
+        harness.update(|_| ());
+        let (mut client, service) = Stream::pair().unwrap();
+        let serving = harness.clone();
+        std::thread::spawn(move || serving.handle(service, now_ms()));
+        let mut answers = BufReader::new(client.try_clone().unwrap());
+        writeln!(client, "{}", json!({"op": "stats"})).unwrap();
+        let mut line = String::new();
+        answers.read_line(&mut line).unwrap();
+        let answer: Value = serde_json::from_str(&line).unwrap();
+        // The reply is `stats` alone, and in it only the fixed keys and numbers
+        assert!(answer.as_object().is_some_and(|o| o.len() == 1 && o.contains_key("stats")), "{answer}");
+        assert!(crate::harness_perf::fixed_numbers_only(&answer["stats"]), "{answer}");
+        assert_eq!(answer["stats"]["store"]["updates"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-330 review 18309, 1: what the first update after a start is
+    /// compared with. A store read whole is its baseline as it was read and set
+    /// up by `open`, so an update that changes nothing is no change, also
+    /// where the file's own bytes were older (a migrated store: `open` sets
+    /// the schema, so that file is rewritten without a change counted). A
+    /// file kept aside is written at `open`, and that write is the baseline.
+    /// A frozen run serialises nothing: no update counts as a change there.
+    #[test]
+    fn the_first_update_after_a_start_compares_with_the_store_opened() {
+        let counts = |h: &Harness| {
+            let store = h.control(&json!({"op": "stats"})).unwrap()["stats"]["store"].clone();
+            (store["updates"].as_u64().unwrap(), store["writes"].as_u64().unwrap(), store["changed"].as_u64().unwrap())
+        };
+        let dir = state_dir(None);
+        Harness::open(&dir).update(|s| { s.sessions.insert("a".into(), Tracked { profile: "claude".into(), state: "idle".into(), ..Tracked::default() }); });
+        let h = Harness::open(&dir);
+        h.update(|_| ());
+        assert_eq!(counts(&h), (1, 1, 0), "a clean reopen");
+        let _ = std::fs::remove_dir_all(&dir);
+        // A file that could not be read is kept aside and the empty store written at once
+        let dir = state_dir(Some(b"not a store"));
+        let h = Harness::open(&dir);
+        assert!(lock(&h.store).notice.is_some());
+        h.update(|_| ());
+        assert_eq!(counts(&h), (1, 2, 0), "the write at open is the baseline");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-330 review 18309, 2, 18329, 1, 18360, 1 and 18369, 1: an update wakes the
+    /// store's waiters before it counts, so a `stats` reader that holds the
+    /// site table delays no inbox or task waiter. The updater's own steps
+    /// are recorded on its thread (`Perf::step`: in `wake_waiters`, right
+    /// after `notify_all`, and as `Perf::update` begins, before it takes the
+    /// site table) and
+    /// their order is asserted once it has finished, so no waiter's
+    /// scheduling, time limit or spurious wake can decide the result.
+    #[test]
+    fn an_update_wakes_waiters_before_it_counts() {
+        let dir = state_dir(None);
+        let h = Harness::open(&dir);
+        h.perf.observe();
+        let updater = std::thread::scope(|s| s.spawn(|| { h.update(|_| ()); std::thread::current().id() }).join().unwrap());
+        assert_eq!(h.perf.steps_of(updater), ["notified", "counting"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-330 review 18372 and the bar of 18373: the waiter itself shows
+    /// that it was woken, and could take the store, while the update's
+    /// counting was still blocked on the site table, as a `stats` reader
+    /// would block it. The test holds the site table; the waiter says it is
+    /// ready from its first look under the store guard (the old version), so
+    /// the update can only come once it waits in `wait_for`; the update then
+    /// blocks in the counting. When the waiter sees the new version it reads
+    /// `released`, which the test sets only just before it lets the site
+    /// table go, and records whether that was still false. The marker test
+    /// above rejects M1 to M3 of 18373 whatever the scheduling; this one also
+    /// rejects M4 (the real `notify_all` after the counting) and M5 (the
+    /// store guard dropped after the counting), and M1 and M2.
+    ///
+    /// Accepted residual (18373): this test can pass wrongly only if the
+    /// waiter wakes without a notification while the site lock is held: a
+    /// spurious condvar wake, or the test thread paused for longer than the
+    /// waiter's timeout. The marker test does not have that weakness for M1
+    /// to M3.
+    #[test]
+    fn a_waiter_wakes_while_the_counting_is_blocked() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let dir = state_dir(None);
+        let h = Harness::open(&dir);
+        let seen = lock(&h.store).version;
+        let released = AtomicBool::new(false);
+        let finished = AtomicBool::new(false);
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let (woke, record) = std::sync::mpsc::channel();
+        let sites = h.perf.hold_sites();
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| {
+                let mut first = Some(ready);
+                // Far longer than the test: only a notification can end this wait in time
+                h.wait_for(Duration::from_secs(300), |store| {
+                    if let Some(ready) = first.take() {
+                        assert_eq!(store.version, seen, "the first look finds the old version");
+                        ready.send(()).unwrap();
+                    }
+                    (store.version != seen).then(|| {
+                        let blocked = !released.load(SeqCst);
+                        let _ = woke.send(blocked);
+                        blocked
+                    })
+                })
+            });
+            waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+            let updater = s.spawn(|| {
+                h.update(|_| ());
+                finished.store(true, SeqCst);
+            });
+            let recorded = record.recv_timeout(Duration::from_secs(10));
+            let finished_before = finished.load(SeqCst);
+            released.store(true, SeqCst);
+            drop(sites);
+            updater.join().unwrap();
+            let returned = waiter.join().unwrap();
+            assert_eq!(recorded, Ok(true), "the waiter woke and took the store while the counting was blocked");
+            assert_eq!(returned, Some(true));
+            assert!(!finished_before, "the update had not finished before the site table was released");
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -123,7 +123,12 @@ export default function SessionMetrics({ hosted, data }: { hosted: Hosted; data:
   return s ? <SessionFigures session={s} cache={!hosted.exit}/> : null;
 }
 
-/** The figures of one indexed conversation; `cache` is false for one that has ended. */
+/**
+ * The figures of one indexed conversation; `cache` is false for one that has ended.
+ * The context is one bar, filled to its share of the limit, with the token count
+ * in its middle and no other number: the share and the limit are in the tooltip.
+ * Cache, compactions and cost stand in a line under it.
+ */
 export function SessionFigures({ session: s, cache: withCache = true }: { session: Session; cache?: boolean }) {
   const c = s.context;
   const known = !!c && c.now > 0;
@@ -132,17 +137,16 @@ export function SessionFigures({ session: s, cache: withCache = true }: { sessio
   const cost = estimatedCost(s);
   const now = Date.now();
   const cache = withCache ? cacheState(s, now) : null;
+  const shownCache = !!cache && (cache.warm || !cache.assumed);
   if (!known && cost === null && !c?.compactions && !cache) return null;
   return <span className="hs-metrics" aria-label="Session metrics" title={metricsTooltip(s, cost, now)}>
-    {known && <span className={`hs-metric-context${pct !== null && pct >= 80 ? ' high' : ''}`}>
-      {pct !== null && <span className="hs-metric-bar" aria-hidden="true"><i style={{ width: `${Math.min(100, pct)}%` }}/></span>}
-      {pct !== null && <b>{limit?.assumed ? '~' : ''}{pct}%</b>}
-      {compact(c.now)}
+    {known && <span className={`hs-ctx${pct !== null && pct >= 80 ? ' high' : ''}`} style={{ ['--used' as string]: `${Math.min(100, pct ?? 0)}%` }}>{compact(c.now)}</span>}
+    {(shownCache || !!c?.compactions || cost !== null) && <span className="hs-figures">
+      {cache && (cache.warm
+        ? <span className="hs-metric-cache"><Flame size={10} aria-label={cache.assumed ? 'cache probably warm for' : 'cache warm for'}/>{cache.assumed ? '~' : ''}{runningFor(now, cache.until)}</span>
+        : !cache.assumed && <span className="hs-metric-cache cold">cold</span>)}
+      {!!c?.compactions && <span>↻ {c.compactions}</span>}
+      {cost !== null && <span>${cost.toFixed(2)}</span>}
     </span>}
-    {!!c?.compactions && <span>↻ {c.compactions}</span>}
-    {cache && (cache.warm
-      ? <span className="hs-metric-cache"><Flame size={10} aria-label={cache.assumed ? 'cache probably warm for' : 'cache warm for'}/>{cache.assumed ? '~' : ''}{runningFor(now, cache.until)}</span>
-      : !cache.assumed && <span className="hs-metric-cache cold">cold</span>)}
-    {cost !== null && <span>${cost.toFixed(2)}</span>}
   </span>;
 }
