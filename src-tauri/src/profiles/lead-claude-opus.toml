@@ -15,7 +15,7 @@
 # another ref, `:main` without a remote, `:refs/heads/main`, and ref updates
 # through `gh api`. The boundary is the protection of main.
 id = "lead@claude-opus"
-version = 2
+version = 3
 role = "lead"
 adapter = "claude"
 summary = "Leads one track below the Supervisor with its own executors; delivers what an independent validator approved"
@@ -26,6 +26,9 @@ effort = "high"
 
 [permissions]
 mode = "acceptEdits"
+# It plans its track first and the operator answers the plan (MCR-318). The
+# mode above is what it works in afterwards and what its executors may have.
+start = "plan"
 push = "delivery"
 
 [tools]

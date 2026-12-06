@@ -35,7 +35,7 @@ import { formatSessionTitle, sessionApi, type Session } from '../utils/sessions'
 class AgentMissing extends Error {}
 
 /** A start that found its agent missing (MCR-281): what to start once it is installed; `supervisor` for a new executor */
-interface MissingStart { agent: string; profile: string; cwd: string; resume: string; supervisor?: string; check?: AgentCheck }
+interface MissingStart { agent: string; profile: string; cwd: string; resume: string; supervisor?: string; check?: AgentCheck; plan?: boolean }
 
 /** Whether `agent` may start in `folder` (MCR-281); null when the check could not be asked, which never stops a start */
 const askAgent = (agent: string, folder: string) => Promise.resolve().then(() => harnessApi.agentReady(agent, folder)).catch(() => null);
@@ -239,13 +239,16 @@ function useOnScreen(ref: React.RefObject<HTMLElement | null>, watching: boolean
   return shown;
 }
 
-/** A session pane's body: the terminal attaches only while the body is on screen with some size. */
-function PaneBody({ watching, terminal, children }: { watching: boolean; terminal: () => React.ReactNode; children?: React.ReactNode }) {
+/**
+ * A session pane's body: the terminal attaches only while the body is on screen with some size.
+ * The panes beside it are told the same, so they read nothing while it is clipped (review 18379).
+ */
+function PaneBody({ watching, terminal, children }: { watching: boolean; terminal: () => React.ReactNode; children: (onScreen: boolean) => React.ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
   const onScreen = useOnScreen(ref, watching);
   return <div className="hs-pane-body" ref={ref}>
     {watching && onScreen && terminal()}
-    {children}
+    {children(watching && onScreen)}
   </div>;
 }
 
@@ -302,9 +305,13 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const [pastSessions, setResumable] = useState<Resumable[]>([]);
   const resumable = useMemo(() => pastSessions.filter(r => status?.profiles.some(p => p.id === r.agent)), [pastSessions, status]);
   const [resume, setResume] = useState('');
+  /** New agent dialog: start in plan mode, where the harness can (MCR-318). On unless the person turns it off */
+  const [planFirst, setPlanFirst] = useState(true);
   const [copied, setCopied] = useState(false);
   const [referenced, setReferenced] = useState('');
   const [newAgentOpen, setNewAgentOpen] = useState(false);
+  // Each New agent dialog starts with it on: turning it off is for the one session
+  useEffect(() => { if (newAgentOpen) setPlanFirst(true); }, [newAgentOpen]);
   const [projectFilter, setProjectFilter] = useState('');
   const [pinned, setPinned] = useState<string[]>(() => { try { return JSON.parse(localStorage.getItem(PINNED_KEY) || '[]') as string[]; } catch { return []; } });
   const pin = (next: string[]) => { setPinned(next); try { localStorage.setItem(PINNED_KEY, JSON.stringify(next)); } catch { /* not kept */ } };
@@ -687,7 +694,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
    * The check runs in the folder the session is for; `check` false (Start
    * anyway) starts without it, and the backstop after the exit stays.
    */
-  const start = async (overrideProfile?: string, overrideCwd?: string, overrideResume?: string, from: 'app' | 'plugin' = 'app', check = true) => {
+  const start = async (overrideProfile?: string, overrideCwd?: string, overrideResume?: string, from: 'app' | 'plugin' = 'app', check = true, plan?: boolean) => {
     const p = overrideProfile ?? profile;
     const dir = overrideCwd ?? cwd;
     const res = overrideResume ?? resume;
@@ -703,12 +710,13 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
         if (asked && !asked.ready) {
           const name = AGENT_NAMES[agent] ?? agent;
           if (from === 'plugin') throw new AgentMissing(`${name} is not installed: the ${agent} command was not found. Install it, then start the session again.`);
-          setMissing({ agent, profile: p, cwd: folder, resume: res, check: asked.check });
+          setMissing({ agent, profile: p, cwd: folder, resume: res, check: asked.check, plan });
           setNewAgentOpen(false);
           return;
         }
       }
-      const h = res ? await harnessApi.spawn('', '', 120, 32, res) : await harnessApi.spawn(p, dir, 120, 32);
+      // The choice of the New agent dialog only: any other start leaves plan mode to the service (MCR-318)
+      const h = res ? await harnessApi.spawn('', '', 120, 32, res) : plan === undefined ? await harnessApi.spawn(p, dir, 120, 32) : await harnessApi.spawn(p, dir, 120, 32, undefined, undefined, plan);
       setResume(''); setNewAgentOpen(false); setMissing(null); await refresh(); select(h.id); loadResumable();
       pluginRegistry.emitEvent('session:started', { id: h.id, profile: p, cwd: h.cwd });
     }
@@ -749,7 +757,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const startAgain = (target: MissingStart, check = true) => {
     setMissing(null);
     if (target.supervisor) void startExecutor(target.cwd, target.supervisor, target.profile, check);
-    else void start(target.profile, target.cwd, target.resume, 'app', check);
+    else void start(target.profile, target.cwd, target.resume, 'app', check, target.plan);
   };
   const supervisor = hosted.find(h => !h.exit && isSupervisor(h));
   // The one read of the cockpit (MCR-219): its panel over the Supervisor's terminal, and the need links in every terminal
@@ -1014,10 +1022,12 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const sessionHeaderOverride = pluginRegistry.getOverride('live:session-header');
 
   const closeNewAgent = () => { setNewAgentOpen(false); setProjectFilter(''); setResume(''); };
+  /** The chosen harness can start in plan mode, and a new session is asked for (MCR-318) */
+  const plansFirst = !selectedResume && !!status?.profiles.find(p => p.id === profile)?.planFirst;
   const defaultNewAgent = () => (
     <Dialog open={newAgentOpen} onClose={closeNewAgent} title="New agent" size="lg" footerLayout="spread" footer={<>
       <Button variant="ghost" size="sm" onClick={closeNewAgent}>Cancel</Button>
-      <Button variant="primary" size="sm" icon={<Play size={12}/>} disabled={!status || (!selectedResume && !status.profiles.some(p => p.id === profile)) || (!cwd && !selectedResume) || starting} onClick={() => void start(profile, cwd, selectedResume?.id ?? '')}>
+      <Button variant="primary" size="sm" icon={<Play size={12}/>} disabled={!status || (!selectedResume && !status.profiles.some(p => p.id === profile)) || (!cwd && !selectedResume) || starting} onClick={() => void start(profile, cwd, selectedResume?.id ?? '', 'app', true, plansFirst ? planFirst : undefined)}>
         {starting ? 'Starting…' : selectedResume ? `Resume ${agentShort(selectedResume.agent)}` : `Start ${(status?.profiles ?? []).find(p => p.id === profile)?.label ?? profile}`}
       </Button>
     </>}>
@@ -1086,12 +1096,18 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
           <div className="hs-pills" role="radiogroup" aria-label="Launch profile">
             {status?.profiles.length === 0 && <p>Enable a harness in Settings → Harnesses.</p>}
             {(status?.profiles ?? []).map(p => (
-              <button key={p.id} type="button" role="radio" aria-checked={profile === p.id} className={`hs-pill${profile === p.id ? ' active' : ''}`} onClick={() => setProfile(p.id)} title={p.command}>
+              <button key={p.id} type="button" role="radio" aria-checked={profile === p.id} className={`hs-pill${profile === p.id ? ' active' : ''}`} onClick={() => setProfile(p.id)}
+                // The line as the start will be: in plan mode while the box below is checked (MCR-318)
+                title={p.planFirst && planFirst ? p.command.replace(/(--permission-mode )\S+/, '$1plan') : p.command}>
                 <AgentMark profile={p.id} size={13}/>
                 <span>{p.id === 'claude' ? 'Claude' : p.id === 'antigravity' ? 'Antigravity' : p.label}</span>
               </button>
             ))}
           </div>
+          {plansFirst && <label className="hs-modal-check" title="The session explores and shows you its plan before it changes anything. You answer the plan in its terminal; it is also under Reports">
+            <input type="checkbox" checked={planFirst} onChange={e => setPlanFirst(e.target.checked)}/>
+            <span>Start in plan mode</span>
+          </label>}
         </div>}
         <input type="hidden" aria-label="Working folder" value={cwd} readOnly/>
       </div>
@@ -1412,8 +1428,9 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                 const installStrip = !parked && h.meta.install
                   ? <InstallRun session={h} onStart={target ? () => startAgain(target) : undefined} onInstalled={() => setInstalled(n => n + 1)}/>
                   : null;
-                // The backstop: an agent that ended at once because its program was not found
-                const again: MissingStart | null = h.missingAgent ? { agent: h.missingAgent, profile: h.harness?.agentProfile?.id ?? h.missingAgent, cwd: h.cwd, resume: '' } : null;
+                // The backstop: an agent that ended at once because its program was not found. The start after it is
+                // in plan mode or not as that one was (`planning`: it ended before it could report another mode)
+                const again: MissingStart | null = h.missingAgent ? { agent: h.missingAgent, profile: h.harness?.agentProfile?.id ?? h.missingAgent, cwd: h.cwd, resume: '', plan: !!h.harness?.planning } : null;
                 const ended = !parked && h.exit && again
                   ? <AgentInstall agent={again.agent} why="ended" code={h.exit.code} folder={tildePath(h.cwd, status?.home ?? '')} cwd={h.cwd} installing={installing}
                     onInstall={id => void runInstall(id, again)} onStart={() => startAgain(again)} onStartAnyway={() => startAgain(again, false)}/>
@@ -1436,9 +1453,11 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                       const selectedPane = selected === h.id && focusedItem?.kind === 'session' && focusedItem.id === h.id;
                       return <TerminalPane key={h.id} id={h.id} name={sessionLabel(h)} active={active} focusOnMount={selectedPane && !(cardKeeps && isSupervisor(h))} onQuit={() => quit(h)} isSession={isSession} onSession={follow} needs={needsOf(h.id)} onNeed={followNeed} focusAt={selectedPane && linked?.id === h.id ? linked.at : undefined} onFocused={() => setLinked(l => l?.id === h.id ? null : l)}/>;
                     }}>
-                      {!parked && stats && isFocused && <SessionStats session={h} active={active}/>}
-                      {!parked && side === 'changes' && isFocused && <ChangesPane session={h} active={active}/>}
-                      {!parked && side === 'documents' && isFocused && <DocumentsPane folder={h.cwd} active={active}/>}
+                      {onScreen => <>
+                        {!parked && stats && isFocused && <SessionStats session={h} active={active} onScreen={onScreen}/>}
+                        {!parked && side === 'changes' && isFocused && <ChangesPane session={h} active={active}/>}
+                        {!parked && side === 'documents' && isFocused && <DocumentsPane folder={h.cwd} active={active}/>}
+                      </>}
                     </PaneBody>
                   </>
                 );

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { normalizeLiveList } from '../store';
-import { agentProfileTitle, canRestart, canUnlockStore, DEFAULT_LIVE_LIST, folderVisibility, temporaryFolder, type DirSection, gist, heldNote, hostedLabel, hostedState, pastedImage, needLinks, pointerMatcher, pointerSpans, programHint, runningFor, secretStoreName, sessionLinks, sessionReference, sessionSummary, stateMark, shellQuote, showHostedRow, type Hosted, relationRows, executorsBelow, supervisorChoices, reportGroups, type Report, directorySections, pathBelow, subfolderTag, type Resumable, unframe } from './harness';
+import { agentProfileTitle, canRestart, canUnlockStore, DEFAULT_LIVE_LIST, folderVisibility, temporaryFolder, type DirSection, gist, heldNote, hostedLabel, hostedState, pastedImage, needLinks, pointerMatcher, pointerSpans, programHint, runningFor, secretStoreName, sessionLinks, sessionReference, sessionSummary, stateMark, shellQuote, showHostedRow, type Hosted, relationRows, executorsBelow, supervisorChoices, reportGroups, type Report, directorySections, pathBelow, subfolderTag, type Resumable, unframe, frameStart, frameReplay } from './harness';
 
 const hosted = (over: Partial<Hosted> = {}): Hosted => ({ id: 'a', pid: 1, argv: ['/bin/zsh', '-l', '-i', '-c', 'exec codex'], cwd: '/w', started: 0, cols: 80, rows: 24, title: '', lastOutput: 0, exit: null, meta: {}, ...over });
 
@@ -573,6 +573,15 @@ describe('terminal output frames (MCR-139)', () => {
     expect([...unframe(frame([27, 91, 72, 104, 105]))]).toEqual([27, 91, 72, 104, 105]);
     const big = Array.from({ length: 3000 }, (_, i) => i % 251);
     expect([...unframe(frame(big))]).toEqual(big);
+  });
+  it('reads where a view starts and how much of it is replay from its start frame (MCR-155)', () => {
+    const start = (from: bigint, replay: bigint) => { const b = new ArrayBuffer(1024); const v = new DataView(b); v.setUint32(0, 0xffffffff, true); v.setBigUint64(4, from, true); v.setBigUint64(12, replay, true); return b; };
+    const max = 0xffffffffffffffffn;
+    expect([frameStart(start(4_294_967_301n, 5000n)), frameReplay(start(4_294_967_301n, 5000n))]).toEqual([4_294_967_301, 5000]);
+    // Not said by the runner: before MCR-139 no offset, before MCR-155 no replay
+    expect([frameStart(start(max, max)), frameReplay(start(10n, max))]).toEqual([null, null]);
+    expect(frameReplay(start(10n, 0n))).toBe(0);
+    expect(frameStart(frame([1, 2, 3]))).toBeUndefined();
   });
   it('reads the end of the stream as nothing, and never past the frame', () => {
     expect(unframe(frame([])).length).toBe(0);
