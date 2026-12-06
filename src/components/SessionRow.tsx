@@ -1,10 +1,11 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { Hourglass } from 'lucide-react';
+import { BellRing, Check, Hourglass, SquareKanban } from 'lucide-react';
 import AgentMark from './AgentMark';
 import { SessionFigures } from './SessionMetrics';
 import { formatAge } from '../utils/agent';
-import { formatUntil, harnessApi, heldNote, hostedState, liveSessionLabel, programHint, sessionSummary, STATE_LABEL, type Hosted } from '../utils/harness';
+import { formatUntil, harnessApi, heldNote, hostedState, liveSessionLabel, programHint, sessionSummary, STATE_LABEL, stateMark, type Hosted } from '../utils/harness';
 import { sessionKey, sessionTooltip, type Session } from '../utils/sessions';
+import type { BoardCount } from '../utils/cockpit';
 import type { SessionRowProps } from '@lambda-house/journal';
 import { keepSame } from '@lambda-house/ui';
 
@@ -46,10 +47,14 @@ export function ProgramLine({ hosted, compact = false }: { hosted: Hosted; compa
 }
 
 /**
- * A hosted session: the state dot, the agent mark and its name, then a line
- * only for what is there (figures, tasks, a prompt, waits, the agent's status).
+ * A hosted session in two columns. On the left its words: the agent mark and
+ * its name, then a line only for what is there (tasks, a prompt, waits, the
+ * agent's status). On the right its meters, in one fixed column so they line
+ * up down the list: the state mark (working filled, done outlined with a
+ * check), the context bar, cache, compactions and cost, and a mark when the
+ * session's board holds anything (`board`, from `boardCounts`).
  */
-export function HostedRow({ hosted: h, label, tooltip = label, session, detail = hostedDetail(h), before, after, under }: {
+export function HostedRow({ hosted: h, label, tooltip = label, session, detail = hostedDetail(h), before, after, under, board }: {
   hosted: Hosted; label: string;
   /** Shown over the name: the full name unless the row has more to say there */
   tooltip?: string;
@@ -60,22 +65,36 @@ export function HostedRow({ hosted: h, label, tooltip = label, session, detail =
   before?: ReactNode; after?: ReactNode;
   /** A line right under the name */
   under?: ReactNode;
+  /** What its board holds; no mark without it or when it is empty */
+  board?: BoardCount;
 }) {
+  const now = Date.now();
   const state = hostedState(h);
-  const summary = sessionSummary(h, Date.now());
+  const mark = stateMark(h, now);
+  const summary = sessionSummary(h, now);
   return <>
-    <span className={`hs-dot ${state}`} aria-label={STATE_LABEL[state]}/>
     <span className="hs-item-text">
       <strong title={tooltip}>{before}<AgentMark profile={h.harness?.profile || h.meta.profile || ''}/> {label}{after}</strong>
       {under}
-      {session && <SessionFigures session={session} cache={!h.exit}/>}
       {detail && <small>{detail}</small>}
       {needsYou(h) && <small className="hs-needs">{h.harness?.attention?.text}</small>}
       {!h.exit && (h.waits ?? []).map(w => <small key={w.id} className={`hs-wait${w.overdue ? ' overdue' : ''}`}
         title={`Registered by the session ${formatAge(w.since)}: ${w.kind}${w.ref ? ` · ${w.ref}` : ''}\n${w.overdue ? `Expected to be over ${formatAge(w.expectBy)}${w.escalated ? `; ${w.escalated === 'operator' ? 'you were' : 'its supervisor was'} told` : ''}` : `Expected to be over ${formatUntil(w.expectBy)}`}`}>
         <Hourglass size={10}/> waits for {w.on}{w.overdue ? ' · late' : ''}</small>)}
-      {summary && <small className="hs-status" title={summary.full || undefined}>{summary.lead && <span className="hs-lead">{summary.lead}</span>}{summary.text && <span>{summary.text}</span>}</small>}
+      {summary?.text && <small className="hs-status" title={summary.full || undefined}>{summary.text}</small>}
       <ProgramLine hosted={h}/>
+    </span>
+    <span className="hs-meters">
+      <span className={`hs-state ${mark.kind}`}>
+        {mark.kind === 'done' ? <Check size={10} strokeWidth={3} aria-label={STATE_LABEL[state]}/> : <span className={`hs-dot ${state}`} aria-label={STATE_LABEL[state]}/>}
+        <span className="hs-state-text">{mark.label}</span>
+      </span>
+      {session && <SessionFigures session={session} cache={!h.exit}/>}
+      {!!board?.entries && <span className={`hs-board-mark${board.needs ? ' needs' : ''}`}
+        title={`Its board holds ${board.entries} ${board.entries > 1 ? 'entries' : 'entry'}${board.needs ? `, ${board.needs} for you to act on` : ''}: over its terminal`}>
+        <SquareKanban size={11} aria-hidden="true"/>Board {board.entries}
+        {board.needs > 0 && <span className="hs-board-needs" aria-label={`${board.needs} for you`}><BellRing size={10} aria-hidden="true"/>{board.needs}</span>}
+      </span>}
     </span>
   </>;
 }

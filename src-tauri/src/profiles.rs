@@ -72,6 +72,57 @@ pub const FORCE_PUSH_DENIES: [&str; 14] = [
     "Bash(git push * -d main *)",
 ];
 
+/// What a delivering lead on Claude Code is launched with besides its
+/// profile's denies (MCR-254): a pushed `v*` tag starts the release workflow,
+/// and a version tag is the owner's, like a release. Added at every launch,
+/// also of an older pinned profile, so no profile has to list them. They
+/// deny explicit tag pushes in the command text and nothing more: git also
+/// picks refs from its config (`push.followTags`, a `remote.<name>.push`
+/// refspec), and `git -C`, `git -c`, aliases and scripts fall outside the
+/// pre-approved `git push origin *` (they prompt, or go to the classifier
+/// under an auto-mode root) and outside these rules.
+///
+/// Claude Code's only wildcard is `*`, with no class like `[0-9]`, so `v*`
+/// cannot tell `v0.2.4` from the branch `validator-fix`: one rule per digit
+/// catches a name that starts with `v` and a digit (every release tag,
+/// `vX.Y.Z`) after a space, a quote or a colon (`other-tag:v0.2.5`: git puts
+/// an unqualified destination under `refs/tags` when the source is a tag). A
+/// branch named that way (`v2-redesign`) is pushed as
+/// `HEAD:refs/heads/v2-redesign`, and one that starts with `tags/v` as
+/// `HEAD:refs/heads/tags/v...`: the short `tags/v0.2.4` names the tag.
+/// `refs/tags/` is matched where a ref starts (after a space, an opening
+/// quote, `:` or `+`), never inside a name: a branch may hold it
+/// (`docs/refs/tags/cleanup`). The rules for `"` are left out of a cmd.exe
+/// launch, which refuses `"` in an argument (`cmd_line`). Claude Code was
+/// seen to match deny rules against the parsed arguments too (review 18103,
+/// 2.1.337, not documented), so a plain rule probably still catches a quoted
+/// name there; native Windows enforcement is not verified. Each other rule
+/// starts at a word, as `FORCE_PUSH_DENIES` does (review 17009); `--ta` and
+/// `--fol` are the shortest prefixes git takes for `--tags` and
+/// `--follow-tags`; a leading `+` and `--mirror` are denied already. Not
+/// caught besides, in the command text: a quoted `tags/v...`, `tag` or option
+pub fn tag_push_denies(cmd_exe: bool) -> Vec<String> {
+    // Where a ref starts after a space: bare or in an opening quote
+    let quotes: &[&str] = if cmd_exe { &[" ", " '"] } else { &[" ", " '", " \""] };
+    let mut rules: Vec<String> = quotes.iter().chain(&[":"]).flat_map(|b| (0..10).map(move |d| format!("Bash(git push *{b}v{d}*)"))).collect();
+    // Any tag by its full ref name, where a ref starts
+    rules.extend(quotes.iter().chain(&[":", " +"]).map(|b| format!("Bash(git push *{b}refs/tags/*)")));
+    rules.extend(
+        [
+            // A version tag by its partial ref name
+            "Bash(git push * tags/v*)",
+            "Bash(git push * tag *)",
+            // --tags (and --tag, --ta), --follow-tags (and --fol...)
+            "Bash(git push --ta*)",
+            "Bash(git push * --ta*)",
+            "Bash(git push --fol*)",
+            "Bash(git push * --fol*)",
+        ]
+        .map(String::from),
+    );
+    rules
+}
+
 /// What an executor below a delivering lead is denied where its adapter takes
 /// tool lists: delivery is the lead's and is never handed down (MCR-136)
 pub const NO_DELIVERY_DENIES: [&str; 2] = ["Bash(git push:*)", "Bash(gh pr merge:*)"];
@@ -233,6 +284,13 @@ pub struct Permissions {
     /// required where the adapter has modes, refused where it has none
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    /// `plan`: the session starts in plan mode and the operator answers its
+    /// plan before it acts (MCR-318). Apart from `mode`, which stays the mode
+    /// it works in afterwards and the ceiling of its executors: a lead that
+    /// plans first still starts implementers that edit. Only where the
+    /// adapter has a plan mode
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
     #[serde(default)]
     pub push: Push,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -320,6 +378,20 @@ pub struct AgentProfile {
 }
 
 impl AgentProfile {
+    /// Starts in plan mode, whatever its mode (MCR-318)
+    pub fn plans_first(&self) -> bool {
+        self.permissions.start.as_deref() == Some("plan")
+    }
+
+    /// Its tools let it present a plan: the plan tool is neither left out
+    /// of a tool list nor denied. Without it a session in plan mode has no
+    /// way to show its plan and leave the mode (review of 4e6c87d, 1)
+    pub fn presents_plans(&self) -> bool {
+        let tool = crate::harness::PLAN_TOOL;
+        // `default` is Claude Code's word for its whole default set (read in the program file of 2.1.337)
+        self.tools.only.as_ref().is_none_or(|only| only.iter().any(|t| t == tool || t == "default")) && !self.tools.deny.iter().any(|t| t == tool)
+    }
+
     /// Pushes and merges its own track's work (MCR-136)
     pub fn delivers(&self) -> bool {
         self.permissions.push == Push::Delivery
@@ -712,6 +784,13 @@ pub fn check(p: &AgentProfile, origin: Origin) -> Result<(), String> {
             _ => "permissions.mode: auto needs the operator's approval in the app, which is not built yet (MCR-126 P2)".into(),
         });
     }
+    match p.permissions.start.as_deref() {
+        None => {}
+        Some("plan") if can.plan_first && !p.presents_plans() => return Err(format!("permissions.start: plan needs the tool {}, which tools.only leaves out or tools.deny denies", crate::harness::PLAN_TOOL)),
+        Some("plan") if can.plan_first => {}
+        Some("plan") => return Err(format!("permissions.start: {} cannot start in plan mode apart from its mode", p.adapter)),
+        Some(_) => return Err("permissions.start: only plan, or leave it out".into()),
+    }
     if p.permissions.push == Push::FeatureBranches {
         return Err(match origin {
             Origin::Builtin => "permissions.push: built-in profiles never push".into(),
@@ -805,7 +884,7 @@ pub fn summary(e: &Entry, usable: Result<(), String>) -> Value {
         "id": p.id, "version": p.version, "role": p.role, "adapter": p.adapter, "summary": p.summary,
         "origin": e.origin, "digest": e.digest,
         "level": level(a).as_str(), "supervisorSafe": supervisor_safe(a),
-        "model": p.inference.model, "effort": p.inference.effort, "mode": p.permissions.mode, "push": p.permissions.push,
+        "model": p.inference.model, "effort": p.inference.effort, "mode": p.permissions.mode, "start": p.permissions.start, "push": p.permissions.push,
         "ownerWords": p.owner_words(), "usable": usable.is_ok(),
     });
     if let Some(f) = &e.file {
@@ -1088,6 +1167,11 @@ pub fn lower_of(asked: &Launchable, caller: &AgentProfile) -> Result<(Launchable
             p.tools.only = Some(narrowed);
         }
     }
+    // Your limits stand; a plan it could not present is not asked of it (review of 4e6c87d, 1)
+    if p.plans_first() && !p.presents_plans() {
+        notes.push(format!("permissions.start is dropped: with your tool limits it has no {} to present a plan with, so it starts in its mode", crate::harness::PLAN_TOOL));
+        p.permissions.start = None;
+    }
     let min = |a: Option<u64>, b: Option<u64>| match (a, b) {
         (Some(x), Some(y)) => Some(x.min(y)),
         (x, None) => x,
@@ -1185,11 +1269,14 @@ You lead one track below the Supervisor, with executors of your own.
 - Start executors with `executor_create` and a profile id. Give `worktree: {repo, branch, base}` for implementation, or `worktree: {repo, commit}` for a scratch validator. Add `disposable` with the relative paths of ignored build output beyond `target`, `node_modules` and `dist` (for agent-mcr `["src-tauri/gen"]`): any other ignored file keeps the checkout. Give `cwd` if the track's `wt` directory is somewhere other than beside the repository. The repo and track stay inside your folder. The result says what was lowered to fit your profile.
 - End idle executors with `executor_end`. Read its worktree result for the estimated bytes freed or the reason the harness kept the checkout.
 - Direct them with `task_assign`, follow them with `task_wait` or your inbox, keep your track in the cockpit true, and report status after each round.
+- If you started in plan mode (`effectiveMode` in `whoami` says `plan (at start, ...)`; your profile's `start: plan` alone does not say that this start was one), plan the track first: what you found, the executors you would start and what each is given, the order, and what is the operator's to decide. Present it with your plan tool; the harness puts it under Reports. Start no executor and change nothing before the operator approved it in your terminal. Your start in plan does not pass to your executors: your mode, not your start, is their ceiling, and each starts as its own profile says.
 - Give validation to an independent session: never to the lineage that did the work.
 - If your profile delivers (`push: delivery` in `whoami`, and merge and push are not in your `ownerWords`), you are in charge of your track's delivery. Merge only a commit that has all of these: an independent validator's APPROVE on that exact commit (the other lineage); green CI on the merge result; a hand-in comment on the issue.
 - Always push as `git push origin <branch>` and verify that `origin` points to the track's GitHub repository. For the pre-approved Claude Code merge, check that the PR head is the approved commit immediately before running `gh pr merge --merge -- <PR>`. The final `--` ends option parsing. Use the normal approval flow for `--match-head-commit`, which lets GitHub enforce the expected head itself. Run each as a bare command from the worktree, with no chaining, pipes or `git -C`. Deny rules take precedence. Never merge with `--admin`.
 - Codex keeps its `on-request` approvals. Its command-prefix allows run outside the sandbox and apply through shared config layers. The harness's approval hook reports the prompt for the operator to decide (D6).
 - Never force-push, and never rewrite main. Your deny rules catch the usual forms (`--force` and its kin, `-f`, `+ref`, `--mirror`, and deleting main as `:main`, `--delete main` or `-d main` after the remote) and not `git -C <dir> push`, `git -c ... push`, an alias, a script, bundled short flags such as `-uf`, `--prune`, other orders of deleting main, or a ref update through `gh api`; never use those to get around them. Main's protection is the guard.
+- A version tag is the owner's, like a release: never create or push one, never push tags (`--tags`, `--follow-tags`, `refs/tags/...`, `tag <name>`), and ask for it as a need with the word `release`. A pushed `v*` tag starts the release workflow. This holds on every adapter.
+- On Claude Code, your launch also denies those explicit forms and a name that starts with `v` and a digit, quoted or after a colon, and `tags/v...`: push a branch named that way as `HEAD:refs/heads/<branch>`. On Windows the rules for double-quoted names are left out, and whether Claude Code catches such a name there is not verified. The rules see only the command text: git can still push tags through its config (`push.followTags`, a `remote.<name>.push` refspec), and `git -C`, `git -c`, aliases and scripts are not caught; never use those to get around them. On Codex no such list exists: the rule above is yours to keep.
 - Comment the merge on the issue: commit, CI run, validator comment.
 - Rebuilds, restarts and deploys are still the owner's words. Ask for them as a need.
 - If your profile does not deliver (`push: none`), merge and push stay the owner's words: never merge.
@@ -1244,7 +1331,7 @@ pub fn picker(config_dir: &Path, prefs: &crate::harness_preferences::HarnessPref
         .map(|e| {
             let p = &e.profile;
             let unasked = crate::agents::adapter(&p.adapter).delivers_unasked(p);
-            json!({ "id": p.id, "version": p.version, "role": p.role, "adapter": p.adapter, "summary": p.summary, "model": p.inference.model, "effort": p.inference.effort, "mode": p.permissions.mode, "deliversWithoutAsking": unasked })
+            json!({ "id": p.id, "version": p.version, "role": p.role, "adapter": p.adapter, "summary": p.summary, "model": p.inference.model, "effort": p.inference.effort, "mode": p.permissions.mode, "start": p.permissions.start, "deliversWithoutAsking": unasked })
         })
         .collect()
 }
@@ -1302,7 +1389,7 @@ pub fn details(l: &Launchable) -> Value {
     json!({
         "id": p.id, "version": p.version, "role": p.role, "adapter": p.adapter, "summary": p.summary, "lowered": l.lowered,
         "model": p.inference.model, "fallbackModel": p.inference.fallback_model, "effort": p.inference.effort,
-        "mode": p.permissions.mode, "push": p.permissions.push, "worktree": p.permissions.worktree,
+        "mode": p.permissions.mode, "start": p.permissions.start, "push": p.permissions.push, "worktree": p.permissions.worktree,
         "toolsDeny": p.tools.deny, "toolsOnly": p.tools.only,
         "skills": p.context.skills, "mcpExpected": p.context.mcp.require,
         "done": p.contract.done, "reportStatusEveryMin": p.contract.report_status_every_min, "independent": p.contract.independent,
@@ -1386,6 +1473,45 @@ mod tests {
         parse(text, Origin::Operator).expect_err("should be refused")
     }
 
+    /// MCR-318: `start` is plan or nothing, only for an adapter that plans
+    /// first, and it is no mode: the executors of a lead that plans first
+    /// keep the mode they ask for
+    #[test]
+    fn start_is_plan_only_where_the_adapter_plans_first_and_is_no_ceiling() {
+        let with = |adapter: &str, mode: &str, start: &str| format!("{}start = \"{start}\"\n", base(adapter, "implementer", mode));
+        let p = parse(&with("claude", "acceptEdits", "plan"), Origin::Operator).unwrap();
+        assert!(p.plans_first() && p.permissions.mode.as_deref() == Some("acceptEdits"));
+        assert!(!parse(&base("claude", "implementer", "acceptEdits"), Origin::Operator).unwrap().plans_first());
+        for start in ["auto", "acceptEdits", "manual", ""] {
+            assert!(refused(&with("claude", "acceptEdits", start)).contains("permissions.start: only plan"), "{start}");
+        }
+        // A profile that plans first has the tool that presents a plan (review of 4e6c87d, 1)
+        for tools in ["[tools]\nonly = [\"Read\", \"Grep\"]\n", "[tools]\ndeny = [\"ExitPlanMode\"]\n"] {
+            assert!(refused(&format!("{}{tools}", with("claude", "acceptEdits", "plan"))).contains("permissions.start: plan needs the tool ExitPlanMode"), "{tools}");
+        }
+        for only in ["\"Read\", \"ExitPlanMode\"", "\"default\""] {
+            assert!(parse(&format!("{}[tools]\nonly = [{only}]\n", with("claude", "acceptEdits", "plan")), Origin::Operator).unwrap().plans_first(), "{only}");
+        }
+        // Qwen Code has a plan mode, and Codex a read-only sandbox, but neither starts in plan apart from its mode
+        for (adapter, mode) in [("qwen", "auto-edit"), ("codex", "workspace-write")] {
+            assert!(refused(&with(adapter, mode, "plan")).contains("permissions.start"), "{adapter}");
+        }
+        // It is written back, so a pin starts the same way
+        let again: AgentProfile = toml::from_str(&toml::to_string(&p).unwrap()).unwrap();
+        assert_eq!(again, p);
+
+        let dir = Path::new("/nonexistent-config-dir");
+        let lead = choose(dir, "lead@claude-opus").unwrap();
+        assert!(lead.profile.plans_first());
+        let (executor, notes) = lower_of(&choose(dir, "implementer@claude-opus").unwrap(), &lead.profile).unwrap();
+        assert_eq!((executor.profile.permissions.mode.as_deref(), executor.profile.plans_first()), (Some("acceptEdits"), false));
+        assert!(notes.iter().all(|n| !n.contains("permissions.mode")), "{notes:?}");
+        // What whoami and the start menu say of it
+        assert_eq!((details(&lead)["start"].as_str(), details(&executor)["start"].as_str()), (Some("plan"), None));
+        // The lead is told what to do with it
+        assert!(role_part("lead").contains("start: plan"));
+    }
+
     #[test]
     fn every_built_in_is_valid_and_every_role_has_one() {
         let loaded = load(Path::new("/nonexistent-config-dir"));
@@ -1399,6 +1525,8 @@ mod tests {
             assert_eq!(e.digest.len(), 64);
             let mode = e.profile.permissions.mode.as_deref();
             assert!(mode.is_some() && mode != Some("auto") && mode != Some("plan"), "{}: no built-in uses auto, nor plan until it is verified (M3)", e.profile.id);
+            // Plan as the start is the Claude lead's alone (MCR-318): its mode stays the ceiling of its executors
+            assert_eq!(e.profile.plans_first(), e.profile.id == "lead@claude-opus", "{}", e.profile.id);
             // Only the leads deliver (MCR-136); every other built-in never pushes
             let push = if e.profile.role == Role::Lead { Push::Delivery } else { Push::None };
             assert_eq!(e.profile.permissions.push, push, "{}", e.profile.id);
@@ -1592,7 +1720,9 @@ mod tests {
         for id in ["lead@claude-opus", "lead@codex"] {
             let e = loaded.get(id).unwrap();
             let p = &e.profile;
-            assert_eq!((p.role, p.permissions.push, p.version), (Role::Lead, Push::Delivery, 2), "{id}");
+            // The Claude lead plans first since its version 3 (MCR-318); Codex has no plan mode to start in
+            let (version, start) = if id == "lead@claude-opus" { (3, Some("plan")) } else { (2, None) };
+            assert_eq!((p.role, p.permissions.push, p.version, p.permissions.start.as_deref()), (Role::Lead, Push::Delivery, version, start), "{id}");
             assert_eq!(p.owner_words(), without, "{id}");
             // As profiles_list and whoami show it
             let listed = summary(e, Ok(()));
@@ -1616,7 +1746,7 @@ mod tests {
         assert!(NO_DELIVERY_DENIES.iter().all(|r| deny.contains(&r.to_string())), "the implementer still never pushes or merges");
         // The guide: the lead's part carries the delivery contract, the implementer still never merges
         let lead = role_part("lead");
-        for clause in ["independent validator's APPROVE on that exact commit", "green CI on the merge result", "hand-in comment on the issue", "Never force-push, and never rewrite main", "Comment the merge on the issue", "Rebuilds, restarts and deploys are still the owner's words"] {
+        for clause in ["independent validator's APPROVE on that exact commit", "green CI on the merge result", "hand-in comment on the issue", "Never force-push, and never rewrite main", "Comment the merge on the issue", "Rebuilds, restarts and deploys are still the owner's words", "A version tag is the owner's, like a release", "ask for it as a need with the word `release`", "This holds on every adapter", "On Claude Code, your launch also denies", "whether Claude Code catches such a name there is not verified", "On Codex no such list exists"] {
             assert!(lead.contains(clause), "{clause}");
         }
         assert!(role_part("implementer").contains("never merge"));
@@ -1786,6 +1916,155 @@ mod tests {
         assert!(FORCE_PUSH_DENIES.iter().all(|r| tool_rule(r)));
     }
 
+    /// MCR-254: a delivering lead's launch denies the explicit forms of
+    /// pushing a version tag that the pre-approved `git push origin *` would
+    /// let through, and leaves its ordinary branch pushes pre-approved, also
+    /// of branches whose names start with `v` or hold `tag` (review 17009).
+    /// Read from the launch words of both paths, so it is what Claude Code
+    /// gets; the documented rule syntax, not a run of Claude Code. The cases
+    /// are written out or built from the digits here, never from the rules
+    #[test]
+    fn the_tag_push_denies_catch_the_forms_and_leave_branch_pushes() {
+        use crate::agents::{adapter, windows_args, Launch};
+
+        let lead = choose(Path::new("/nonexistent-config-dir"), "lead@claude-opus").unwrap();
+        let unix = adapter("claude").profile_words(&lead.profile).unwrap();
+        let windows = windows_args(&Launch { profile: "claude", agent: Some(&lead.profile), settings: "/claude-hooks.json", ..Default::default() }).unwrap();
+        for (words, cmd_exe) in [(&unix, false), (&windows, true)] {
+            let rules = |flag| {
+                let start = words.iter().position(|word| word == flag).unwrap() + 1;
+                words[start..].iter().take_while(|word| !word.starts_with("--"))
+            };
+            // What the launcher controls: the cmd.exe line carries no `"` rule, the other eleven (ten names, `refs/tags/`)
+            assert_eq!(rules("--disallowedTools").filter(|rule| rule.contains('"')).count(), if cmd_exe { 0 } else { 11 }, "cmd.exe {cmd_exe}");
+            for mid_empty in [false, true] {
+                let allowed = |cmd: &str| rules("--allowedTools").any(|rule| bash_rule_matches(rule, cmd, mid_empty));
+                let denied = |cmd: &str| rules("--disallowedTools").any(|rule| bash_rule_matches(rule, cmd, mid_empty));
+                let at = format!("(cmd.exe {cmd_exe}, mid_empty {mid_empty})");
+                if !cmd_exe {
+                    assert!(allowed("git push origin \"refs/tags/v0.2.4\"") && denied("git push origin \"refs/tags/v0.2.4\""), "{at}");
+                }
+                // Every digit on its own, so no digit's rule can stand in for another's
+                for d in 0..10 {
+                    for cmd in [
+                        format!("git push origin v{d}.2.4"),
+                        format!("git push origin v{d}"),
+                        format!("git push origin main v{d}.2.4"),
+                        format!("git push origin 'v{d}.2.4'"),
+                        format!("git push origin some-tag:v{d}.2.5"),
+                        format!("git push origin v{d}.2.4:v{d}.2.4"),
+                        format!("git push origin tags/v{d}.2.4"),
+                    ] {
+                        assert!(allowed(&cmd) && denied(&cmd), "{cmd} {at}");
+                    }
+                    // A double-quoted name: its rule is passed only where the line does not go
+                    // through cmd.exe; on Windows Claude Code's own parsing decides (not asserted)
+                    if !cmd_exe {
+                        let quoted = format!("git push origin \"v{d}.2.4\"");
+                        assert!(allowed(&quoted) && denied(&quoted), "{quoted} {at}");
+                    }
+                    // The full branch spelling of a name that starts with `v` and this digit stays pre-approved
+                    for cmd in [format!("git push origin HEAD:refs/heads/v{d}-redesign"), format!("git push origin HEAD:refs/heads/tags/v{d}-notes")] {
+                        assert!(allowed(&cmd) && !denied(&cmd), "{cmd} {at}");
+                    }
+                    // The trade-offs: the short spellings of such a branch are denied
+                    for cmd in [format!("git push origin v{d}-redesign"), format!("git push origin HEAD:v{d}-redesign"), format!("git push origin tags/v{d}-notes")] {
+                        assert!(denied(&cmd), "{cmd} {at}");
+                    }
+                }
+                // Each would be pre-approved without the denies
+                for cmd in [
+                    "git push origin v10.0.0",
+                    "git push origin v0.2.4 main",
+                    "git push origin --no-verify v0.2.4",
+                    "git push origin refs/tags/v0.2.4",
+                    "git push origin refs/tags/anything",
+                    "git push origin 'refs/tags/v0.2.4'",
+                    "git push origin HEAD:refs/tags/v0.2.4",
+                    "git push origin main:refs/tags/v0.2.4",
+                    "git push origin refs/tags/v0.2.4:refs/tags/v0.2.4",
+                    "git push origin :refs/tags/v0.2.4",
+                    "git push origin tag v0.2.4",
+                    "git push origin tag release-x",
+                    "git push origin --tags",
+                    "git push origin --tag",
+                    "git push origin --ta",
+                    "git push origin main --tags",
+                    "git push origin --follow-tags",
+                    "git push origin --follow-tags main",
+                    "git push origin main --follow-tags",
+                    "git push origin --fol main",
+                    "git push origin --force v0.2.4",
+                    "git push origin +v0.2.4",
+                    "git push origin +refs/tags/v0.2.4",
+                ] {
+                    assert!(allowed(cmd) && denied(cmd), "{cmd} {at}");
+                }
+                // Not pre-approved (the remote comes later or is missing), and denied too
+                for cmd in [
+                    "git push --tags",
+                    "git push --tags origin",
+                    "git push --follow-tags",
+                    "git push --follow-tags origin main",
+                    "git push -u origin v0.2.4",
+                    "git push upstream v0.2.4",
+                    "git push upstream --tags",
+                ] {
+                    assert!(!allowed(cmd) && denied(cmd), "{cmd} {at}");
+                }
+                // Ordinary branch pushes stay pre-approved: no deny matches them
+                for cmd in [
+                    "git push origin mcr-254-x",
+                    "git push origin mcr-254-tag-push-denies",
+                    "git push origin validator-fix",
+                    "git push origin version-bump",
+                    "git push origin vendor-v2",
+                    "git push origin fix-v1.2",
+                    "git push origin release-v0.2.4-notes",
+                    "git push origin 'validator-fix'",
+                    "git push origin \"validator-fix\"",
+                    "git push origin 'my-branch'",
+                    "git push origin HEAD:my-branch",
+                    "git push origin HEAD:validator-fix",
+                    "git push origin main:version-bump",
+                    "git push origin HEAD:fix-v1.2",
+                    "git push origin HEAD:feature/v2",
+                    "git push origin main",
+                    "git push origin main other",
+                    "git push origin tag-cleanup",
+                    "git push origin retag",
+                    "git push origin tagged",
+                    "git push origin feature/tags-list",
+                    "git push origin feature/tag",
+                    "git push origin tags-cleanup",
+                    "git push origin docs/tags/howto",
+                    "git push origin tags/docs-cleanup",
+                    "git push origin -u tags/docs-cleanup",
+                    "git push origin HEAD:refs/heads/tags/docs-cleanup",
+                    "git push origin -u docs/refs/tags/cleanup",
+                    "git push origin HEAD:refs/heads/docs/refs/tags/cleanup",
+                    "git push origin --no-verify validator-fix",
+                    "git push origin --atomic main other",
+                    "git push origin --delete validator-fix",
+                ] {
+                    assert!(allowed(cmd) && !denied(cmd), "{cmd} {at}");
+                }
+                // Branch pushes the remote-first allow rule never pre-approved: no tag rule adds a deny
+                for cmd in ["git push -u origin my-branch", "git push -u origin validator-fix", "git push --set-upstream origin version-bump", "git push", "git push upstream validator-fix"] {
+                    assert!(!denied(cmd), "{cmd} {at}");
+                }
+            }
+        }
+        // Launch rules, not profile rules: a quote is allowed in them, a `%` or a leading `-` never
+        for cmd_exe in [false, true] {
+            // `refs/tags/` at each start of a ref by the tag rules alone, though the force rules catch `+` too
+            for cmd in ["git push origin refs/tags/v0.2.4", "git push origin 'refs/tags/v0.2.4'", "git push origin HEAD:refs/tags/v0.2.4", "git push origin +refs/tags/v0.2.4"] {
+                assert!(tag_push_denies(cmd_exe).iter().any(|r| bash_rule_matches(r, cmd, false)), "{cmd} (cmd.exe {cmd_exe})");
+            }
+            assert!(tag_push_denies(cmd_exe).iter().all(|r| r.starts_with("Bash(git push ") && r.ends_with(')') && !r.contains('%')));
+        }
+    }
+
     /// MCR-136 review 17005 P1: `below` takes delivery out of a profile that
     /// runs below any session but the root Supervisor, and only there
     #[test]
@@ -1824,7 +2103,7 @@ mod tests {
         let again = refreshed(&dir, &r).unwrap();
         assert!(!again.profile.delivers() && again.lowered && again.reference().undelivered);
         assert!(NO_DELIVERY_DENIES.iter().all(|d| again.profile.tools.deny.contains(&d.to_string())));
-        assert_eq!(again.profile.version, 2);
+        assert_eq!(again.profile.version, 3);
         // Without the mark it is refused as before: that lowering could have been anything
         assert!(refreshed(&dir, &ProfileRef { undelivered: false, ..r.clone() }).unwrap_err().contains("not recorded"));
         // A record of an older build has no mark
@@ -2141,6 +2420,18 @@ mod tests {
         assert!(lower_of(&get("lead@codex"), &only).unwrap_err().contains("cannot take"));
         let (low, _) = lower_of(&get("implementer@claude-opus"), &only).unwrap();
         assert_eq!(low.profile.tools.only, Some(vec!["Read".to_string(), "Grep".to_string()]));
+        // A lead below such a creator keeps the creator's list, and with no
+        // plan tool in it is not started in plan, where it could present
+        // nothing (MCR-318; review of 4e6c87d, 1). It is told so
+        let (low, notes) = lower_of(&get("lead@claude-opus"), &only).unwrap();
+        assert_eq!((low.profile.tools.only.clone(), low.profile.plans_first()), (Some(vec!["Read".to_string(), "Grep".to_string()]), false));
+        assert!(notes.iter().any(|n| n.contains("permissions.start is dropped") && n.contains("ExitPlanMode")), "{notes:?}");
+        assert_eq!(parse(&low.text, Origin::Operator).unwrap(), low.profile);
+        // With the plan tool in the creator's list, or denied by the creator
+        only.tools.only = Some(vec!["Read".into(), "ExitPlanMode".into()]);
+        assert!(lower_of(&get("lead@claude-opus"), &only).unwrap().0.profile.plans_first());
+        only.tools.deny.push("ExitPlanMode".into());
+        assert!(!lower_of(&get("lead@claude-opus"), &only).unwrap().0.profile.plans_first());
     }
 
     #[test]
