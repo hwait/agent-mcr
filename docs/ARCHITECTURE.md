@@ -30,6 +30,7 @@ Some sections are one long paragraph from the old file (the harness service, the
     - [Qwen Code (MCR-285)](#qwen-code-mcr-285)
     - [Tools between sessions, the Live list and terminals](#tools-between-sessions-the-live-list-and-terminals)
     - [Supervision overview and history (MCR-72)](#supervision-overview-and-history-mcr-72)
+    - [State sequence numbers (MCR-293)](#state-sequence-numbers-mcr-293)
     - [Context figures (MCR-149)](#context-figures-mcr-149)
     - [Agent profiles (MCR-126)](#agent-profiles-mcr-126)
     - [Cockpit (MCR-94 to MCR-97, MCR-103, MCR-124)](#cockpit-mcr-94-to-mcr-97-mcr-103-mcr-124)
@@ -267,6 +268,168 @@ Harness tools between sessions (agent agnostic): every Claude and Codex launch a
 #### Supervision overview and history (MCR-72)
 
 Supervision overview and history (MCR-72): `overview` on the Supervisor surface returns all live supervisor/executor trees, with independent sessions last; on `mcr` it returns only the caller and its descendants. Each session includes state and status ages in seconds (null when unknown), hook provenance, open tasks, unread message count, open waits and overdue flags, the latest open report and attention. `Tracked.status_since` is persisted when `set_status` updates the text and carried with the status across `Harness::restart`; older saved statuses have an unknown age until updated. The Supervisor's `messages_list` filters by `session`, a bidirectional two-session `pair`, and `since` (nonnegative minutes or a message id). `brief` accepts a character count from 1 to 500, true for 48, or false for full objects; it defaults to 48 above 20 returned messages. Brief results are rows with named columns and a session-name dictionary, with Unicode-safe truncation and an explicit truncated flag. `reports_list` filters by `session`, `since` (minutes or report id), `kind` (`needs_human`, `done`, `status`) and `open` (true: open only; false: closed only; omitted: all). Open means the latest report matching a session's current report attention mark, as on the Board. Filters apply before the limit (default 50, maximum 500); id cursors are exclusive, ordered by creation time then id, and unknown ids are errors. These are service-only tools; the runner protocol is unchanged.
+
+#### State sequence numbers (MCR-293)
+
+> **Contract; the implementation follows in the next commit.** This section is the scope the owner chose on 6 Dec 2026: mirror numbers (MCR-293 comments 18277 and 18286). It replaces the contracts `a6d240a` and `f325955` on the local branch `mcr-293-state-seq`. It keeps only their store rules that review 18276 called sound, and it settles findings 5, 8, 9, 13 and 16 of 18276 for this scope. Line numbers refer to `harness.rs` at main `524e195`.
+
+##### 1. Scope, non-goals and what is not covered
+
+**Scope.** Each session gets durable sequence numbers for state decisions the service already makes on main. The decisions are: the session enters `idle`, `waiting` or `exited`. A waiter (MCR-294 `peer_wait`) can pin a number and then cannot miss a short state. **Non-goals.** Nothing changes in turn attribution, task completion, dispatch, the queue, typing or hooks. `apply_hook`, `apply_look`, `trim`, `pump`, `nudge` and `next` make exactly the decisions they make on main, and no existing test changes. A number is exactly as reliable as the state the service shows today, no more.
+
+**Not covered, for the owner's approval.** In each case below today's state decision is itself wrong or missing. The numbers mirror it.
+
+| # | Case | What the numbers show | What a waiter concludes wrongly |
+|---|---|---|---|
+| N1 | A late end hook: an old turn's `Stop` arrives after a new turn started, or Codex's notify, which is always late | An `idle` entry with cause `turn_end` | "The target finished and is idle." A newer turn is running. |
+| N2 | A repeated end hook while the session is already `idle` | No entry: the state is unchanged | Nothing new. This is correct, but a waiter that wants every turn end does not see the second one. |
+| N3 | A lost prompt hook: the agent works, but no `UserPromptSubmit` or `PostToolUse` arrived | The session stays `idle` with its old entry. The turn's end is idle → idle, so there is no entry. | A wait called now: "idle now", although the agent is working. A wait pinned before: it never sees this turn end, and it times out. |
+| N4 | A `Stop` that another Stop hook continues | `idle` (`turn_end`), then `working`, then `idle` again | It returns at the first `idle`. The agent had not finished. |
+| N5 | The operator interrupts (Esc): Claude Code sends no `Stop` | No `idle` entry; the session stays `working` | It times out, although the agent sits at its input. |
+| N6 | A task or notice the harness typed was not taken (a swallowed Enter, MCR-292) | `working` with cause `harness` | It times out on `idle`. MCR-292's stall mark is the signal for this. |
+| N7 | A start-up `idle`: `SessionStart` before the agent reads keys (Qwen Code, MCR-303) | `idle` with cause `start`, which qualifies | "Idle", while the agent cannot take input yet. `peer_wait` never types, so nothing is lost. |
+| N8 | A dialog that ended without a later hook (the operator answered, the agent sent nothing yet), or a subagent that never sends another hook | `waiting` stays current | "Waiting now", while nobody is asked. |
+| N9 | Dialogs known only from the screen: `look`, `stalled`, the runner's notification. This is every dialog of Codex without its own hooks. | Entries with cause `guess`, which never qualifies | `until: waiting` times out. |
+| N10 | A return to the state a dialog or a guess hid (§3, `restored`) | A new entry with the hidden state's cause | A waiter pinned during the dialog returns although the agent did nothing new: it was idle before the dialog and is idle again. |
+| N11 | The service was down, or crashed after a failed state write | No entries for hooks it never got. Decisions it made but never wrote are lost, as on main. | It can miss a short state of that window, and the state shown after the restart can be stale. |
+| N12 | An epoch change at migration or damage (§4) | Each cause is `carried`, which does not qualify | An `idle` session is not "idle now" until its next turn end. |
+| N13 | A state file put back by hand in the same epoch; forged hooks (D5a); power loss without fsync | Older or forged values in the same epoch | Values can be lower than ones already shown, or untrue. Hooks forged by a same-user program are excluded, as in D5a. |
+
+##### 2. Fields
+
+**Per session.** These are stored in `Tracked.numbers`. All fields are required in layout 4.
+
+| Field | Meaning |
+|---|---|
+| `entered` | The number of the session's latest **entry**: an effective change of its state, an **upgrade** (below), its creation, or the renumbering at an epoch change |
+| `cause` | The cause of that entry (table below) |
+| `idle`, `waiting` | **Latches**: the `entered` number of the latest **qualifying** entry into that state. 0 = none in this epoch. A latch takes the entry's own number: no second allocation. |
+| `decided` | `{state, cause}`: the latest state the foreground decided for itself. Dialog and guess writers never change it. It resolves `restored` (below). |
+
+**Store.** `numbers: {epoch, seq}` holds the epoch (16 lower-case hex, or `null`: "this file's numbers do not continue", §4) and `seq`, the highest number given (0..`MAX_SEQ` = 2^53−1). Each epoch starts at 1.
+
+**One allocation per entry.** The numbering pass runs once at the end of `update`, after `trim` and before the write. It compares each session's state with the state that session had when the update began. This is the **effective** change, so dialog precedence in `trim` (`keep_child_marks`) is respected: a state set and hidden within one update is not an entry. A changed state takes one number for `entered`. The same state takes a number only when the update's last writer gives a qualifying cause for that state and the current entry's cause does not qualify. That is an **upgrade**: `waiting` from `guess` to `dialog`, or `idle` from `harness` or `carried` to `turn_end`. Then a latch whose state is now current and whose cause qualifies takes that same number. Any other update gives no number. Main's `since` is unchanged.
+
+| Cause | Writers on main (line) | Qualifies for |
+|---|---|---|
+| `created` | the `create` record (4970); a `task_assign` row for a session that is not tracked yet (6572) | — |
+| `start` | own `SessionStart` (3736–3739) | `idle` |
+| `agent` | own `UserPromptSubmit`, `PostToolUse` (3753) | — |
+| `turn_end` | own `Stop`, Codex `agent-turn-complete` (3785) | `idle` |
+| `dialog` | own permission or elicitation `Notification` (3762); Codex `PermissionRequest` (3591) | `waiting` |
+| `child_dialog` | a subagent's dialog (3643); `keep_child_marks` entering `waiting` (1873) | `waiting` |
+| `guess` | `apply_look` Asking (3309); the runner's approval notification (6696); `stalled` (6760) | — |
+| `harness` | `pump` typed a task (5341); `nudge` typed a notice (5425); `requeue` (1931); a notice that could not be typed (5456) | — |
+| `restored` | `apply_look` Answered (3324); `keep_child_marks` restoring `child_was` (1889) | resolved: it becomes `decided.cause` if `decided.state` is the restored state, else it stays `restored` and qualifies for nothing |
+| `exit` | `Store::end` (1706) | — |
+| `carried` | migration and damage (§4) | — |
+
+Each writer passes its cause to `set_state` (or sets it where it writes `state` directly). Recording a cause is the only change in those functions.
+
+**Two questions, both decidable from one snapshot.** "Is the session in qualifying S now" holds if and only if `latch_S == entered`. Invariant I3 makes that the same as `state == S` with a cause that qualifies for S. "Did it enter qualifying S since pin p" holds if and only if `latch_S > p`. This is true even if S was left again before anybody read it.
+
+**Initial values.** At creation: `entered` = a new number, cause `created`, latches 0, `decided` = the initial state and `created`. **At exit**, `Store::end` makes the entry `exit`. Nothing changes after that: `set_state` already ignores an ended session. **0** means "no such entry in this epoch"; it can be compared. **null** means "not available": refuse it and never compare it. It applies to a row the store does not track (the display-only rows of `sessions()`, 4335), and to a run with no epoch (§4).
+
+**Public view.** The new object `seq` is `{epoch, available, why, state, enteredSeq, cause, idleSeq, waitingSeq}`. It is added to `session_status`, to each `overview` node and to `whoami`; `list_peers` is unchanged. The whole object is copied from the **projection**: the store's numbers and the session's state as of the last successful write. It is read under one store lock, so it is always one consistent snapshot. Exit is spelled `exited`, as on main (`ENDED`, 1624). The stored `Tracked.numbers` never reaches any view: `sessions()` (4335) leaves it out, because live values may not be published yet. **Pin**: (session id, epoch, number). It is bound to the id. A restarted target has a new id, and the old id ends with `exited`.
+
+**Left out.** There is no task-finish number. MCR-294 does not wait on tasks, and `task_wait` already shows a task's end from main's decision. There is no prompt number, no completion number and no guessed-waiting latch: MCR-294 needs none of them. A later field needs layout 5, because a layout-4 reader would drop it without a word.
+
+##### 3. Durability
+
+* **D1 One owner first.** `serve` takes `harness.lock`, an OS file lock (`File::try_lock`) held for the life of the process. It takes the lock before it looks at the socket (8061) and before `Harness::open`. It retries for up to 2 s, then exits with an error. Only the owner unlinks or binds the socket, reads the state or the mark, or writes. There is no takeover and no sleep under the store lock.
+* **D2 The mark is written at open only**, before the store mutex exists. The mark is `harness-numbers.json`, `{epoch, reserved}`, written by temporary file and rename. `reserved` = floor + 2^32 (the **block**). During a run no mark is read or written. The state write stays the only file-system call under the store mutex (CLAUDE.md). There is no mark mutex, so there is no lock order and no stale reservation (18276-9). OS randomness for a new epoch is drawn at open too, outside every mutex.
+* **D3 The epoch changes at open only, exactly when** one of these holds:
+  * there is no state file;
+  * the file was read with any loss on the MCR-99 loss list, the checks of `numbers` below included;
+  * its layout is not 4;
+  * its epoch is `null`;
+  * the mark is missing, unreadable, or has another epoch;
+  * floor + block would pass `MAX_SEQ`.
+
+  Otherwise the epoch continues, with floor = max(file `seq`, mark `reserved`). That skips the last reservation whole, including numbers given but never published. A new epoch starts at floor 0 and **renumbers** every session in id order. Each session keeps its cause (`carried` where the cause was lost or never written), and a latch whose state is current with a qualifying cause takes the new `entered` number. Renumbering is not an entry. The store is then written once at open.
+* **D4 A run without numbers.** This covers four cases: randomness failed, the mark write failed, the run is `frozen`, or `seq` reached `reserved`. Decisions go on as on main. From then on the run's epoch is `null` in memory and in every state file it writes, and the view says `available: false` with `why`. So the next open always starts a new epoch, and a pin taken before that is told `discontinuity`. A frozen run writes neither the mark nor the state. The next open then continues from the old file as if the run never happened: its decisions are lost, as on main (N11).
+* **D5 Published means written.** `write` reports whether the temporary file was written and renamed (it ignores the rename today, 4096). On success the projection becomes the written store. On failure the projection keeps the last written values with `available: false`, and the latches keep counting in memory. The next successful write publishes every entry of the outage at once, so a waiter pinned before it sees each qualifying entry it missed. Tasks, dispatch and notices read the live store as on main: no task is held back.
+
+Every crash boundary:
+
+| Cut | Next open |
+|---|---|
+| Before the mark write | The old mark and the old file: the same epoch if they agree, with the floor at or above everything published |
+| The mark write failed | D4: the run writes epoch `null`, so the next open starts a new epoch |
+| The mark is written, the first state write is not | If this open began a new epoch, the file still holds the old epoch, so the epochs differ and the next open starts another new epoch. If it continued the epoch, the next open continues it with the floor at the new `reserved`. |
+| After a failed state write, before a later one | The file holds only published values. The outage's entries are lost (N11), and no number is given twice, because floor ≥ `reserved`. |
+| After a successful state write | Same epoch. The floor skips the rest of the block. |
+
+**Reader asleep through an outage.** If its deadline falls while the view is withheld, it gets `unavailable` with the last published snapshot. Its pin stays valid, and a new wait from that pin sees every entry published later. **Service restart**: the waiter's call ends with the bridge. It calls again with its pin: same epoch, continue; another epoch, `discontinuity`.
+
+**`read_store` (MCR-99).** The checks are part of `read_store`. Every failure is added to the loss list, so the file is copied aside (`keep_aside`) before the first write and never written over unread. A damaged `numbers` part costs only the numbers: the session's record and every other part are kept.
+
+* Required in layout 4: store `numbers` with `epoch` (16 hex or `null`) and `seq` (integer 0..`MAX_SEQ`); per session `numbers` with `entered`, `idle`, `waiting` (integers 0..`seq`), `cause` (a listed value) and `decided` (`{state, cause}`, a listed state and cause).
+* Cross-field, per session:
+  * `idle` ≤ `entered` and `waiting` ≤ `entered`;
+  * `idle == waiting` only when both are 0;
+  * `latch_S == entered` ⇔ `state == S` and `cause` qualifies for S;
+  * `exited` ⇔ cause `exit`;
+  * no cause `restored` that `decided` would have resolved;
+  * a non-null `epoch` needs `entered` ≥ 1.
+* The mark: a file that cannot be parsed is kept aside as `harness-numbers.unread-<stamp>.json` and a new epoch starts. If it cannot be kept aside, or cannot be opened (rights), the run has no numbers and the mark stays in place.
+
+**Layout.** `STORE_SCHEMA` becomes **4**. No build ever wrote 4: `f325955` proposed it and no code wrote it. Every build that wrote a state file reads a layout-4 file without misreading it:
+* v0.1.1 has no schema check, but serde ignores the unknown `numbers` keys;
+* the 0.2.x builds (layout 1) and main (layout 2) say "schema 4 is later", copy the file aside and write their own layout without `numbers`;
+* `fdc56c0` (layout 3, never shipped) does the same. Its `stateChangeSeq`, `seqEpoch` and `seq` names differ from `numbers`, so it reads none of our values.
+
+Back on layout 4, every layout other than 4 is a migration: a new epoch, and cause `carried`. A layout-3 file's own number fields, its `threadVerified`, and its files `harness-seq.json` and `harness-seq.lock` are not read, and the build leaves those files alone. `read_store`'s existing check of a later schema stays. The runner `PROTOCOL` is unchanged. No `update` runs under a held store guard, and `wait_for` checks only read.
+
+##### 4. Consumer: what MCR-294 may conclude
+
+`peer_wait(id, until, since?)` reads `seq` under the lock in `wait_for`. `since` is an optional pin from an earlier result. Without it, the pin is the target's `enteredSeq` and epoch at the call. Every result carries the current snapshot and a new pin. The checks below run at the call and after each publication, in this order:
+
+1. `unknown_target`: the id is not a tracked session (its numbers are null). Refused at the call.
+2. Refused at the call: `exited` when the target has already exited and `until` is `idle` or `waiting`; `unavailable` when no epoch is published, so there is nothing to pin.
+3. `discontinuity`: the published epoch differs from the pin's.
+4. `satisfied`. For `idle` or `waiting` it comes as `current` if `latch == enteredSeq`, or as `entered` if `latch > pin` and the state was left again since. For `exited`, the state is `exited`.
+5. `exited`: an `idle` or `waiting` target exited with no qualifying entry since the pin. A qualifying entry and then an exit return rule 4 with `state: exited` in the snapshot.
+6. At the deadline: `unavailable` if `available` is false then, else `timeout`.
+
+**It may conclude:** the service decided a qualifying entry into S after the pin, in the order it observed things; or the session is in a qualifying S in the last written state. **It must never conclude:**
+* that the agent can take input now, that a turn or a task ended, or which turn ran;
+* anything from a number of another epoch or another id;
+* that numbers are times or counts;
+* that a `guess`, `harness`, `restored`-unresolved or `carried` entry was the agent's own.
+
+Shells and agents without a turn end never give a qualifying `idle`. MCR-294 may refuse them up front by asking `adapter(profile)`.
+
+##### 5. Invariants and tests
+
+| # | Invariant | Test that can fail |
+|---|---|---|
+| I1 | No state, task, attention, queue or typing decision differs from main | Every existing test runs unchanged, and the implementation diff adds test lines only. Golden traces: the session records, tasks and messages after each step of a trace corpus, dumped once from a `cargo test` in a scratch checkout of main `524e195` and committed. The branch replays them and compares everything except `numbers` and time stamps. |
+| I2 | One number per entry, none otherwise; strictly rising within an epoch; never given twice, across reopens | An allocation journal (test hook) over every trace and over the crash script, checked against effective changes computed from before/after snapshots |
+| I3 | `latch_S ≤ entered`; `latch_S == entered` ⇔ `state == S` with a qualifying cause | Asserted after every `update` in test builds; a case per writer of §2 |
+| I4 | Causes follow §2: one case per writer, `restored` resolved and unresolved, upgrade `guess`→`dialog` and `harness`→`turn_end`, no entry for N2 | Unit cases on pure `apply_hook`/`apply_look`/`trim` plus the numbering pass |
+| I5 | A dialog hidden state is no entry; its restore is one (child dialog across a `Stop`; Qwen dialog outliving the turn) | Cases built on `a_subagents_dialog_is_marked_until_it_goes_on`, `a_qwen_subagents_dialog_outlives_the_foreground_turn` |
+| I6 | The view changes only after a successful write; latches survive an outage | Injected write failure (the temporary path made a folder): `session_status` keeps the old snapshot with `available: false`; a transient `waiting` during the outage is `entered` after it |
+| I7 | The epoch changes exactly at D3 and D4, never in a run | Crash script with real files at each cut of §3; each D3 trigger alone; randomness, mark and `seq` exhaustion injected |
+| I8 | One owner; a contender writes nothing | Two real processes on a test folder below `ipc::test_socket_dir`: the contender exits with an error; state, mark and socket are unchanged; the owner is killed and the contender then starts |
+| I9 | No file-system call under the store mutex but the state write; no `update` under a held guard | Test-build thread-local "store held" flag asserted in each file helper and at `update` entry |
+| I10 | `read_store` reports every damaged numbers part, keeps the record, keeps the file aside, and starts a new epoch | One case per required field (missing, wrong type, out of range) and per cross-field rule |
+| I11 | Old layouts migrate; earlier builds keep a layout-4 file aside | Fixtures written by the real serializers of v0.1.1, v0.2.3, main `524e195` and `fdc56c0`, each from a `cargo test` in a scratch checkout of that commit. Each fixture reaches a new epoch with `carried`. The existing `a_later_schema_…_is_kept_aside` runs on a layout-4 file. |
+| I12 | Waiter predicate and precedence of §4 | Pure function tests: current, transient, same state, discontinuity, exit with and without a prior entry, unavailable, timeout |
+
+Existing tests that guard the unchanged behaviour include `hooks_drive_state_attention_and_tasks`, `messages_wait_unread_and_an_open_question_keeps_the_task_open`, `qwen_hooks_drive_the_session_as_claude_codes_do`, `a_qwen_session_gets_the_stall_mark_through_mains_path`, the subagent-dialog tests (`a_subagents_…`), `the_runners_exit_event_ends_the_session_in_the_store`, `an_exit_the_service_did_not_hear_of_is_learnt_from_the_runners_list`, and the state-file tests from `a_missing_state_file_starts_clean_and_says_nothing` to `a_state_file_that_cannot_be_opened_stays_in_place_and_the_run_writes_nothing`.
+
+##### 6. The implementation round
+
+* **Contains:** D1 to D5; the stored `numbers` parts and their `read_store` checks; the numbering pass in `update`; the cause argument at each writer of §2; the `seq` projection in `session_status`, `overview` and `whoami`; tests I1 to I12; this section updated to what was built. It does not contain `peer_wait`.
+* **May port from `fdc56c0`:** `next_seq`, `MAX_SEQ`, the temporary-file-and-rename mark write, `read_mark` and `keep_mark_aside` (renamed for `harness-numbers.json`), `Tracked::enter` as the shape of the numbering hook, null numbers for untracked rows, and the file-lock call from `take_seq_lock`.
+* **Not ported:** `take_count` and takeover, the reservation in `update`, the sleeps, the clock floor, the process-counter epoch fallback, and everything on turns, threads, prompts and completion.
+* **Left to other issues:**
+  * `peer_wait` and its scope decision (MCR-294);
+  * provable completion, readiness and attribution, which start with live checks of each agent's hooks (to be filed, 18286);
+  * the changed criteria of MCR-303 item 2 and MCR-304 done-when 1;
+  * fsync (N13);
+  * a task-finish number, if a later consumer needs one.
 
 #### Context figures (MCR-149)
 
