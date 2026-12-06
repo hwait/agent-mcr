@@ -8,7 +8,7 @@ import AgentMark from './AgentMark';
 import SessionStats from './SessionStats';
 import ChangesPane from './ChangesPane';
 import { DocumentsPane } from './SessionDocuments';
-import CockpitPanel, { useCockpit } from './CockpitPanel';
+import CockpitPanel, { SessionBoard, useCockpit } from './CockpitPanel';
 import { ROOT_PART } from '../utils/cockpit';
 import { EarlierOffer, Welcome } from './Welcome';
 import { AGENT_NAMES, AGENTS, AgentInstall, InstallRun, agentToCheck } from './AgentInstall';
@@ -1415,10 +1415,12 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                     {!parked && (sessionHeaderOverride
                       ? sessionHeaderOverride({ session: h, leafId: node.id, multiPane, isFocused, statsOpen: stats, toggleStats, changesOpen: side === 'changes', toggleChanges, documentsOpen: side === 'documents', toggleDocuments, controller, defaultRender: defaultHeader })
                       : defaultHeader())}
-                    {/* The cockpit sits over the Supervisor's own terminal and nowhere else (MCR-96) */}
+                    {/* The cockpit sits over the Supervisor's own terminal; a session's board over its own */}
                     {installStrip}
                     {ended}
                     {!parked && !h.exit && isSupervisor(h) && <CockpitPanel read={cockpitRead} hosted={hosted} label={sessionLabel} onSession={follow} focus={needFocus} onFocused={() => setNeedFocus(null)} onCardLeft={cardLeft}/>}
+                    {/* Every other session: its own board, what it and the sessions below it published */}
+                    {!parked && !h.exit && isAgent(h) && !isSupervisor(h) && <SessionBoard session={h.id} shown={active && visible} hosted={hosted} label={sessionLabel} onSession={follow}/>}
                     {/* The terminal attaches only while its body is on screen with some size (MCR-140) */}
                     <PaneBody watching={opened.includes(h.id) && active && visible} terminal={() => {
                       // Only the selected, focused pane takes the keyboard on mount, or a link's focus;

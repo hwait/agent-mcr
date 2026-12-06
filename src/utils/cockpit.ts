@@ -325,3 +325,31 @@ export function actionSource(a: CockpitAction, by: string, now = Date.now()): st
   if (a.derived) return `seen by the harness${actionSince(a) ? ` · ${formatAge(actionSince(a), now)}` : ''}`;
   return `published by ${by}${a.updated ? ` · ${formatAge(a.updated, now)}` : ''}`;
 }
+
+/**
+ * A session's board as its own pane shows it: without the harness's rows of
+ * a prompt or an unsent line in that very session, whose terminal is right
+ * under the board (as the service leaves out the Supervisor's own unsent line).
+ * An open report and a late wait stay.
+ */
+export function ownBoard(cockpit: Cockpit, session: string): Cockpit {
+  const actions = cockpit.actions.filter(a => !((a.derived === 'prompt' || a.derived === 'held') && a.where?.session === session));
+  return actions.length === cockpit.actions.length ? cockpit : { ...cockpit, actions };
+}
+
+/** Whether a board holds anything to show: a session with none gets no board. */
+export const hasEntries = (cockpit: Cockpit | null) => !!cockpit && (cockpit.tracks.length > 0 || cockpit.actions.length > 0);
+
+/** How many running sessions work below `session`, by the Live list's `supervisor` relation. */
+export function belowCount(session: string, hosted: Hosted[]): number {
+  const byId = new Map(hosted.map(h => [h.id, h]));
+  return hosted.filter(h => {
+    if (h.exit || h.id === session) return false;
+    const seen = new Set<string>();
+    for (let up = h.harness?.supervisor; up && !seen.has(up); up = byId.get(up)?.harness?.supervisor) {
+      if (up === session) return true;
+      seen.add(up);
+    }
+    return false;
+  }).length;
+}

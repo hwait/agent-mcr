@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { actionSource, ageTitle, attachTrack, clickable, foldRows, harnessChips, harnessSaw, heldFor, isOld, liveFacts, named, harnessMarks, needsYouRows, oneView, ROOT_PART, ROWS_PER_PUBLISHER, STALE_AFTER_MS, staleMarks, stillAwaits, shownUrgency, trackPublisher, trackStateShown, trackWaits, urgencyRank } from './cockpit';
+import { actionSource, ageTitle, attachTrack, belowCount, clickable, hasEntries, ownBoard, foldRows, harnessChips, harnessSaw, heldFor, isOld, liveFacts, named, harnessMarks, needsYouRows, oneView, ROOT_PART, ROWS_PER_PUBLISHER, STALE_AFTER_MS, staleMarks, stillAwaits, shownUrgency, trackPublisher, trackStateShown, trackWaits, urgencyRank } from './cockpit';
 import type { Cockpit, CockpitAction, CockpitTrack, Hosted } from './harness';
 
 const NOW = 100 * 3600_000;
@@ -309,5 +309,37 @@ describe('one view: tracks with their needs (MCR-131)', () => {
   it('marks what the harness saw among a group\'s needs, merged into a published row or derived, each kind once', () => {
     expect(harnessMarks([action('a', { live: { report: { id: 'r', since: 1, text: 't' } } }), action('w', { derived: 'wait' }), action('p', { live: { prompt: 1 } })])).toEqual(['at a prompt', 'open report', 'late wait']);
     expect(harnessMarks([action('plain'), action('k', { live: { reportOpen: true } })])).toEqual([]);
+  });
+});
+
+describe('session boards', () => {
+  it('leaves out a prompt and an unsent line in the board\'s own session, and keeps the rest', () => {
+    const doc = cockpit({ actions: [
+      action('prompt:a', { kind: 'answer_prompt', derived: 'prompt', where: { session: 'a' }, by: undefined }),
+      action('held:a', { kind: 'held_line', derived: 'held', where: { session: 'a' }, by: undefined }),
+      action('report:1', { kind: 'report', derived: 'report', where: { session: 'a' }, by: undefined }),
+      action('prompt:b', { kind: 'answer_prompt', derived: 'prompt', where: { session: 'b' }, by: undefined }),
+      action('q', { where: { session: 'a' } }),
+    ] });
+    expect(ownBoard(doc, 'a').actions.map(a => a.id)).toEqual(['report:1', 'prompt:b', 'q']);
+    // Nothing to leave out: the same object, so the panel does not draw again
+    expect(ownBoard(doc, 'c')).toBe(doc);
+  });
+
+  it('has entries with a track or an action, none on an empty or unread board', () => {
+    expect(hasEntries(null)).toBe(false);
+    expect(hasEntries(cockpit())).toBe(false);
+    expect(hasEntries(cockpit({ actions: [action('q')] }))).toBe(true);
+    expect(hasEntries(cockpit({ tracks: [{ id: 't', title: 'T', lead: 'a', state: 'moving', by: 'a' }] }))).toBe(true);
+  });
+
+  it('counts the running sessions below a lead, at any depth, and not an ended one', () => {
+    const below = (id: string, up: string, over: Partial<Hosted> = {}) => session(id, { harness: { ...session(id).harness!, supervisor: up }, ...over });
+    const hosted = [session('lead'), below('x', 'lead'), below('y', 'x'), below('z', 'lead', { exit: { code: 0, signal: null, at: 1 } }), session('peer')];
+    expect(belowCount('lead', hosted)).toBe(2);
+    expect(belowCount('x', hosted)).toBe(1);
+    expect(belowCount('peer', hosted)).toBe(0);
+    // A loop in the relation ends
+    expect(belowCount('lead', [below('p', 'q'), below('q', 'p')])).toBe(0);
   });
 });
