@@ -671,8 +671,11 @@ export const harnessApi = {
   resumable: () => invoke<{ sessions: Resumable[] }>('harness_resumable').then(r => r.sessions),
   /** What sessions reported to the person, and the live notes of the bulletin board */
   board: () => invoke<Board>('harness_board'),
-  /** The cockpit: published tracks and actions with the service's own facts; `CockpitPanel` shows it over the Supervisor's terminal */
-  cockpit: () => invoke<Cockpit>('harness_cockpit'),
+  /**
+   * The cockpit: published tracks and actions with the service's own facts; `CockpitPanel` shows it over the Supervisor's terminal.
+   * `session`: its board, that session's part and those of the sessions below it, as the session itself reads it
+   */
+  cockpit: (session?: string) => invoke<Cockpit>('harness_cockpit', { session: session ?? null }),
   /**
    * A click in the cockpit (MCR-97). Ids only: the part, the action, the stamp
    * the panel showed, and for `choose` the option's place in the list. No text,
@@ -972,6 +975,27 @@ export function sessionSummary(h: Hosted, now: number): { lead: string; text: st
     return { lead: last ? `Done ${runningFor(ended, now)} ago` : `Idle ${runningFor(ended, now)}`, text, full };
   }
   return status ? { lead: '', text: status, full } : null;
+}
+
+/** What a row's state mark says: `done` is an idle session that left a message, `idle` one that left none. */
+export type StateMarkKind = 'working' | 'done' | 'idle' | 'waiting' | 'starting' | 'running' | 'exited' | 'failed';
+
+/**
+ * The state of a session as the one mark of its row: the kind, which draws
+ * working and done apart, and the words with since when. The same times as
+ * `sessionSummary`'s lead, which the row no longer repeats.
+ */
+export function stateMark(h: Hosted, now: number): { kind: StateMarkKind; label: string } {
+  const state = hostedState(h);
+  const t = h.harness;
+  if (state === 'working' && t) return { kind: 'working', label: `Working ${runningFor(t.since, now)}` };
+  if (state === 'idle' && t) {
+    return t.lastMessage?.trim()
+      ? { kind: 'done', label: `Done ${runningFor(t.lastMessageAt || t.since, now)} ago` }
+      : { kind: 'idle', label: `Idle ${runningFor(t.since, now)}` };
+  }
+  if (state === 'waiting') return { kind: 'waiting', label: 'Waiting for you' };
+  return { kind: state, label: state[0].toUpperCase() + state.slice(1) };
 }
 
 /** A shell whose processor time has not moved for this long is shown as quiet. */
