@@ -377,19 +377,23 @@ fn plan_line(text: &str) -> bool {
     [PLAN_WITHHELD, PLAN_UNREAD, PLAN_UNSAVED, PLAN_LISTED].contains(&text)
 }
 
+/// Claude Code's notice for its plan dialog, and its notice that asks to
+/// use a tool, for the plan tool: read in the program file of 2.1.337, not
+/// seen live.
+const PLAN_NOTICES: [&str; 2] = ["claude code needs your approval for the plan", "claude needs your permission to use exitplanmode"];
+
 /// Whether an agent's notice of a prompt is of the plan dialog (MCR-318):
 /// the words of the notice, for the mark's text and the Board's row alone.
-/// Only what Claude Code says for that dialog counts ("Claude Code needs
-/// your approval for the plan", read in the program file of 2.1.337, not
-/// seen live), or a notice that asks to use the plan tool by name. Its
-/// notice for entering plan mode ("Claude Code wants to enter plan mode")
-/// and another tool whose name holds the word are not it (reviews of
-/// 4eafb14, 2 and 1b1f553, 2). A wording this does not know costs the
-/// plan's words and the Board's Answer, never the mark
+/// Only the whole of a notice Claude Code has for that dialog counts
+/// (`PLAN_NOTICES`). Part of one does not: its notice for entering plan
+/// mode, and another tool whose name holds the words (an MCP tool shown as
+/// "Request Approval For The Plan"), are other prompts' (reviews of
+/// 4eafb14, 2; 1b1f553, 2; 8c8630a, 1). A wording this does not know, or a
+/// notice without words, costs the plan's words and the Board's Answer,
+/// never the mark
 fn names_plan(message: &str) -> bool {
-    let said = message.to_lowercase();
-    let tool = PLAN_TOOL.to_lowercase();
-    said.contains("approval for the plan") || said.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-')).any(|w| w == tool)
+    let said = message.trim().trim_end_matches('.').to_lowercase();
+    PLAN_NOTICES.contains(&said.as_str())
 }
 
 /// A plan's text as it is kept and shown: no control characters but line
@@ -4007,7 +4011,7 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
                 // another prompt: one that followed a plan the operator
                 // declined with no hook in between (review of 6fa0edb)
                 // Either way the mark is a prompt's and the session waits: the rule decides the words only
-                let plan = tracked.attention.as_ref().is_some_and(|a| a.kind == "permission" && a.plan) && said.as_ref().is_none_or(|m| names_plan(m));
+                let plan = tracked.attention.as_ref().is_some_and(|a| a.kind == "permission" && a.plan) && said.as_ref().is_some_and(|m| names_plan(m));
                 let message = if plan { PLAN_ASKS.into() } else { said.unwrap_or_else(|| "The agent is waiting for your answer".into()) };
                 keep_behind_prompt(tracked, &open);
                 tracked.attention = Some(Attention { kind: "permission".into(), text: message, since: now_ms(), plan, ..Attention::default() });
@@ -11309,8 +11313,8 @@ mod tests {
         // Declined, and then another prompt with no hook in between: the
         // agent's notice names no plan, so the mark is that prompt's and
         // the Board no longer shows the plan as the one to answer
-        assert!(["Claude Code needs your approval for the plan", "Claude needs your permission to use ExitPlanMode"].iter().all(|m| names_plan(m)));
-        for said in ["Claude needs your permission to use Bash", "Claude needs your permission to use EnterPlanMode", "Claude Code wants to enter plan mode", "Claude needs your permission to use mcp__terraform__plan", "Claude needs your permission to use Bash to plan the day"] {
+        assert!(["Claude Code needs your approval for the plan", " claude code needs your approval for the plan. ", "Claude needs your permission to use ExitPlanMode"].iter().all(|m| names_plan(m)));
+        for said in ["Claude needs your permission to use Bash", "Claude needs your permission to use EnterPlanMode", "Claude Code wants to enter plan mode", "Claude needs your permission to use mcp__terraform__plan", "Claude needs your permission to use Request Approval For The Plan", "Claude needs your permission to use ExitPlanMode and more"] {
             assert!(!names_plan(said), "{said}");
             apply_hook(&mut s, "a", "PreToolUse", &json!({"session_id": "c1", "tool_name": "ExitPlanMode", "tool_use_id": "toolu_D", "plan": "Fourth: run `rm -rf build`"}));
             apply_hook(&mut s, "a", "Notification", &json!({"notification_type": "permission_prompt", "message": said}));
