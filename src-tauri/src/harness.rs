@@ -18004,7 +18004,10 @@ mod tests {
         h.look("cx", "", Some(at + 1_000));
         let t = lock(&h.store).sessions["cx"].clone();
         assert!(t.attention.is_none() && t.state == "unknown", "{:?} {}", t.attention, t.state);
+        assert!(t.draft, "the line begun under the kept mark is not taken for its answer");
         assert!(!lock(&h.kept_marks).contains_key("cx"));
+        // Past the quiet time of the last key: only the hold stops the pump
+        h.update(|s| s.sessions.get_mut("cx").unwrap().typed = now_ms() - DRAFT_QUIET_MS - 1);
         h.pump("cx");
         assert!(typed_so_far(&h).is_empty(), "{:?}", typed_so_far(&h));
         assert_eq!(lock(&h.store).tasks.values().filter(|t| t.state == "queued").count(), 1);
