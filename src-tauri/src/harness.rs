@@ -8850,6 +8850,9 @@ mod tests {
         let mut state = full_state();
         state.as_object_mut().unwrap().remove("schema");
         state.as_object_mut().unwrap().remove("notice");
+        // A note that has not expired, so that `trim` keeps it: the first
+        // update below then changes nothing but what `open` set up (MCR-330)
+        state["notes"]["n1"]["expires"] = json!(now_ms() + 3_600_000);
         let dir = state_dir(Some(state.to_string().as_bytes()));
         let h = Harness::open(&dir);
         {
@@ -8859,8 +8862,10 @@ mod tests {
             assert!(s.notice.is_none());
         }
         assert!(kept_aside(&dir).is_empty() && !h.frozen);
-        // And a file this build wrote
+        // And a file this build wrote, with the schema `open` set: a call,
+        // a write and no change counted (MCR-330)
         h.update(|_| ());
+        assert_eq!(h.control(&json!({"op": "stats"})).unwrap()["stats"]["store"].as_object().map(|s| (s["updates"].clone(), s["writes"].clone(), s["changed"].clone())), Some((json!(1), json!(1), json!(0))));
         let again = Harness::open(&dir);
         assert!(lock(&again.store).notice.is_none() && lock(&again.store).messages.contains_key("m1"));
         assert!(kept_aside(&dir).is_empty());
@@ -8988,6 +8993,8 @@ mod tests {
         assert!(notice.frozen && notice.kept.is_empty() && notice.why.starts_with(CANNOT_OPEN), "{notice:?}");
         assert!(notice.line(&file).contains("is left as it is"));
         h.update(|s| s.outside_supervisors = true);
+        // Counted as a call, with no write and no change known (MCR-330)
+        assert_eq!(h.control(&json!({"op": "stats"})).unwrap()["stats"]["store"].as_object().map(|s| (s["updates"].clone(), s["writes"].clone(), s["changed"].clone())), Some((json!(1), json!(0), json!(0))));
         assert_eq!(std::fs::read(&file).unwrap(), good);
         // Readable again, the next start has all of it and no notice
         drop(h);
@@ -16396,7 +16403,9 @@ mod tests {
         let mut line = String::new();
         answers.read_line(&mut line).unwrap();
         let answer: Value = serde_json::from_str(&line).unwrap();
-        assert!(answer["error"].is_null() && crate::harness_perf::fixed_numbers_only(&answer["stats"]), "{answer}");
+        // The reply is `stats` alone, and in it only the fixed keys and numbers
+        assert!(answer.as_object().is_some_and(|o| o.len() == 1 && o.contains_key("stats")), "{answer}");
+        assert!(crate::harness_perf::fixed_numbers_only(&answer["stats"]), "{answer}");
         assert_eq!(answer["stats"]["store"]["updates"], 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -16429,20 +16438,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// MCR-330 review 18309, 2: an update wakes the store's waiters before it
-    /// counts, so a `stats` reader that holds the site table delays no inbox
-    /// or task waiter.
+    /// MCR-330 review 18309, 2 and 18329, 1: an update wakes the store's
+    /// waiters before it counts, so a `stats` reader that holds the site
+    /// table delays no inbox or task waiter. The waiter says it is ready from
+    /// its first look, which finds the old version, under the store guard;
+    /// it keeps that guard until it waits on the condition, so the update,
+    /// which needs the guard, can only come once it waits: it is woken by
+    /// the update's notice and by nothing else.
     #[test]
     fn an_update_wakes_waiters_before_it_counts() {
         let dir = state_dir(None);
         let h = Arc::new(Harness::open(&dir));
         let seen = lock(&h.store).version;
         let sites = h.perf.hold_sites();
+        let (ready, waiting) = std::sync::mpsc::channel();
         let (tx, rx) = std::sync::mpsc::channel();
         let waiter = h.clone();
-        std::thread::spawn(move || tx.send(waiter.wait_for(Duration::from_secs(20), |s| (s.version != seen).then_some(()))).unwrap());
-        // Let the waiter wait; if it has not yet, it finds the change itself
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::spawn(move || {
+            let mut first = Some(ready);
+            let woke = waiter.wait_for(Duration::from_secs(20), |s| {
+                if let Some(ready) = first.take() {
+                    assert_eq!(s.version, seen, "the first look finds the old version");
+                    ready.send(()).unwrap();
+                }
+                (s.version != seen).then_some(())
+            });
+            tx.send(woke).unwrap();
+        });
+        waiting.recv_timeout(Duration::from_secs(10)).unwrap();
         let updater = h.clone();
         let updating = std::thread::spawn(move || updater.update(|_| ()));
         assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(Some(())), "woken while the site table is held");

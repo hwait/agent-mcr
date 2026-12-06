@@ -24,11 +24,10 @@ pub(crate) struct Site {
 pub struct Perf {
     /// When the service started, in ms since 1970
     started: AtomicU64,
-    /// `Harness::update` calls
-    updates: AtomicU64,
-    /// Updates whose serialised store differed from the one before
-    changed: AtomicU64,
-    /// State files written (the temporary file was written whole)
+    /// State files written (the temporary file was written whole). Read
+    /// apart from the site table: a `stats` answer may count here the
+    /// writes of updates still in flight, and the write of `open`
+    /// for a file kept aside
     writes: AtomicU64,
     bytes_written: AtomicU64,
     /// Time to serialise the store, and to write and rename the file
@@ -37,7 +36,10 @@ pub struct Perf {
     /// How long `update` held the store's lock, in all and at most
     hold_micros: AtomicU64,
     longest_hold_micros: AtomicU64,
-    /// Per source line of a call to `update` in harness.rs (`#[track_caller]`)
+    /// Per source line of a call to `update` in harness.rs (`#[track_caller]`):
+    /// its calls and changes. The answer's totals of updates and changes
+    /// are summed from the same copy of this table, so they always agree
+    /// with its rows
     sites: Mutex<BTreeMap<u32, Site>>,
     /// The store as last serialised (by `saved` in harness.rs, so without the
     /// text of unsaved prompts), to tell a change from none. Kept here only
@@ -112,8 +114,6 @@ impl Perf {
     /// not known, the store was not serialised) and how long it held the lock.
     pub fn update(&self, line: u32, changed: Option<bool>, held: Duration) {
         let changed = changed == Some(true);
-        add(&self.updates, 1);
-        add(&self.changed, u64::from(changed));
         let held = micros(held);
         add(&self.hold_micros, held);
         self.longest_hold_micros.fetch_max(held, Ordering::Relaxed);
@@ -151,16 +151,22 @@ impl Perf {
         add(&self.runner_events, 1);
     }
 
-    /// The `stats` answer: numbers and source line numbers only.
+    /// The `stats` answer: numbers and source line numbers only. The
+    /// totals of updates and changes come from one copy of the site table;
+    /// the other counters are read one by one and may include updates in
+    /// flight.
     pub fn stats(&self) -> Value {
         let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
-        let sites: Vec<Value> = lock(&self.sites).iter().map(|(line, s)| json!({"line": line, "calls": s.calls, "changed": s.changed})).collect();
+        let copied: Vec<(u32, Site)> = lock(&self.sites).iter().map(|(line, s)| (*line, *s)).collect();
+        let updates: u64 = copied.iter().map(|(_, s)| s.calls).sum();
+        let changed: u64 = copied.iter().map(|(_, s)| s.changed).sum();
+        let sites: Vec<Value> = copied.iter().map(|(line, s)| json!({"line": line, "calls": s.calls, "changed": s.changed})).collect();
         json!({
             "started": get(&self.started),
             "now": now_ms(),
             "store": {
-                "updates": get(&self.updates),
-                "changed": get(&self.changed),
+                "updates": updates,
+                "changed": changed,
                 "writes": get(&self.writes),
                 "bytesWritten": get(&self.bytes_written),
                 "lastBytes": lock(&self.last_saved).as_ref().map_or(0, |b| b.len()),
