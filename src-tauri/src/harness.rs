@@ -4136,6 +4136,8 @@ impl Harness {
         drop(store);
         // Waiters first: a `stats` reader may hold the site table a while
         self.changed.notify_all();
+        #[cfg(test)]
+        self.perf.step("notified");
         self.perf.update(line, changed, held);
         out
     }
@@ -16438,39 +16440,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// MCR-330 review 18309, 2 and 18329, 1: an update wakes the store's
-    /// waiters before it counts, so a `stats` reader that holds the site
-    /// table delays no inbox or task waiter. The waiter says it is ready from
-    /// its first look, which finds the old version, under the store guard;
-    /// it keeps that guard until it waits on the condition, so the update,
-    /// which needs the guard, can only come once it waits: it is woken by
-    /// the update's notice and by nothing else.
+    /// MCR-330 review 18309, 2, 18329, 1 and 18360, 1: an update wakes the
+    /// store's waiters before it counts, so a `stats` reader that holds the
+    /// site table delays no inbox or task waiter. The updater's own steps
+    /// are recorded on its thread (`Perf::step`: right after `notify_all`,
+    /// and as `Perf::update` begins, before it takes the site table) and
+    /// their order is asserted once it has finished, so no waiter's
+    /// scheduling, time limit or spurious wake can decide the result.
     #[test]
     fn an_update_wakes_waiters_before_it_counts() {
         let dir = state_dir(None);
-        let h = Arc::new(Harness::open(&dir));
-        let seen = lock(&h.store).version;
-        let sites = h.perf.hold_sites();
-        let (ready, waiting) = std::sync::mpsc::channel();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let waiter = h.clone();
-        std::thread::spawn(move || {
-            let mut first = Some(ready);
-            let woke = waiter.wait_for(Duration::from_secs(20), |s| {
-                if let Some(ready) = first.take() {
-                    assert_eq!(s.version, seen, "the first look finds the old version");
-                    ready.send(()).unwrap();
-                }
-                (s.version != seen).then_some(())
-            });
-            tx.send(woke).unwrap();
-        });
-        waiting.recv_timeout(Duration::from_secs(10)).unwrap();
-        let updater = h.clone();
-        let updating = std::thread::spawn(move || updater.update(|_| ()));
-        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(Some(())), "woken while the site table is held");
-        drop(sites);
-        updating.join().unwrap();
+        let h = Harness::open(&dir);
+        h.perf.observe();
+        let updater = std::thread::scope(|s| s.spawn(|| { h.update(|_| ()); std::thread::current().id() }).join().unwrap());
+        assert_eq!(h.perf.steps_of(updater), ["notified", "counting"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

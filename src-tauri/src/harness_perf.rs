@@ -59,6 +59,10 @@ pub struct Perf {
     process_tables: AtomicU64,
     /// Events read from the runner's watch stream
     runner_events: AtomicU64,
+    /// Test only: the steps of `Harness::update`, each with the thread that
+    /// took it, once `observe` has started the record (MCR-330 review 18360)
+    #[cfg(test)]
+    steps: Mutex<Option<Vec<(std::thread::ThreadId, &'static str)>>>,
 }
 
 fn micros(d: Duration) -> u64 {
@@ -113,6 +117,8 @@ impl Perf {
     /// One `update` at a source line: whether it changed the store (None:
     /// not known, the store was not serialised) and how long it held the lock.
     pub fn update(&self, line: u32, changed: Option<bool>, held: Duration) {
+        #[cfg(test)]
+        self.step("counting");
         let changed = changed == Some(true);
         let held = micros(held);
         add(&self.hold_micros, held);
@@ -123,10 +129,26 @@ impl Perf {
         site.changed += u64::from(changed);
     }
 
-    /// The site table held, as a `stats` reader holds it while it answers
+    /// Starts the record of `step`s.
     #[cfg(test)]
-    pub(crate) fn hold_sites(&self) -> std::sync::MutexGuard<'_, BTreeMap<u32, Site>> {
-        lock(&self.sites)
+    pub(crate) fn observe(&self) {
+        *lock(&self.steps) = Some(Vec::new());
+    }
+
+    /// One step of `Harness::update`, on the thread that takes it; nothing
+    /// before `observe`.
+    #[cfg(test)]
+    pub(crate) fn step(&self, what: &'static str) {
+        let mut steps = lock(&self.steps);
+        if let Some(steps) = steps.as_mut() {
+            steps.push((std::thread::current().id(), what));
+        }
+    }
+
+    /// The steps one thread took since `observe`, in their order.
+    #[cfg(test)]
+    pub(crate) fn steps_of(&self, thread: std::thread::ThreadId) -> Vec<&'static str> {
+        lock(&self.steps).iter().flatten().filter(|(t, _)| *t == thread).map(|(_, what)| *what).collect()
     }
 
     pub fn session_build(&self) -> Timer<'_> {
@@ -155,6 +177,13 @@ impl Perf {
     /// totals of updates and changes come from one copy of the site table;
     /// the other counters are read one by one and may include updates in
     /// flight.
+    ///
+    /// `lastBytes` is the length of the store as last serialised (what
+    /// `saved` and `baseline` keep), not of the file: `open` sets it before
+    /// the first write, also when there was no state file, and a later
+    /// serialisation sets it even when the temporary file cannot be written
+    /// or renamed. So it can be above zero with no write, and differ from
+    /// the file's size.
     pub fn stats(&self) -> Value {
         let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
         let copied: Vec<(u32, Site)> = lock(&self.sites).iter().map(|(line, s)| (*line, *s)).collect();
@@ -169,6 +198,7 @@ impl Perf {
                 "changed": changed,
                 "writes": get(&self.writes),
                 "bytesWritten": get(&self.bytes_written),
+                // The retained serialisation, not the file (see above)
                 "lastBytes": lock(&self.last_saved).as_ref().map_or(0, |b| b.len()),
                 "serialiseMicros": get(&self.serialise_micros),
                 "writeMicros": get(&self.write_micros),
