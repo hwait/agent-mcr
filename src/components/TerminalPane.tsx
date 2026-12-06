@@ -27,6 +27,9 @@ export const QUIT_WINDOW_MS = 10_000;
 
 const err = (e: unknown) => e instanceof Error ? e.message : String(e);
 const INPUT_DROPPED_NOTICE = 'Terminal input was dropped. Check the prompt and retype the lost keys.';
+// An Enter that ends lost keys is not sent: said, or the operator reads "Enter does nothing" (MCR-354)
+const ENTER_DROPPED_NOTICE = 'Keys were dropped, so that Enter was not sent. Check the prompt, then press Enter again.';
+const DROPPED_NOTICES = new Set([INPUT_DROPPED_NOTICE, ENTER_DROPPED_NOTICE]);
 
 /** Colours from the shared tokens (@lambda-house/tokens), light or dark. */
 function theme(element: HTMLElement) {
@@ -424,6 +427,7 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
       if (data === '\r') {
         // This Enter belonged to the lost keys. The next one can submit again.
         inputLost.current = false;
+        setNotice(ENTER_DROPPED_NOTICE);
       } else {
         loseInput();
         setNotice(INPUT_DROPPED_NOTICE);
@@ -443,7 +447,7 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
           }
           try {
             await harnessApi.input(handle, data);
-            if (enter && !disposed) setNotice(n => n === INPUT_DROPPED_NOTICE ? '' : n);
+            if (enter && !disposed) setNotice(n => DROPPED_NOTICES.has(n) ? '' : n);
           } catch (error) {
             if (disposed) return;
             // A focus or mouse report the app held back for a banner (MCR-180), or a reply or report the
