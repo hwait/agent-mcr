@@ -1219,6 +1219,12 @@ pub fn replay_from(total: u64, held: usize, since: Option<u64>) -> (u64, usize) 
 /// operator has a line, and callers decide typing and holds on it (MCR-85).
 pub fn snapshot(socket: &Path, id: &str) -> Result<Vec<u8>, String> {
     let (reader, _stream, reply) = open_stream_reply(socket, json!({"op": "snapshot", "id": id}))?;
+    snapshot_body(&reply, reader)
+}
+
+/// The bytes a snapshot's header (`reply`) announced, read from `reader`:
+/// exactly `len` of them, or an error (MCR-362).
+fn snapshot_body(reply: &Value, reader: impl Read) -> Result<Vec<u8>, String> {
     let len = reply["len"].as_u64().ok_or("The runner's snapshot did not say its length")?;
     let mut bytes = Vec::new();
     // One byte more than announced is enough to tell an overrun
@@ -1681,6 +1687,28 @@ fn start(socket: &Path, unit: &Unit) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MCR-362: a read error in the middle of a snapshot's body is an
+    /// error, never the bytes read before it.
+    #[test]
+    fn a_snapshot_body_cut_by_a_read_error_is_an_error() {
+        struct Breaks(Vec<u8>);
+        impl Read for Breaks {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.is_empty() {
+                    return Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset mid-body"));
+                }
+                let n = buf.len().min(self.0.len());
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.0.drain(..n);
+                Ok(n)
+            }
+        }
+        let reply = json!({"ok": true, "len": 20});
+        assert_eq!(snapshot_body(&reply, Breaks(b"line one\r\n".to_vec())).unwrap_err(), "reset mid-body");
+        // The control: the same header with all its bytes and then an end
+        assert_eq!(snapshot_body(&reply, &b"line one\r\nline two\r\n"[..]).unwrap(), b"line one\r\nline two\r\n");
+    }
 
     fn temp_socket(name: &str) -> std::path::PathBuf {
         // Socket paths are limited to ~100 bytes; keep them short
