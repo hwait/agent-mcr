@@ -379,18 +379,17 @@ fn plan_line(text: &str) -> bool {
 
 /// Whether an agent's notice of a prompt is of the plan dialog (MCR-318):
 /// the words of the notice, for the mark's text and the Board's row alone.
-/// A notice that asks to use a tool is of that tool, so only the plan tool
-/// counts; any other counts by the word "plan" on its own, which another
-/// tool's name (`mcp__terraform__plan`, `EnterPlanMode`) is not (review of
-/// 4eafb14, 2). What Claude Code says for the plan dialog has not been
-/// seen live
+/// Only what Claude Code says for that dialog counts ("Claude Code needs
+/// your approval for the plan", read in the program file of 2.1.337, not
+/// seen live), or a notice that asks to use the plan tool by name. Its
+/// notice for entering plan mode ("Claude Code wants to enter plan mode")
+/// and another tool whose name holds the word are not it (reviews of
+/// 4eafb14, 2 and 1b1f553, 2). A wording this does not know costs the
+/// plan's words and the Board's Answer, never the mark
 fn names_plan(message: &str) -> bool {
-    let words: Vec<String> = message.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-')).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
+    let said = message.to_lowercase();
     let tool = PLAN_TOOL.to_lowercase();
-    match words.windows(2).position(|w| w[0] == "to" && w[1] == "use") {
-        Some(at) => words.get(at + 2) == Some(&tool),
-        None => words.iter().any(|w| w == "plan" || *w == tool),
-    }
+    said.contains("approval for the plan") || said.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-')).any(|w| w == tool)
 }
 
 /// A plan's text as it is kept and shown: no control characters but line
@@ -8649,12 +8648,16 @@ fn trim_hook(event: &str, payload: &mut Value) {
     // not leave this process in part (review of 6fa0edb)
     if event == "PreToolUse" && obj.get("tool_name").and_then(Value::as_str) == Some(PLAN_TOOL) {
         if let Some(plan) = input["plan"].as_str() {
-            if crate::secret_shape::looks_secret(plan) {
+            // Cut as it will be shown (`plan_clean`), and said (`plan_cut`):
+            // the service cannot tell from what it gets (review of a4a325a,
+            // 5). The whole text is asked as it came and as it is shown: a
+            // tab that becomes a blank can make a credential's shape
+            // (review of 1b1f553, 1)
+            let shown = plan_clean(plan);
+            if crate::secret_shape::looks_secret(plan) || crate::secret_shape::looks_secret(&shown) {
                 obj.insert("plan_withheld".into(), json!(true));
             } else {
-                // Cut as it will be shown (`plan_clean`), and said (`plan_cut`):
-                // the service cannot tell from what it gets (review of a4a325a, 5)
-                let plan = plan_clean(plan);
+                let plan = shown;
                 let kept: String = plan.chars().take(MAX_PLAN).collect();
                 if kept.len() < plan.len() {
                     obj.insert("plan_cut".into(), json!(true));
@@ -11216,6 +11219,14 @@ mod tests {
         assert!(split["tool_input"]["plan"].as_str().unwrap().chars().take(MAX_PLAN + 1).collect::<String>().ends_with(&token[..11]));
         trim_hook("PreToolUse", &mut split);
         assert_eq!(split, json!({"tool_name": "ExitPlanMode", "plan_withheld": true}));
+        // One that takes a credential's shape only as it is shown (a tab
+        // after the word becomes a blank), and that the cut would split
+        // (review of 1b1f553, 1)
+        let bearer = format!("{}Authorization: Bearer\t{}", "a ".repeat((MAX_PLAN - 30) / 2), "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789");
+        assert!(!crate::secret_shape::looks_secret(&bearer) && crate::secret_shape::looks_secret(&plan_clean(&bearer)) && bearer.chars().count() > MAX_PLAN);
+        let mut tabbed = json!({"tool_name": "ExitPlanMode", "tool_input": {"plan": bearer}});
+        trim_hook("PreToolUse", &mut tabbed);
+        assert_eq!(tabbed, json!({"tool_name": "ExitPlanMode", "plan_withheld": true}));
         // Input the hook process could not read (cut at its size limit, or
         // no JSON) is sent as nothing: who it is from was in it too
         assert_eq!(hook_payload("PreToolUse", "{\"tool_name\": \"ExitPlanMode\", \"tool_input\": {\"plan\": \"cut he"), Value::Null);
@@ -11298,8 +11309,8 @@ mod tests {
         // Declined, and then another prompt with no hook in between: the
         // agent's notice names no plan, so the mark is that prompt's and
         // the Board no longer shows the plan as the one to answer
-        assert!(["Claude Code needs your approval for the plan", "Claude needs your permission to use ExitPlanMode", "Plan ready"].iter().all(|m| names_plan(m)));
-        for said in ["Claude needs your permission to use Bash", "Claude needs your permission to use EnterPlanMode", "Claude needs your permission to use mcp__terraform__plan", "Claude needs your permission to use Bash to plan the day"] {
+        assert!(["Claude Code needs your approval for the plan", "Claude needs your permission to use ExitPlanMode"].iter().all(|m| names_plan(m)));
+        for said in ["Claude needs your permission to use Bash", "Claude needs your permission to use EnterPlanMode", "Claude Code wants to enter plan mode", "Claude needs your permission to use mcp__terraform__plan", "Claude needs your permission to use Bash to plan the day"] {
             assert!(!names_plan(said), "{said}");
             apply_hook(&mut s, "a", "PreToolUse", &json!({"session_id": "c1", "tool_name": "ExitPlanMode", "tool_use_id": "toolu_D", "plan": "Fourth: run `rm -rf build`"}));
             apply_hook(&mut s, "a", "Notification", &json!({"notification_type": "permission_prompt", "message": said}));

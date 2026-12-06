@@ -461,7 +461,7 @@ impl Launch<'_> {
             None => "adapter default".into(),
         };
         // The mode it starts in, not the one it is in later: the operator chooses that at the plan
-        if self.profile == "claude" && self.plan_first {
+        if adapter(self.profile).expresses().plan_first && self.plan_first {
             reason = format!("at start, {reason}");
         }
         for note in notes {
