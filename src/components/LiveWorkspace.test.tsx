@@ -3,7 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import LiveWorkspace, { EARLIER_RETRY_MS } from './LiveWorkspace';
-import { HARNESS_PREFERENCES_CHANGED, SESSIONS_MOVED, harnessApi, memoryApi, type AgentCheck, type Hosted } from '../utils/harness';
+import { HARNESS_PREFERENCES_CHANGED, SESSIONS_MOVED, harnessApi, memoryApi, type AgentCheck, type Cockpit, type Hosted } from '../utils/harness';
 import { resetMemoryConnection } from '../memoryConnection';
 import { pickDirectory } from '../utils/tauri';
 import { createPlugin, pluginRegistry, type LiveControllerContext } from '../plugins';
@@ -915,6 +915,47 @@ describe('Live workspace', () => {
     expect(localStorage.getItem('hs-dirs')).toBe('[]');
   });
 
+  it('offers plan mode in the New agent dialog for a harness that plans first, on unless turned off (MCR-318)', async () => {
+    let controller: LiveControllerContext | undefined;
+    pluginRegistry.register(createPlugin({ id: 'mcr-318-dialog', name: 'Dialog', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
+    try {
+      vi.mocked(harnessApi.list).mockResolvedValue([]);
+      const status = await vi.mocked(harnessApi.status)();
+      vi.mocked(harnessApi.status).mockResolvedValue({ ...status, profiles: status.profiles.map(p => p.id === 'claude' ? { ...p, planFirst: true, command: 'claude --permission-mode acceptEdits' } : p) });
+      vi.mocked(harnessApi.spawn).mockResolvedValue({ ...running, cwd: '/Users/me/new' });
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={['/Users/me/new']}/>)); await flush();
+      const inDialog = (text: string) => [...document.querySelectorAll('button')].find(b => b.textContent?.trim() === text) as HTMLButtonElement;
+      const check = () => [...document.querySelectorAll('label')].find(l => l.textContent === 'Start in plan mode')?.querySelector('input') as HTMLInputElement | undefined;
+      const open = async () => { await act(async () => controller!.sidebarState!.openNewAgentInDir('/Users/me/new')); await flush(); };
+      await open();
+      expect(check()?.checked).toBe(true);
+      // The harness's own tooltip names the line the start will be, for the one that plans first only
+      const tip = (label: string) => ([...document.querySelectorAll('[role="radio"]')].find(b => b.textContent === label) as HTMLButtonElement).title;
+      const codexTip = tip('Codex');
+      expect(tip('Claude')).toBe('claude --permission-mode plan');
+      expect(codexTip).not.toContain('plan');
+      await act(async () => inDialog('Start Claude Code').click()); await flush();
+      expect(harnessApi.spawn).toHaveBeenLastCalledWith('claude', '/Users/me/new', 120, 32, undefined, undefined, true);
+      // Turned off, the session starts as it did before
+      await open();
+      await act(async () => check()!.click());
+      expect([tip('Claude'), tip('Codex')]).toEqual(['claude --permission-mode acceptEdits', codexTip]);
+      await act(async () => inDialog('Start Claude Code').click()); await flush();
+      expect(harnessApi.spawn).toHaveBeenLastCalledWith('claude', '/Users/me/new', 120, 32, undefined, undefined, false);
+      // That was for the one session: the next dialog offers it on again
+      await open();
+      expect(check()?.checked).toBe(true);
+      await act(async () => inDialog('Start Claude Code').click()); await flush();
+      expect(harnessApi.spawn).toHaveBeenLastCalledWith('claude', '/Users/me/new', 120, 32, undefined, undefined, true);
+      // A harness without it is not asked, and nothing is sent for it
+      await open();
+      await act(async () => ([...document.querySelectorAll('[role="radio"]')].find(b => b.textContent === 'Codex') as HTMLButtonElement).click());
+      expect(check()).toBeUndefined();
+      await act(async () => inDialog('Start Codex').click()); await flush();
+      expect(harnessApi.spawn).toHaveBeenLastCalledWith('codex', '/Users/me/new', 120, 32);
+    } finally { pluginRegistry.unregister('mcr-318-dialog'); }
+  });
+
   it.each(['claude', 'codex', 'antigravity', 'pi', 'opencode', 'shell'])('adds a project folder and starts %s inside it', async profile => {
     vi.mocked(harnessApi.list).mockResolvedValue([]);
     vi.mocked(harnessApi.spawn).mockResolvedValue({ ...running, cwd: '/Users/me/new' });
@@ -1008,8 +1049,9 @@ describe('Live workspace', () => {
     vi.mocked(harnessApi.list).mockResolvedValue([parent]);
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
     expect(host.textContent).toContain('2 unread');
-    // What it is doing, in its own words, after how long it has been at it
-    expect(host.querySelector('.hs-status')?.textContent).toMatch(/^Working \d+h \d+mrunning the regrade$/);
+    // What it is doing, in its own words; how long it has been at it is in the state mark of the meter column
+    expect(host.querySelector('.hs-status')?.textContent).toBe('running the regrade');
+    expect(host.querySelector('.hs-meters .hs-state.working')?.textContent).toMatch(/^Working \d+h \d+m$/);
     // A shell command it left running, with how long
     const shell = [...host.querySelectorAll('.hs-shells li')];
     expect(shell.map(li => li.className)).toEqual(['active', 'quiet', 'stopped']);
@@ -1051,14 +1093,21 @@ describe('Live workspace', () => {
     expect(harnessApi.supervisor).toHaveBeenCalledTimes(1);
   });
 
+  const emptyCockpit = { schema: 2, version: 1, updated: 1, sessions: {}, tracks: [], actions: [] };
+  /** The Supervisor's read is `all`; a session's board reads only its own actions (`boards`), else nothing */
+  const cockpitReads = (all: Cockpit, boards: Record<string, Cockpit['actions']> = {}) =>
+    vi.mocked(harnessApi.cockpit).mockImplementation(async session => (session ? { ...emptyCockpit, actions: boards[session] ?? [] } : all));
+  const supervisorReads = () => vi.mocked(harnessApi.cockpit).mock.calls.filter(([session]) => !session).length;
+
   // MCR-219: one read of the cockpit for its panel and every terminal; a need link opens the card
   it('gives terminals the open needs from the one cockpit read, and a need link opens the Supervisor\'s cockpit at the card', async () => {
     const boss: Hosted = { ...running, id: 'sup1', started: 1, meta: { profile: 'claude', name: 'Supervisor', role: 'supervisor' } };
     vi.mocked(harnessApi.list).mockResolvedValue([running, boss]);
-    vi.mocked(harnessApi.cockpit).mockResolvedValue({ schema: 2, version: 1, updated: 1, sessions: {}, tracks: [], actions: [
+    // A session's board reads its own part: the Supervisor's decision is not on r1's, nor is the prompt in r1 itself
+    cockpitReads({ schema: 2, version: 1, updated: 1, sessions: {}, tracks: [], actions: [
       { id: 'pr18-q2', title: 'Which way?', kind: 'decision', by: 'supervisor', where: { session: 'r1' }, options: ['A', 'B'], risk: 'reversible', need: true, updated: 3 },
       { id: 'prompt:r1', title: 'At a prompt', kind: 'answer_prompt', derived: 'prompt', where: { session: 'r1' }, since: 1 },
-    ] });
+    ] }, { r1: [{ id: 'prompt:r1', title: 'At a prompt', kind: 'answer_prompt', derived: 'prompt', where: { session: 'r1' }, since: 1 }] });
     localStorage.setItem('hs-cockpit-closed', '1');
     const scroll = vi.spyOn(HTMLElement.prototype, 'scrollIntoView').mockImplementation(() => {});
     try {
@@ -1067,7 +1116,7 @@ describe('Live workspace', () => {
       // Its own part is its id; only open needs are named
       expect(host.querySelector('[data-terminal="r1"]')!.getAttribute('data-needs')).toBe('r1: supervisor/pr18-q2');
       expect(host.querySelector('.ck-panel')).toBeNull();
-      const reads = vi.mocked(harnessApi.cockpit).mock.calls.length;
+      const reads = supervisorReads();
       expect(reads).toBe(1);
       await act(async () => button('need link in r1').click()); await flush();
       // The Supervisor's pane, its cockpit open, the card focused and marked
@@ -1080,7 +1129,7 @@ describe('Live workspace', () => {
       // The Supervisor's own terminal: its bare ids are its part's
       expect(host.querySelector('[data-terminal="sup1"]')!.getAttribute('data-needs')).toBe('supervisor: supervisor/pr18-q2');
       // One poller: the panel reads nothing of its own, the shared read only went faster once it was shown and open
-      expect(vi.mocked(harnessApi.cockpit).mock.calls.length).toBe(reads + 1);
+      expect(supervisorReads()).toBe(reads + 1);
       expect(harnessApi.cockpitAct).not.toHaveBeenCalled();
     } finally { scroll.mockRestore(); localStorage.removeItem('hs-cockpit-closed'); }
   });
@@ -1089,7 +1138,7 @@ describe('Live workspace', () => {
   it('leaves the keyboard with the card a need link opened, also after the Supervisor\'s terminal has had its frame', async () => {
     const boss: Hosted = { ...running, id: 'sup1', started: 1, meta: { profile: 'claude', name: 'Supervisor', role: 'supervisor' } };
     vi.mocked(harnessApi.list).mockResolvedValue([running, boss]);
-    vi.mocked(harnessApi.cockpit).mockResolvedValue({ schema: 2, version: 1, updated: 1, sessions: {}, tracks: [], actions: [
+    cockpitReads({ schema: 2, version: 1, updated: 1, sessions: {}, tracks: [], actions: [
       { id: 'pr18-q2', title: 'Which way?', kind: 'decision', by: 'supervisor', where: { session: 'r1' }, options: ['A', 'B'], risk: 'reversible', need: true, updated: 3 },
     ] });
     const scroll = vi.spyOn(HTMLElement.prototype, 'scrollIntoView').mockImplementation(() => {});
@@ -1131,21 +1180,46 @@ describe('Live workspace', () => {
       { id: 'pr18-q2', title: 'Which way?', kind: 'decision' as const, by: 'supervisor', where: { session: 'r1' }, options: ['A', 'B'], risk: 'reversible' as const, need: true, updated: 3 },
     ] };
     vi.mocked(harnessApi.list).mockResolvedValue([running, boss]);
-    vi.mocked(harnessApi.cockpit).mockResolvedValue(cockpit);
+    cockpitReads(cockpit);
     const needs = () => host.querySelector('[data-terminal="r1"]')!.getAttribute('data-needs');
     const readAgain = async () => { await act(async () => { document.dispatchEvent(new Event('visibilitychange')); }); await flush(); };
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
     await act(async () => rows().find(row => row.textContent?.includes('Fixing tests'))?.querySelector('button')?.click()); await flush();
     expect(needs()).toBe('r1: supervisor/pr18-q2');
-    vi.mocked(harnessApi.cockpit).mockRejectedValue(new Error('Harness service unavailable'));
+    vi.mocked(harnessApi.cockpit).mockImplementation(async session => { if (session) return emptyCockpit; throw new Error('Harness service unavailable'); });
     await readAgain();
     expect(needs()).toBe('');
     // A click on what was a link a moment ago opens nothing
     await act(async () => button('need link in r1').click()); await flush();
     expect(host.querySelector('[data-terminal="sup1"]')).toBeNull();
-    vi.mocked(harnessApi.cockpit).mockResolvedValue(cockpit);
+    cockpitReads(cockpit);
     await readAgain();
     expect(needs()).toBe('r1: supervisor/pr18-q2');
+  });
+
+  // Session boards: a session shows what it and the sessions below it published, the Supervisor's cockpit shows all
+  it('shows a session its own board over its terminal, a lead with the sessions below it, and only on screen', async () => {
+    const boss: Hosted = { ...running, id: 'sup1', started: 1, meta: { profile: 'claude', name: 'Supervisor', role: 'supervisor' } };
+    const executor: Hosted = { ...running, id: 'x1', started: 3, title: 'Executing', harness: { name: '', profile: 'claude', state: 'working', since: 1, precise: true, agentSession: null, lastMessage: null, attention: null, supervisor: 'r1' } };
+    const decision = { id: 'q1', title: 'Which store?', kind: 'decision' as const, by: 'x1', where: { session: 'x1' }, options: ['A', 'B'], risk: 'reversible' as const, need: true, updated: 3 };
+    vi.mocked(harnessApi.list).mockResolvedValue([running, executor, boss]);
+    cockpitReads({ ...emptyCockpit, actions: [decision] }, { r1: [decision], x1: [decision] });
+    vi.mocked(harnessApi.cockpitAct).mockResolvedValue({ placed: 'x1' });
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    // No session pane shown: no board is read
+    expect(vi.mocked(harnessApi.cockpit).mock.calls.filter(([session]) => session)).toEqual([]);
+    await act(async () => rows().find(row => row.textContent?.includes('Fixing tests'))?.querySelector('button')?.click()); await flush();
+    expect(harnessApi.cockpit).toHaveBeenCalledWith('r1');
+    const board = host.querySelector('.ck-board')!;
+    expect(board.querySelector('.ck-scope')?.textContent).toBe('this session and 1 below it');
+    expect(board.textContent).toContain('Which store?');
+    // The same clicks as on the cockpit: ids and the stamp on screen, nothing placed without Enter
+    await act(async () => [...board.querySelectorAll('button')].find(b => b.textContent === 'A')!.click()); await flush();
+    expect(harnessApi.cockpitAct).toHaveBeenCalledWith('x1', 'q1', 3, 'choose', 0);
+    // The Supervisor's pane has the whole cockpit, not a board
+    await act(async () => (host.querySelector('.hs-supervisor-open') as HTMLButtonElement).click()); await flush();
+    expect(host.querySelector('.ck-board')).toBeNull();
+    expect(host.querySelector('.ck-panel')).not.toBeNull();
   });
 
   it('resumes an earlier session from inside its folder', async () => {
@@ -1697,5 +1771,21 @@ describe('a missing agent (MCR-281)', () => {
     vi.mocked(harnessApi.install).mockResolvedValue(installer);
     await act(async () => byText('Install for me').click()); await flush();
     expect(harnessApi.install).toHaveBeenCalledWith('claude-native', '/Users/me', 120, 32);
+  });
+
+  it('starts again after such an end in plan mode or not, as the ended session was started (MCR-318)', async () => {
+    for (const planning of [true, false]) {
+      vi.mocked(harnessApi.spawn).mockClear();
+      vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: false, check: without });
+      const ended = { ...running, harness: { ...running.harness!, ...(planning ? { planning } : {}) }, exit: { code: 127, signal: null, at: 900 }, missingAgent: 'claude' };
+      vi.mocked(harnessApi.list).mockResolvedValue([running]);
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+      await act(async () => rows().find(r => r.textContent?.includes('Fixing tests'))!.querySelector('button')!.click()); await flush();
+      vi.mocked(harnessApi.list).mockResolvedValue([ended]);
+      await focus();
+      await act(async () => byText('Start anyway').click()); await flush();
+      expect(harnessApi.spawn).toHaveBeenLastCalledWith('claude', '/work/repo', 120, 32, undefined, undefined, planning);
+      await act(async () => root.render(<></>));
+    }
   });
 });

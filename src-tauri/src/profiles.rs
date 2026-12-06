@@ -284,6 +284,13 @@ pub struct Permissions {
     /// required where the adapter has modes, refused where it has none
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    /// `plan`: the session starts in plan mode and the operator answers its
+    /// plan before it acts (MCR-318). Apart from `mode`, which stays the mode
+    /// it works in afterwards and the ceiling of its executors: a lead that
+    /// plans first still starts implementers that edit. Only where the
+    /// adapter has a plan mode
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
     #[serde(default)]
     pub push: Push,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -371,6 +378,20 @@ pub struct AgentProfile {
 }
 
 impl AgentProfile {
+    /// Starts in plan mode, whatever its mode (MCR-318)
+    pub fn plans_first(&self) -> bool {
+        self.permissions.start.as_deref() == Some("plan")
+    }
+
+    /// Its tools let it present a plan: the plan tool is neither left out
+    /// of a tool list nor denied. Without it a session in plan mode has no
+    /// way to show its plan and leave the mode (review of 4e6c87d, 1)
+    pub fn presents_plans(&self) -> bool {
+        let tool = crate::harness::PLAN_TOOL;
+        // `default` is Claude Code's word for its whole default set (read in the program file of 2.1.337)
+        self.tools.only.as_ref().is_none_or(|only| only.iter().any(|t| t == tool || t == "default")) && !self.tools.deny.iter().any(|t| t == tool)
+    }
+
     /// Pushes and merges its own track's work (MCR-136)
     pub fn delivers(&self) -> bool {
         self.permissions.push == Push::Delivery
@@ -763,6 +784,13 @@ pub fn check(p: &AgentProfile, origin: Origin) -> Result<(), String> {
             _ => "permissions.mode: auto needs the operator's approval in the app, which is not built yet (MCR-126 P2)".into(),
         });
     }
+    match p.permissions.start.as_deref() {
+        None => {}
+        Some("plan") if can.plan_first && !p.presents_plans() => return Err(format!("permissions.start: plan needs the tool {}, which tools.only leaves out or tools.deny denies", crate::harness::PLAN_TOOL)),
+        Some("plan") if can.plan_first => {}
+        Some("plan") => return Err(format!("permissions.start: {} cannot start in plan mode apart from its mode", p.adapter)),
+        Some(_) => return Err("permissions.start: only plan, or leave it out".into()),
+    }
     if p.permissions.push == Push::FeatureBranches {
         return Err(match origin {
             Origin::Builtin => "permissions.push: built-in profiles never push".into(),
@@ -856,7 +884,7 @@ pub fn summary(e: &Entry, usable: Result<(), String>) -> Value {
         "id": p.id, "version": p.version, "role": p.role, "adapter": p.adapter, "summary": p.summary,
         "origin": e.origin, "digest": e.digest,
         "level": level(a).as_str(), "supervisorSafe": supervisor_safe(a),
-        "model": p.inference.model, "effort": p.inference.effort, "mode": p.permissions.mode, "push": p.permissions.push,
+        "model": p.inference.model, "effort": p.inference.effort, "mode": p.permissions.mode, "start": p.permissions.start, "push": p.permissions.push,
         "ownerWords": p.owner_words(), "usable": usable.is_ok(),
     });
     if let Some(f) = &e.file {
@@ -1139,6 +1167,11 @@ pub fn lower_of(asked: &Launchable, caller: &AgentProfile) -> Result<(Launchable
             p.tools.only = Some(narrowed);
         }
     }
+    // Your limits stand; a plan it could not present is not asked of it (review of 4e6c87d, 1)
+    if p.plans_first() && !p.presents_plans() {
+        notes.push(format!("permissions.start is dropped: with your tool limits it has no {} to present a plan with, so it starts in its mode", crate::harness::PLAN_TOOL));
+        p.permissions.start = None;
+    }
     let min = |a: Option<u64>, b: Option<u64>| match (a, b) {
         (Some(x), Some(y)) => Some(x.min(y)),
         (x, None) => x,
@@ -1236,6 +1269,7 @@ You lead one track below the Supervisor, with executors of your own.
 - Start executors with `executor_create` and a profile id. Give `worktree: {repo, branch, base}` for implementation, or `worktree: {repo, commit}` for a scratch validator. Add `disposable` with the relative paths of ignored build output beyond `target`, `node_modules` and `dist` (for agent-mcr `["src-tauri/gen"]`): any other ignored file keeps the checkout. Give `cwd` if the track's `wt` directory is somewhere other than beside the repository. The repo and track stay inside your folder. The result says what was lowered to fit your profile.
 - End idle executors with `executor_end`. Read its worktree result for the estimated bytes freed or the reason the harness kept the checkout.
 - Direct them with `task_assign`, follow them with `task_wait` or your inbox, keep your track in the cockpit true, and report status after each round.
+- If you started in plan mode (`effectiveMode` in `whoami` says `plan (at start, ...)`; your profile's `start: plan` alone does not say that this start was one), plan the track first: what you found, the executors you would start and what each is given, the order, and what is the operator's to decide. Present it with your plan tool; the harness puts it under Reports. Start no executor and change nothing before the operator approved it in your terminal. Your start in plan does not pass to your executors: your mode, not your start, is their ceiling, and each starts as its own profile says.
 - Give validation to an independent session: never to the lineage that did the work.
 - If your profile delivers (`push: delivery` in `whoami`, and merge and push are not in your `ownerWords`), you are in charge of your track's delivery. Merge only a commit that has all of these: an independent validator's APPROVE on that exact commit (the other lineage); green CI on the merge result; a hand-in comment on the issue.
 - Always push as `git push origin <branch>` and verify that `origin` points to the track's GitHub repository. For the pre-approved Claude Code merge, check that the PR head is the approved commit immediately before running `gh pr merge --merge -- <PR>`. The final `--` ends option parsing. Use the normal approval flow for `--match-head-commit`, which lets GitHub enforce the expected head itself. Run each as a bare command from the worktree, with no chaining, pipes or `git -C`. Deny rules take precedence. Never merge with `--admin`.
@@ -1297,7 +1331,7 @@ pub fn picker(config_dir: &Path, prefs: &crate::harness_preferences::HarnessPref
         .map(|e| {
             let p = &e.profile;
             let unasked = crate::agents::adapter(&p.adapter).delivers_unasked(p);
-            json!({ "id": p.id, "version": p.version, "role": p.role, "adapter": p.adapter, "summary": p.summary, "model": p.inference.model, "effort": p.inference.effort, "mode": p.permissions.mode, "deliversWithoutAsking": unasked })
+            json!({ "id": p.id, "version": p.version, "role": p.role, "adapter": p.adapter, "summary": p.summary, "model": p.inference.model, "effort": p.inference.effort, "mode": p.permissions.mode, "start": p.permissions.start, "deliversWithoutAsking": unasked })
         })
         .collect()
 }
@@ -1355,7 +1389,7 @@ pub fn details(l: &Launchable) -> Value {
     json!({
         "id": p.id, "version": p.version, "role": p.role, "adapter": p.adapter, "summary": p.summary, "lowered": l.lowered,
         "model": p.inference.model, "fallbackModel": p.inference.fallback_model, "effort": p.inference.effort,
-        "mode": p.permissions.mode, "push": p.permissions.push, "worktree": p.permissions.worktree,
+        "mode": p.permissions.mode, "start": p.permissions.start, "push": p.permissions.push, "worktree": p.permissions.worktree,
         "toolsDeny": p.tools.deny, "toolsOnly": p.tools.only,
         "skills": p.context.skills, "mcpExpected": p.context.mcp.require,
         "done": p.contract.done, "reportStatusEveryMin": p.contract.report_status_every_min, "independent": p.contract.independent,
@@ -1439,6 +1473,45 @@ mod tests {
         parse(text, Origin::Operator).expect_err("should be refused")
     }
 
+    /// MCR-318: `start` is plan or nothing, only for an adapter that plans
+    /// first, and it is no mode: the executors of a lead that plans first
+    /// keep the mode they ask for
+    #[test]
+    fn start_is_plan_only_where_the_adapter_plans_first_and_is_no_ceiling() {
+        let with = |adapter: &str, mode: &str, start: &str| format!("{}start = \"{start}\"\n", base(adapter, "implementer", mode));
+        let p = parse(&with("claude", "acceptEdits", "plan"), Origin::Operator).unwrap();
+        assert!(p.plans_first() && p.permissions.mode.as_deref() == Some("acceptEdits"));
+        assert!(!parse(&base("claude", "implementer", "acceptEdits"), Origin::Operator).unwrap().plans_first());
+        for start in ["auto", "acceptEdits", "manual", ""] {
+            assert!(refused(&with("claude", "acceptEdits", start)).contains("permissions.start: only plan"), "{start}");
+        }
+        // A profile that plans first has the tool that presents a plan (review of 4e6c87d, 1)
+        for tools in ["[tools]\nonly = [\"Read\", \"Grep\"]\n", "[tools]\ndeny = [\"ExitPlanMode\"]\n"] {
+            assert!(refused(&format!("{}{tools}", with("claude", "acceptEdits", "plan"))).contains("permissions.start: plan needs the tool ExitPlanMode"), "{tools}");
+        }
+        for only in ["\"Read\", \"ExitPlanMode\"", "\"default\""] {
+            assert!(parse(&format!("{}[tools]\nonly = [{only}]\n", with("claude", "acceptEdits", "plan")), Origin::Operator).unwrap().plans_first(), "{only}");
+        }
+        // Qwen Code has a plan mode, and Codex a read-only sandbox, but neither starts in plan apart from its mode
+        for (adapter, mode) in [("qwen", "auto-edit"), ("codex", "workspace-write")] {
+            assert!(refused(&with(adapter, mode, "plan")).contains("permissions.start"), "{adapter}");
+        }
+        // It is written back, so a pin starts the same way
+        let again: AgentProfile = toml::from_str(&toml::to_string(&p).unwrap()).unwrap();
+        assert_eq!(again, p);
+
+        let dir = Path::new("/nonexistent-config-dir");
+        let lead = choose(dir, "lead@claude-opus").unwrap();
+        assert!(lead.profile.plans_first());
+        let (executor, notes) = lower_of(&choose(dir, "implementer@claude-opus").unwrap(), &lead.profile).unwrap();
+        assert_eq!((executor.profile.permissions.mode.as_deref(), executor.profile.plans_first()), (Some("acceptEdits"), false));
+        assert!(notes.iter().all(|n| !n.contains("permissions.mode")), "{notes:?}");
+        // What whoami and the start menu say of it
+        assert_eq!((details(&lead)["start"].as_str(), details(&executor)["start"].as_str()), (Some("plan"), None));
+        // The lead is told what to do with it
+        assert!(role_part("lead").contains("start: plan"));
+    }
+
     #[test]
     fn every_built_in_is_valid_and_every_role_has_one() {
         let loaded = load(Path::new("/nonexistent-config-dir"));
@@ -1452,6 +1525,8 @@ mod tests {
             assert_eq!(e.digest.len(), 64);
             let mode = e.profile.permissions.mode.as_deref();
             assert!(mode.is_some() && mode != Some("auto") && mode != Some("plan"), "{}: no built-in uses auto, nor plan until it is verified (M3)", e.profile.id);
+            // Plan as the start is the Claude lead's alone (MCR-318): its mode stays the ceiling of its executors
+            assert_eq!(e.profile.plans_first(), e.profile.id == "lead@claude-opus", "{}", e.profile.id);
             // Only the leads deliver (MCR-136); every other built-in never pushes
             let push = if e.profile.role == Role::Lead { Push::Delivery } else { Push::None };
             assert_eq!(e.profile.permissions.push, push, "{}", e.profile.id);
@@ -1645,7 +1720,9 @@ mod tests {
         for id in ["lead@claude-opus", "lead@codex"] {
             let e = loaded.get(id).unwrap();
             let p = &e.profile;
-            assert_eq!((p.role, p.permissions.push, p.version), (Role::Lead, Push::Delivery, 2), "{id}");
+            // The Claude lead plans first since its version 3 (MCR-318); Codex has no plan mode to start in
+            let (version, start) = if id == "lead@claude-opus" { (3, Some("plan")) } else { (2, None) };
+            assert_eq!((p.role, p.permissions.push, p.version, p.permissions.start.as_deref()), (Role::Lead, Push::Delivery, version, start), "{id}");
             assert_eq!(p.owner_words(), without, "{id}");
             // As profiles_list and whoami show it
             let listed = summary(e, Ok(()));
@@ -2026,7 +2103,7 @@ mod tests {
         let again = refreshed(&dir, &r).unwrap();
         assert!(!again.profile.delivers() && again.lowered && again.reference().undelivered);
         assert!(NO_DELIVERY_DENIES.iter().all(|d| again.profile.tools.deny.contains(&d.to_string())));
-        assert_eq!(again.profile.version, 2);
+        assert_eq!(again.profile.version, 3);
         // Without the mark it is refused as before: that lowering could have been anything
         assert!(refreshed(&dir, &ProfileRef { undelivered: false, ..r.clone() }).unwrap_err().contains("not recorded"));
         // A record of an older build has no mark
@@ -2343,6 +2420,18 @@ mod tests {
         assert!(lower_of(&get("lead@codex"), &only).unwrap_err().contains("cannot take"));
         let (low, _) = lower_of(&get("implementer@claude-opus"), &only).unwrap();
         assert_eq!(low.profile.tools.only, Some(vec!["Read".to_string(), "Grep".to_string()]));
+        // A lead below such a creator keeps the creator's list, and with no
+        // plan tool in it is not started in plan, where it could present
+        // nothing (MCR-318; review of 4e6c87d, 1). It is told so
+        let (low, notes) = lower_of(&get("lead@claude-opus"), &only).unwrap();
+        assert_eq!((low.profile.tools.only.clone(), low.profile.plans_first()), (Some(vec!["Read".to_string(), "Grep".to_string()]), false));
+        assert!(notes.iter().any(|n| n.contains("permissions.start is dropped") && n.contains("ExitPlanMode")), "{notes:?}");
+        assert_eq!(parse(&low.text, Origin::Operator).unwrap(), low.profile);
+        // With the plan tool in the creator's list, or denied by the creator
+        only.tools.only = Some(vec!["Read".into(), "ExitPlanMode".into()]);
+        assert!(lower_of(&get("lead@claude-opus"), &only).unwrap().0.profile.plans_first());
+        only.tools.deny.push("ExitPlanMode".into());
+        assert!(!lower_of(&get("lead@claude-opus"), &only).unwrap().0.profile.plans_first());
     }
 
     #[test]

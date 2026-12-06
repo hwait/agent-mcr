@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import CockpitPanel, { CLOSED_POLL_MS, OPEN_POLL_MS, READ_TIMEOUT_MS, TARGET_MARK_MS, useCockpit } from './CockpitPanel';
+import CockpitPanel, { CLOSED_POLL_MS, OPEN_POLL_MS, READ_TIMEOUT_MS, SessionBoard, TARGET_MARK_MS, useCockpit } from './CockpitPanel';
 import { harnessApi, type Cockpit, type Hosted } from '../utils/harness';
 import { readFileSync } from 'node:fs';
 
@@ -43,7 +43,7 @@ const show = async () => { await act(async () => root.render(<Panel active hoste
 
 beforeEach(() => {
   vi.resetAllMocks(); opened.length = 0;
-  localStorage.removeItem('hs-cockpit-closed'); localStorage.removeItem('hs-cockpit-height');
+  localStorage.removeItem('hs-cockpit-closed'); localStorage.removeItem('hs-cockpit-height'); localStorage.removeItem('hs-board-closed');
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   host = document.createElement('div'); document.body.appendChild(host); root = createRoot(host);
   vi.mocked(harnessApi.cockpit).mockResolvedValue(doc);
@@ -638,4 +638,26 @@ it('waits for the card while the cockpit is collapsed and the need is not read y
     expect(host.querySelector('[data-need="supervisor/pr18-q2"]')!.classList.contains('ck-target')).toBe(true);
     expect(scroll).toHaveBeenCalledTimes(1);
   } finally { scroll.mockRestore(); }
+});
+
+it('draws a session\'s board from its own read, without the prompt in that session, and nothing when it holds nothing else', async () => {
+  const board = (session: string, shown = true) => act(async () => root.render(<SessionBoard session={session} shown={shown} hosted={hosted} label={label} onSession={id => opened.push(id)}/>));
+  // Off screen: not read
+  await board('b1', false); await flush();
+  expect(harnessApi.cockpit).not.toHaveBeenCalled();
+  await board('b1'); await flush();
+  expect(harnessApi.cockpit).toHaveBeenCalledWith('b1');
+  const panel = host.querySelector('.ck-panel.ck-board')!;
+  expect(panel.getAttribute('aria-label')).toBe('Session board');
+  expect(panel.querySelector('.ck-scope')!.textContent).toBe('this session');
+  expect([...panel.querySelectorAll('.ck-action')].map(a => a.getAttribute('data-action'))).toEqual(['prompt:r1', 'word']);
+  // Its own collapse: the Supervisor's cockpit stays as it was
+  await act(async () => panel.querySelector<HTMLButtonElement>('.ck-head .ck-expand')!.click());
+  expect(localStorage.getItem('hs-board-closed')).toBe('1');
+  expect(localStorage.getItem('hs-cockpit-closed')).toBeNull();
+  // r1's board would hold only r1's own prompt: its terminal is right under it, so there is no board
+  vi.mocked(harnessApi.cockpit).mockResolvedValue({ ...doc, tracks: [], actions: doc.actions.filter(a => a.id === 'prompt:r1') });
+  await board('r1'); await flush();
+  expect(harnessApi.cockpit).toHaveBeenLastCalledWith('r1');
+  expect(host.querySelector('.ck-panel')).toBeNull();
 });
