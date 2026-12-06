@@ -7350,6 +7350,8 @@ impl Harness {
             lock(&self.screens).insert(id.into(), Screen { output: at, read: now, question: found.clone() });
             Some(found)
         };
+        // From-screen: the kept entry (`kept_marks`) a whole read decided
+        let mut settled: Option<Option<u64>> = None;
         let seen = if titled == Some(true) {
             match &prompt {
                 // The title says it asks: the mark is the title's, and the screen
@@ -7382,20 +7384,29 @@ impl Harness {
             // Only a screen read whole that no longer shows the question answers
             // it. Kept over a read that failed, the mark does not turn the
             // operator's keys into its answer until a whole read decides it (18549)
-            let kept = lock(&self.kept_marks).get(id).copied();
             let found = read(at);
-            match (&found, &prompt) {
-                (None, Some(a)) => {
-                    lock(&self.kept_marks).insert(id.into(), a.since);
-                }
-                _ => {
-                    lock(&self.kept_marks).remove(id);
-                }
-            }
             match found {
-                Some(None) if prompt.as_ref().is_some_and(|a| kept == Some(a.since)) => Seen::AnsweredKept,
-                Some(None) => Seen::Answered { announced: false },
-                Some(Some(_)) | None => return,
+                None => {
+                    if let Some(a) = &prompt {
+                        lock(&self.kept_marks).insert(id.into(), a.since);
+                    }
+                    return;
+                }
+                Some(Some(_)) => {
+                    lock(&self.kept_marks).remove(id);
+                    return;
+                }
+                // The entry goes only once the mark is taken back (below): a
+                // draft report between the two would find the mark up and no
+                // entry, and be taken for its answer
+                Some(None) => {
+                    let kept = lock(&self.kept_marks).get(id).copied();
+                    settled = Some(kept);
+                    match prompt.as_ref().is_some_and(|a| kept == Some(a.since)) {
+                        true => Seen::AnsweredKept,
+                        false => Seen::Answered { announced: false },
+                    }
+                }
             }
         } else if unreported && prompt.is_none() && output.is_some() {
             let at = output.unwrap_or(0);
@@ -7413,7 +7424,15 @@ impl Harness {
         } else {
             return;
         };
-        if self.update(|s| apply_look(s, id, seen, now)) {
+        let started = self.update(|s| apply_look(s, id, seen, now));
+        // The kept entry this whole read decided, unless a later look replaced it
+        if let Some(kept) = settled {
+            let mut marks = lock(&self.kept_marks);
+            if marks.get(id).copied() == kept {
+                marks.remove(id);
+            }
+        }
+        if started {
             self.tell_waiting(id);
         }
     }
