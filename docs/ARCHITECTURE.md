@@ -312,7 +312,7 @@ Supervision overview and history (MCR-72): `overview` on the Supervisor surface 
 
 #### State sequence numbers (MCR-293)
 
-> **Contract, revision 4; the implementation follows in the next commit.** This contract follows the owner's mirror-numbers scope (MCR-293 comments 18277 and 18286). The owner's choice of 6 Dec, relayed by the lead after 18335, amends that scope: **there is no task-finish number**. Revision 3 answered the re-check 18330 with the lead's choices in 18335; revision 4 makes only the remaining edits of the re-check 18579. It replaces the contracts `a6d240a` and `f325955` on `mcr-293-state-seq`. Line numbers refer to `harness.rs` at main `8dcf009`. The code lands on main after MCR-335, MCR-333 and MCR-334 (agreed order, 18295). That base is called **the integration base** below.
+> **Contract, revision 4, built as §7 records.** This contract follows the owner's mirror-numbers scope (MCR-293 comments 18277 and 18286). The owner's choice of 6 Dec, relayed by the lead after 18335, amends that scope: **there is no task-finish number**. Revision 3 answered the re-check 18330 with the lead's choices in 18335; revision 4 makes only the remaining edits of the re-check 18579. It replaces the contracts `a6d240a` and `f325955` on `mcr-293-state-seq`. Line numbers refer to `harness.rs` at main `8dcf009`. The code lands on main after MCR-335, MCR-333 and MCR-334 (agreed order, 18295). That base is called **the integration base** below.
 
 ##### 1. Scope and what the owner approves as not covered
 
@@ -523,6 +523,38 @@ Existing tests that must pass unedited include `hooks_drive_state_attention_and_
 * **May port from `fdc56c0`:** the integer bound and checked increment, and the atomic-rename and OS-lock primitives. Mark parsing, private permissions and backup failures are adapted to the new format (`fdc56c0` accepts wider epochs).
 * **Not ported:** `Tracked::enter`, which allocates before `trim`; `take_count`; takeover; the reservation in `update`; the sleeps; the clock floor; the fallback epoch; everything on turns.
 * **Left to other issues:** MCR-294, including its scope, rate limit, no-input test and the owner's live check; provable completion, readiness and attribution (to be filed, 18286); the criteria of MCR-303 item 2 and MCR-304 done-when 1; fsync.
+
+
+##### 7. As built
+
+* **Code.** `harness_seq.rs` is `harness::seq`, a child module, so it reaches the store's private parts. It holds the types (`Numbers`, `StoreNumbers`, `Tags`, `Run`, `Projection`), the numbering pass (`Store::before`, then `Store::number` after `trim`, with `plan` per row), the `read_store` checks (`take`), D1 to D3 (`own`, `read_mark`, `install_mark`, `open`), the view (`Store::seq_view`) and the §4 evaluator (`Harness::seq_wait`, `seq_fresh`, `seq_check`, `seq_deadline`). That evaluator has no tool this round: only tests call it. `harness.rs` changes in a few places only:
+  * the tags its writers set (below);
+  * `read_store`, which takes `numbers` out before `Tracked` is parsed;
+  * `Harness::open`, which copies a layout-3 file aside before the first write and then calls `seq::open`;
+  * `write`;
+  * `update`;
+  * the `seq` field of `sessions`, `session_status`, `overview` and `whoami`;
+  * `serve`, which takes `harness.lock` (D1) right after `ipc::private_dir`.
+* **Serialisation.** `Tracked.numbers` and `Store.numbers` are written only inside `seq::image` (a thread-local flag). `saved(store)` stays main's part: the skip in `write` compares only main's part, so `numbers` never forces a write (D5, D6). When main's part changes, the image with the numbers is written. On success, `written` keeps main's part, `on_disk` is set and the projection is taken, all still under the guard. Then the guard drops, `wake_waiters` runs, and `Perf` counts last (MCR-330's order). On a skip, `on_disk` holds only when the numbers equal the projection (`as_projected`): pending entries wait for main's next write. `Perf` compares main's part. `lastBytes` reports the length of the last image serialised with the numbers (`Perf::image`), so it still equals the file's size after a write.
+* **Writer tags.** `set_state_as` tags a row that has not ended, then calls `set_state`. The tags are:
+
+  | Writer | Tag |
+  |---|---|
+  | `end` | `exit` |
+  | `SessionStart` | `start` |
+  | `UserPromptSubmit`, `PostToolUse` | `agent` |
+  | `Stop` | `turn_end` |
+  | permission `Notification`, the plan's `PreToolUse`, Codex `PermissionRequest`, the runner's approval | mark `dialog`, state `dialog` |
+  | `apply_look` Asking, `stalled` | mark `guess`, state `guess` |
+  | `apply_look` Answered | `screen` |
+  | `pump` and `nudge` writing `working`, a notice that could not be typed (`idle`), `requeue` (`idle`) | `harness` |
+  | the marks of `pump` and `nudge` | mark `harness` only |
+  | `keep_child_marks` | hide, restore and consume tags |
+
+  A subagent's dialog stays untagged: §2's child rule decides it. A decision with no tag, or a pair §2 does not allow (a new row in a state that cannot pair with `created`), resolves to `carried`, or `exit` for an exited row. That can only under-report (lead, 7 Dec).
+* **STORE_SCHEMA 4.** A layout-3 file is copied aside (`harness-state.unread-<stamp>.json`) before the first write. The log line holds the path only. If the copy fails, the run is frozen with a notice. A missing store `numbers` is read as the disabled form, not as a loss. The one edit to an existing test is the schema literal in `a_subagents_open_dialog_outlives_a_restart_of_the_service` (3 to 4).
+* **Tests.** They are in `harness_seq.rs`: I2 to I12, the two cases of 18627, and the fixture `harness_seq.layout4.json`. The checks of §2 and §3 (`check_numbers`) and the held-guard flag run in every `update` of a test build. I1 is a baseline driver (`harness_baseline.rs`) whose trace is compared with `harness_baseline.golden.json`, written by the same driver at the integration base `4c94f8e`. The test hooks are 2 ms apart, so a hook that only stamps a time always writes and the count of writes does not depend on the clock.
+* **Not run.** The I11 cross-build opens of `8dcf009`, `524e195` and `fdc56c0` (the lead reduced the set): `4c94f8e` and v0.2.3 opened the fixture in scratch checkouts.
 
 #### Context figures (MCR-149)
 

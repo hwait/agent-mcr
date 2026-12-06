@@ -31,6 +31,9 @@ pub struct Perf {
     /// for a file kept aside
     writes: AtomicU64,
     bytes_written: AtomicU64,
+    /// With state sequence numbers (MCR-293): the length of the last image
+    /// serialised with them, which `lastBytes` reports in place of main's part
+    image_len: Mutex<Option<usize>>,
     /// Time to serialise the store, and to write and rename the file
     serialise_micros: AtomicU64,
     write_micros: AtomicU64,
@@ -101,6 +104,7 @@ impl Perf {
         let mut last = lock(&self.last_saved);
         let changed = last.as_deref() != Some(bytes.as_slice());
         *last = Some(bytes);
+        *lock(&self.image_len) = None;
         changed
     }
 
@@ -108,6 +112,13 @@ impl Perf {
     /// write it: what the first update is compared with. Not counted.
     pub fn baseline(&self, bytes: Vec<u8>) {
         *lock(&self.last_saved) = Some(bytes);
+    }
+
+    /// The image serialised with the numbers (MCR-293) is `len` bytes long:
+    /// `lastBytes` reports it until main's part alone is kept again. The
+    /// comparison stays on main's part.
+    pub fn image(&self, len: usize) {
+        *lock(&self.image_len) = Some(len);
     }
 
     pub fn written(&self, bytes: usize, took: Duration) {
@@ -191,7 +202,9 @@ impl Perf {
     /// the first write, also when there was no state file, and a later
     /// serialisation sets it even when the temporary file cannot be written
     /// or renamed. So it can be above zero with no write, and differ from
-    /// the file's size.
+    /// the file's size. With state sequence numbers it is the length of the
+    /// image with them (`image`), the last one serialised: a skipped write
+    /// keeps the length of the last image (MCR-293).
     pub fn stats(&self) -> Value {
         let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
         let copied: Vec<(u32, Site)> = lock(&self.sites).iter().map(|(line, s)| (*line, *s)).collect();
@@ -207,7 +220,7 @@ impl Perf {
                 "writes": get(&self.writes),
                 "bytesWritten": get(&self.bytes_written),
                 // The retained serialisation, not the file (see above)
-                "lastBytes": lock(&self.last_saved).as_ref().map_or(0, |b| b.len()),
+                "lastBytes": lock(&self.image_len).unwrap_or_else(|| lock(&self.last_saved).as_ref().map_or(0, |b| b.len())),
                 "serialiseMicros": get(&self.serialise_micros),
                 "writeMicros": get(&self.write_micros),
                 "holdMicros": get(&self.hold_micros),
