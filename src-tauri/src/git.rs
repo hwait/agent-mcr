@@ -129,10 +129,24 @@ pub fn run_from(
     // Even the guard's own config reads run alone.
     #[cfg(unix)]
     may_run_alone()?;
-    let start = Instant::now();
+    // One deadline for the whole call, taken once: the lookup of Git, its
+    // check and every Git start use it, and none gets the budget again.
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| io::Error::other("the time limit is out of range"))?;
+    let left = || {
+        let left = deadline.saturating_duration_since(Instant::now());
+        #[cfg(test)]
+        tests::BUDGETS.with(|budgets| budgets.borrow_mut().push(left));
+        left
+    };
+    #[cfg(test)]
+    if let Some(hook) = tests::BEFORE_RESOLVE.with(|hook| hook.borrow_mut().take()) {
+        hook()
+    }
     // One Git program for every process of this call: the guard's scans and
     // the operation read the configuration with the same Git.
-    let git = git_program(timeout)?;
+    let git = git_program(deadline)?;
     let mut command = local_command(&git, cwd);
     #[cfg(unix)]
     if alone {
@@ -153,7 +167,7 @@ pub fn run_from(
             ]);
             #[cfg(unix)]
             confine(&mut config);
-            let found = capture(config, timeout.saturating_sub(start.elapsed()), 64 * 1024)?;
+            let found = capture(config, left(), 64 * 1024)?;
             match found.status.code() {
                 Some(0) => {
                     let names = String::from_utf8(found.stdout).map_err(io::Error::other)?;
@@ -206,7 +220,7 @@ pub fn run_from(
         }
         command.args(operands);
     }
-    let remaining = timeout.saturating_sub(start.elapsed());
+    let remaining = left();
     if remaining.is_zero() {
         return Err(timed_out().into());
     }
@@ -298,7 +312,7 @@ fn confine(command: &mut Command) {
 
 /// The Git program the runner starts.
 #[cfg(not(target_os = "macos"))]
-fn git_program(_timeout: Duration) -> io::Result<PathBuf> {
+fn git_program(_deadline: Instant) -> io::Result<PathBuf> {
     Ok(if cfg!(unix) && Path::new("/usr/bin/git").is_file() {
         "/usr/bin/git"
     } else if cfg!(windows) {
@@ -332,17 +346,18 @@ const XCODE_SELECT: &str = "/usr/bin/xcode-select";
 ///
 /// The lookup is a fixed system program run in `/`, with the runner's
 /// cleaned environment; it reads no repository and no Git configuration.
-/// The lookup and the check share one deadline, the call's. No developer
+/// The lookup and the check use the call's deadline, which the caller took
+/// once; with none left nothing starts, the lookup included. No developer
 /// folder, or a Git that fails the check, refuses the call with the
 /// reason: nothing runs, alone or not, and no
 /// other Git is tried (a Git from PATH, such as Homebrew's, is the user's to
 /// replace). On a Mac without developer tools the runner has no Git, as
 /// before: `xcode-select --install` gives it one.
 #[cfg(target_os = "macos")]
-fn git_program(timeout: Duration) -> io::Result<PathBuf> {
-    let deadline = Instant::now()
-        .checked_add(timeout)
-        .ok_or_else(|| io::Error::other("the time limit is out of range"))?;
+fn git_program(deadline: Instant) -> io::Result<PathBuf> {
+    if Instant::now() >= deadline {
+        return Err(timed_out());
+    }
     #[cfg(test)]
     let selected = tests::SELECTED.with(|selected| selected.borrow_mut().take());
     #[cfg(not(test))]
@@ -404,7 +419,7 @@ fn selected_developer(deadline: Instant) -> io::Result<PathBuf> {
 
 /// How many identity checks may be outstanding in this process, finished
 /// or not: a check left behind on a stalled volume keeps its place until
-/// its thread ends.
+/// its work and its one send end, which is before the OS thread's teardown.
 #[cfg(target_os = "macos")]
 static CHECKS: Places = Places::new(8);
 
@@ -451,10 +466,11 @@ impl Drop for Place {
 
 /// `work`'s result if it comes before `deadline`, else a time-out error;
 /// with no time left, nothing starts. The work runs on a thread of its own,
-/// which holds a place of `places` until it ends; with none free the call
-/// fails at once and nothing starts. When the time runs out, that thread is
-/// left to finish, holding only what `work` owns, and its result is
-/// dropped: nothing keeps it for a later call.
+/// which holds a place of `places` until the work and its one send end;
+/// with none free it fails at once and starts no thread (what the caller
+/// ran before, such as the `xcode-select` lookup, has run). When the time
+/// runs out, that thread is left to finish, holding only what `work` owns,
+/// and its result is dropped: nothing keeps it for a later call.
 #[cfg(target_os = "macos")]
 fn in_time<T: Send + 'static>(
     deadline: Instant,
@@ -854,6 +870,11 @@ pub mod tests {
         /// Runs once, after the guards read the configuration and before Git
         /// runs the operation.
         pub static BEFORE_RUN: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+        /// Runs once, after the call took its deadline and before it looks
+        /// up the Git program, as a thread descheduled there would.
+        pub static BEFORE_RESOLVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+        /// The budget each Git start of this thread's calls got, in order.
+        pub static BUDGETS: std::cell::RefCell<Vec<Duration>> = const { std::cell::RefCell::new(Vec::new()) };
         /// Variables for the runner's Git (and, on macOS, its lookup) on this
         /// thread: `GIT_CONFIG_SYSTEM` and `GIT_CONFIG_GLOBAL`, so a test does
         /// not read the person's own files, or `DEVELOPER_DIR`.
@@ -877,6 +898,12 @@ pub mod tests {
     /// budgets under test; a held worker also gives up after it.
     #[cfg(target_os = "macos")]
     const WATCHDOG: Duration = Duration::from_secs(60);
+
+    /// How often a test tries a call that ran out of time before the step
+    /// it tests was admitted, doubling the budget each time: a pause there
+    /// of up to 2^7 times the first budget is outgrown.
+    #[cfg(target_os = "macos")]
+    const ATTEMPTS: u32 = 8;
 
     /// Git as a person would run it, outside the runner, without the
     /// person's own global or system configuration.
@@ -1095,8 +1122,12 @@ pub mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn the_selected_developer_tools_git_is_trusted() {
-        let git = git_program(TIMEOUT).unwrap();
-        let selected = Command::new(XCODE_SELECT).arg("-p").output().unwrap();
+        use std::os::unix::process::CommandExt;
+        let git = git_program(Instant::now() + TIMEOUT).unwrap();
+        let mut ask = Command::new(XCODE_SELECT);
+        ask.arg("-p").process_group(0);
+        let selected = capture(ask, TIMEOUT, 4096).unwrap();
+        assert!(selected.status.success(), "{selected:?}");
         let folder = std::fs::canonicalize(String::from_utf8(selected.stdout).unwrap().trim_end()).unwrap();
         assert_eq!(git, folder.join("usr/bin/git"));
         assert_eq!(git, std::fs::canonicalize(&git).unwrap());
@@ -1107,7 +1138,10 @@ pub mod tests {
     /// time-out, while the check is held. The developer folder is given, so
     /// the call reaches the check; the check says it started and waits for
     /// the test, or for the watchdog, which it records: a call that waited
-    /// for it ends only after the watchdog.
+    /// for it ends only after the watchdog. A call that ran out of time
+    /// before the check was admitted (a pause before admission, review
+    /// 18336) is tried again with twice the budget; the assertions hold for
+    /// the one that entered.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_stalled_identity_check_keeps_the_deadline() {
@@ -1115,25 +1149,87 @@ pub mod tests {
         use std::sync::mpsc::{channel, RecvTimeoutError};
         use std::sync::Arc;
         let fixture = tempfile::tempdir().unwrap();
-        let (entered, entry) = channel();
-        let (release, held) = channel::<()>();
-        let gave_up = Arc::new(AtomicBool::new(false));
-        let watchdog = gave_up.clone();
-        SELECTED.with(|selected| *selected.borrow_mut() = Some(fixture.path().to_path_buf()));
-        STALL.with(|stall| {
-            *stall.borrow_mut() = Some(Box::new(move || {
-                let _ = entered.send(());
-                if let Err(RecvTimeoutError::Timeout) = held.recv_timeout(WATCHDOG) {
-                    watchdog.store(true, Ordering::SeqCst);
-                }
-            }))
-        });
-        let error = run(fixture.path(), &["init", "-q"], Duration::from_millis(250), 4096).unwrap_err();
-        assert!(!gave_up.load(Ordering::SeqCst), "the call waited for the held check");
-        entry.recv_timeout(WATCHDOG).expect("the identity check did not start");
-        drop(release);
+        for attempt in 0..ATTEMPTS {
+            let (entered, entry) = channel();
+            let (release, held) = channel::<()>();
+            let gave_up = Arc::new(AtomicBool::new(false));
+            let watchdog = gave_up.clone();
+            SELECTED.with(|selected| *selected.borrow_mut() = Some(fixture.path().to_path_buf()));
+            STALL.with(|stall| {
+                *stall.borrow_mut() = Some(Box::new(move || {
+                    let _ = entered.send(());
+                    if let Err(RecvTimeoutError::Timeout) = held.recv_timeout(WATCHDOG) {
+                        watchdog.store(true, Ordering::SeqCst);
+                    }
+                }))
+            });
+            let budget = Duration::from_millis(250) * 2u32.pow(attempt);
+            let error = run(fixture.path(), &["init", "-q"], budget, 4096).unwrap_err();
+            // Hooks the call did not reach go, so a check never admitted
+            // drops its sender
+            SELECTED.with(|selected| selected.borrow_mut().take());
+            STALL.with(|stall| stall.borrow_mut().take());
+            match entry.recv_timeout(WATCHDOG) {
+                Ok(()) => {}
+                Err(RecvTimeoutError::Disconnected) => continue,
+                Err(RecvTimeoutError::Timeout) => panic!("an admitted identity check did not start"),
+            }
+            assert!(!gave_up.load(Ordering::SeqCst), "the call waited for the held check");
+            drop(release);
+            assert!(matches!(&error, Error::Other(error) if error.kind() == io::ErrorKind::TimedOut), "{error}");
+            assert!(!fixture.path().join(".git").exists());
+            return;
+        }
+        panic!("the identity check did not start");
+    }
+
+    /// MCR-243 review 18336: the call's deadline is taken once. A lookup of
+    /// Git that is reached after it (the thread was descheduled, or an
+    /// already-spent deadline is passed) fails as a time-out before it
+    /// starts anything: neither `xcode-select` nor the identity check, so
+    /// the developer folder and the stall given for the call stay unused.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_lookup_after_the_deadline_starts_nothing() {
+        let fixture = tempfile::tempdir().unwrap();
+        let given = || {
+            SELECTED.with(|selected| *selected.borrow_mut() = Some(fixture.path().to_path_buf()));
+            STALL.with(|stall| *stall.borrow_mut() = Some(Box::new(|| {})));
+        };
+        let untouched = || {
+            let selected = SELECTED.with(|selected| selected.borrow_mut().take()).is_some();
+            let stall = STALL.with(|stall| stall.borrow_mut().take()).is_some();
+            selected && stall
+        };
+        given();
+        let error = git_program(Instant::now()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(untouched(), "an expired deadline started the lookup");
+        given();
+        BEFORE_RESOLVE.with(|hook| *hook.borrow_mut() = Some(Box::new(|| thread::sleep(Duration::from_millis(100)))));
+        let error = run(fixture.path(), &["init", "-q"], Duration::from_millis(50), 4096).unwrap_err();
+        assert!(BEFORE_RESOLVE.with(|hook| hook.borrow().is_none()));
         assert!(matches!(&error, Error::Other(error) if error.kind() == io::ErrorKind::TimedOut), "{error}");
+        assert!(untouched(), "the lookup got a budget of its own after the call's deadline");
         assert!(!fixture.path().join(".git").exists());
+    }
+
+    /// MCR-243 review 18336: what the lookup and the check spend is gone
+    /// from the rest of the call: each Git start gets only what is left of
+    /// the call's one deadline.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_lookup_leaves_the_operation_only_the_rest() {
+        const SPENT: Duration = Duration::from_millis(300);
+        let fixture = tempfile::tempdir().unwrap();
+        BUDGETS.with(|budgets| budgets.borrow_mut().clear());
+        STALL.with(|stall| *stall.borrow_mut() = Some(Box::new(|| thread::sleep(SPENT))));
+        ok(run(fixture.path(), &["init", "-q"], TIMEOUT, 4096).unwrap());
+        assert!(STALL.with(|stall| stall.borrow().is_none()), "the check did not run");
+        let budgets = BUDGETS.with(|budgets| budgets.take());
+        // The filter scan, then the operation
+        assert_eq!(budgets.len(), 2, "{budgets:?}");
+        assert!(budgets.iter().all(|&budget| budget <= TIMEOUT - SPENT), "{budgets:?}");
     }
 
     /// A budget spent while the developer folder is asked for ends the call
@@ -1148,6 +1244,9 @@ pub mod tests {
         assert!(matches!(&error, Error::Other(error) if error.kind() == io::ErrorKind::TimedOut), "{error}");
         assert!(unused, "an identity check started");
         assert!(!fixture.path().join(".git").exists());
+        // The selector itself, with no time left: a time-out, not "no
+        // developer folder"
+        assert_eq!(selected_developer(Instant::now()).unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 
     /// The ACL reader sees an entry the user adds to a file of their own,
@@ -1161,8 +1260,11 @@ pub mod tests {
         let listed = fixture.path().join("listed");
         std::fs::write(&plain, "").unwrap();
         std::fs::write(&listed, "").unwrap();
-        let added = Command::new("/bin/chmod").args(["+a", "everyone allow read"]).arg(&listed).status().unwrap();
-        assert!(added.success());
+        use std::os::unix::process::CommandExt;
+        let mut add = Command::new("/bin/chmod");
+        add.args(["+a", "everyone allow read"]).arg(&listed).process_group(0);
+        let added = capture(add, TIMEOUT, 4096).unwrap();
+        assert!(added.status.success(), "{added:?}");
         assert!(!has_acl(&plain).unwrap());
         assert!(has_acl(&listed).unwrap());
         fixture.close().unwrap();
@@ -2027,19 +2129,35 @@ pub mod tests {
     #[test]
     fn outstanding_checks_are_capped() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::mpsc::channel;
+        use std::sync::mpsc::{channel, RecvTimeoutError};
         use std::sync::Arc;
         static PLACES: Places = Places::new(2);
         let mut releases = Vec::new();
         for _ in 0..2 {
-            let (release, held) = channel::<()>();
-            releases.push(release);
-            let error = in_time(Instant::now() + Duration::from_millis(50), &PLACES, move || {
-                let _ = held.recv_timeout(WATCHDOG);
-            })
-            .unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            // Until a check is admitted and has entered: a call that ran out
+            // of time before admission (a pause there, review 18336) took no
+            // place and is tried again with twice the budget
+            for attempt in 0..ATTEMPTS {
+                let (entered, entry) = channel();
+                let (release, held) = channel::<()>();
+                let budget = Duration::from_millis(50) * 2u32.pow(attempt);
+                let error = in_time(Instant::now() + budget, &PLACES, move || {
+                    let _ = entered.send(());
+                    let _ = held.recv_timeout(WATCHDOG);
+                })
+                .unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+                match entry.recv_timeout(WATCHDOG) {
+                    Ok(()) => {
+                        releases.push(release);
+                        break;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => continue,
+                    Err(RecvTimeoutError::Timeout) => panic!("an admitted check did not start"),
+                }
+            }
         }
+        assert_eq!(releases.len(), 2, "no check was admitted");
         let ran = Arc::new(AtomicBool::new(false));
         let mark = ran.clone();
         let error = in_time(Instant::now() + TIMEOUT, &PLACES, move || mark.store(true, Ordering::SeqCst)).unwrap_err();
