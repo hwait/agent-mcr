@@ -98,7 +98,7 @@ export function ReportsPanel() {
         <strong>{r.name || r.session}{waits(r) && <em>{r.kind === 'done' ? 'not looked at' : 'waiting for you'}</em>}</strong>
         <span className={`hs-board-text${r.kind === 'plan' && longPlan(r.text) && !whole.has(r.id) ? ' clamped' : ''}`}>{r.text}</span>
         {!!r.executors?.length && <ExecutorLines lines={r.executors}/>}
-        <small>{KIND[r.kind] ?? r.kind} · <span title={r.cwd}>{folder(r.cwd)}</span> · {formatAge(r.created)}{r.approved ? ` · approved ${formatAge(r.approved)}` : ''}{live ? '' : ' · session ended'}</small>
+        <small>{KIND[r.kind] ?? r.kind} · <span title={r.cwd}>{folder(r.cwd)}</span> · {formatAge(r.created)}{r.approved ? <span title="The session reported that its plan tool went through. The text here is the plan as it was presented: what you changed in the dialog is not shown"> · as presented, approved {formatAge(r.approved)}</span> : ''}{live ? '' : ' · session ended'}</small>
       </span>
       {live && <span className="hs-board-go">{r.kind !== 'done' && r.kind !== 'status' && waits(r) ? 'Answer' : 'Open'}<ArrowRight size={11}/></span>}
     </>;
@@ -113,7 +113,7 @@ export function ReportsPanel() {
           options={(['all', 'needs_human', 'done', 'status', 'plan'] as Filter[]).map(f => ({ value: f, label: f === 'all' ? 'All' : KIND[f] }))}/>
       </header>
       {error && <div className="hs-error" role="alert">{error}</div>}
-      <p className="hs-board-help">A <b>Needs you</b> report waits until you type into its session; a <b>Done</b> one until you open the session. A <b>Status</b> report notifies nobody: it says where a session and its executors stood, and the session's next one replaces it. A <b>Plan</b> is what a session asked you to approve before it leaves plan mode: you answer it in its terminal, and its next plan replaces it.</p>
+      <p className="hs-board-help">A <b>Needs you</b> report waits until you type into its session; a <b>Done</b> one until you open the session. A <b>Status</b> report notifies nobody: it says where a session and its executors stood, and the session's next one replaces it. A <b>Plan</b> is what a session asked you to approve before it leaves plan mode: you answer it in its terminal, and its next plan replaces it. It is shown as the session presented it, and only here: its text is not kept across a restart of the harness service.</p>
       {board && !groups.length && <p className="hs-empty">{board.reports.length ? 'No reports of this kind.' : 'No reports yet. A session reports when it cannot go on without you, when a piece of work is complete, or to say where it stands.'}</p>}
       {groups.map(g => <div key={g.session || 'alone'} className="hs-board-group" role="group" aria-label={g.session ? `Reports of ${g.name} and its executors` : 'Reports of sessions without a supervisor'}>
         {(g.session || groups.length > 1) && <h3 className="hs-board-group-head">

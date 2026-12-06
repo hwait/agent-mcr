@@ -90,7 +90,7 @@ describe('Board view', () => {
     expect(rows()[0].querySelector('.hs-board-more')?.textContent).toBe('Show less');
     // A short one is whole; an approved one says so, and its ended session is text only
     expect(approved.querySelector('.hs-board-more')).toBeNull();
-    expect(approved.textContent).toContain('Plan · ~/repo · just now · approved just now · session ended');
+    expect(approved.textContent).toContain('Plan · ~/repo · just now · as presented, approved just now · session ended');
     await act(async () => (rows()[0].querySelector('button.hs-board-row') as HTMLButtonElement).click());
     expect(onOpen).toHaveBeenCalledWith('s1');
     const plans = [...host.querySelectorAll('.hs-board-filter button')].find(b => b.textContent === 'Plan') as HTMLButtonElement;
