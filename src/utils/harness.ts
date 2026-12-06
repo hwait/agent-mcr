@@ -711,18 +711,28 @@ export const harnessApi = {
   /**
    * A view of a session's output. `start` comes first, with the offset of the
    * first byte in all the session's output (null: the runner does not say);
-   * with `since` the runner starts there when it still holds it. Then raw
-   * bytes; an empty buffer means the stream ended.
+   * with `since` the runner starts there when it still holds it, and `replay`,
+   * how many of the bytes are replay before live output (null: the runner
+   * does not say, MCR-155). Then raw bytes; an empty buffer means the stream ended.
    */
-  attach: (id: string, since: number | null, on: { start: (from: number | null) => void; data: (bytes: Uint8Array) => void }) => {
+  attach: (id: string, since: number | null, on: { start: (from: number | null, replay?: number | null) => void; data: (bytes: Uint8Array) => void }) => {
     const output = new Channel<ArrayBuffer>();
-    output.onmessage = data => { const from = frameStart(data); if (from !== undefined) on.start(from); else on.data(unframe(data)); };
+    output.onmessage = data => { const from = frameStart(data); if (from !== undefined) on.start(from, frameReplay(data)); else on.data(unframe(data)); };
     return invoke<number>('terminal_attach', { id, since, output });
   },
   input: (view: number, data: string) => invoke<void>('terminal_input', { view, data }),
   clearDraft: (id: string, since: number) => invoke<void>('harness_clear_draft', { id, since }),
   detach: (view: number) => invoke<void>('terminal_detach', { view }),
   saveImage: (id: string, bytes: ArrayBuffer) => invoke<string>('terminal_save_image', bytes, { headers: { session: id } }),
+  /** The app process's own counts (MCR-155, `app_counters.rs`); numbers only, read from atomics */
+  appCounters: () => invoke<AppCounters>('app_counters'),
+};
+
+/** The app process's counters (`app_counters.rs`). `index` is null until the sessions index counts its scans (MCR-332). */
+export type AppCounters = {
+  liveList: { full: number; unchanged: number; fullBytes: number };
+  attach: { fresh: number; since: number; fellBack: number; replayBytes: number; replayUnknown: number };
+  index: Record<string, number> | null;
 };
 
 /**
@@ -731,7 +741,8 @@ export const harnessApi = {
  * shorter, so Tauri fetches them as bytes instead of sending them as source
  * text the web view compiles (MCR-139). Length 0 is the end of the stream.
  * The first frame of a view says where its bytes start: the length u32::MAX,
- * then that offset (u64; u64::MAX when the runner does not say).
+ * then that offset (u64; u64::MAX when the runner does not say), then how
+ * many bytes are replay (u64; u64::MAX when the runner does not say, MCR-155).
  */
 export function frameStart(data: ArrayBuffer): number | null | undefined {
   if (data.byteLength < 12) return undefined;
@@ -739,6 +750,13 @@ export function frameStart(data: ArrayBuffer): number | null | undefined {
   if (view.getUint32(0, true) !== 0xffffffff) return undefined;
   const from = view.getBigUint64(4, true);
   return from > BigInt(Number.MAX_SAFE_INTEGER) ? null : Number(from);
+}
+
+/** The replay bytes a start frame announces (see `frameStart`); null when the runner does not say. */
+export function frameReplay(data: ArrayBuffer): number | null {
+  if (data.byteLength < 20) return null;
+  const replay = new DataView(data).getBigUint64(12, true);
+  return replay > BigInt(Number.MAX_SAFE_INTEGER) ? null : Number(replay);
 }
 
 /** The bytes of a data frame (see `frameStart` for the first frame of a view). */
