@@ -130,16 +130,11 @@ pub fn run_from(
     #[cfg(unix)]
     may_run_alone()?;
     // One deadline for the whole call, taken once: the lookup of Git, its
-    // check and every Git start use it, and none gets the budget again.
+    // check and every Git start get this instant, never a duration, and
+    // `capture` checks it right before each spawn.
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or_else(|| io::Error::other("the time limit is out of range"))?;
-    let left = || {
-        let left = deadline.saturating_duration_since(Instant::now());
-        #[cfg(test)]
-        tests::BUDGETS.with(|budgets| budgets.borrow_mut().push(left));
-        left
-    };
     #[cfg(test)]
     if let Some(hook) = tests::BEFORE_RESOLVE.with(|hook| hook.borrow_mut().take()) {
         hook()
@@ -167,7 +162,7 @@ pub fn run_from(
             ]);
             #[cfg(unix)]
             confine(&mut config);
-            let found = capture(config, left(), 64 * 1024)?;
+            let found = capture(config, deadline, 64 * 1024)?;
             match found.status.code() {
                 Some(0) => {
                     let names = String::from_utf8(found.stdout).map_err(io::Error::other)?;
@@ -220,15 +215,11 @@ pub fn run_from(
         }
         command.args(operands);
     }
-    let remaining = left();
-    if remaining.is_zero() {
-        return Err(timed_out().into());
-    }
     #[cfg(test)]
     if let Some(mut hook) = tests::BEFORE_RUN.with(|hook| hook.borrow_mut().take()) {
         hook()
     }
-    capture(command, remaining, max_output)
+    capture(command, deadline, max_output)
 }
 
 /// Refuses credentials the process limit may not bind. Unix exempts user id
@@ -398,7 +389,7 @@ fn selected_developer(deadline: Instant) -> io::Result<PathBuf> {
         }
     });
     ask.arg("-p").current_dir("/").process_group(0);
-    let found = match capture(ask, deadline.saturating_duration_since(Instant::now()), 4096) {
+    let found = match capture(ask, deadline, 4096) {
         Ok(found) => found,
         Err(Error::Other(error)) if error.kind() == io::ErrorKind::TimedOut => {
             return Err(timed_out())
@@ -766,12 +757,18 @@ fn strip_git_env(command: &mut Command) {
     }
 }
 
-fn capture(mut command: Command, timeout: Duration, max_output: usize) -> Result<Output, Error> {
-    // An exhausted budget starts nothing
-    if timeout.is_zero() {
+/// Runs `command` until `deadline`, an instant, not a duration: the time
+/// left is read right before the spawn, so a caller held up on its way
+/// here (review 18565) starts nothing once the deadline has passed. Every
+/// wait after the spawn, and the kill when it runs out, is timed from the
+/// same deadline.
+fn capture(mut command: Command, deadline: Instant, max_output: usize) -> Result<Output, Error> {
+    let budget = deadline.saturating_duration_since(Instant::now());
+    if budget.is_zero() {
         return Err(timed_out().into());
     }
-    let start = Instant::now();
+    #[cfg(test)]
+    tests::BUDGETS.with(|budgets| budgets.borrow_mut().push((command.get_program().to_os_string(), budget)));
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -799,7 +796,7 @@ fn capture(mut command: Command, timeout: Duration, max_output: usize) -> Result
                     .map_err(|_| io::Error::other("stderr reader failed"))??;
             }
             if stdout.is_some() || stderr.is_some() {
-                pause(start, timeout)?;
+                pause(deadline)?;
             }
         }
         loop {
@@ -810,7 +807,7 @@ fn capture(mut command: Command, timeout: Duration, max_output: usize) -> Result
                     stderr: err,
                 });
             }
-            pause(start, timeout)?;
+            pause(deadline)?;
         }
     })();
     if result.is_err() {
@@ -834,8 +831,8 @@ fn read_pipe(
     })
 }
 
-fn pause(start: Instant, timeout: Duration) -> io::Result<()> {
-    let remaining = timeout.saturating_sub(start.elapsed());
+fn pause(deadline: Instant) -> io::Result<()> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(timed_out());
     }
@@ -873,8 +870,9 @@ pub mod tests {
         /// Runs once, after the call took its deadline and before it looks
         /// up the Git program, as a thread descheduled there would.
         pub static BEFORE_RESOLVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
-        /// The budget each Git start of this thread's calls got, in order.
-        pub static BUDGETS: std::cell::RefCell<Vec<Duration>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// Each process `capture` started on this thread, in order: its
+        /// program and the time it had left, read right before its spawn.
+        pub static BUDGETS: std::cell::RefCell<Vec<(std::ffi::OsString, Duration)>> = const { std::cell::RefCell::new(Vec::new()) };
         /// Variables for the runner's Git (and, on macOS, its lookup) on this
         /// thread: `GIT_CONFIG_SYSTEM` and `GIT_CONFIG_GLOBAL`, so a test does
         /// not read the person's own files, or `DEVELOPER_DIR`.
@@ -1126,7 +1124,7 @@ pub mod tests {
         let git = git_program(Instant::now() + TIMEOUT).unwrap();
         let mut ask = Command::new(XCODE_SELECT);
         ask.arg("-p").process_group(0);
-        let selected = capture(ask, TIMEOUT, 4096).unwrap();
+        let selected = capture(ask, Instant::now() + TIMEOUT, 4096).unwrap();
         assert!(selected.status.success(), "{selected:?}");
         let folder = std::fs::canonicalize(String::from_utf8(selected.stdout).unwrap().trim_end()).unwrap();
         assert_eq!(git, folder.join("usr/bin/git"));
@@ -1214,9 +1212,11 @@ pub mod tests {
         assert!(!fixture.path().join(".git").exists());
     }
 
-    /// MCR-243 review 18336: what the lookup and the check spend is gone
-    /// from the rest of the call: each Git start gets only what is left of
-    /// the call's one deadline.
+    /// MCR-243 reviews 18336 and 18565: what the lookup and the check
+    /// spend is gone from the rest of the call: each Git start gets only
+    /// what is left of the call's one deadline. The budgets are those
+    /// `capture` read right before each spawn, not what the caller meant to
+    /// pass.
     #[cfg(target_os = "macos")]
     #[test]
     fn the_lookup_leaves_the_operation_only_the_rest() {
@@ -1226,10 +1226,39 @@ pub mod tests {
         STALL.with(|stall| *stall.borrow_mut() = Some(Box::new(|| thread::sleep(SPENT))));
         ok(run(fixture.path(), &["init", "-q"], TIMEOUT, 4096).unwrap());
         assert!(STALL.with(|stall| stall.borrow().is_none()), "the check did not run");
-        let budgets = BUDGETS.with(|budgets| budgets.take());
+        let budgets = git_budgets();
         // The filter scan, then the operation
         assert_eq!(budgets.len(), 2, "{budgets:?}");
         assert!(budgets.iter().all(|&budget| budget <= TIMEOUT - SPENT), "{budgets:?}");
+    }
+
+    /// The time left that each Git start on this thread got, as `capture`
+    /// read it right before the spawn, in order; taken, so the list starts
+    /// empty again. The lookup's `xcode-select` is not a Git start.
+    fn git_budgets() -> Vec<Duration> {
+        BUDGETS
+            .with(|budgets| budgets.take())
+            .into_iter()
+            .filter(|(program, _)| Path::new(program).file_stem() == Some(OsStr::new("git")))
+            .map(|(_, budget)| budget)
+            .collect()
+    }
+
+    /// MCR-243 review 18565: a call held up after it built the operation
+    /// and before Git starts (the validator's case: a 1 s `git init` paused
+    /// 1.5 s there) does not start the operation once its deadline has
+    /// passed: `capture` records no spawn for it, only the filter scan's,
+    /// the call is a time-out, and no repository is made.
+    #[test]
+    fn a_pause_past_the_deadline_before_the_operation_starts_no_git() {
+        let fixture = tempfile::tempdir().unwrap();
+        BUDGETS.with(|budgets| budgets.borrow_mut().clear());
+        BEFORE_RUN.with(|hook| *hook.borrow_mut() = Some(Box::new(|| thread::sleep(Duration::from_millis(1500)))));
+        let error = run(fixture.path(), &["init", "-q"], Duration::from_secs(1), 4096).unwrap_err();
+        assert!(BEFORE_RUN.with(|hook| hook.borrow().is_none()), "the call ended before the operation's start");
+        assert!(matches!(&error, Error::Other(error) if error.kind() == io::ErrorKind::TimedOut), "{error}");
+        assert_eq!(git_budgets().len(), 1, "the operation's Git started after the deadline");
+        assert!(!fixture.path().join(".git").exists(), "Git ran after the deadline");
     }
 
     /// A budget spent while the developer folder is asked for ends the call
@@ -1263,7 +1292,7 @@ pub mod tests {
         use std::os::unix::process::CommandExt;
         let mut add = Command::new("/bin/chmod");
         add.args(["+a", "everyone allow read"]).arg(&listed).process_group(0);
-        let added = capture(add, TIMEOUT, 4096).unwrap();
+        let added = capture(add, Instant::now() + TIMEOUT, 4096).unwrap();
         assert!(added.status.success(), "{added:?}");
         assert!(!has_acl(&plain).unwrap());
         assert!(has_acl(&listed).unwrap());
@@ -2073,18 +2102,18 @@ pub mod tests {
         let mut command = Command::new("/bin/sleep");
         command.arg("10").process_group(0);
         let start = Instant::now();
-        let error = capture(command, Duration::from_millis(30), 4096).unwrap_err();
+        let error = capture(command, Instant::now() + Duration::from_millis(30), 4096).unwrap_err();
         assert!(matches!(error, Error::Other(error) if error.kind() == io::ErrorKind::TimedOut));
         assert!(start.elapsed() < Duration::from_secs(5));
     }
 
-    /// MCR-243 review 18243: an exhausted budget starts no process. A
-    /// program that does not exist would fail to start; the time-out
-    /// comes first.
+    /// MCR-243 reviews 18243 and 18565: a deadline that has passed starts
+    /// no process. A program that does not exist would fail to start; the
+    /// time-out comes first.
     #[test]
     fn an_exhausted_budget_starts_nothing() {
         let missing = std::env::temp_dir().join("agent-mcr-no-such-program");
-        let error = capture(Command::new(missing), Duration::ZERO, 4096).unwrap_err();
+        let error = capture(Command::new(missing), Instant::now(), 4096).unwrap_err();
         assert!(matches!(&error, Error::Other(error) if error.kind() == io::ErrorKind::TimedOut), "{error}");
     }
 
