@@ -4,7 +4,11 @@ import { Channel, invoke } from '@tauri-apps/api/core';
 import type { Platform } from './platform';
 
 /** A launch profile held by the backend; the webview can only pick one by id. */
-export interface Profile { id: string; label: string; command: string; optional: boolean; canSupervise: boolean; taskTracking: boolean }
+export interface Profile {
+  id: string; label: string; command: string; optional: boolean; canSupervise: boolean; taskTracking: boolean;
+  /** A session of it that the person starts by hand starts in plan mode unless they say otherwise (MCR-318) */
+  planFirst?: boolean;
+}
 export interface HarnessPreferences { profiles: Profile[]; enabledProfiles: string[]; supervisorProfile: string | null }
 export const HARNESS_PREFERENCES_CHANGED = 'harness-preferences-changed';
 /**
@@ -20,13 +24,17 @@ export interface Attention { kind: 'permission' | 'assessment' | 'notification';
   /** Read from the terminal by the harness, not reported by the agent */
   guess?: boolean;
   /** A notice or a task the harness typed was not taken in the wait time (MCR-292) */
-  untaken?: 'notice' | 'task' }
+  untaken?: 'notice' | 'task';
+  /** The prompt is the plan dialog (MCR-318): the session's plan report is the one to answer */
+  plan?: boolean }
 /** What the harness service knows about a session (`harness::Tracked`). */
 export interface Tracked {
   name: string; profile: string; state: 'starting' | 'working' | 'idle' | 'waiting' | 'unknown' | 'exited';
   since: number; precise: boolean; agentSession: string | null;
   /** The agent profile it was launched with (MCR-126); absent for a bare launch */
   agentProfile?: { id: string } | null;
+  /** It started in plan mode, or last reported that mode (MCR-318); absent when not */
+  planning?: boolean;
   /** The agent has reported through a hook: with `precise`, the state is the hooks' word */
   hooked?: boolean; attention: Attention | null; lastMessage: string | null;
   /** When its last turn ended with `lastMessage` */
@@ -247,7 +255,12 @@ export interface ExecutorLine { session: string; name: string; state: string; ne
 export interface Report {
   id: string; session: string; name: string; cwd: string; text: string; created: number;
   /** `status` notifies nobody and marks nothing; the board holds the latest one of each session */
-  kind: 'needs_human' | 'done' | 'status';
+  /** `plan`: the plan a session asked the person to approve, recorded by the harness from the agent's hook; the board holds each session's latest */
+  kind: 'needs_human' | 'done' | 'status' | 'plan';
+  /** A plan: when the agent said it went through, which is the person's approval in the terminal */
+  approved?: number;
+  /** A plan: its session stands at the plan dialog with this plan, as the board said with the row */
+  asked?: boolean;
   /** The session it worked for when it reported (id) */
   supervisor?: string;
   /** On a status report of a supervising session */
@@ -651,7 +664,8 @@ export const harnessApi = {
   /** The app's banner hold as it is now (MCR-180, utils/bannerHold.ts) */
   banner: () => invoke<{ at: number; held: boolean; session: string | null }>('harness_banner'),
   /** `supervisor`: the session the new one works for, as its executor */
-  spawn: (profile: string, cwd: string, cols: number, rows: number, resume?: string, supervisor?: string) => invoke<Hosted>('harness_spawn', { profile, cwd, cols, rows, resume, supervisor: supervisor ?? null }),
+  /** `plan`: start in plan mode or not, where the agent can; left out, the service decides (MCR-318) */
+  spawn: (profile: string, cwd: string, cols: number, rows: number, resume?: string, supervisor?: string, plan?: boolean) => invoke<Hosted>('harness_spawn', { profile, cwd, cols, rows, resume, supervisor: supervisor ?? null, ...(plan === undefined ? {} : { plan }) }),
   /** Connect a session to a supervising one (asked in a native dialog; null when the person said no), or detach it */
   bind: (id: string, supervisor: string | null) => invoke<Hosted | null>('harness_bind', { id, supervisor }),
   /** The hosted supervisor session: the running one, or a new one */
@@ -671,8 +685,11 @@ export const harnessApi = {
   resumable: () => invoke<{ sessions: Resumable[] }>('harness_resumable').then(r => r.sessions),
   /** What sessions reported to the person, and the live notes of the bulletin board */
   board: () => invoke<Board>('harness_board'),
-  /** The cockpit: published tracks and actions with the service's own facts; `CockpitPanel` shows it over the Supervisor's terminal */
-  cockpit: () => invoke<Cockpit>('harness_cockpit'),
+  /**
+   * The cockpit: published tracks and actions with the service's own facts; `CockpitPanel` shows it over the Supervisor's terminal.
+   * `session`: its board, that session's part and those of the sessions below it, as the session itself reads it
+   */
+  cockpit: (session?: string) => invoke<Cockpit>('harness_cockpit', { session: session ?? null }),
   /**
    * A click in the cockpit (MCR-97). Ids only: the part, the action, the stamp
    * the panel showed, and for `choose` the option's place in the list. No text,
@@ -694,18 +711,28 @@ export const harnessApi = {
   /**
    * A view of a session's output. `start` comes first, with the offset of the
    * first byte in all the session's output (null: the runner does not say);
-   * with `since` the runner starts there when it still holds it. Then raw
-   * bytes; an empty buffer means the stream ended.
+   * with `since` the runner starts there when it still holds it, and `replay`,
+   * how many of the bytes are replay before live output (null: the runner
+   * does not say, MCR-155). Then raw bytes; an empty buffer means the stream ended.
    */
-  attach: (id: string, since: number | null, on: { start: (from: number | null) => void; data: (bytes: Uint8Array) => void }) => {
+  attach: (id: string, since: number | null, on: { start: (from: number | null, replay?: number | null) => void; data: (bytes: Uint8Array) => void }) => {
     const output = new Channel<ArrayBuffer>();
-    output.onmessage = data => { const from = frameStart(data); if (from !== undefined) on.start(from); else on.data(unframe(data)); };
+    output.onmessage = data => { const from = frameStart(data); if (from !== undefined) on.start(from, frameReplay(data)); else on.data(unframe(data)); };
     return invoke<number>('terminal_attach', { id, since, output });
   },
   input: (view: number, data: string) => invoke<void>('terminal_input', { view, data }),
   clearDraft: (id: string, since: number) => invoke<void>('harness_clear_draft', { id, since }),
   detach: (view: number) => invoke<void>('terminal_detach', { view }),
   saveImage: (id: string, bytes: ArrayBuffer) => invoke<string>('terminal_save_image', bytes, { headers: { session: id } }),
+  /** The app process's own counts (MCR-155, `app_counters.rs`); numbers only, read from atomics */
+  appCounters: () => invoke<AppCounters>('app_counters'),
+};
+
+/** The app process's counters (`app_counters.rs`). `index` is null until the sessions index counts its scans (MCR-332). */
+export type AppCounters = {
+  liveList: { full: number; unchanged: number; fullBytes: number };
+  attach: { fresh: number; since: number; fellBack: number; replayBytes: number; replayUnknown: number };
+  index: Record<string, number> | null;
 };
 
 /**
@@ -714,7 +741,8 @@ export const harnessApi = {
  * shorter, so Tauri fetches them as bytes instead of sending them as source
  * text the web view compiles (MCR-139). Length 0 is the end of the stream.
  * The first frame of a view says where its bytes start: the length u32::MAX,
- * then that offset (u64; u64::MAX when the runner does not say).
+ * then that offset (u64; u64::MAX when the runner does not say), then how
+ * many bytes are replay (u64; u64::MAX when the runner does not say, MCR-155).
  */
 export function frameStart(data: ArrayBuffer): number | null | undefined {
   if (data.byteLength < 12) return undefined;
@@ -722,6 +750,13 @@ export function frameStart(data: ArrayBuffer): number | null | undefined {
   if (view.getUint32(0, true) !== 0xffffffff) return undefined;
   const from = view.getBigUint64(4, true);
   return from > BigInt(Number.MAX_SAFE_INTEGER) ? null : Number(from);
+}
+
+/** The replay bytes a start frame announces (see `frameStart`); null when the runner does not say. */
+export function frameReplay(data: ArrayBuffer): number | null {
+  if (data.byteLength < 20) return null;
+  const replay = new DataView(data).getBigUint64(12, true);
+  return replay > BigInt(Number.MAX_SAFE_INTEGER) ? null : Number(replay);
 }
 
 /** The bytes of a data frame (see `frameStart` for the first frame of a view). */
@@ -954,6 +989,27 @@ export function sessionSummary(h: Hosted, now: number): { lead: string; text: st
     return { lead: last ? `Done ${runningFor(ended, now)} ago` : `Idle ${runningFor(ended, now)}`, text, full };
   }
   return status ? { lead: '', text: status, full } : null;
+}
+
+/** What a row's state mark says: `done` is an idle session that left a message, `idle` one that left none. */
+export type StateMarkKind = 'working' | 'done' | 'idle' | 'waiting' | 'starting' | 'running' | 'exited' | 'failed';
+
+/**
+ * The state of a session as the one mark of its row: the kind, which draws
+ * working and done apart, and the words with since when. The same times as
+ * `sessionSummary`'s lead, which the row no longer repeats.
+ */
+export function stateMark(h: Hosted, now: number): { kind: StateMarkKind; label: string } {
+  const state = hostedState(h);
+  const t = h.harness;
+  if (state === 'working' && t) return { kind: 'working', label: `Working ${runningFor(t.since, now)}` };
+  if (state === 'idle' && t) {
+    return t.lastMessage?.trim()
+      ? { kind: 'done', label: `Done ${runningFor(t.lastMessageAt || t.since, now)} ago` }
+      : { kind: 'idle', label: `Idle ${runningFor(t.since, now)}` };
+  }
+  if (state === 'waiting') return { kind: 'waiting', label: 'Waiting for you' };
+  return { kind: state, label: state[0].toUpperCase() + state.slice(1) };
 }
 
 /** A shell whose processor time has not moved for this long is shown as quiet. */

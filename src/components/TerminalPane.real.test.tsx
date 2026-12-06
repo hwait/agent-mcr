@@ -11,6 +11,7 @@ import TerminalPane, { keep } from './TerminalPane';
 import { harnessApi, type Hosted } from '../utils/harness';
 import { MAX_KEPT } from '../utils/terminalKeep';
 import { useSessionsLayout } from '../sessionsLayout';
+import { attachCounts, attachKind, attachLine, attachTitle } from '../utils/attachCount';
 
 const made = vi.hoisted(() => ({ terms: [] as unknown[] }));
 vi.mock('@xterm/xterm', async () => {
@@ -41,7 +42,7 @@ vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<o
 } }));
 vi.mock('../utils/tauri', async importOriginal => ({ ...await importOriginal<object>(), isTauri: () => true }));
 
-type On = { start: (from: number | null) => void; data: (bytes: Uint8Array) => void };
+type On = { start: (from: number | null, replay?: number | null) => void; data: (bytes: Uint8Array) => void };
 let views: { id: string; since: number | null; on: On }[] = [];
 let root: Root; let host: HTMLDivElement;
 const bytes = (text: string) => new TextEncoder().encode(text);
@@ -97,7 +98,8 @@ describe('Enter in a visible terminal with no attached input stream', () => {
     });
     await act(async () => { attached(17); });
     expect(harnessApi.input).not.toHaveBeenCalled();
-    expect(host.querySelector('[role="status"]')?.textContent).toContain('Terminal input was dropped');
+    // The Enter that ended the lost keys says it was not sent (MCR-354)
+    expect(host.querySelector('[role="status"]')?.textContent).toBe('Keys were dropped, so that Enter was not sent. Check the prompt, then press Enter again.');
     await act(async () => { last().input('\r', true); });
     expect(harnessApi.input).toHaveBeenCalledExactlyOnceWith(17, '\r');
     expect(host.querySelector('[role="status"]')).toBeNull();
@@ -417,5 +419,160 @@ describe('a pane on a real terminal (review 17086)', () => {
     // The first terminal is not kept beside the one shown
     await hide(); await parsed();
     expect(keep.ids).toEqual(['a']);
+  });
+});
+
+describe('the attach counter of a pane (MCR-155)', () => {
+  // The runner as it answers: from `since` when it still holds it, else from where its ring starts,
+  // and says how many of the bytes it writes are replay
+  const ring = (all: string, start = 0) => (asked: { since: number | null; on: On }) => {
+    const ok = asked.since !== null && asked.since >= start && asked.since <= start + all.length;
+    const from = ok ? asked.since! : start;
+    const replay = all.slice(from - start);
+    act(() => { asked.on.start(from, replay.length); asked.on.data(bytes(replay)); });
+    return from;
+  };
+  const counted = (id: string) => { const c = attachCounts.get(id)!; return { kind: attachKind(c), since: c.since, from: c.from, said: c.said, replay: c.replay, done: c.done }; };
+
+  it('counts a fresh attach as the whole ring, and live output after it as no replay', async () => {
+    await show('fresh-1');
+    ring('one\r\ntwo\r\n')(views[0]);
+    // Live output in a later frame
+    act(() => { views[0].on.data(bytes('live\r\n')); });
+    expect(counted('fresh-1')).toEqual({ kind: 'fresh', since: null, from: 0, said: 10, replay: 10, done: true });
+  });
+
+  it('counts a pane switched away and back as a since attach whose replay is the output since it left, not the ring', async () => {
+    const before = 'x'.repeat(5000) + '\r\n';
+    await show('since-1');
+    ring(before)(views[0]);
+    await hide(); await parsed();
+    // Output while the pane was away
+    const all = before + 'missed\r\n';
+    await show('since-1');
+    const asked = views[views.length - 1];
+    expect(asked.since).toBe(before.length);
+    ring(all)(asked);
+    await parsed();
+    expect(counted('since-1')).toEqual({ kind: 'since', since: before.length, from: before.length, said: 8, replay: 8, done: true });
+    expect(attachCounts.get('since-1')?.n).toBe(2);
+    expect(lines(last()).slice(-1)).toEqual(['missed']);
+  });
+
+  it('counts a stale since that falls back to the full ring once, on the view the new terminal takes over', async () => {
+    await show('stale-1');
+    ring('old line\r\n')(views[0]);
+    await hide(); await parsed();
+    await show('stale-1');
+    const asked = views[views.length - 1];
+    expect(asked.since).toBe(10);
+    // The runner no longer holds offset 10: its ring starts further on
+    ring('new line\r\n', 5_000_000)(asked);
+    await frame(); await parsed();
+    expect(views).toHaveLength(2);
+    expect(counted('stale-1')).toEqual({ kind: 'fell back', since: 10, from: 5_000_000, said: 10, replay: 10, done: true });
+    expect(lines(last())).toEqual(['new line']);
+  });
+
+  it('keeps the last completed count when a since attach is let go before the runner answered, also against a late answer (review 18311)', async () => {
+    await show('gone-1');
+    ring('one\r\n')(views[0]);
+    await hide(); await parsed();
+    await show('gone-1');
+    const asked = views[views.length - 1];
+    expect(asked.since).toBe(5);
+    // Hidden before the reply; the answer comes after the view was let go
+    await hide();
+    act(() => { asked.on.start(0, 5); asked.on.data(bytes('one\r\n')); });
+    expect(counted('gone-1')).toEqual({ kind: 'fresh', since: null, from: 0, said: 5, replay: 5, done: true });
+    expect(attachCounts.get('gone-1')?.n).toBe(1);
+  });
+
+  it('keeps the last completed count when a since attach is refused, and shows none for a first attach refused (review 18311)', async () => {
+    await show('refused-1');
+    ring('one\r\n')(views[0]);
+    await hide(); await parsed();
+    vi.mocked(harnessApi.attach).mockImplementationOnce(() => Promise.reject('Runner unavailable'));
+    await show('refused-1');
+    await parsed();
+    expect(counted('refused-1')).toEqual({ kind: 'fresh', since: null, from: 0, said: 5, replay: 5, done: true });
+    vi.mocked(harnessApi.attach).mockImplementationOnce(() => Promise.reject('Runner unavailable'));
+    await show('refused-2');
+    await parsed();
+    expect(attachCounts.get('refused-2')).toBeNull();
+  });
+
+  it('keeps the count of a shown pane while 64 other sessions attach (review 18311)', async () => {
+    await show('shown-1');
+    ring('one\r\n')(views[0]);
+    for (let i = 0; i < 64; i++) {
+      const other = attachCounts.begin(null);
+      other.start(0, 1, 0);
+      attachCounts.publish(`other-${i}`, other);
+    }
+    expect(counted('shown-1')).toMatchObject({ kind: 'fresh', from: 0, replay: 5 });
+  });
+
+  it('ends the count when the stream ends: an estimate complete, a said replay short of its length cut off (review 18379)', async () => {
+    let now = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    // A runner before MCR-155 replays an ended session's 12 bytes, then closes the stream
+    await show('eof-1');
+    act(() => { views[0].on.start(0, null); views[0].on.data(bytes('ended tail\r\n')); });
+    now = 100;
+    act(() => { views[0].on.data(new Uint8Array(0)); });
+    await parsed();
+    expect(counted('eof-1')).toEqual({ kind: 'fresh', since: null, from: 0, said: null, replay: 12, done: true });
+    expect(attachCounts.get('eof-1')?.cut).toBeNull();
+    expect(attachLine(attachCounts.get('eof-1')!)).toBe('fresh · from 0 · replay ~12 B (not said by runner)');
+    expect(attachTitle(attachCounts.get('eof-1')!)).not.toContain('still arriving');
+    // A stream that ends before the bytes the runner said
+    await show('eof-2');
+    const asked = views[views.length - 1];
+    act(() => { asked.on.start(0, 400); asked.on.data(bytes('abcdef')); asked.on.data(new Uint8Array(0)); });
+    await parsed();
+    expect(counted('eof-2')).toMatchObject({ said: 400, replay: 6, done: true });
+    expect(attachCounts.get('eof-2')?.cut).toBe('ended');
+  });
+
+  it('ends the count of a view closed mid-replay as cut off, keeps its bytes against a late frame and a refused next attach (review 18379)', async () => {
+    await show('closed-1');
+    act(() => { views[0].on.start(0, 400); views[0].on.data(bytes('abcdef')); });
+    await hide();
+    act(() => { views[0].on.data(bytes('x'.repeat(394))); });
+    vi.mocked(harnessApi.attach).mockImplementationOnce(() => Promise.reject('Runner unavailable'));
+    await show('closed-1');
+    await parsed();
+    expect(counted('closed-1')).toEqual({ kind: 'fresh', since: null, from: 0, said: 400, replay: 6, done: true });
+    expect(attachCounts.get('closed-1')?.cut).toBe('closed');
+    expect(attachTitle(attachCounts.get('closed-1')!)).toBe('since not asked, from 0, replay 6 bytes of 400 the runner said, cut off: the view closed first');
+  });
+
+  it('ends the estimate of a quiet view that closes after a whole N-1 replay, not cut off (review 18383)', async () => {
+    let now = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    // A runner before MCR-155 holds 12 bytes, sends them all and says no size; then the session is quiet
+    await show('quiet-1');
+    act(() => { views[0].on.start(0, null); views[0].on.data(bytes('whole tail\r\n')); });
+    await parsed();
+    // Still open: an estimate that may grow
+    expect(attachLine(attachCounts.get('quiet-1')!)).toBe('fresh · from 0 · replay ~12 B+ (not said by runner)');
+    expect(attachTitle(attachCounts.get('quiet-1')!)).toContain('still arriving');
+    now = 10_000;
+    await hide();
+    expect(counted('quiet-1')).toEqual({ kind: 'fresh', since: null, from: 0, said: null, replay: 12, done: true });
+    expect(attachCounts.get('quiet-1')?.cut).toBeNull();
+    expect(attachLine(attachCounts.get('quiet-1')!)).toBe('fresh · from 0 · replay ~12 B (not said by runner)');
+    expect(attachTitle(attachCounts.get('quiet-1')!)).toBe('since not asked, from 0, replay 12 bytes, estimated: the runner did not say');
+  });
+
+  it('marks the replay as not said by a runner before MCR-155, and estimates it from the first burst', async () => {
+    let now = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    await show('legacy-1');
+    act(() => { views[0].on.start(0, null); views[0].on.data(bytes('ring\r\n')); });
+    now = 500;
+    act(() => { views[0].on.data(bytes('repaint')); });
+    expect(counted('legacy-1')).toEqual({ kind: 'fresh', since: null, from: 0, said: null, replay: 6, done: true });
   });
 });

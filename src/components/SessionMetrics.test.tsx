@@ -22,8 +22,10 @@ it('shows bare figures and explains them in one tooltip', async () => {
   const title = () => host.querySelector('.hs-metrics')?.getAttribute('title') ?? '';
   try {
     await act(async () => root.render(<SessionMetrics hosted={hosted} data={{ 'claude:s1': session }}/>));
-    expect(host.textContent).toBe('90%180K↻ 2$2.67');
-    expect(host.querySelector('.high')).not.toBeNull();
+    expect(host.textContent).toBe('180K↻ 2$2.67');
+    // The context is one bar filled to its share, the token count in it and no percentage beside it
+    expect(host.querySelector<HTMLElement>('.hs-ctx.high')?.style.getPropertyValue('--used')).toBe('90%');
+    expect(host.querySelector('.hs-ctx')?.textContent).toBe('180K');
     expect(title()).toContain('Context: 180K of 200K tokens (90%)');
     expect(title()).not.toContain('assumed');
     expect(title()).toContain('Compactions: 2');
@@ -32,11 +34,11 @@ it('shows bare figures and explains them in one tooltip', async () => {
     // No recorded limit (Claude): 200K is assumed and marked, 1M once the session has held more
     const unrecorded = (now: number, extra: object = {}) => ({ 'claude:s1': { ...session, modified: 1, context: { ...session.context!, now, peak: now, window: 0, compactions: 0, ...extra } } });
     await act(async () => root.render(<SessionMetrics hosted={hosted} data={unrecorded(180_000)}/>));
-    expect(host.textContent).toBe('~90%180K$2.67');
+    expect(host.textContent).toBe('180K$2.67');
     expect(title()).toContain('the limit is assumed');
     expect(title()).toContain('may be old');
     await act(async () => root.render(<SessionMetrics hosted={hosted} data={unrecorded(418_000)}/>));
-    expect(host.textContent).toBe('~42%418K$2.67');
+    expect(host.textContent).toBe('418K$2.67');
     expect(host.querySelector('.high')).toBeNull();
     // The cache: time left while warm, "cold" after its lifetime, with what waking up costs
     await act(async () => root.render(<SessionMetrics hosted={hosted} data={unrecorded(180_000, { cacheTtl: 3600, cacheAt: Date.now() - 18 * 60_000 })}/>));
@@ -63,7 +65,9 @@ it('shows a Qwen Code conversation with its recorded window and no cost estimate
   const qwenHosted = { meta: { profile: 'qwen' }, harness: { profile: 'qwen', agentSession: 'q1' } } as unknown as Hosted;
   try {
     await act(async () => root.render(<SessionMetrics hosted={qwenHosted} data={{ 'qwen:q1': qwenSession }}/>));
-    expect(host.textContent).toBe('12%120K');
+    // The bar holds the token count alone: the share is in the tooltip
+    expect(host.textContent).toBe('120K');
+    expect((host.querySelector('.hs-ctx') as HTMLElement).style.getPropertyValue('--used')).toBe('12%');
     const title = host.querySelector('.hs-metrics')?.getAttribute('title') ?? '';
     expect(title).toContain('Context: 120K of 1M tokens (12%)');
     expect(title).not.toContain('assumed');

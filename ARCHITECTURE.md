@@ -58,7 +58,7 @@ The harness passes everything per launch. Nothing is written into the person's o
 
 | | Claude Code | Codex | Qwen Code |
 |---|---|---|---|
-| State reports | `--settings` with hooks: SessionStart, UserPromptSubmit, PostToolUse, Notification, Stop | `-c notify=…` (turn end only) | The same five hooks, in a file named by `QWEN_CODE_SYSTEM_DEFAULTS_PATH` |
+| State reports | `--settings` with hooks: SessionStart, UserPromptSubmit, PostToolUse, Notification, Stop, and PreToolUse for the plan tool alone (its plan goes to the Board) | `-c notify=…` (turn end only) | The same five hooks, in a file named by `QWEN_CODE_SYSTEM_DEFAULTS_PATH` |
 | `mcr` tools | `--mcp-config` | `-c mcp_servers.mcr.*` | `--mcp-config` |
 | Start-up note | `--append-system-prompt` | `-c developer_instructions=…` | `--append-system-prompt` |
 | Working rules | Two skills from a per-launch plugin (`agent-mcr:peers`, `agent-mcr:reporting`) | The `guide` tool | The `guide` tool |
@@ -145,7 +145,7 @@ Two surfaces in one window (`App.tsx`).
 **Sessions** (`SessionWorkspace.tsx`):
 
 - **Live** (`LiveWorkspace.tsx`, `TerminalPane.tsx` with xterm.js): the hosted sessions by working folder, their state, subagents and running shells, and their terminals. Terminal bytes go from the runner to the webview over a raw channel and never pass through the harness service.
-- **Board** (`BoardView.tsx`): what sessions reported to the person, grouped by supervisor with its executors' reports under its own, each session's latest status report first and the ones not yet acted on marked, and the live notes of the bulletin board. The person can take a note off the board; the text is shown and never acted on.
+- **Board** (`BoardView.tsx`): what sessions reported to the person, grouped by supervisor with its executors' reports under its own, each session's latest status report first and the ones not yet acted on marked, the plan a session asked the person to approve (recorded by the harness when Claude Code presents it; the person answers it in the terminal), and the live notes of the bulletin board. The person can take a note off the board; the text is shown and never acted on.
 - **Search**: past Claude and Codex sessions from the index, with activity, subagents, usage, memories and linked work. A past session can be resumed in Live.
 
 **Documents** (`AgentPanel.tsx`, `DocumentPanel.tsx`): the agents' Markdown and nothing else. Instructions, rules, memory, plans, skills, agents and commands, grouped by the folder sessions work in, then the agents' own folders. Changes since the person last read a document are marked. The reader has tabs, a table of contents, find, a source editor (CodeMirror 6) and export. A memory opened from Sessions gets its own reader window, which shares preferences read-only and nothing else.

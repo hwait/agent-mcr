@@ -82,6 +82,11 @@ windows-sys = { version = "0.60", features = [
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+# The bench's profiling build (MCR-155, MCR-331): Tauri's Web Inspector in a
+# release build, opened with the window. Never a default; no release job or
+# script names it. The bench builds with `--features profiling`
+# (docs/ARCHITECTURE.md, "Profiling build").
+profiling = ["tauri/devtools"]
 
 # MCR-289: tauri build sets the deployment target to bundle.macOS.minimumSystemVersion (26.0), and
 # dyld refuses a stripped proc-macro library built for it ("mis-aligned LINKEDIT string pool"), so

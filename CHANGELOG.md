@@ -7,6 +7,20 @@
 - Agent MCR's own Git runner no longer goes through xcrun: it takes `usr/bin/git` of the developer folder `xcode-select -p` names, and runs it only when, as it checks, root alone can change it and every folder above it (no group or other write, no ACL; `/Applications` may be writable by the `admin` group, as macOS makes it). It trusts your installed developer tools: root, and an admin outside a sandbox, can still change them afterwards. Otherwise the Git operation fails with the reason. An Xcode you unpacked yourself is owned by you and is refused: select the Command Line Tools or reinstall Xcode from the App Store.
 - Not changed yet: a Codex session can still rewrite xcrun's cache, which sits in the per-user temporary folder its sandbox may write, and so can anything unsandboxed. That cache decides what `/usr/bin/git`, `clang`, `make` and the other developer-tool commands run for you and every session; your own Terminal and every session's commands still trust it, only Agent MCR's own Git runner no longer does. A temporary folder of its own for each Codex session follows in a second change (MCR-243).
 
+### Plan first
+
+- A Claude Code session you start by hand now starts in plan mode: it looks around and shows you its plan before it changes anything. The New agent dialog has **Start in plan mode**, on by default; turn it off to start as before. A folder's **+** menu follows the default.
+- The built-in `lead@claude-opus` profile (version 3) starts in plan mode too: a lead plans its track, and starts its executors once you approved the plan. Its implementers start as before, in auto under an auto-mode root.
+- The plan reaches the Board: when a session presents its plan, Reports shows it under **Plan** (a long one with **Show whole plan**), the session is marked as waiting for you, and you get a notification when it starts to wait (a second plan presented while it already waits sends none). You answer the plan in the session's terminal, as before. The session's next plan replaces it; an approved one says so, with the text as the session first presented it.
+- A plan's text is kept in memory only, never in the state file, and is shown to you alone: after a restart of the harness service the Plan row sends you to the terminal, and `reports_list` gives other sessions the row without the text.
+- The state file's layout number is 3. A downgrade to an earlier build keeps a copy of the file aside before it writes its own.
+- While a plan waits for your answer, no task or notice is typed into the session, and a supervisor cannot assign, type or interrupt there.
+- Under an auto-mode root, a session that plans first and would otherwise have started in auto there is trusted and allowed as any other session there. Which mode it works in after the plan is your choice in Claude Code's plan dialog.
+- A lead started below a session whose tool list leaves out `ExitPlanMode` does not start in plan mode, since it could not present a plan there; the result of `executor_create` says so. A profile of your own with `start = "plan"` needs that tool.
+- A restart puts a session back into plan mode if the mode it last reported was plan, or if it started in plan mode and has reported no mode since. The Supervisor never starts in plan mode, at a restart either. A profile of your own whose mode is plan starts in plan at every start, as before.
+- Codex, Qwen Code and the other agents start as before: plan first is Claude Code's only.
+- A plan that looks as if it held a credential is not shown under Reports and never leaves the session; read it in the terminal.
+
 ### Qwen Code
 
 - Qwen Code is a third agent in Live, beside Claude Code and Codex, and it is on by default. A folder's **+** menu starts it, an earlier Qwen Code conversation of the folder can be resumed there, and a session can be restarted.
