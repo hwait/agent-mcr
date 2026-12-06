@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Button, ConfirmDialog, keepSame } from '@lambda-house/ui';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { HostedRow } from './SessionRow';
 import { formatAge } from '../utils/agent';
-import { ACTION_KIND, actionSource, ageTitle, clickable, harnessChips, harnessSaw, isOld, liveFacts, named, oneView, shownUrgency, staleMarks, stillAwaits, trackPublisher, trackStateShown, trackWaits, type Named, type NeedGroup } from '../utils/cockpit';
+import { ACTION_KIND, actionSource, ageTitle, belowCount, clickable, hasEntries, ownBoard, harnessChips, harnessSaw, isOld, liveFacts, named, oneView, shownUrgency, staleMarks, stillAwaits, trackPublisher, trackStateShown, trackWaits, type Named, type NeedGroup } from '../utils/cockpit';
 import { harnessApi, type Cockpit, type CockpitAct, type CockpitAction, type CockpitLink, type CockpitTrack, type Hosted } from '../utils/harness';
 
 /**
@@ -23,6 +23,9 @@ import { harnessApi, type Cockpit, type CockpitAct, type CockpitAction, type Coc
 
 const HEIGHT_KEY = 'hs-cockpit-height';
 const CLOSED_KEY = 'hs-cockpit-closed';
+/** A session's board keeps its own height and collapse, one for every session's board */
+const BOARD_HEIGHT_KEY = 'hs-board-height';
+const BOARD_CLOSED_KEY = 'hs-board-closed';
 const DEFAULT_HEIGHT = 260;
 const MIN_HEIGHT = 90;
 /** The terminal under it keeps at least this much */
@@ -317,16 +320,21 @@ export interface CockpitRead {
 /**
  * The one read of the cockpit (MCR-219, no second poller: MCR-207). The panel
  * over the Supervisor's terminal and the need links in every terminal take
- * it from here. `active`: read at all (the Live view is shown and a Supervisor
- * runs). Every two seconds while the panel is open and `shown` (its pane is
+ * it from here, and the rows of the Live list count their boards from it.
+ * `active`: read at all (the Live view is shown). Every two seconds while the panel is open and `shown` (its pane is
  * in the layout), every fifteen seconds otherwise, and not while the window
  * is hidden; at once when the window comes back or the panel opens.
+ *
+ * `session`: the board of that session instead (its part and those of the
+ * sessions below it), with its own collapse; `quickWhen` says whether it has
+ * anything to show, else it is read as a closed one is.
  */
-export function useCockpit(active: boolean, shown = true): CockpitRead {
+export function useCockpit(active: boolean, shown = true, session?: string, quickWhen: (c: Cockpit | null) => boolean = () => true): CockpitRead {
+  const closedKey = session ? BOARD_CLOSED_KEY : CLOSED_KEY;
   const [cockpit, setCockpit] = useState<Cockpit | null>(null);
   const [error, setError] = useState('');
-  const [closed, setClosed] = useState(() => stored(CLOSED_KEY) === '1');
-  const quick = shown && !closed;
+  const [closed, setClosed] = useState(() => stored(closedKey) === '1');
+  const quick = shown && !closed && quickWhen(cockpit);
   useEffect(() => {
     if (!active) return;
     let live = true;
@@ -335,7 +343,7 @@ export function useCockpit(active: boolean, shown = true): CockpitRead {
       if (document.hidden || timer !== undefined) return;
       // A read that hangs is said, never covered by the last good one: "nothing needs you" is a claim
       const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`no answer from the harness service in ${READ_TIMEOUT_MS / 1000} s`)), READ_TIMEOUT_MS); });
-      Promise.race([Promise.resolve().then(() => harnessApi.cockpit()), late])
+      Promise.race([Promise.resolve().then(() => (session ? harnessApi.cockpit(session) : harnessApi.cockpit())), late])
         .then(c => { if (live) { const next = c && Array.isArray(c.tracks) && Array.isArray(c.actions) ? { ...c, sessions: c.sessions ?? {} } : null; setCockpit(held => keepSame(held, next)); setError(''); } })
         .catch(e => { if (live) setError(String(e instanceof Error ? e.message : e)); })
         .finally(() => { clearTimeout(timer); timer = undefined; });
@@ -344,9 +352,11 @@ export function useCockpit(active: boolean, shown = true): CockpitRead {
     const interval = setInterval(load, quick ? OPEN_POLL_MS : CLOSED_POLL_MS);
     document.addEventListener('visibilitychange', load);
     return () => { live = false; clearTimeout(timer); clearInterval(interval); document.removeEventListener('visibilitychange', load); };
-  }, [active, quick]);
-  const toggle = useCallback(() => setClosed(c => { store(CLOSED_KEY, c ? '0' : '1'); return !c; }), []);
-  const open = useCallback(() => setClosed(c => { if (c) store(CLOSED_KEY, '0'); return false; }), []);
+  }, [active, quick, session]);
+  // Another session's board starts empty: the last one's text is never shown under this name
+  useEffect(() => { setCockpit(null); setError(''); }, [session]);
+  const toggle = useCallback(() => setClosed(c => { store(closedKey, c ? '0' : '1'); return !c; }), [closedKey]);
+  const open = useCallback(() => setClosed(c => { if (c) store(closedKey, '0'); return false; }), [closedKey]);
   return { cockpit, error, closed, toggle, open };
 }
 
@@ -359,10 +369,13 @@ export function useCockpit(active: boolean, shown = true): CockpitRead {
  * is answered or placed for it. `onCardLeft` says that the request no longer
  * keeps the keyboard: the card lost it or is gone, the wait for the card
  * lapsed, or the panel went. Until then the caller lets no terminal take it.
+ * `scope`: this is the board of one session (`below`: how many run below it),
+ * over that session's own terminal; `read` is then its scoped read.
  */
-export default function CockpitPanel({ read, hosted, label, onSession, focus, onFocused, onCardLeft }: { read: CockpitRead; hosted: Hosted[]; label: (h: Hosted) => string; onSession: (id: string) => void; focus?: { key: string; at: number } | null; onFocused?: () => void; onCardLeft?: () => void }) {
+export default function CockpitPanel({ read, hosted, label, onSession, focus, onFocused, onCardLeft, scope }: { read: CockpitRead; hosted: Hosted[]; label: (h: Hosted) => string; onSession: (id: string) => void; focus?: { key: string; at: number } | null; onFocused?: () => void; onCardLeft?: () => void; scope?: { session: string; below: number } }) {
   const { cockpit, error, closed, toggle } = read;
-  const [height, setHeight] = useState(() => { const n = Number(stored(HEIGHT_KEY)); return Number.isFinite(n) && n >= MIN_HEIGHT ? n : DEFAULT_HEIGHT; });
+  const heightKey = scope ? BOARD_HEIGHT_KEY : HEIGHT_KEY;
+  const [height, setHeight] = useState(() => { const n = Number(stored(heightKey)); return Number.isFinite(n) && n >= MIN_HEIGHT ? n : DEFAULT_HEIGHT; });
   const box = useRef<HTMLElement>(null);
 
   const resize = useCallback((clientY: number) => {
@@ -370,8 +383,8 @@ export default function CockpitPanel({ read, hosted, label, onSession, focus, on
     const room = el?.parentElement?.getBoundingClientRect().height ?? 0;
     if (!el) return;
     const next = Math.round(Math.max(MIN_HEIGHT, Math.min(clientY - el.getBoundingClientRect().top, Math.max(MIN_HEIGHT, room - TERMINAL_MIN))));
-    setHeight(next); store(HEIGHT_KEY, String(next));
-  }, []);
+    setHeight(next); store(heightKey, String(next));
+  }, [heightKey]);
 
   // Publishers whose rows beyond the first few were unfolded
   const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(new Set());
@@ -431,13 +444,14 @@ export default function CockpitPanel({ read, hosted, label, onSession, focus, on
   const count = error ? 'could not be read' : !cockpit ? 'reading…' : open ? `${open} need${open === 1 ? 's' : ''} you` : actions.length ? 'nothing new needs you' : 'nothing needs you';
   return (
     <>
-      <section ref={box} className={`ck-panel${closed ? ' closed' : ''}`} aria-label="Cockpit" style={closed ? undefined : { height }}
+      <section ref={box} className={`ck-panel${closed ? ' closed' : ''}${scope ? ' ck-board' : ''}`} aria-label={scope ? 'Session board' : 'Cockpit'} style={closed ? undefined : { height }}
         onBlur={e => { if (keeping.current && (e.target as HTMLElement).dataset?.need === keeping.current) release(); }}>
         <header className="ck-head">
           <button type="button" className="ck-expand" aria-expanded={!closed} aria-label={closed ? 'Show the cockpit' : 'Hide the cockpit'} onClick={toggle}>
             {closed ? <ChevronRight size={12}/> : <ChevronDown size={12}/>}
           </button>
           <strong>Cockpit</strong>
+          {scope && <span className="ck-scope" title="What this session published, and the sessions below it; the Supervisor's cockpit shows every session's">{scope.below ? `this session and ${scope.below} below it` : 'this session'}</span>}
           <span className={error || open ? 'ck-count needs' : 'ck-count'} role={error ? 'alert' : undefined}>{count}</span>
           {cockpit && <span className="ck-count">{error ? 'last read: ' : ''}{error && actions.length ? `${actions.length} needed you, ` : ''}{tracks.length} track{tracks.length === 1 ? '' : 's'}</span>}
           {cockpit?.updated ? <span className="ck-age" title="When a session last published">published {formatAge(cockpit.updated)}</span> : null}
@@ -445,7 +459,7 @@ export default function CockpitPanel({ read, hosted, label, onSession, focus, on
         {!closed && (
           <div className="ck-body">
             {error && <p className="ck-empty" role="alert">The cockpit could not be read: {error}</p>}
-            {cockpit && !actions.length && !tracks.length && <p className="ck-empty">Nothing is published yet. A session publishes its track with cockpit_publish; a prompt or an open report shows here by itself.</p>}
+            {cockpit && !scope && !actions.length && !tracks.length && <p className="ck-empty">Nothing is published yet. A session publishes its track with cockpit_publish; a prompt or an open report shows here by itself.</p>}
             {/* One list (MCR-131): each track with its needs under it, what belongs to no track first */}
             {view && (view.unassigned || tracks.length > 0) && <div className="ck-col">
               <h3>Tracks and needs</h3>
@@ -462,4 +476,18 @@ export default function CockpitPanel({ read, hosted, label, onSession, focus, on
         onPointerMove={e => { if (e.currentTarget.hasPointerCapture(e.pointerId)) resize(e.clientY); }}/>}
     </>
   );
+}
+
+/**
+ * A session's board over its own terminal: what that session published for
+ * the person, and what the sessions below it published, the same rows and
+ * clicks as on the Supervisor's cockpit, which shows every session's. Read only
+ * while `shown` (its pane is on screen); drawn only when it holds anything.
+ */
+export function SessionBoard({ session, shown, hosted, label, onSession }: { session: string; shown: boolean; hosted: Hosted[]; label: (h: Hosted) => string; onSession: (id: string) => void }) {
+  const raw = useCockpit(shown, shown, session, c => hasEntries(c && ownBoard(c, session)));
+  const cockpit = useMemo(() => raw.cockpit && ownBoard(raw.cockpit, session), [raw.cockpit, session]);
+  const read = { ...raw, cockpit };
+  if (!hasEntries(cockpit)) return null;
+  return <CockpitPanel read={read} hosted={hosted} label={label} onSession={onSession} scope={{ session, below: belowCount(session, hosted) }}/>;
 }

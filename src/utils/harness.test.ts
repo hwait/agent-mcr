@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { normalizeLiveList } from '../store';
-import { agentProfileTitle, canRestart, canUnlockStore, DEFAULT_LIVE_LIST, folderVisibility, temporaryFolder, type DirSection, gist, heldNote, hostedLabel, hostedState, pastedImage, needLinks, pointerMatcher, pointerSpans, programHint, runningFor, secretStoreName, sessionLinks, sessionReference, sessionSummary, shellQuote, showHostedRow, type Hosted, relationRows, executorsBelow, supervisorChoices, reportGroups, type Report, directorySections, pathBelow, subfolderTag, type Resumable, unframe } from './harness';
+import { agentProfileTitle, canRestart, canUnlockStore, DEFAULT_LIVE_LIST, folderVisibility, temporaryFolder, type DirSection, gist, heldNote, hostedLabel, hostedState, pastedImage, needLinks, pointerMatcher, pointerSpans, programHint, runningFor, secretStoreName, sessionLinks, sessionReference, sessionSummary, stateMark, shellQuote, showHostedRow, type Hosted, relationRows, executorsBelow, supervisorChoices, reportGroups, type Report, directorySections, pathBelow, subfolderTag, type Resumable, unframe } from './harness';
 
 const hosted = (over: Partial<Hosted> = {}): Hosted => ({ id: 'a', pid: 1, argv: ['/bin/zsh', '-l', '-i', '-c', 'exec codex'], cwd: '/w', started: 0, cols: 80, rows: 24, title: '', lastOutput: 0, exit: null, meta: {}, ...over });
 
@@ -45,6 +45,18 @@ describe('session summary', () => {
     expect(sessionSummary(tracked({ status: 'waiting for CI' }), now)).toMatchObject({ lead: 'Idle 12m', text: 'waiting for CI' });
     expect(sessionSummary(tracked({}), now)).toBeNull();
     expect(sessionSummary(hosted({ exit: { code: 0, signal: null, at: 1 } }), now)).toBeNull();
+  });
+  it('marks a row with its state and since when, working and done apart', () => {
+    expect(stateMark(tracked({ state: 'working', status: 'running the regrade' }), now)).toEqual({ kind: 'working', label: 'Working 12m' });
+    // A finished turn is done, timed from its last message; an idle session that said nothing is idle
+    expect(stateMark(tracked({ lastMessage: 'All 69 tests pass.', lastMessageAt: now - 5 * 60_000 }), now)).toEqual({ kind: 'done', label: 'Done 5m ago' });
+    expect(stateMark(tracked({}), now)).toEqual({ kind: 'idle', label: 'Idle 12m' });
+    expect(stateMark(tracked({ state: 'waiting', lastMessage: 'May I?' }), now)).toEqual({ kind: 'waiting', label: 'Waiting for you' });
+    expect(stateMark(tracked({ state: 'starting' }), now)).toEqual({ kind: 'starting', label: 'Starting' });
+    // No hooks, or a plain shell: it runs, and an ended one says how
+    expect(stateMark(hosted({}), now)).toEqual({ kind: 'running', label: 'Running' });
+    expect(stateMark(hosted({ exit: { code: 0, signal: null, at: now } }), now)).toEqual({ kind: 'exited', label: 'Exited' });
+    expect(stateMark(hosted({ exit: { code: 1, signal: null, at: now } }), now)).toEqual({ kind: 'failed', label: 'Failed' });
   });
 });
 

@@ -7128,8 +7128,15 @@ impl Harness {
             }
             // What the app shows of the reports and the bulletin board
             "board" => Ok(lock(&self.store).board()),
-            // The whole cockpit, joined with what the service knows (MCR-95)
-            "cockpit" => self.cockpit_tool(None, "cockpit_read", &json!({})),
+            // The whole cockpit, joined with what the service knows (MCR-95). With
+            // `session`, a session board: that session's part and those of the sessions
+            // below it, as the session itself reads it; the root Supervisor's id reads it all.
+            // The id only narrows what the app reads in full anyway: it names no caller,
+            // and only the read is reached from here
+            "cockpit" => match req["session"].as_str().filter(|id| !id.is_empty()) {
+                Some(id) => self.cockpit_tool(Some(id), "cockpit_read", &json!({})),
+                None => self.cockpit_tool(None, "cockpit_read", &json!({})),
+            },
             // A click in the panel (MCR-97). The app names the action and
             // what was clicked; every text comes from the store
             "cockpit_act" => {
@@ -10421,6 +10428,11 @@ mod tests {
         let all = h.control(&json!({"op": "cockpit"})).unwrap();
         assert!(lock(&h.processes).0.is_none(), "cockpit reads need no process table");
         assert_eq!((&all["version"], &all["tracks"][0]["by"], &all["actions"][0]["by"]), (&json!(2), &json!("a"), &json!("supervisor")));
+        // A session board: the lead sees its own part, the session below it only its own; the root's id reads it all
+        let board = |id: &str| h.control(&json!({"op": "cockpit", "session": id})).unwrap();
+        assert_eq!((&board("a")["tracks"][0]["by"], board("a")["actions"].as_array().unwrap().len()), (&json!("a"), 0));
+        assert!(board("b")["tracks"].as_array().unwrap().is_empty());
+        assert_eq!((&board("root")["tracks"], &board("root")["actions"]), (&all["tracks"], &all["actions"]));
         assert_eq!(h.tool("cockpit_read", &json!({})).unwrap()["tracks"], all["tracks"]);
         assert_eq!(h.agent_tool("a", "cockpit_read", &json!({})).unwrap()["tracks"][0]["lead"], "b");
         assert!(h.agent_tool("a", "cockpit_read", &json!({})).unwrap()["actions"].as_array().unwrap().is_empty());

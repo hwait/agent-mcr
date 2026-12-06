@@ -8,8 +8,8 @@ import AgentMark from './AgentMark';
 import SessionStats from './SessionStats';
 import ChangesPane from './ChangesPane';
 import { DocumentsPane } from './SessionDocuments';
-import CockpitPanel, { useCockpit } from './CockpitPanel';
-import { ROOT_PART } from '../utils/cockpit';
+import CockpitPanel, { SessionBoard, useCockpit } from './CockpitPanel';
+import { boardCounts, ROOT_PART } from '../utils/cockpit';
 import { EarlierOffer, Welcome } from './Welcome';
 import { AGENT_NAMES, AGENTS, AgentInstall, InstallRun, agentToCheck } from './AgentInstall';
 import { useSessionsView } from '../sessionsView';
@@ -56,7 +56,8 @@ export const EARLIER_RETRY_MS = 3000;
 const rowUsesClock = (h: Hosted, session?: Session) => {
   if (h.exit) return true;
   const t = h.harness;
-  const hasAge = t?.state === 'working' || ((t?.state === 'idle' || t?.state === 'waiting') && (t.status?.trim() || t.lastMessage?.trim()));
+  // The state mark of a working or idle row says since when
+  const hasAge = t?.state === 'working' || t?.state === 'idle' || (t?.state === 'waiting' && (t.status?.trim() || t.lastMessage?.trim()));
   return !!(hasAge || h.waits?.length || h.shells?.length || h.subagents?.some(a => !a.finished) || session?.context?.cacheAt);
 };
 
@@ -111,6 +112,9 @@ interface LiveSessionRowProps {
   peerNames: string;
   supervisorName: string;
   session?: Session;
+  /** What its board holds, as two numbers: an object would be a new one at every read and redraw every row */
+  boardEntries: number;
+  boardNeeds: number;
   /** A shared clock tick invalidates only rows with time-dependent indicators. */
   clock: number;
   choices: { here: [string, string][]; elsewhere: [string, string][] } | null;
@@ -120,7 +124,7 @@ interface LiveSessionRowProps {
 /** Row props describe one session so a selection only changes the old and new rows. */
 const LiveSessionRow = memo(function LiveSessionRow({
   h, depth, executors, section, elsewhereCwd, elsewhereLabel, home, label, selected, copied,
-  peerNames, supervisorName, session, choices, handlers,
+  peerNames, supervisorName, session, boardEntries, boardNeeds, choices, handlers,
 }: LiveSessionRowProps) {
   const now = Date.now();
   const choice = ([id, text]: [string, string]) => <option key={id} value={id}>{text}</option>;
@@ -132,17 +136,18 @@ const LiveSessionRow = memo(function LiveSessionRow({
   const subs = (h.subagents ?? []).filter(a => !a.finished);
   const shells = h.exit ? [] : h.shells ?? [];
   return <li key={h.id} style={depth ? { ['--level' as string]: Math.min(depth, 4) } : undefined} data-depth={depth || undefined}
-    className={[selected ? 'selected' : '', needsYou(h) ? 'needs-you' : '', !needsYou(h) && (state === 'idle' || h.exit) && !shells.length ? 'idle' : '', cacheClass(h, session, now), role, works, depth ? 'hs-nested' : ''].filter(Boolean).join(' ')}>
+    className={['hs-row', selected ? 'selected' : '', needsYou(h) ? 'needs-you' : '', !needsYou(h) && (state === 'idle' || h.exit) && !shells.length ? 'idle' : '', cacheClass(h, session, now), role, works, depth ? 'hs-nested' : ''].filter(Boolean).join(' ')}>
     <button className="hs-item" onClick={() => handlers.select(h.id)}
       draggable={!h.exit} onDragStart={e => { e.dataTransfer.setData(SESSION_DRAG_TYPE, h.id); e.dataTransfer.setData('text/plain', handlers.reference(h)); e.dataTransfer.effectAllowed = 'copy'; }}
       title={`${STATE_LABEL[state]} · pid ${h.pid ?? '?'}\n${h.argv.join(' ')}\n${h.cwd}${h.peers?.length ? `\nIn contact with: ${peerNames}` : ''}${h.exit ? '' : '\nDrag into a terminal to point its agent at this session'}`}>
-      <HostedRow hosted={h} label={label} session={session} detail={detail}
+      <HostedRow hosted={h} label={label} session={session} detail={detail} board={boardEntries ? { entries: boardEntries, needs: boardNeeds } : undefined}
         before={works && <span className="hs-rel executor" title={`Executor of ${supervisorName}${depth > 4 ? ` · level ${depth}` : ''}`} aria-label="Executor"><CornerDownRight size={11}/>{depth > 4 ? depth : ''}</span>}
         after={executors > 0 && <span className="hs-rel supervisor" title={`Supervises ${executors} executor${executors > 1 ? 's' : ''}`} aria-label={`Supervisor of ${executors}`}><Network size={11}/>{executors}</span>}
         // Its folder below the section's on a line of its own: in the name it would be the first thing the ellipsis cuts (MCR-133)
       under={elsewhereCwd !== undefined ? <small className="hs-under" title={elsewhereCwd}>under {elsewhereLabel} · {shortPath(tildePath(elsewhereCwd, home))}</small>
           : sub && <small className="hs-under"><span className="hs-rel subdir" title={`Works in ${sub.path}`}>{sub.tag}</span></small>}/>
     </button>
+    {/* Out of sight until the row is pointed at or the button has the keyboard: the meters stand where it stood */}
     <RowMenu label={`Actions for ${label}`} actions={() => handlers.actions(h)}/>
     {choices !== null && <form className="hs-bind" aria-label={`Connect ${label} to a supervisor`} onSubmit={e => e.preventDefault()}>
       <select aria-label="Supervisor" autoFocus defaultValue="" onChange={e => { if (e.target.value) handlers.connect(h.id, e.target.value); }}>
@@ -749,7 +754,10 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const supervisor = hosted.find(h => !h.exit && isSupervisor(h));
   // The one read of the cockpit (MCR-219): its panel over the Supervisor's terminal, and the need links in every terminal
   const supervisorShown = !!supervisor && slotsOf(layout).some(l => { const item = itemOf(l.pane); return item?.kind === 'session' && item.id === supervisor.id; });
-  const cockpitRead = useCockpit(active && !!supervisor, supervisorShown);
+  // Read with no Supervisor too: the rows of the list mark a session whose board holds anything
+  const cockpitRead = useCockpit(active, supervisorShown);
+  // After a read that failed no row claims a board: the last good read may be out of date
+  const boards = useMemo(() => boardCounts(cockpitRead.error ? null : cockpitRead.cockpit, hosted), [cockpitRead.cockpit, cockpitRead.error, hosted]);
   // The open needs, as `<part>/<id>`: the same set keeps the same function, so terminals look at their links again only when it changes
   // After a read that failed nothing is a need link (review 17589): the last good read may name a need that closed since
   const needKeys = supervisor && !cockpitRead.error ? (cockpitRead.cockpit?.actions ?? []).filter(a => a.need && a.by).map(a => `${a.by}/${a.id}`).sort().join(' ') : '';
@@ -995,7 +1003,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
       label={sessionLabel(h)} selected={h.id === selected} copied={h.id === referenced}
       peerNames={h.peers?.map(id => names.get(id) ?? id).join(', ') ?? ''}
       supervisorName={names.get(h.harness?.supervisor ?? '') ?? 'a session'}
-      session={session} clock={rowUsesClock(h, session) ? rowClock : 0}
+      session={session} boardEntries={boards.get(h.id)?.entries ?? 0} boardNeeds={boards.get(h.id)?.needs ?? 0} clock={rowUsesClock(h, session) ? rowClock : 0}
       choices={binding === h.id ? bindingChoices : null} handlers={rowHandlers}/>;
   };
 
@@ -1415,10 +1423,12 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                     {!parked && (sessionHeaderOverride
                       ? sessionHeaderOverride({ session: h, leafId: node.id, multiPane, isFocused, statsOpen: stats, toggleStats, changesOpen: side === 'changes', toggleChanges, documentsOpen: side === 'documents', toggleDocuments, controller, defaultRender: defaultHeader })
                       : defaultHeader())}
-                    {/* The cockpit sits over the Supervisor's own terminal and nowhere else (MCR-96) */}
+                    {/* The cockpit sits over the Supervisor's own terminal; a session's board over its own */}
                     {installStrip}
                     {ended}
                     {!parked && !h.exit && isSupervisor(h) && <CockpitPanel read={cockpitRead} hosted={hosted} label={sessionLabel} onSession={follow} focus={needFocus} onFocused={() => setNeedFocus(null)} onCardLeft={cardLeft}/>}
+                    {/* Every other session: its own board, what it and the sessions below it published */}
+                    {!parked && !h.exit && isAgent(h) && !isSupervisor(h) && <SessionBoard session={h.id} shown={active && visible} hosted={hosted} label={sessionLabel} onSession={follow}/>}
                     {/* The terminal attaches only while its body is on screen with some size (MCR-140) */}
                     <PaneBody watching={opened.includes(h.id) && active && visible} terminal={() => {
                       // Only the selected, focused pane takes the keyboard on mount, or a link's focus;
