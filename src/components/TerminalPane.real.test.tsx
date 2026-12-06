@@ -547,6 +547,24 @@ describe('the attach counter of a pane (MCR-155)', () => {
     expect(attachTitle(attachCounts.get('closed-1')!)).toBe('since not asked, from 0, replay 6 bytes of 400 the runner said, cut off: the view closed first');
   });
 
+  it('ends the estimate of a quiet view that closes after a whole N-1 replay, not cut off (review 18383)', async () => {
+    let now = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    // A runner before MCR-155 holds 12 bytes, sends them all and says no size; then the session is quiet
+    await show('quiet-1');
+    act(() => { views[0].on.start(0, null); views[0].on.data(bytes('whole tail\r\n')); });
+    await parsed();
+    // Still open: an estimate that may grow
+    expect(attachLine(attachCounts.get('quiet-1')!)).toBe('fresh · from 0 · replay ~12 B+ (not said by runner)');
+    expect(attachTitle(attachCounts.get('quiet-1')!)).toContain('still arriving');
+    now = 10_000;
+    await hide();
+    expect(counted('quiet-1')).toEqual({ kind: 'fresh', since: null, from: 0, said: null, replay: 12, done: true });
+    expect(attachCounts.get('quiet-1')?.cut).toBeNull();
+    expect(attachLine(attachCounts.get('quiet-1')!)).toBe('fresh · from 0 · replay ~12 B (not said by runner)');
+    expect(attachTitle(attachCounts.get('quiet-1')!)).toBe('since not asked, from 0, replay 12 bytes, estimated: the runner did not say');
+  });
+
   it('marks the replay as not said by a runner before MCR-155, and estimates it from the first burst', async () => {
     let now = 0;
     vi.spyOn(performance, 'now').mockImplementation(() => now);

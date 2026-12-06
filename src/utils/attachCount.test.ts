@@ -76,7 +76,7 @@ describe('one attach counted (MCR-155)', () => {
     expect(new AttachCounter(3, 0).end('closed')).toBe(false);
   });
 
-  it('ends an estimate at the end of the stream as complete, and at the view closing as cut off (review 18379)', () => {
+  it('ends an estimate at the end of the stream or the view closing with the bytes that came, never cut off (reviews 18379, 18383)', () => {
     const ended = new AttachCounter(null, 0);
     ended.start(0, null, 0);
     ended.data(12, 1);
@@ -88,9 +88,11 @@ describe('one attach counted (MCR-155)', () => {
     const closed = new AttachCounter(null, 0);
     closed.start(0, null, 0);
     closed.data(12, 1);
+    // The runner did not say a size: nothing is known to be missing, the close only ends the estimate
     expect(closed.end('closed')).toBe(true);
-    expect(closed.count).toMatchObject({ replay: 12, done: true, cut: 'closed' });
-    expect(attachLine(closed.count)).toBe('fresh · from 0 · replay ~12 B, cut off (not said by runner)');
+    expect(closed.count).toMatchObject({ replay: 12, done: true, cut: null });
+    expect(attachLine(closed.count)).toBe('fresh · from 0 · replay ~12 B (not said by runner)');
+    expect(attachTitle(closed.count)).toBe('since not asked, from 0, replay 12 bytes, estimated: the runner did not say');
   });
 
   it('tells fresh, since and fell back apart', () => {

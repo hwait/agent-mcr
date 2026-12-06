@@ -25,11 +25,12 @@ export type AttachCount = {
   said: number | null;
   /** Replay bytes received before the first live byte */
   replay: number;
-  /** The replay has all arrived (said), or a pause or the stream's end ended it (estimated), or receipt stopped (`cut`) */
+  /** The replay has all arrived (said), or a pause, the stream's end or the view closing ended it (estimated), or receipt stopped short (`cut`) */
   done: boolean;
   /**
-   * Receipt stopped before the replay's end: the stream ended short of the
-   * bytes the runner said, or the view closed. `replay` holds what came.
+   * Receipt stopped short of the bytes the runner said: the stream ended or
+   * the view closed first. `replay` holds what came. Never set for an
+   * estimate: without a said size nothing is known to be missing (review 18383).
    */
   cut: 'ended' | 'closed' | null;
   /** This session's attaches in this window, this one included */
@@ -88,15 +89,15 @@ export class AttachCounter {
 
   /**
    * Receipt stopped: the stream ended, or the view closed. A replay still
-   * arriving is done from now on. An estimate the stream's end closed got
-   * all there was; any other stop came before the replay's end. Returns
-   * whether the count changed.
+   * arriving is done from now on, with the bytes that came. Only a said
+   * replay is known to be short then (`cut`); an estimate just ends
+   * (review 18383). Returns whether the count changed.
    */
   end(why: 'ended' | 'closed'): boolean {
     const c = this.count;
     if (!this.started || c.done) return false;
     c.done = true;
-    if (c.said !== null || why === 'closed') c.cut = why;
+    if (c.said !== null) c.cut = why;
     return true;
   }
 }
@@ -183,6 +184,6 @@ export function attachLine(c: AttachCount): string {
   const cut = c.cut ? ', cut off' : '';
   const replay = c.said !== null
     ? `replay ${bytes(c.replay)}${c.done && !c.cut ? '' : ` of ${bytes(c.said)}`}${cut}`
-    : `replay ~${bytes(c.replay)}${c.done ? '' : '+'}${cut} (not said by runner)`;
+    : `replay ~${bytes(c.replay)}${c.done ? '' : '+'} (not said by runner)`;
   return `${kind} · ${where} · ${replay}`;
 }
