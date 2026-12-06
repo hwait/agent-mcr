@@ -5103,7 +5103,7 @@ impl Harness {
         // (`own_conversation_shown`), the proof is read again here, just before
         // the text, and not only when the work was claimed (review 17361, 3;
         // review 17365, 1)
-        if own && !self.own_conversation_shown(session) {
+        if own && self.own_conversation_shown(session) != Some(true) {
             return Err(UNPROVEN_LINE.into());
         }
         // Agents always turn it on, and their old output may have left the
@@ -5332,10 +5332,11 @@ impl Harness {
     }
 
     /// The agent's input box is on screen (when it isn't found the task stays
-    /// queued and the operator is told).
-    fn at_prompt(&self, session: &str) -> bool {
+    /// queued and the operator is told). `None`: the screen could not be
+    /// read, which says neither (MCR-362).
+    fn at_prompt(&self, session: &str) -> Option<bool> {
         let profile = lock(&self.store).sessions.get(session).map(|t| t.profile.clone()).unwrap_or_default();
-        self.screen_lines(session, 14).is_some_and(|text| adapter(&profile).at_prompt(&text))
+        self.screen_read(session, 14).ok().map(|text| adapter(&profile).at_prompt(&text))
     }
 
     /// Deliver the next queued task if the session is ready for one.
@@ -5358,8 +5359,12 @@ impl Harness {
         // screen proves new and the session's own takes a task (review 17342, 1)
         let at_prompt = match unproven {
             true => self.own_conversation_shown(session),
-            false => unsure && self.at_prompt(session),
+            false if unsure => self.at_prompt(session),
+            false => Some(false),
         };
+        // The screen could not be read: nothing is decided now, no task and
+        // no mark; the timer comes back (MCR-362)
+        let Some(at_prompt) = at_prompt else { return };
         let task = if unproven && !at_prompt { None } else { self.update(|s| s.next(session, at_prompt)) };
         let Some(task) = task else {
             if (unsure || unproven) && !at_prompt && now_ms().saturating_sub(queued) > 15_000 {
@@ -5434,8 +5439,11 @@ impl Harness {
         // proves new and the session's own (review 17342, 1)
         let at_prompt = match unproven {
             true => self.own_conversation_shown(session),
-            false => reads_screen(untracked, unsure, sees) && self.at_prompt(session),
+            false if reads_screen(untracked, unsure, sees) => self.at_prompt(session),
+            false => Some(false),
         };
+        // The screen could not be read: no notice and no mark; the timer comes back (MCR-362)
+        let Some(at_prompt) = at_prompt else { return };
         if unproven && !at_prompt {
             // A message that waits so says on the session, as a task does (review 17361, 5)
             let since = lock(&self.store).messages.values().filter(|m| m.to == session && m.read == 0 && !m.notified).map(|m| m.created).min().unwrap_or(u64::MAX);
@@ -6817,19 +6825,26 @@ impl Harness {
     }
 
     fn screen_lines(&self, id: &str, lines: usize) -> Option<String> {
+        self.screen_read(id, lines).ok()
+    }
+
+    /// `screen_lines`, keeping a failed read apart from a screen: a caller
+    /// that would take "nothing found" as an answer asks this (MCR-362).
+    fn screen_read(&self, id: &str, lines: usize) -> Result<String, String> {
         #[cfg(test)]
         if let Some(text) = lock(&self.shown).get(id) {
-            return Some(text.clone());
+            return Ok(text.clone());
         }
-        self.read_terminal(id, lines).ok()
+        self.read_terminal(id, lines)
     }
 
     /// Positive proof on the screen that the session's terminal shows a new
     /// conversation in its own folder (`Adapter::fresh_conversation`, MCR-179).
-    fn new_conversation_on_screen(&self, session: &str) -> bool {
-        let Some((profile, cwd)) = lock(&self.store).sessions.get(session).map(|t| (t.profile.clone(), t.cwd.clone())) else { return false };
+    /// `None`: the screen could not be read (MCR-362).
+    fn new_conversation_on_screen(&self, session: &str) -> Option<bool> {
+        let Some((profile, cwd)) = lock(&self.store).sessions.get(session).map(|t| (t.profile.clone(), t.cwd.clone())) else { return Some(false) };
         // Taller than a terminal is: the banner is at the top of a new conversation
-        self.screen_lines(session, 200).is_some_and(|screen| adapter(&profile).fresh_conversation(&screen, &shown_folder(&cwd)))
+        self.screen_read(session, 200).ok().map(|screen| adapter(&profile).fresh_conversation(&screen, &shown_folder(&cwd)))
     }
 
     /// Proof that what the harness types into a session reaches a
@@ -6838,18 +6853,22 @@ impl Harness {
     /// (`new_conversation_on_screen`); after, while no hook of its own would
     /// report a switch (`conversation_unwatched`), that, or the rollouts its
     /// process holds open (`own_rollouts_only`, review 17365, 1). Other
-    /// sessions need none.
-    fn own_conversation_shown(&self, session: &str) -> bool {
-        let Some(t) = lock(&self.store).sessions.get(session).cloned() else { return false };
+    /// sessions need none. `None`: the proof needed the screen and it could
+    /// not be read (MCR-362), which proves nothing either way.
+    fn own_conversation_shown(&self, session: &str) -> Option<bool> {
+        let Some(t) = lock(&self.store).sessions.get(session).cloned() else { return Some(false) };
         if conversation_unknown(&t) {
             return self.new_conversation_on_screen(session);
         }
         if !conversation_unwatched(&t) {
-            return true;
+            return Some(true);
         }
         let own = t.agent_session.unwrap_or_default();
         let parent_of = |path: &Path| crate::agents::head_value(path, "parent_thread_id", 8192);
-        self.open_files_of(session).is_some_and(|open| own_rollouts_only(&open, &own, parent_of)) || self.new_conversation_on_screen(session)
+        if self.open_files_of(session).is_some_and(|open| own_rollouts_only(&open, &own, parent_of)) {
+            return Some(true);
+        }
+        self.new_conversation_on_screen(session)
     }
 
     /// The files the process of a running session holds open.
@@ -6900,26 +6919,34 @@ impl Harness {
         // The mark on the session is the question found on its screen
         let from_screen = prompt.as_ref().is_some_and(|a| a.guess) && last.as_ref().is_some_and(|s| s.question.is_some());
         let quiet = output.is_some_and(|at| at > 0 && now.saturating_sub(at) > LOOK_QUIET_MS);
-        // The words are the terminal's, and the mark says where they are from
-        let question = || self.screen(id).and_then(|screen| agent.question(&screen)).map(|q| format!("Seen in its terminal: {q}"));
-        let read = |at: u64| {
-            let found = question();
+        // The words are the terminal's, and the mark says where they are from.
+        // `None`: the screen could not be read, which is no observation at all:
+        // no mark is taken back and the output time stays unread (MCR-362).
+        // `Some(None)`: the screen was read and shows no question
+        let question = || -> Option<Option<String>> {
+            let screen = self.screen_read(id, LOOK_LINES).ok()?;
+            Some(agent.question(&screen).map(|q| format!("Seen in its terminal: {q}")))
+        };
+        let read = |at: u64| -> Option<Option<String>> {
+            let found = question()?;
             lock(&self.screens).insert(id.into(), Screen { output: at, read: now, question: found.clone() });
-            found
+            Some(found)
         };
         let seen = if titled == Some(true) {
             match &prompt {
-                None => Seen::Asking(question().unwrap_or_else(|| UNREAD_PROMPT.into())),
+                // The title says it asks: the mark is the title's, and the screen
+                // gives its words when it can be read
+                None => Seen::Asking(question().flatten().unwrap_or_else(|| UNREAD_PROMPT.into())),
                 // Seen before its text was drawn: one more read. And after a restart
                 // of the service, which kept the mark without its words: read
                 // again, at most every `LOOK_AGAIN_MS`
                 Some(a) if a.guess && a.text == UNREAD_PROMPT && now.saturating_sub(a.since) < 15_000 => match question() {
-                    Some(question) => Seen::Asking(question),
-                    None => return,
+                    Some(Some(question)) => Seen::Asking(question),
+                    _ => return,
                 },
                 Some(a) if a.guess && a.text == UNSAVED_PROMPT && last.as_ref().is_none_or(|s| now.saturating_sub(s.read) > LOOK_AGAIN_MS) => match read(output.unwrap_or(0)) {
-                    Some(question) => Seen::Asking(question),
-                    None => return,
+                    Some(Some(question)) => Seen::Asking(question),
+                    _ => return,
                 },
                 Some(a) => {
                     if !a.guess {
@@ -6931,10 +6958,14 @@ impl Harness {
         } else if from_screen {
             // Still there while nothing was printed; after new output the screen says
             let (Some(at), was) = (output, last.map(|s| s.output).unwrap_or(0)) else { return };
-            if at == was || read(at).is_some() {
+            if at == was {
                 return;
             }
-            Seen::Answered { announced: false }
+            // Only a screen read whole that no longer shows the question answers it
+            match read(at) {
+                Some(None) => Seen::Answered { announced: false },
+                Some(Some(_)) | None => return,
+            }
         } else if unreported && prompt.is_none() && output.is_some() {
             let at = output.unwrap_or(0);
             let fresh = last.as_ref().is_none_or(|s| s.output != at);
@@ -6943,8 +6974,8 @@ impl Harness {
                 return;
             }
             match read(at) {
-                Some(question) => Seen::Asking(question),
-                None => return,
+                Some(Some(question)) => Seen::Asking(question),
+                _ => return,
             }
         } else if titled == Some(false) && prompt.is_some() {
             Seen::Answered { announced: lock(&self.titled).remove(id) }
@@ -16754,5 +16785,119 @@ mod tests {
         assert_eq!(typed_so_far(&h).first().map(|(_, d)| d.as_str()), Some("\x1b[200~pwd\x1b[201~"));
         stop_test_runner(&dir, fake.server);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The review's fixture (MCR-362 review 18491): an unhooked Codex session
+    /// at its folder question, a runner answering `look`'s reads as given.
+    #[cfg(unix)]
+    fn looked_at_codex(dir: &Path) -> (SnapshotRunner, Harness, Vec<u8>) {
+        std::fs::create_dir_all(dir).unwrap();
+        let fake = snapshot_runner(dir);
+        let mut h = Harness::open(dir);
+        h.launch_home = Some(dir.join("home"));
+        *lock(&h.typed) = Some(Vec::new());
+        h.update(|s| { s.sessions.insert("cx".into(), Tracked { profile: "codex".into(), state: "starting".into(), ..Tracked::default() }); });
+        *lock(&fake.list) = vec![runner_row("cx")];
+        // Ends in a line break: a prefix two bytes short still shows the question
+        let question = screen_bytes("Do you trust the contents of this directory?\n> 1. Yes, continue\n  2. No, quit\n");
+        (fake, h, question)
+    }
+
+    #[cfg(unix)]
+    fn short_by_two(all: &[u8]) -> Reply {
+        Reply::Short(all.to_vec(), all[..all.len() - 2].to_vec())
+    }
+
+    /// MCR-362 review 18491, 1: a screen that cannot be read is not a screen
+    /// without the question. The permission mark found on the screen, and
+    /// the session's `waiting`, stay when the next read is cut short.
+    #[test]
+    #[cfg(unix)]
+    fn a_failed_reread_keeps_the_mark_found_on_the_screen() {
+        let dir = socket_test_dir("mcr362-");
+        let (fake, h, question) = looked_at_codex(&dir);
+        let at = now_ms() - 60_000;
+        lock(&fake.replies).insert("cx".into(), Reply::Whole(question.clone()));
+        h.look("cx", "", Some(at));
+        let marked = || {
+            let t = lock(&h.store).sessions["cx"].clone();
+            (t.state.clone(), t.attention.is_some_and(|a| a.kind == "permission" && a.text.contains("Do you trust")))
+        };
+        assert_eq!(marked(), ("waiting".to_string(), true));
+        // New output, and its screen comes cut short: no answer, the mark and the state stay
+        lock(&fake.replies).insert("cx".into(), short_by_two(&question));
+        h.look("cx", "", Some(at + 1_000));
+        assert_eq!(marked(), ("waiting".to_string(), true));
+        // A whole screen without the question is the answer
+        lock(&fake.replies).insert("cx".into(), Reply::Whole(screen_bytes("\u{203a} \n\n  ? for shortcuts\n")));
+        h.look("cx", "", Some(at + 1_000));
+        assert_eq!(marked(), ("starting".to_string(), false));
+        assert!(typed_so_far(&h).is_empty());
+        stop_test_runner(&dir, fake.server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-362 review 18491, 2: a read that failed does not use up the output
+    /// time: the next look at the same time reads again and finds the question.
+    #[test]
+    #[cfg(unix)]
+    fn a_failed_read_leaves_its_output_time_to_read_again() {
+        let dir = socket_test_dir("mcr362-");
+        let (fake, h, question) = looked_at_codex(&dir);
+        let at = now_ms() - 60_000;
+        lock(&fake.replies).insert("cx".into(), short_by_two(&question));
+        h.look("cx", "", Some(at));
+        assert_eq!(lock(&h.store).sessions["cx"].state, "starting");
+        assert!(!lock(&h.screens).contains_key("cx"), "no observation kept");
+        lock(&fake.replies).insert("cx".into(), Reply::Whole(question));
+        h.look("cx", "", Some(at));
+        let t = lock(&h.store).sessions["cx"].clone();
+        assert_eq!(t.state, "waiting");
+        assert!(t.attention.is_some_and(|a| a.kind == "permission" && a.text.contains("Do you trust")));
+        assert!(typed_so_far(&h).is_empty());
+        stop_test_runner(&dir, fake.server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-362, round 2: a task or a message that waited 15 s on a session
+    /// whose screen must show the prompt raises a mark that says the terminal
+    /// is not at the prompt. A screen that could not be read says nothing of
+    /// the kind: no mark, no notice, nothing typed; a whole screen without the
+    /// prompt still raises it. `pump` through `at_prompt` (a Codex not yet
+    /// sure), `nudge` through `own_conversation_shown` (a Codex that has not
+    /// said its conversation).
+    #[test]
+    #[cfg(unix)]
+    fn a_failed_read_raises_no_not_at_the_prompt_mark() {
+        let question = screen_bytes("Do you trust the contents of this directory?\n> 1. Yes, continue\n  2. No, quit\n");
+        for (task, short) in [(true, true), (true, false), (false, true), (false, false)] {
+            let dir = socket_test_dir("mcr362-");
+            std::fs::create_dir_all(&dir).unwrap();
+            let fake = snapshot_runner(&dir);
+            let mut h = Harness::open(&dir);
+            h.launch_home = Some(dir.join("home"));
+            *lock(&h.typed) = Some(Vec::new());
+            let long_ago = now_ms() - 20_000;
+            h.update(|s| {
+                // `launched`: a session this build started, which must prove its conversation
+                let launched = if task { 0 } else { long_ago };
+                s.sessions.insert("cx".into(), Tracked { profile: "codex".into(), state: if task { "unknown" } else { "idle" }.into(), launched, ..Tracked::default() });
+                if task {
+                    s.add_task_for_test("cx", "do it");
+                    s.tasks.values_mut().for_each(|t| t.created = long_ago);
+                } else {
+                    s.post(Message { from: "up".into(), to: "cx".into(), text: "hello".into(), ..Message::default() });
+                    s.messages.values_mut().for_each(|m| m.created = long_ago);
+                }
+            });
+            *lock(&fake.list) = vec![runner_row("cx")];
+            lock(&fake.replies).insert("cx".into(), if short { short_by_two(&question) } else { Reply::Whole(question.clone()) });
+            if task { h.pump("cx") } else { h.nudge("cx") }
+            let marked = lock(&h.store).sessions["cx"].attention.is_some();
+            assert_eq!(marked, !short, "task {task}, short {short}");
+            assert!(typed_so_far(&h).is_empty());
+            stop_test_runner(&dir, fake.server);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
