@@ -1606,10 +1606,6 @@ impl Index {
                 .files
                 .entry(path.clone())
                 .or_insert_with(|| Indexed::new(&path, provider));
-            if item.revision == 0 {
-                self.revisions += 1;
-                item.revision = self.revisions;
-            }
             if began.elapsed() < std::time::Duration::from_millis(750) {
                 let old = (
                     item.offset,

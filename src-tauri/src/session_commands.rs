@@ -181,9 +181,10 @@ pub struct JournalSince {
 type RowStamps = HashMap<String, [u8; 32]>;
 
 /// What tells a row changed: the index's revision of its file and whether
-/// it shows as stale, which turns with the clock alone (MCR-332). Revisions
-/// are unique in this process; the process's own start time keeps a stamp
-/// held from another run of the app from matching.
+/// it shows as stale, which turns with the clock alone (MCR-332). A file's
+/// revision changes whenever what its row shows changes and is never given
+/// again in this process (0: listed, not read yet); the process's own start
+/// time keeps a stamp held from another run of the app from matching.
 fn row_stamp(revision: u64, stale: bool) -> [u8; 32] {
     let mut stamp = [0u8; 32];
     stamp[..16].copy_from_slice(&process_mark().to_le_bytes());
