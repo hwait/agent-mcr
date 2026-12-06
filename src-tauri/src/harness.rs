@@ -4068,6 +4068,18 @@ impl Harness {
         // Who asked whom is not in the file: the questions kept there tell it again (MCR-291, review 17940)
         store.asked = store.messages.values().filter(|m| m.expects_reply).map(|m| (m.id.clone(), Asked { asker: m.from.clone(), peer: m.to.clone(), created: m.created })).collect();
         let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), screens: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
+        // What the first update is compared with (MCR-330): the store as read
+        // and set up above, serialised as it would be written, so an update
+        // that changes nothing after a start is no change. Before anything
+        // can lock the store; no file is asked. Not for a store with a notice:
+        // its write below is the baseline. Not in a frozen run: nothing is
+        // serialised there and no update counts as a change
+        if !noticed && !frozen {
+            let bytes = saved(&lock(&harness.store));
+            if let Ok(bytes) = bytes {
+                harness.perf.baseline(bytes);
+            }
+        }
         if noticed {
             // Once the file is kept, the store goes to disk with the notice
             // and without the parts left out: the next start finds a file it
@@ -4122,8 +4134,9 @@ impl Harness {
         let changed = self.write(&store);
         let held = held.elapsed();
         drop(store);
-        self.perf.update(line, changed, held);
+        // Waiters first: a `stats` reader may hold the site table a while
         self.changed.notify_all();
+        self.perf.update(line, changed, held);
         out
     }
 
@@ -4243,7 +4256,7 @@ impl Harness {
     fn processes(&self) -> Arc<Vec<Process>> {
         let mut cached = lock(&self.processes);
         if cached.0.is_none_or(|at| at.elapsed() > Duration::from_secs(2)) {
-            self.perf.ps_run();
+            self.perf.process_table();
             *cached = (Some(Instant::now()), Arc::new(process_table()));
         }
         cached.1.clone()
@@ -16345,7 +16358,7 @@ mod tests {
             let stats = h.control(&json!({"op": "stats"})).unwrap();
             stats["stats"]["store"]["sites"].as_array().unwrap().iter().find(|s| s["line"] == line).map(|s| (s["calls"].as_u64().unwrap(), s["changed"].as_u64().unwrap()))
         };
-        // The first update has nothing to compare with
+        // A change from the empty store opened
         h.update(|s| { s.sessions.insert("a".into(), Tracked { profile: "claude".into(), state: "idle".into(), ..Tracked::default() }); });
         let (nothing, change) = (line!() + 2, line!() + 3);
         for state in ["idle", "idle", "working"] {
@@ -16356,7 +16369,7 @@ mod tests {
         assert_eq!(site(nothing), Some((3, 0)));
         assert_eq!(site(change), Some((3, 1)));
         let stats = h.control(&json!({"op": "stats"})).unwrap();
-        assert!(crate::harness_perf::numbers_only(&stats["stats"]), "{stats}");
+        assert!(crate::harness_perf::fixed_numbers_only(&stats["stats"]), "{stats}");
         let store = &stats["stats"]["store"];
         assert_eq!((store["updates"].as_u64(), store["changed"].as_u64(), store["writes"].as_u64()), (Some(7), Some(2), Some(7)), "every update still writes: {stats}");
         assert_eq!(store["lastBytes"].as_u64(), Some(std::fs::metadata(dir.join(STATE_FILE)).unwrap().len()));
@@ -16364,7 +16377,6 @@ mod tests {
         // A hook is counted, whatever it does: here, for no session, nothing
         h.hook("nobody", "PostToolUse", &json!({}));
         assert_eq!(h.control(&json!({"op": "stats"})).unwrap()["stats"]["hooks"], 1);
-        println!("stats: {}", h.control(&json!({"op": "stats"})).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -16384,8 +16396,58 @@ mod tests {
         let mut line = String::new();
         answers.read_line(&mut line).unwrap();
         let answer: Value = serde_json::from_str(&line).unwrap();
-        assert!(answer["error"].is_null() && crate::harness_perf::numbers_only(&answer["stats"]), "{answer}");
+        assert!(answer["error"].is_null() && crate::harness_perf::fixed_numbers_only(&answer["stats"]), "{answer}");
         assert_eq!(answer["stats"]["store"]["updates"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-330 review 18309, 1: what the first update after a start is
+    /// compared with. A store read whole is its baseline as it was read and set
+    /// up by `open`, so an update that changes nothing is no change, also
+    /// where the file's own bytes were older (a migrated store: `open` sets
+    /// the schema, so that file is rewritten without a change counted). A
+    /// file kept aside is written at `open`, and that write is the baseline.
+    /// A frozen run serialises nothing: no update counts as a change there.
+    #[test]
+    fn the_first_update_after_a_start_compares_with_the_store_opened() {
+        let counts = |h: &Harness| {
+            let store = h.control(&json!({"op": "stats"})).unwrap()["stats"]["store"].clone();
+            (store["updates"].as_u64().unwrap(), store["writes"].as_u64().unwrap(), store["changed"].as_u64().unwrap())
+        };
+        let dir = state_dir(None);
+        Harness::open(&dir).update(|s| { s.sessions.insert("a".into(), Tracked { profile: "claude".into(), state: "idle".into(), ..Tracked::default() }); });
+        let h = Harness::open(&dir);
+        h.update(|_| ());
+        assert_eq!(counts(&h), (1, 1, 0), "a clean reopen");
+        let _ = std::fs::remove_dir_all(&dir);
+        // A file that could not be read is kept aside and the empty store written at once
+        let dir = state_dir(Some(b"not a store"));
+        let h = Harness::open(&dir);
+        assert!(lock(&h.store).notice.is_some());
+        h.update(|_| ());
+        assert_eq!(counts(&h), (1, 2, 0), "the write at open is the baseline");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-330 review 18309, 2: an update wakes the store's waiters before it
+    /// counts, so a `stats` reader that holds the site table delays no inbox
+    /// or task waiter.
+    #[test]
+    fn an_update_wakes_waiters_before_it_counts() {
+        let dir = state_dir(None);
+        let h = Arc::new(Harness::open(&dir));
+        let seen = lock(&h.store).version;
+        let sites = h.perf.hold_sites();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = h.clone();
+        std::thread::spawn(move || tx.send(waiter.wait_for(Duration::from_secs(20), |s| (s.version != seen).then_some(()))).unwrap());
+        // Let the waiter wait; if it has not yet, it finds the change itself
+        std::thread::sleep(Duration::from_millis(100));
+        let updater = h.clone();
+        let updating = std::thread::spawn(move || updater.update(|_| ()));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(Some(())), "woken while the site table is held");
+        drop(sites);
+        updating.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

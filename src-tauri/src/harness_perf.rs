@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 /// One call site of `Harness::update`: its calls, and how many of them
 /// changed what is written to the state file.
 #[derive(Clone, Copy, Default)]
-struct Site {
+pub(crate) struct Site {
     calls: u64,
     changed: u64,
 }
@@ -51,8 +51,10 @@ pub struct Perf {
     screen_bytes: AtomicU64,
     /// Hooks received from hosted sessions
     hooks: AtomicU64,
-    /// Runs of `ps` (the process table)
-    ps_runs: AtomicU64,
+    /// Refreshes of the service's process-table cache (`process_table`: one
+    /// `ps` on Unix, a `sysinfo` read on Windows). Other `ps` runs, such as
+    /// the caller lookup in peer.rs, are not counted
+    process_tables: AtomicU64,
     /// Events read from the runner's watch stream
     runner_events: AtomicU64,
 }
@@ -84,13 +86,20 @@ impl Perf {
 
     /// Compares a serialised store with the one before and keeps it in its
     /// place: whether it changed. The first one after the start counts as a
-    /// change, as there is none to compare with.
+    /// change only when `baseline` was not given (a run that kept its
+    /// state file aside writes it at once, and that write is the baseline).
     pub fn saved(&self, bytes: Vec<u8>, took: Duration) -> bool {
         add(&self.serialise_micros, micros(took));
         let mut last = lock(&self.last_saved);
         let changed = last.as_deref() != Some(bytes.as_slice());
         *last = Some(bytes);
         changed
+    }
+
+    /// The store as `Harness::open` holds it, serialised as `saved` would
+    /// write it: what the first update is compared with. Not counted.
+    pub fn baseline(&self, bytes: Vec<u8>) {
+        *lock(&self.last_saved) = Some(bytes);
     }
 
     pub fn written(&self, bytes: usize, took: Duration) {
@@ -114,6 +123,12 @@ impl Perf {
         site.changed += u64::from(changed);
     }
 
+    /// The site table held, as a `stats` reader holds it while it answers
+    #[cfg(test)]
+    pub(crate) fn hold_sites(&self) -> std::sync::MutexGuard<'_, BTreeMap<u32, Site>> {
+        lock(&self.sites)
+    }
+
     pub fn session_build(&self) -> Timer<'_> {
         add(&self.session_builds, 1);
         Timer { total: &self.session_micros, start: Instant::now() }
@@ -128,8 +143,8 @@ impl Perf {
         add(&self.hooks, 1);
     }
 
-    pub fn ps_run(&self) {
-        add(&self.ps_runs, 1);
+    pub fn process_table(&self) {
+        add(&self.process_tables, 1);
     }
 
     pub fn runner_event(&self) {
@@ -158,21 +173,40 @@ impl Perf {
             "sessions": {"builds": get(&self.session_builds), "micros": get(&self.session_micros)},
             "screens": {"reads": get(&self.screen_reads), "bytes": get(&self.screen_bytes)},
             "hooks": get(&self.hooks),
-            "ps": get(&self.ps_runs),
+            "processTables": get(&self.process_tables),
             "runnerEvents": get(&self.runner_events),
         })
     }
 }
 
-/// Every leaf of an answer is a number: no text can be in it.
+/// Every number of a value as 0; anything else as it is.
 #[cfg(test)]
-pub fn numbers_only(v: &Value) -> bool {
+fn zeroed(v: &Value) -> Value {
     match v {
-        Value::Number(_) => true,
-        Value::Object(o) => o.values().all(numbers_only),
-        Value::Array(a) => a.iter().all(numbers_only),
-        _ => false,
+        Value::Number(_) => json!(0),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), zeroed(v))).collect()),
+        Value::Array(a) => Value::Array(a.iter().map(zeroed).collect()),
+        other => other.clone(),
     }
+}
+
+/// A `stats` answer has the fixed keys of `Perf::stats` and numbers in
+/// every leaf, source lines included: no text can be in it, neither as a
+/// value nor as a key.
+#[cfg(test)]
+pub fn fixed_numbers_only(stats: &Value) -> bool {
+    let mut shape = zeroed(stats);
+    let sites = shape["store"]["sites"].take();
+    let site = json!({"line": 0, "calls": 0, "changed": 0});
+    sites.as_array().is_some_and(|all| all.iter().all(|s| *s == site))
+        && shape
+            == json!({
+                "started": 0, "now": 0,
+                "store": {"updates": 0, "changed": 0, "writes": 0, "bytesWritten": 0, "lastBytes": 0, "serialiseMicros": 0, "writeMicros": 0, "holdMicros": 0, "longestHoldMicros": 0, "sites": null},
+                "sessions": {"builds": 0, "micros": 0},
+                "screens": {"reads": 0, "bytes": 0},
+                "hooks": 0, "processTables": 0, "runnerEvents": 0,
+            })
 }
 
 #[cfg(test)]
@@ -189,13 +223,27 @@ mod tests {
         perf.update(7, Some(true), Duration::from_micros(9));
         perf.update(9, None, Duration::from_micros(1));
         let stats = perf.stats();
-        assert!(numbers_only(&stats));
+        assert!(fixed_numbers_only(&stats), "{stats}");
+        // A key or a value that is text is refused
+        let mut keyed = stats.clone();
+        keyed["store"]["sites"][0] = json!({"line": 7, "calls": 2, "/Users/someone/title": 1});
+        let mut texted = stats.clone();
+        texted["hooks"] = json!("hooks");
+        assert!(!fixed_numbers_only(&keyed) && !fixed_numbers_only(&texted));
         assert_eq!(stats["store"]["updates"], 3);
         assert_eq!(stats["store"]["changed"], 1);
         assert_eq!(stats["store"]["holdMicros"], 15);
         assert_eq!(stats["store"]["longestHoldMicros"], 9);
         assert_eq!(stats["store"]["lastBytes"], 7);
         assert_eq!(stats["store"]["sites"], json!([{"line": 7, "calls": 2, "changed": 1}, {"line": 9, "calls": 1, "changed": 0}]));
+    }
+
+    #[test]
+    fn a_baseline_makes_the_same_bytes_no_change() {
+        let perf = Perf::new();
+        perf.baseline(b"{}".to_vec());
+        assert!(!perf.saved(b"{}".to_vec(), Duration::ZERO));
+        assert_eq!(perf.stats()["store"]["serialiseMicros"], 0);
     }
 
     #[test]
