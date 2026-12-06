@@ -108,20 +108,65 @@ impl Pending {
 
 impl Pending {
     /// Undoes the checkout now, as a drop would, and when it cannot, says
-    /// what stays and how to remove it (review 18100). Its own deadline, as a
-    /// drop's: the caller's may be spent.
+    /// what stays and why (review 18100). Its own deadline, as a drop's: the
+    /// caller's may be spent. A command that removes the checkout is given
+    /// only for one still verified as the harness's with nothing in its
+    /// folder or index; any other is left for inspection (review 18322).
     fn roll_back(mut self) -> Result<(), String> {
         let tree = self.managed.take().expect("pending worktree");
         let deadline = Instant::now() + ROLLBACK;
-        tree.remove(deadline, Some(&self.head)).map(drop).map_err(|reason| {
-            format!(
-                ". The worktree is kept, because {reason}: the harness removes only the checkout it made as asked. It stays in the folder {} and is registered with Git in {}. To recover, check that the folder holds nothing you need, then run `git -C <repository> worktree remove --force -- <folder>` with the repository {} and that folder, and retry: a retry is refused while the branch name is a symbolic ref",
-                tree.path.display(),
-                tree.admin.display(),
-                tree.repo.display()
+        let Err(reason) = tree.remove(deadline, Some(&self.head)) else {
+            return Ok(());
+        };
+        let deadline = Instant::now() + ROLLBACK;
+        let state = tree.kept_state(deadline);
+        let symbolic = match &tree.checkout {
+            Checkout::Branch { branch, .. } => run(
+                &tree.repo,
+                &["symbolic-ref", "-q", &format!("refs/heads/{branch}")],
+                deadline,
             )
-        })
+            .is_ok_and(|out| out.status.success())
+            .then_some(branch.as_str()),
+            Checkout::Scratch { .. } => None,
+        };
+        Err(kept_note(&tree, &reason, &state, symbolic))
     }
+}
+
+/// What a checkout the rollback could not remove holds (review 18322).
+enum Kept {
+    /// No longer verified as the checkout the harness made, with why.
+    Unverified(String),
+    /// Verified, but its folder or index holds something, or could not be read.
+    Work(String),
+    /// Verified, nothing in its folder but `.git` and nothing in its index.
+    Empty,
+}
+
+/// The recovery note for a kept checkout. Paths appear only in its text,
+/// commands only as templates. Only `Kept::Empty` gets a removal command:
+/// a forced removal of an unverified folder can delete another checkout,
+/// and of a dirty one its work, staged content included (review 18322).
+fn kept_note(tree: &Managed, reason: &str, state: &Kept, symbolic: Option<&str>) -> String {
+    let (path, admin, repo) = (tree.path.display(), tree.admin.display(), tree.repo.display());
+    let mut note = match state {
+        Kept::Unverified(why) => format!(
+            ". The worktree is left for you to inspect, because {reason}, and the harness can no longer confirm it is the checkout it made: {why}. It was last known in the folder {path}, registered with Git in {admin}, of the repository {repo}. The harness gives no command to remove it: what is there now may be another checkout or someone's work"
+        ),
+        Kept::Work(why) => format!(
+            ". The worktree is left for you to inspect, because {reason}, and {why}, which may be work: the harness gives no command to remove it. It stays in the folder {path}, registered with Git in {admin}, of the repository {repo}"
+        ),
+        Kept::Empty => format!(
+            ". The worktree is kept, because {reason}: the harness removes only the checkout it made as asked. It holds nothing but its `.git` file, and its index is empty. It stays in the folder {path} and is registered with Git in {admin}. While both are still so, `git -C <repository> worktree remove --force -- <folder>` with the repository {repo} and that folder removes it"
+        ),
+    };
+    if let Some(branch) = symbolic {
+        note.push_str(&format!(
+            ". The branch name {branch} is a symbolic ref now, and a retry with it is refused: retry with a different branch that is a branch of its own, or first settle which branch {branch} should be, so that it is a branch of its own again, and then retry"
+        ));
+    }
+    note
 }
 
 const ROLLBACK: Duration = Duration::from_secs(3);
@@ -297,9 +342,7 @@ pub fn create(
             // Never deleted again here: once created, another checkout can
             // take the branch before the add, and no Git command deletes it
             // only if nobody else has (review 18097). A failure names it.
-            Some(format!(
-                ". The branch {branch} was created at {start} and is kept: a retry with the same branch checks it out as an existing branch, and `git branch -d -- <branch>` with that branch deletes it while no checkout uses it"
-            ))
+            Some(kept_branch_note(branch, &start))
         }
         _ => None,
     };
@@ -372,6 +415,14 @@ pub fn create(
             kept.as_deref().unwrap_or("")
         )
     })
+}
+
+/// The note for a branch the harness created and keeps: the name only in its
+/// text, the command a template (review 18100).
+fn kept_branch_note(branch: &str, start: &str) -> String {
+    format!(
+        ". The branch {branch} was created at {start} and is kept: a retry with the same branch checks it out as an existing branch, and `git branch -d -- <branch>` with that branch deletes it while no checkout uses it"
+    )
 }
 
 enum Add {
@@ -574,6 +625,27 @@ impl Managed {
             return Err(failure(&removed));
         }
         Ok(bytes)
+    }
+
+    /// Whether a checkout the rollback kept is still the harness's and holds
+    /// nothing: no entry in its folder but `.git`, and none in its index.
+    /// Anything it cannot read counts as work.
+    fn kept_state(&self, deadline: Instant) -> Kept {
+        if let Err(why) = self.verify_owner(deadline) {
+            return Kept::Unverified(why);
+        }
+        let names = fs::read_dir(&self.path)
+            .and_then(|entries| entries.map(|e| e.map(|e| e.file_name())).collect::<io::Result<Vec<_>>>());
+        match names {
+            Ok(names) if names == [OsStr::new(".git")] => {}
+            Ok(_) => return Kept::Work("its folder holds more than its `.git` file".into()),
+            Err(e) => return Kept::Work(format!("its folder cannot be read ({e})")),
+        }
+        match checked(&self.path, &["ls-files", "--stage", "-z"], deadline) {
+            Ok(index) if index.stdout.is_empty() => Kept::Empty,
+            Ok(_) => Kept::Work("its index has entries, staged content perhaps among them".into()),
+            Err(e) => Kept::Work(format!("its index cannot be read ({e})")),
+        }
     }
 
     fn check_checkout(&self, deadline: Instant) -> Result<String, String> {
@@ -1414,25 +1486,32 @@ pub mod tests {
             let admin = canonical(&repo.join(".git/worktrees/review")).unwrap();
             for part in [
                 "the worktree branch or detached commit changed. The worktree is kept, because the worktree branch or detached commit changed".to_string(),
+                "It holds nothing but its `.git` file, and its index is empty.".into(),
                 format!("It stays in the folder {} and is registered with Git in {}.", folder.display(), admin.display()),
                 format!("with the repository {} and that folder", canonical(&repo).unwrap().display()),
                 "`git -C <repository> worktree remove --force -- <folder>`".into(),
+                // Review 18322: the removal alone leaves the name symbolic, so
+                // the note makes the choice explicit.
+                "The branch name review is a symbolic ref now, and a retry with it is refused: retry with a different branch that is a branch of its own, or first settle which branch review should be".into(),
             ] {
                 assert!(error.contains(&part), "existing {existing}: {part}\n{error}");
             }
             assert_eq!(error.contains("The branch review was created"), !existing, "{error}");
             assert!(admin.is_dir() && folder.join(".git").is_file(), "existing {existing}");
-            // Making the name a plain branch again is not enough: the folder stays.
-            plain(&repo, &["symbolic-ref", "--delete", "refs/heads/review"]);
-            plain(&repo, &["update-ref", "refs/heads/review", &head]);
-            let error = attempt(&repo, "review");
-            assert!(error.contains("Worktree path already exists"), "{error}");
-            // The recovery the error gives, then a retry.
+            // The recovery the error gives.
             let output = git::tests::raw(
                 &repo,
                 &["-C", repo.to_str().unwrap(), "worktree", "remove", "--force", "--", folder.to_str().unwrap()],
             );
             assert!(output.status.success(), "{output:?}");
+            // The name is still symbolic: a retry with it is refused.
+            let error = attempt(&repo, "review");
+            assert!(error.contains("The worktree branch review is a symbolic ref: refused"), "{error}");
+            // Another direct branch works at once.
+            make(&repo, json!({"repo": repo, "branch": "other", "base": "main"})).keep();
+            // Settling the name, then a retry.
+            plain(&repo, &["symbolic-ref", "--delete", "refs/heads/review"]);
+            plain(&repo, &["update-ref", "refs/heads/review", &head]);
             let managed = make(&repo, json!({"repo": repo, "branch": "review", "base": "main"})).keep();
             assert_eq!(plain(&managed.path, &["symbolic-ref", "HEAD"]), "refs/heads/review");
             assert_eq!(branch_at(&repo, "unused").as_deref(), Some(head.as_str()));
@@ -1484,7 +1563,9 @@ pub mod tests {
 
     /// Review 18100 P2: the kept-branch note never puts the branch name into
     /// a command: it gives a template, and the name only in its text. A name
-    /// Git refuses (a space, a leading `-`) is refused before.
+    /// Git refuses (a space, a leading `-`) is refused before. The names here
+    /// are ones every platform's ref store takes (review 18322: a `"` cannot
+    /// be in a Windows file name); the formatting test below has the rest.
     #[test]
     fn the_kept_branch_note_puts_no_name_into_a_command() {
         let (_root, repo) = fixture();
@@ -1493,7 +1574,7 @@ pub mod tests {
             assert_eq!(attempt(&repo, name), "Invalid worktree branch name", "{name}");
         }
         fs::write(repo.join(".git/worktrees"), "").unwrap();
-        for name in ["team/O'Brien", "say\"hi\"", "cost$HOME", "tick`id`", "x$(id)", "team/-x"] {
+        for name in ["team/O'Brien", "say;hi&bye", "cost$HOME", "tick`id`", "x$(id)", "team/-x"] {
             let error = attempt(&repo, name);
             assert!(error.contains(&format!("The branch {name} was created")), "{name}: {error}");
             assert!(error.contains("`git branch -d -- <branch>` with that branch deletes it"), "{name}: {error}");
@@ -1504,6 +1585,90 @@ pub mod tests {
             assert_eq!(branch_at(&repo, name), None, "{name}");
         }
         assert!(branch_at(&repo, "bystander").is_some() && branch_at(&repo, "main").is_some());
+    }
+
+    /// Review 18322 P2: names with characters a Windows file name cannot hold,
+    /// through the note alone.
+    #[test]
+    fn the_kept_branch_note_formats_any_name_as_text() {
+        for name in ["say\"hi\"", "a<b>c", "pipe|name", "team/O'Brien"] {
+            let note = kept_branch_note(name, "abc123");
+            assert_eq!(
+                note,
+                format!(". The branch {name} was created at abc123 and is kept: a retry with the same branch checks it out as an existing branch, and `git branch -d -- <branch>` with that branch deletes it while no checkout uses it")
+            );
+            assert_eq!(note.matches(name).count(), 1, "{note}");
+        }
+    }
+
+    /// Review 18322 P2: a rollback that cannot remove its checkout gives no
+    /// command that removes it, unless the checkout is still the harness's
+    /// and holds nothing. The validator's fixtures: the checkout moved and
+    /// another made at its old path (with an untracked file, and empty), and
+    /// staged content only in the index after the folder was emptied.
+    #[test]
+    fn a_kept_checkout_with_work_or_another_owner_gets_no_removal_command() {
+        let no_command = |error: &str| {
+            assert!(!error.contains("worktree remove") && !error.contains("--force"), "{error}");
+            assert!(error.contains("The worktree is left for you to inspect"), "{error}");
+        };
+        for untracked in [true, false] {
+            let (_root, repo) = fixture();
+            let pending = make(&repo, json!({"repo": repo, "branch": "review", "base": "main"}));
+            let (folder, admin, head) = (pending.worktree().path.clone(), pending.worktree().admin.clone(), pending.head.clone());
+            let moved = repo.parent().unwrap().join("moved");
+            plain(&repo, &["worktree", "move", "--", folder.to_str().unwrap(), moved.to_str().unwrap()]);
+            plain(&repo, &["worktree", "add", "--no-checkout", "--detach", "--", folder.to_str().unwrap(), "main"]);
+            if untracked {
+                fs::write(folder.join("notes.txt"), "mine").unwrap();
+            }
+            let error = pending.roll_back().unwrap_err();
+            no_command(&error);
+            for part in [
+                "because the path is no longer the harness-owned worktree, and the harness can no longer confirm it is the checkout it made".to_string(),
+                format!("It was last known in the folder {}, registered with Git in {}, of the repository {}.", folder.display(), admin.display(), repo.display()),
+            ] {
+                assert!(error.contains(&part), "untracked {untracked}: {part}\n{error}");
+            }
+            assert!(folder.join(".git").is_file(), "untracked {untracked}");
+            assert_eq!(fs::read_to_string(folder.join("notes.txt")).ok().as_deref(), untracked.then_some("mine"));
+            assert_eq!(plain(&moved, &["rev-parse", "HEAD"]), head);
+        }
+
+        let (_root, repo) = fixture();
+        let pending = make(&repo, json!({"repo": repo, "branch": "review", "base": "main"}));
+        let folder = pending.worktree().path.clone();
+        fs::write(folder.join("staged.txt"), "only in the index").unwrap();
+        plain(&folder, &["add", "--", "staged.txt"]);
+        let blob = plain(&folder, &["rev-parse", ":staged.txt"]);
+        for entry in fs::read_dir(&folder).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name() != ".git" {
+                fs::remove_file(entry.path()).unwrap();
+            }
+        }
+        let error = pending.roll_back().unwrap_err();
+        no_command(&error);
+        assert!(error.contains("its index has entries, staged content perhaps among them, which may be work"), "{error}");
+        assert!(error.contains(&format!("It stays in the folder {}", folder.display())), "{error}");
+        assert_eq!(plain(&folder, &["rev-parse", ":staged.txt"]), blob);
+
+        // An empty index, with a file in the folder.
+        let (_root, repo) = fixture();
+        let pending = make(&repo, json!({"repo": repo, "branch": "review", "base": "main"}));
+        let folder = pending.worktree().path.clone();
+        plain(&folder, &["rm", "-r", "-q", "--cached", "--", "."]);
+        for entry in fs::read_dir(&folder).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name() != ".git" {
+                fs::remove_file(entry.path()).unwrap();
+            }
+        }
+        fs::write(folder.join("notes.txt"), "mine").unwrap();
+        let error = pending.roll_back().unwrap_err();
+        no_command(&error);
+        assert!(error.contains("its folder holds more than its `.git` file, which may be work"), "{error}");
+        assert_eq!(fs::read_to_string(folder.join("notes.txt")).unwrap(), "mine");
     }
 
     /// Review 18097 P3: the lifecycle test's plain-Git control stays in its
