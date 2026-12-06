@@ -34,6 +34,8 @@ pub const PROTOCOL: u32 = 1;
 pub const SERVICE: Unit = Unit { label: "cc.lambdahouse.agent-mcr.harness", flag: "--harness", name: "harness service" };
 const IDLE_EXIT: Duration = Duration::from_secs(600);
 const MAX_LIVE: usize = 40;
+/// How often the harness tries to remove an ended Codex session's own temporary folder (MCR-243)
+const TMP_TRIES: u8 = 3;
 /// Levels of supervisor above a session, and executors one session may have
 const MAX_DEPTH: usize = 5;
 pub(crate) const MAX_EXECUTORS: usize = 12;
@@ -3844,10 +3846,15 @@ pub struct Harness {
     /// Codex sessions' own temporary folders (MCR-243, `session_tmp`) that
     /// this service removes when the runner shows the session ended, by
     /// session id, with when each was recorded: after its spawn returned, so
-    /// a runner list asked earlier never removes a starting session's
-    session_tmp: Mutex<BTreeMap<String, Instant>>,
-    /// Whether the folders left by an earlier run of the service were looked at
-    session_tmp_swept: std::sync::atomic::AtomicBool,
+    /// a runner list asked earlier never removes a starting session's; and
+    /// how often its removal failed (review 18202: kept to be tried again
+    /// at the next list, up to `TMP_TRIES` times)
+    session_tmp: Mutex<BTreeMap<String, (Instant, u8)>>,
+    /// The sessions the store held when this service started, until the
+    /// first runner list looks at the folders an earlier run left: taken
+    /// before reconciling with the runner can drop one that ended while the
+    /// service was down (review 18202)
+    session_tmp_known: Mutex<Option<BTreeSet<String>>>,
     /// Cockpit entries whose publisher was told that they are behind (`tell_outdated`)
     outdated_told: Mutex<BTreeSet<ToldOutdated>>,
     dir: PathBuf,
@@ -4072,7 +4079,8 @@ impl Harness {
         store.sessions.values_mut().for_each(|t| t.tools = false);
         // Who asked whom is not in the file: the questions kept there tell it again (MCR-291, review 17940)
         store.asked = store.messages.values().filter(|m| m.expects_reply).map(|m| (m.id.clone(), Asked { asker: m.from.clone(), peer: m.to.clone(), created: m.created })).collect();
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, session_tmp: Mutex::new(BTreeMap::new()), session_tmp_swept: std::sync::atomic::AtomicBool::new(false), outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), screens: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new() };
+        let known: BTreeSet<String> = store.sessions.keys().cloned().collect();
+        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, session_tmp: Mutex::new(BTreeMap::new()), session_tmp_known: Mutex::new(Some(known)), outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), screens: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new() };
         if noticed {
             // Once the file is kept, the store goes to disk with the notice
             // and without the parts left out: the next start finds a file it
@@ -4650,23 +4658,39 @@ impl Harness {
 
     /// Where Codex sessions' own temporary folders go (MCR-243): below the
     /// per-user temporary folder on macOS; below the test's own folder in tests
+    #[cfg(test)]
     fn session_tmp_root(&self) -> std::io::Result<PathBuf> {
-        #[cfg(test)]
-        return Ok(self.dir.join(crate::session_tmp::ROOT));
-        #[cfg(not(test))]
+        Ok(self.dir.join(crate::session_tmp::ROOT))
+    }
+
+    #[cfg(all(not(test), target_os = "macos"))]
+    fn session_tmp_root(&self) -> std::io::Result<PathBuf> {
         crate::session_tmp::root()
     }
 
+    /// Only macOS has the per-user temporary folder this guards
+    #[cfg(all(not(test), not(target_os = "macos")))]
+    fn session_tmp_root(&self) -> std::io::Result<PathBuf> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
     /// Removes the temporary folders of these ended sessions (MCR-243), with
-    /// no lock held: the folders are local, but nothing waits for them
-    fn remove_session_tmp(&self, ids: &[String]) {
-        if ids.is_empty() {
+    /// no lock held: the folders are local, but nothing waits for them. One
+    /// that could not be removed is recorded again, for the next list to
+    /// try, until it failed `TMP_TRIES` times (review 18202)
+    fn remove_session_tmp(&self, ended: Vec<(String, u8)>) {
+        if ended.is_empty() {
             return;
         }
         let Ok(root) = self.session_tmp_root() else { return };
-        for id in ids {
-            if let Err(e) = crate::session_tmp::remove(&root, id) {
-                eprintln!("harness: the temporary folder of session {id} was not removed: {e}");
+        for (id, failed) in ended {
+            if let Err(e) = crate::session_tmp::remove(&root, &id) {
+                let failed = failed.saturating_add(1);
+                let again = if failed < TMP_TRIES { "tried again at the next list" } else { "given up" };
+                eprintln!("harness: the temporary folder of session {id} was not removed ({failed} of {TMP_TRIES}, {again}): {e}");
+                if failed < TMP_TRIES {
+                    lock(&self.session_tmp).insert(id, (Instant::now(), failed));
+                }
             }
         }
     }
@@ -4675,37 +4699,35 @@ impl Harness {
     /// of sessions it does not show running are removed. The first time, the
     /// folders an earlier run of the service left are looked at too: a
     /// running session's is recorded, one of a session the store or the
-    /// list shows ended is removed, and an unknown one (another instance's,
-    /// or a launch still starting) is left alone
+    /// list shows ended is removed, and so is one of a session the store
+    /// held when the service started that the runner no longer shows
+    /// running: it ended while the service was down or restarting. An
+    /// unknown one (another instance's, or a launch of this run still
+    /// starting) is left alone.
     fn sweep_session_tmp(&self, asked: Instant, infos: &[Value]) {
         let running: BTreeSet<&str> = infos.iter().filter(|i| i["exit"].is_null()).filter_map(|i| i["id"].as_str()).collect();
-        let mut ended: Vec<String> = {
+        let mut ended: Vec<(String, u8)> = {
             let mut recorded = lock(&self.session_tmp);
-            let ended: Vec<String> = recorded.iter().filter(|(id, at)| **at < asked && !running.contains(id.as_str())).map(|(id, _)| id.clone()).collect();
-            for id in &ended {
+            let ended: Vec<(String, u8)> = recorded.iter().filter(|(id, (at, _))| *at < asked && !running.contains(id.as_str())).map(|(id, (_, failed))| (id.clone(), *failed)).collect();
+            for (id, _) in &ended {
                 recorded.remove(id);
             }
             ended
         };
-        if !self.session_tmp_swept.swap(true, Ordering::SeqCst) {
-            if let Ok(root) = self.session_tmp_root() {
-                let found = crate::session_tmp::ids(&root);
-                let listed_ended: BTreeSet<&str> = infos.iter().filter(|i| !i["exit"].is_null()).filter_map(|i| i["id"].as_str()).collect();
-                let store_ended: BTreeSet<String> = {
-                    let store = lock(&self.store);
-                    found.iter().filter(|id| store.sessions.get(id.as_str()).is_some_and(|t| t.state == ENDED)).cloned().collect()
-                };
-                let mut recorded = lock(&self.session_tmp);
-                for id in found {
-                    if running.contains(id.as_str()) {
-                        recorded.entry(id).or_insert(asked);
-                    } else if listed_ended.contains(id.as_str()) || store_ended.contains(&id) {
-                        ended.push(id);
-                    }
+        let known = lock(&self.session_tmp_known).take();
+        if let (Some(known), Ok(root)) = (known, self.session_tmp_root()) {
+            let found = crate::session_tmp::ids(&root);
+            let listed: BTreeSet<&str> = infos.iter().filter_map(|i| i["id"].as_str()).collect();
+            let mut recorded = lock(&self.session_tmp);
+            for id in found {
+                if running.contains(id.as_str()) {
+                    recorded.entry(id).or_insert((asked, 0));
+                } else if (listed.contains(id.as_str()) || known.contains(&id)) && !recorded.contains_key(&id) && !ended.iter().any(|(e, _)| *e == id) {
+                    ended.push((id, 0));
                 }
             }
         }
-        self.remove_session_tmp(&ended);
+        self.remove_session_tmp(ended);
     }
 
     fn launch_home(&self) -> Result<PathBuf, String> {
@@ -5033,7 +5055,7 @@ impl Harness {
         // Whether or not the spawn answered: the runner's list decides when it goes
         if let Some(made) = tmp {
             made.keep();
-            lock(&self.session_tmp).insert(id.clone(), Instant::now());
+            lock(&self.session_tmp).insert(id.clone(), (Instant::now(), 0));
         }
         if let Err(reason) = spawn {
             if pending.is_none() {
@@ -6737,8 +6759,9 @@ impl Harness {
     fn runner_event(&self, event: &Value) {
         let Some(id) = event["id"].as_str() else { return };
         // Its process ended: its own temporary folder goes (MCR-243)
-        if event["event"] == "exited" && lock(&self.session_tmp).remove(id).is_some() {
-            self.remove_session_tmp(&[id.to_string()]);
+        let recorded = if event["event"] == "exited" { lock(&self.session_tmp).remove(id) } else { None };
+        if let Some((_, failed)) = recorded {
+            self.remove_session_tmp(vec![(id.to_string(), failed)]);
         }
         match event["event"].as_str() {
             Some("exited") => self.update(|s| {
@@ -10288,7 +10311,82 @@ mod tests {
             // The runner's own exit event removes a folder at once
             h.runner_event(&json!({"id": lead_id, "event": "exited"}));
             assert!(!root.join(&lead_id).exists());
+            // A removal that fails (here: a root others may enter, which
+            // removal refuses) is tried again at the next list (review 18202)
+            let set = |p: &Path, m: u32| std::fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap();
+            let restarted_id = restarted["id"].as_str().unwrap().to_string();
+            let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
+            writeln!(stream, "{}", json!({"op": "signal", "id": restarted_id})).unwrap();
+            BufReader::new(stream).read_line(&mut String::new()).unwrap();
+            set(&root, 0o755);
+            h.tool("session_list", &json!({})).unwrap();
+            set(&root, 0o700);
+            assert!(root.join(&restarted_id).is_dir());
+            assert_eq!(lock(&h.session_tmp).get(&restarted_id).map(|(_, failed)| *failed), Some(1));
+            h.tool("session_list", &json!({})).unwrap();
+            assert!(!root.join(&restarted_id).exists());
+            assert!(!lock(&h.session_tmp).contains_key(&restarted_id));
+            // One that keeps failing is given up after TMP_TRIES tries
+            crate::session_tmp::create(&root, "stuck").unwrap();
+            lock(&h.session_tmp).insert("stuck".into(), (Instant::now(), 0));
+            set(&root, 0o755);
+            for failed in 1..=TMP_TRIES {
+                h.tool("session_list", &json!({})).unwrap();
+                let recorded = lock(&h.session_tmp).get("stuck").map(|(_, failed)| *failed);
+                assert_eq!(recorded, (failed < TMP_TRIES).then_some(failed));
+            }
+            set(&root, 0o700);
+            h.tool("session_list", &json!({})).unwrap();
+            assert!(root.join("stuck").is_dir());
         }
+        stop_test_runner(&dir, server);
+    }
+
+    /// Review 18202 (4): a Codex session that ended while the service was
+    /// down (the runner no longer lists it, so reconciling drops its record)
+    /// has its folder removed at the service's first list; so has one the
+    /// runner lists ended. A running session's folder stays, and so does one
+    /// this store never knew (another instance's, or a launch in flight)
+    #[test]
+    #[cfg(unix)]
+    fn a_folder_left_across_a_service_restart_is_removed() {
+        let fixture = tempfile::Builder::new().prefix("mcr243-").tempdir_in(crate::ipc::test_socket_base()).unwrap();
+        let dir = dunce::canonicalize(fixture.path()).unwrap();
+        let (_, server) = codex_root_runner(&dir, Arc::default());
+        let root = dir.join(crate::session_tmp::ROOT);
+        let ids = ["gone", "ended", "listed", "running", "unknown"];
+        for id in ids {
+            crate::session_tmp::create(&root, id).unwrap();
+            std::fs::write(root.join(id).join("left"), "x").unwrap();
+        }
+        // The runner lists `listed` (ended, which the store never heard of)
+        // and `running`
+        for (id, exit) in [("listed", json!(0)), ("running", Value::Null)] {
+            let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
+            writeln!(stream, "{}", json!({"op": "spawn", "id": id})).unwrap();
+            BufReader::new(stream).read_line(&mut String::new()).unwrap();
+            if !exit.is_null() {
+                let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
+                writeln!(stream, "{}", json!({"op": "signal", "id": id})).unwrap();
+                BufReader::new(stream).read_line(&mut String::new()).unwrap();
+            }
+        }
+        {
+            let before = Harness::open(&dir);
+            before.update(|s| {
+                for (id, state) in [("gone", "working"), ("ended", ENDED), ("running", "working")] {
+                    s.sessions.insert(id.into(), Tracked { profile: "codex".into(), state: state.into(), ..Tracked::default() });
+                }
+            });
+        }
+        let h = Harness::open(&dir);
+        h.sessions().unwrap();
+        let left: BTreeSet<String> = crate::session_tmp::ids(&root).into_iter().collect();
+        assert_eq!(left, BTreeSet::from(["running".to_string(), "unknown".to_string()]));
+        assert!(root.join("running/left").is_file() && root.join("unknown/left").is_file());
+        // The running one is recorded now: its exit removes it
+        h.runner_event(&json!({"id": "running", "event": "exited"}));
+        assert!(!root.join("running").exists());
         stop_test_runner(&dir, server);
     }
 
