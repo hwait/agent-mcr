@@ -3805,6 +3805,10 @@ type AfterLook = Box<dyn FnOnce(&mut Store) + Send>;
 #[cfg(test)]
 type DuringWrite = Box<dyn FnMut(&mut Store, &str) + Send>;
 
+/// What a test lets happen while a screen is read.
+#[cfg(test)]
+type OnScreen = Box<dyn FnOnce(&Harness) + Send>;
+
 pub struct Harness {
     /// Serialize launches, restarts and managed cleanup so a hosted session
     /// cannot take over a checkout while it is being removed.
@@ -3829,6 +3833,10 @@ pub struct Harness {
     /// write: a hook that arrives in the moment of a write (MCR-292)
     #[cfg(test)]
     during_write: Mutex<Option<DuringWrite>>,
+    /// Run once by the next screen read for tests: what arrives while the
+    /// screen is read (a word from the app, MCR-354)
+    #[cfg(test)]
+    on_screen: Mutex<Option<OnScreen>>,
     #[cfg(test)]
     launch_home: Option<PathBuf>,
     /// The Codex socket check for tests, in place of running Codex: None
@@ -4064,7 +4072,7 @@ impl Harness {
         store.sessions.values_mut().for_each(|t| t.tools = false);
         // Who asked whom is not in the file: the questions kept there tell it again (MCR-291, review 17940)
         store.asked = store.messages.values().filter(|m| m.expects_reply).map(|m| (m.id.clone(), Asked { asker: m.from.clone(), peer: m.to.clone(), created: m.created })).collect();
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), screens: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new() };
+        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), screens: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new() };
         if noticed {
             // Once the file is kept, the store goes to disk with the notice
             // and without the parts left out: the next start finds a file it
@@ -5205,6 +5213,12 @@ impl Harness {
     }
 
     fn place_obstacle(store: &Store, session: &str, now: u64) -> Option<&'static str> {
+        Self::place_obstacle_with(store, session, now, true)
+    }
+
+    /// `place_obstacle`, with the operator's line left out when `line` is
+    /// false: for a hold that the screen is asked about (`stale_hold`)
+    fn place_obstacle_with(store: &Store, session: &str, now: u64, line: bool) -> Option<&'static str> {
         let Some(t) = store.sessions.get(session).filter(|t| t.state != ENDED) else { return Some("that session has ended or is gone") };
         if !adapter(&t.profile).is_agent() {
             return Some("that session is not an agent with an input box");
@@ -5218,10 +5232,10 @@ impl Harness {
         if t.state != "idle" || !t.hooked {
             return Some("that session is not idle by its own word: it works, or has not reported yet");
         }
-        if t.draft {
+        if line && t.draft {
             return Some(UNSENT);
         }
-        if held(t, now) {
+        if line && held(t, now) {
             return Some("a line was just cleared in that session; try again in a few seconds");
         }
         if now.saturating_sub(t.injected) < PLACE_QUIET_MS {
@@ -5236,6 +5250,24 @@ impl Harness {
         None
     }
 
+    /// A hold that only the app's key count keeps, which a click may end when
+    /// the screen proves the box empty (MCR-354): the count missed an Enter
+    /// (one the pane dropped after lost keys, one that went to a program in
+    /// front), and the operator, looking at an empty box, cannot end it. Only
+    /// for an agent whose empty box the screen can prove
+    /// (`Adapter::shows_empty_input_box`), only when nothing but the line
+    /// refuses, and only after `DRAFT_QUIET_MS` with no word from the app: a
+    /// person typing says so again every second. Gives the hold's stamp and
+    /// the last word, which `place` asks again after reading the screen.
+    fn stale_hold(&self, session: &str, now: u64) -> Option<(u64, u64)> {
+        // The order is store, then words, as in `check_drafts`
+        let store = lock(&self.store);
+        let t = store.sessions.get(session)?;
+        let word = lock(&self.draft_words).get(session).copied().unwrap_or(0);
+        let stale = t.draft && adapter(&t.profile).shows_empty_input_box() && now.saturating_sub(t.typed.max(word)) >= DRAFT_QUIET_MS;
+        (stale && Self::place_obstacle_with(&store, session, now, false).is_none()).then_some((t.typed, word))
+    }
+
     /// Put a line in a session's input box and do not send it: one bracketed
     /// paste, no Enter. There is no Enter in this function and none may be
     /// added: the operator presses it. The line counts as their unsent line
@@ -5248,28 +5280,47 @@ impl Harness {
         let writer = self.writer(session);
         let Ok(_typing) = writer.try_lock() else { return refuse("the harness is typing into that session right now; try again in a few seconds") };
         let now = now_ms();
-        if let Some(why) = Self::place_refusal(&lock(&self.store), session, now) {
-            return refuse(&why);
-        }
+        // A hold the screen may end (MCR-354): its stamp and word, asked again under the lock that places
+        let refusal = Self::place_refusal(&lock(&self.store), session, now);
+        let stale = match &refusal {
+            None => None,
+            Some(why) => match self.stale_hold(session, now) {
+                Some(before) => Some(before),
+                None => return refuse(why),
+            },
+        };
         if lock(&self.wrote).get(session).is_some_and(|at| now.saturating_sub(*at) < PLACE_QUIET_MS) {
             return refuse("the harness typed into that session a moment ago; try again in a few seconds");
         }
         // What the store cannot know: that the box is there. A menu takes letters and digits as keys
-        match self.input_box(session) {
-            BoxSeen::Ready => {}
-            BoxSeen::WithText => return refuse(BOX_WITH_TEXT),
-            BoxSeen::NotFound => return refuse(BOX_NOT_FOUND),
+        match (self.input_box(session), &refusal) {
+            (BoxSeen::Ready, _) => {}
+            // A hold the screen did not end keeps its own words
+            (_, Some(why)) => return refuse(why),
+            (BoxSeen::WithText, None) => return refuse(BOX_WITH_TEXT),
+            (BoxSeen::NotFound, None) => return refuse(BOX_NOT_FOUND),
         }
         // The line is the operator's from here; checked once more under the lock that sets it
-        let held = self.update(|s| match Self::place_refusal(s, session, now_ms()) {
-            Some(why) => Err(why),
-            None => {
-                let t = s.sessions.get_mut(session).ok_or(Cow::Borrowed("that session has ended or is gone"))?;
-                (t.draft, t.typed, t.held_told) = (true, now_ms(), false);
-                t.draft_generation = None;
-                t.placed = Some(placed);
-                Ok(())
+        let held = self.update(|s| {
+            // The stale hold as it was before the screen was read, or no place: a word since is a line begun
+            let unchanged = stale.is_some_and(|(typed, word)| {
+                s.sessions.get(session).is_some_and(|t| t.draft && t.typed == typed) && lock(&self.draft_words).get(session).copied().unwrap_or(0) == word
+            });
+            let why = if unchanged { Self::place_obstacle_with(s, session, now_ms(), false).map(Cow::Borrowed) } else { Self::place_refusal(s, session, now_ms()) };
+            if let Some(why) = why {
+                return Err(why);
             }
+            let t = s.sessions.get_mut(session).ok_or(Cow::Borrowed("that session has ended or is gone"))?;
+            if unchanged {
+                // The count's hold ends as `check_drafts` ends it; the placed line holds from here
+                clear_draft(t, now_ms());
+                lock(&self.draft_words).remove(session);
+                eprintln!("harness: a click on an empty box ended the stale hold of {session}");
+            }
+            (t.draft, t.typed, t.held_told) = (true, now_ms(), false);
+            t.draft_generation = None;
+            t.placed = Some(placed);
+            Ok(())
         });
         if let Err(why) = held {
             return refuse(&why);
@@ -6772,6 +6823,13 @@ impl Harness {
     }
 
     fn screen_lines(&self, id: &str, lines: usize) -> Option<String> {
+        #[cfg(test)]
+        {
+            let during = lock(&self.on_screen).take();
+            if let Some(during) = during {
+                during(self);
+            }
+        }
         #[cfg(test)]
         if let Some(text) = lock(&self.shown).get(id) {
             return Some(text.clone());
@@ -12649,7 +12707,8 @@ mod tests {
             ("not idle", Box::new(|s| s.sessions.get_mut("ex").unwrap().state = "unknown".into()), Box::new(|s| s.sessions.get_mut("ex").unwrap().state = "idle".into())),
             ("has not reported", Box::new(|s| s.sessions.get_mut("ex").unwrap().hooked = false), Box::new(|s| s.sessions.get_mut("ex").unwrap().hooked = true)),
             ("asks you something", Box::new(|s| s.sessions.get_mut("ex").unwrap().attention = Some(Attention { kind: "permission".into(), text: "Bash?".into(), since: 1, ..Attention::default() })), Box::new(|s| s.sessions.get_mut("ex").unwrap().attention = None)),
-            ("unsent line", Box::new(|s| s.sessions.get_mut("ex").unwrap().draft = true), Box::new(|s| s.sessions.get_mut("ex").unwrap().draft = false)),
+            // A line typed a moment ago (a stale one on an empty box: `a_click_ends_a_stale_hold_only_on_a_proven_empty_box`)
+            ("unsent line", Box::new(|s| { let t = s.sessions.get_mut("ex").unwrap(); (t.draft, t.typed) = (true, now_ms()); }), Box::new(|s| { let t = s.sessions.get_mut("ex").unwrap(); (t.draft, t.typed) = (false, 0); })),
             ("just cleared", Box::new(|s| s.sessions.get_mut("ex").unwrap().typed = now_ms()), Box::new(|s| s.sessions.get_mut("ex").unwrap().typed = 0)),
             ("typed into that session a moment ago", Box::new(|s| s.sessions.get_mut("ex").unwrap().injected = now_ms()), Box::new(|s| s.sessions.get_mut("ex").unwrap().injected = 0)),
             ("a task waits", Box::new(|s| { s.add_task_for_test("ex", "do it"); }), Box::new(|s| s.tasks.clear())),
@@ -12689,6 +12748,55 @@ mod tests {
         *lock(&harness.typed) = None;
         assert!(harness.cockpit_act(None, "lead", "pick", stamp, cockpit::Act::Choose(0)).is_err());
         assert!(!lock(&harness.store).sessions["lead"].draft);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_click_ends_a_stale_hold_only_on_a_proven_empty_box() {
+        // MCR-354: the app's count kept a hold whose Enter never reached the service (the pane dropped
+        // it after lost keys); the box was empty, and every click was refused until `check_drafts` came
+        let (dir, harness, stamp) = clickable("stale");
+        let click = || harness.cockpit_act(None, "lead", "word", stamp, cockpit::Act::Place);
+        let stale = |s: &mut Store| {
+            let t = s.sessions.get_mut("ex").unwrap();
+            (t.draft, t.typed, t.draft_generation, t.held_told) = (true, now_ms() - DRAFT_QUIET_MS - 1_000, Some(7), true);
+            t.attention = Some(Attention { kind: "assessment".into(), text: HELD_MARK.into(), since: 1, ..Attention::default() });
+        };
+        let unsent = |err: String| assert!(err.starts_with("Refused: an unsent line is in its input box. ") && err.contains("an Enter there ends the hold"), "{err}");
+        // A word from the app within the quiet time: a person may be typing, and the screen is not asked
+        harness.update(stale);
+        harness.control(&json!({"op": "operator_draft", "id": "ex", "draft": true})).unwrap();
+        unsent(click().unwrap_err());
+        lock(&harness.draft_words).insert("ex".into(), now_ms() - DRAFT_QUIET_MS - 1_000);
+        // Text in the box, or no box: the hold stays and keeps its own words
+        let rule = "\u{2500}".repeat(80);
+        for screen in [claude_idle_screen().replace("\n\u{276f}\n", "\n\u{276f} half a line\n"), format!("{rule}\n Do you want to proceed?\n \u{276f} 1. Yes\n   2. No\n"), String::new()] {
+            lock(&harness.shown).insert("ex".into(), screen);
+            unsent(click().unwrap_err());
+        }
+        lock(&harness.shown).insert("ex".into(), claude_idle_screen());
+        // Something else in the way: the hold is not ended for a click that would be refused anyway
+        harness.update(|s| s.post(Message { to: "ex".into(), text: "hello".into(), ..Message::default() }));
+        unsent(click().unwrap_err());
+        harness.update(|s| s.messages.clear());
+        // A word told while the screen is read is a line begun: refused, nothing typed
+        *lock(&harness.on_screen) = Some(Box::new(|h: &Harness| { h.control(&json!({"op": "operator_draft", "id": "ex", "draft": true})).unwrap(); }));
+        unsent(click().unwrap_err());
+        // An agent whose screen cannot prove an empty box keeps the hold
+        lock(&harness.draft_words).insert("ex".into(), now_ms() - DRAFT_QUIET_MS - 1_000);
+        harness.update(|s| s.sessions.get_mut("ex").unwrap().profile = "codex".into());
+        unsent(click().unwrap_err());
+        harness.update(|s| s.sessions.get_mut("ex").unwrap().profile = "claude".into());
+        assert!(typed_so_far(&harness).is_empty());
+        assert!(lock(&harness.store).sessions["ex"].draft);
+        // Quiet and an empty box on screen: the click ends the count's hold and places its line
+        assert_eq!(click().unwrap(), json!({"placed": "ex"}));
+        assert_eq!(typed_so_far(&harness), [("ex".to_string(), "\x1b[200~merge MCR-97\x1b[201~".to_string())]);
+        let t = lock(&harness.store).sessions["ex"].clone();
+        assert!(t.draft && t.placed.is_some() && t.draft_generation.is_none() && !t.held_told && t.attention.is_none(), "{t:?}");
+        assert!(!lock(&harness.draft_words).contains_key("ex"));
+        // The placed line is the operator's now: a second click is refused while it stands
+        assert!(click().unwrap_err().contains("an earlier click placed there"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
