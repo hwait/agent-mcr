@@ -6949,7 +6949,7 @@ impl Harness {
                 Err(e) => Err(e.clone()),
             };
             if let Some(reply) = protocol.dispatch_for(&AGENT, frame, call) {
-                if let Err(e) = writeln!(writer, "{reply}") {
+                if let Err(e) = ipc::write_line(&mut writer, &reply) {
                     break Err(e);
                 }
             }
@@ -6971,7 +6971,7 @@ impl Harness {
                 Ok(None) | Err(_) => return Ok(()),
             };
             if let Some(reply) = self.memory.handle(&bridge.caller(&who), &frame) {
-                writeln!(writer, "{reply}")?;
+                ipc::write_line(&mut writer, &reply)?;
             }
         }
     }
@@ -8127,7 +8127,7 @@ impl Harness {
             let unlisted = frame["method"] == "tools/list" && self.allows_terminal_write(&who, cli).is_err();
             if let Some(reply) = protocol.dispatch_for(&SUPERVISOR, frame, call) {
                 let reply = if unlisted { without_terminal_write(reply) } else { reply };
-                writeln!(writer, "{reply}")?;
+                ipc::write_line(&mut writer, &reply)?;
             }
         }
     }
@@ -8148,7 +8148,7 @@ impl Harness {
                 return Ok(());
             }
             let Ok(req) = serde_json::from_slice::<Value>(&line) else {
-                return writeln!(writer, "{}", json!({"error": "Invalid request"}));
+                return ipc::write_line(&mut writer, &json!({"error": "Invalid request"}));
             };
             if req["op"] == "supervise" {
                 return self.supervise(reader, writer, &peer, req["cli"] == true);
@@ -8179,7 +8179,7 @@ impl Harness {
                     )),
                 }
             };
-            writeln!(writer, "{}", reply.unwrap_or_else(|e| json!({ "error": e })))?;
+            ipc::write_line(&mut writer, &reply.unwrap_or_else(|e| json!({ "error": e })))?;
         }
     }
 }
@@ -8786,7 +8786,7 @@ fn bridge<R: Read + Send + 'static, W: Write + Send + 'static>(input: R, output:
 fn bridge_to(path: PathBuf, op: &'static str) -> impl Fn() -> Result<Stream, String> {
     move || {
         let mut stream = Stream::connect(&path).map_err(|e| format!("Harness service unavailable: {e}"))?;
-        writeln!(stream, "{}", json!({ "op": op })).map_err(|e| e.to_string())?;
+        ipc::write_line(&mut stream, &json!({ "op": op })).map_err(|e| e.to_string())?;
         Ok(stream)
     }
 }
@@ -8830,7 +8830,7 @@ pub fn tool_cli(dir: &Path, name: &str, arguments: Option<String>, supervisor: b
     let _ = stream.set_read_timeout(Some(Duration::from_secs(MAX_WAIT + 30)));
     let mut writer = stream.try_clone().map_err(|e| e.to_string())?;
     let mut reader = BufReader::new(stream);
-    let mut send = |v: Value| writeln!(writer, "{v}").map_err(|e| e.to_string());
+    let mut send = |v: Value| ipc::write_line(&mut writer, &v).map_err(|e| e.to_string());
     let mut receive = || -> Result<Value, String> {
         let mut line = String::new();
         reader.read_line(&mut line).map_err(|e| e.to_string())?;
@@ -8963,7 +8963,7 @@ pub fn hook_bridge(event: &str, argument: Option<String>) {
     let Some(mut stream) = connect_for_hook(Path::new(&path), HOOK_RETRY) else { return };
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    if writeln!(stream, "{}", json!({"op": "hook", "session": session, "event": event, "payload": payload})).is_ok() {
+    if ipc::write_line(&mut stream, &json!({"op": "hook", "session": session, "event": event, "payload": payload})).is_ok() {
         let _ = BufReader::new(stream).read_line(&mut String::new());
     }
 }
@@ -17376,6 +17376,35 @@ mod tests {
         assert!(answer.as_object().is_some_and(|o| o.len() == 1 && o.contains_key("stats")), "{answer}");
         assert!(crate::harness_perf::fixed_numbers_only(&answer["stats"]), "{answer}");
         assert_eq!(answer["stats"]["store"]["updates"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-337: the service's replies, written as one buffer, are on the
+    /// socket what `writeln!(writer, "{reply}")` sent: compact JSON and a newline.
+    #[cfg(unix)]
+    #[test]
+    fn the_services_replies_on_the_socket_are_the_bytes_writeln_sent() {
+        let dir = state_dir(None);
+        let harness = Arc::new(Harness::open(&dir));
+        harness.update(|_| ());
+        let (mut client, service) = Stream::pair().unwrap();
+        let serving = harness.clone();
+        std::thread::spawn(move || serving.handle(service, now_ms()));
+        let mut answers = BufReader::new(client.try_clone().unwrap());
+        for op in ["hello", "stats"] {
+            client.write_all(format!("{{\"op\":\"{op}\"}}\n").as_bytes()).unwrap();
+            let mut line = Vec::new();
+            answers.read_until(b'\n', &mut line).unwrap();
+            let answer: Value = serde_json::from_slice(&line).unwrap();
+            assert!(answer.is_object() && answer.get("error").is_none(), "{answer}");
+            assert_eq!(line, format!("{answer}\n").into_bytes(), "{op}");
+        }
+        // A line that is not JSON: the one error line, then the connection ends
+        client.write_all(b"not json\n").unwrap();
+        let mut rest = Vec::new();
+        answers.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, format!("{}\n", json!({"error": "Invalid request"})).into_bytes());
+        assert_eq!(rest, b"{\"error\":\"Invalid request\"}\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
