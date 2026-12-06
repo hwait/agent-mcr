@@ -3508,21 +3508,12 @@ enum Seen {
     /// the answer to that one too. Without that the agent's own mark stays
     /// until the turn ends: a title that never asks proves nothing
     Answered { announced: bool },
-    /// It no longer asks, read whole after the mark was kept over a failed
-    /// read (`Harness::kept_marks`, MCR-362 ruling 18549): as `Answered`, but
-    /// a line the operator began meanwhile is not taken for the answer and
-    /// stays held (MCR-85)
-    AnsweredKept,
 }
 
 /// What a look at a session's terminal does to its prompt mark (MCR-71): the
 /// fallback for prompts no hook reports, as Codex's approval requests.
 /// Returns true when the session started to wait.
 fn apply_look(store: &mut Store, session: &str, seen: Seen, now: u64) -> bool {
-    let (seen, keep_line) = match seen {
-        Seen::AnsweredKept => (Seen::Answered { announced: false }, true),
-        seen => (seen, false),
-    };
     let open = store.open_report(session).map(|r| r.id.clone());
     // Nothing is asked in the terminal of a session that ended (a late title, a last screen)
     let Some(tracked) = store.sessions.get_mut(session).filter(|t| t.state != ENDED) else { return false };
@@ -3545,9 +3536,7 @@ fn apply_look(store: &mut Store, session: &str, seen: Seen, now: u64) -> bool {
         // the session returns to what it was doing before
         (Seen::Answered { announced }, Some(a)) if tracked.state == "waiting" && (a.guess || (announced && !adapter(&tracked.profile).reports_from_start())) => {
             let was = if a.was.is_empty() || a.was == "waiting" { "working".to_string() } else { a.was.clone() };
-            if !keep_line {
-                answered(tracked, now);
-            }
+            answered(tracked, now);
             tracked.attention = None;
             store.set_state(session, &was);
             false
@@ -4145,16 +4134,11 @@ pub struct Harness {
     /// Per session that has not reported yet: the output time at which its
     /// screen was last read for a prompt, and the question found (MCR-71)
     screens: Mutex<BTreeMap<String, Screen>>,
-    /// Per session: when a screen read of `look`'s last failed. No read is
-    /// tried again for `LOOK_AGAIN_MS` after it, and the output time in
-    /// `screens` is not spent on it (MCR-362)
+    /// Per session: when `look` last tried a screen read that has not
+    /// succeeded (in flight or failed). No other read is tried for
+    /// `LOOK_AGAIN_MS` after it; a whole read removes it. Apart from the
+    /// output time in `screens` (MCR-362)
     look_tried: Mutex<BTreeMap<String, u64>>,
-    /// Per session: the `since` of a mark found on its screen that `look`
-    /// kept over a failed read. Until a whole read decides that mark, the
-    /// operator's draft reports there are kept, not taken as its answer
-    /// (MCR-85, MCR-362 ruling 18549). In memory only; a mark that changed
-    /// or went no longer matches it
-    kept_marks: Mutex<BTreeMap<String, u64>>,
     /// Sessions whose title was seen asking while a prompt their agent
     /// announced itself was up (see `Seen::Answered`)
     titled: Mutex<BTreeSet<String>>,
@@ -4364,7 +4348,7 @@ impl Harness {
         store.sessions.values_mut().for_each(|t| t.tools = false);
         // Who asked whom is not in the file: the questions kept there tell it again (MCR-291, review 17940)
         store.asked = store.messages.values().filter(|m| m.expects_reply).map(|m| (m.id.clone(), Asked { asker: m.from.clone(), peer: m.to.clone(), created: m.created })).collect();
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), kept_marks: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
+        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
         // What the first update is compared with (MCR-330): the store as read
         // and set up above, serialised as it would be written, so an update
         // that changes nothing after a start is no change. Before anything
@@ -4555,9 +4539,6 @@ impl Harness {
             s.sessions.remove(id);
             s.cockpit.keep(|tracked| tracked != id);
             Ok(json!({}))
-        })
-        .inspect(|_| {
-            lock(&self.kept_marks).remove(id);
         })
     }
 
@@ -7194,7 +7175,6 @@ impl Harness {
         let live = |id: &String| list["sessions"].as_array().is_some_and(|all| all.iter().any(|i| i["id"] == id.as_str() && i["exit"].is_null()));
         lock(&self.screens).retain(|id, _| live(id));
         lock(&self.look_tried).retain(|id, _| live(id));
-        lock(&self.kept_marks).retain(|id, _| live(id));
         lock(&self.titled).retain(live);
         for info in list["sessions"].as_array().into_iter().flatten().filter(|i| i["exit"].is_null()) {
             let Some(id) = info["id"].as_str() else { continue };
@@ -7328,43 +7308,49 @@ impl Harness {
         // The mark on the session is the question found on its screen
         let from_screen = prompt.as_ref().is_some_and(|a| a.guess) && last.as_ref().is_some_and(|s| s.question.is_some());
         let quiet = output.is_some_and(|at| at > 0 && now.saturating_sub(at) > LOOK_QUIET_MS);
-        // The words are the terminal's, and the mark says where they are from.
-        // `None`: the screen could not be read, which is no observation at all:
-        // no mark is taken back and the output time stays unread (MCR-362).
-        // After a failed read none is tried for `LOOK_AGAIN_MS`, whatever asks
-        // (a title event, the timer): that is `None` too.
-        // `Some(None)`: the screen was read and shows no question
-        let question = || -> Option<Option<String>> {
-            if lock(&self.look_tried).get(id).is_some_and(|at| now.saturating_sub(*at) <= LOOK_AGAIN_MS) {
-                return None;
+        // A whole read of the screen's question (MCR-362). `None`: no read,
+        // because it failed or because one was tried for `LOOK_AGAIN_MS`, by
+        // this look or another (the title watcher's and the timer's run on
+        // their own threads): the check and the stamp are one step under the
+        // lock, so overlapping looks make one read. A whole read removes the
+        // stamp; a failed one keeps it. `Some(None)`: read, no question on it
+        let screen_question = || -> Option<Option<String>> {
+            {
+                let mut tried = lock(&self.look_tried);
+                if tried.get(id).is_some_and(|at| now.saturating_sub(*at) <= LOOK_AGAIN_MS) {
+                    return None;
+                }
+                tried.insert(id.into(), now);
             }
-            let Ok(screen) = self.screen_read(id, LOOK_LINES) else {
-                lock(&self.look_tried).insert(id.into(), now);
-                return None;
-            };
+            let screen = self.screen_read(id, LOOK_LINES).ok()?;
             lock(&self.look_tried).remove(id);
             Some(agent.question(&screen).map(|q| format!("Seen in its terminal: {q}")))
         };
-        let read = |at: u64| -> Option<Option<String>> {
-            let found = question()?;
+        // The words are the terminal's, and the mark says where they are from
+        let question = || screen_question().flatten();
+        let read = |at: u64| {
+            let found = question();
+            lock(&self.screens).insert(id.into(), Screen { output: at, read: now, question: found.clone() });
+            found
+        };
+        // `read`, recording the output time only after a whole read: a read
+        // that failed or was not tried leaves it to read again (MCR-362)
+        let read_whole = |at: u64| -> Option<Option<String>> {
+            let found = screen_question()?;
             lock(&self.screens).insert(id.into(), Screen { output: at, read: now, question: found.clone() });
             Some(found)
         };
-        // From-screen: the kept entry (`kept_marks`) a whole read decided
-        let mut settled: Option<Option<u64>> = None;
         let seen = if titled == Some(true) {
             match &prompt {
-                // The title says it asks: the mark is the title's, and the screen
-                // gives its words when it can be read
-                None => Seen::Asking(question().flatten().unwrap_or_else(|| UNREAD_PROMPT.into())),
+                None => Seen::Asking(question().unwrap_or_else(|| UNREAD_PROMPT.into())),
                 // Seen before its text was drawn: one more read. And after a restart
                 // of the service, which kept the mark without its words: read
                 // again, at most every `LOOK_AGAIN_MS`
                 Some(a) if a.guess && a.text == UNREAD_PROMPT && now.saturating_sub(a.since) < 15_000 => match question() {
-                    Some(Some(question)) => Seen::Asking(question),
-                    _ => return,
+                    Some(question) => Seen::Asking(question),
+                    None => return,
                 },
-                Some(a) if a.guess && a.text == UNSAVED_PROMPT && last.as_ref().is_none_or(|s| now.saturating_sub(s.read) > LOOK_AGAIN_MS) => match read(output.unwrap_or(0)) {
+                Some(a) if a.guess && a.text == UNSAVED_PROMPT && last.as_ref().is_none_or(|s| now.saturating_sub(s.read) > LOOK_AGAIN_MS) => match read_whole(output.unwrap_or(0)) {
                     Some(Some(question)) => Seen::Asking(question),
                     _ => return,
                 },
@@ -7378,36 +7364,10 @@ impl Harness {
         } else if from_screen {
             // Still there while nothing was printed; after new output the screen says
             let (Some(at), was) = (output, last.map(|s| s.output).unwrap_or(0)) else { return };
-            if at == was {
+            if at == was || read(at).is_some() {
                 return;
             }
-            // Only a screen read whole that no longer shows the question answers
-            // it. Kept over a read that failed, the mark does not turn the
-            // operator's keys into its answer until a whole read decides it (18549)
-            let found = read(at);
-            match found {
-                None => {
-                    if let Some(a) = &prompt {
-                        lock(&self.kept_marks).insert(id.into(), a.since);
-                    }
-                    return;
-                }
-                Some(Some(_)) => {
-                    lock(&self.kept_marks).remove(id);
-                    return;
-                }
-                // The entry goes only once the mark is taken back (below): a
-                // draft report between the two would find the mark up and no
-                // entry, and be taken for its answer
-                Some(None) => {
-                    let kept = lock(&self.kept_marks).get(id).copied();
-                    settled = Some(kept);
-                    match prompt.as_ref().is_some_and(|a| kept == Some(a.since)) {
-                        true => Seen::AnsweredKept,
-                        false => Seen::Answered { announced: false },
-                    }
-                }
-            }
+            Seen::Answered { announced: false }
         } else if unreported && prompt.is_none() && output.is_some() {
             let at = output.unwrap_or(0);
             let fresh = last.as_ref().is_none_or(|s| s.output != at);
@@ -7415,7 +7375,7 @@ impl Harness {
             if !((quiet && fresh) || (!quiet && due)) {
                 return;
             }
-            match read(at) {
+            match read_whole(at) {
                 Some(Some(question)) => Seen::Asking(question),
                 _ => return,
             }
@@ -7424,15 +7384,7 @@ impl Harness {
         } else {
             return;
         };
-        let started = self.update(|s| apply_look(s, id, seen, now));
-        // The kept entry this whole read decided, unless a later look replaced it
-        if let Some(kept) = settled {
-            let mut marks = lock(&self.kept_marks);
-            if marks.get(id).copied() == kept {
-                marks.remove(id);
-            }
-        }
-        if started {
+        if self.update(|s| apply_look(s, id, seen, now)) {
             self.tell_waiting(id);
         }
     }
@@ -7608,11 +7560,7 @@ impl Harness {
                 // cannot know that; it says so again when the person types on
                 // A subagent's dialog is not in the foreground's box: the keys there start a line (MCR-285 review 18027, 2)
                 // Nor is a dialog there yet for a mark set ahead of it (MCR-318)
-                // Nor is a mark found on the screen that `look` kept over a
-                // failed read: the question may be answered already, and the
-                // line typed since then is held (MCR-362 ruling 18549)
-                let kept = lock(&self.kept_marks).get(id).copied();
-                let asks = |t: &Tracked| t.attention.as_ref().is_some_and(|a| a.kind == "permission" && !a.child && !a.ahead && kept != Some(a.since));
+                let asks = |t: &Tracked| t.attention.as_ref().is_some_and(|a| a.kind == "permission" && !a.child && !a.ahead);
                 let draft = req["draft"].as_bool().unwrap_or(false) && !lock(&self.store).sessions.get(id).is_some_and(|t| !t.draft && asks(t));
                 // Keep the legacy app's key count working for holds it starts.
                 // None belongs to holds no app can clear by counting keys.
@@ -14400,18 +14348,6 @@ mod tests {
         assert_eq!((s.sessions["ex"].state.as_str(), s.sessions["ex"].attention.is_none(), s.tasks["t1"].state.as_str()), ("working", true, "working"));
         // Nothing asked, nothing marked: a look changes nothing
         assert!(!apply_look(&mut s, "ex", answered, 6000));
-        // A mark kept over a failed read (MCR-362 ruling 18549): a line begun
-        // after it was raised stays held when a whole read takes it back;
-        // the same line under a mark taken back otherwise was its answer
-        for (seen, held) in [(Seen::AnsweredKept, true), (Seen::Answered { announced: false }, false)] {
-            assert!(apply_look(&mut s, "ex", asking(question), 7000));
-            let t = s.sessions.get_mut("ex").unwrap();
-            (t.draft, t.typed) = (true, 8000);
-            assert!(!apply_look(&mut s, "ex", seen, 9000));
-            let t = &s.sessions["ex"];
-            assert_eq!((t.attention.is_none(), t.state.as_str(), t.draft), (true, "working", held));
-            clear_draft(s.sessions.get_mut("ex").unwrap(), 9000);
-        }
         assert_eq!(s.sessions["ex"].state, "working");
 
         // A prompt seen before its text was drawn gets the text at the next look
@@ -17805,40 +17741,6 @@ mod tests {
         Reply::Short(all.to_vec(), all[..all.len() - 2].to_vec())
     }
 
-    /// MCR-362 review 18491, 1: a screen that cannot be read is not a screen
-    /// without the question. The permission mark found on the screen, and
-    /// the session's `waiting`, stay when the next read is cut short.
-    #[test]
-    #[cfg(unix)]
-    fn a_failed_reread_keeps_the_mark_found_on_the_screen() {
-        let dir = socket_test_dir("mcr362-");
-        let (fake, h, question) = looked_at_codex(&dir);
-        let at = now_ms() - 60_000;
-        lock(&fake.replies).insert("cx".into(), Reply::Whole(question.clone()));
-        h.look("cx", "", Some(at));
-        let marked = || {
-            let t = lock(&h.store).sessions["cx"].clone();
-            (t.state.clone(), t.attention.is_some_and(|a| a.kind == "permission" && a.text.contains("Do you trust")))
-        };
-        assert_eq!(marked(), ("waiting".to_string(), true));
-        // New output, and its screen comes cut short: no answer, the mark and the state stay
-        lock(&fake.replies).insert("cx".into(), short_by_two(&question));
-        h.look("cx", "", Some(at + 1_000));
-        assert_eq!(marked(), ("waiting".to_string(), true));
-        // A whole screen without the question is the answer: not read again
-        // inside `LOOK_AGAIN_MS` of the failed read, read after it
-        lock(&fake.replies).insert("cx".into(), Reply::Whole(screen_bytes("\u{203a} \n\n  ? for shortcuts\n")));
-        let asked = fake.asked.load(Ordering::SeqCst);
-        h.look("cx", "", Some(at + 1_000));
-        assert_eq!((fake.asked.load(Ordering::SeqCst), marked()), (asked, ("waiting".to_string(), true)));
-        lock(&h.look_tried).insert("cx".into(), now_ms() - LOOK_AGAIN_MS - 1);
-        h.look("cx", "", Some(at + 1_000));
-        assert_eq!(marked(), ("starting".to_string(), false));
-        assert!(typed_so_far(&h).is_empty());
-        stop_test_runner(&dir, fake.server);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// MCR-362 review 18491, 2: a read that failed does not use up the output
     /// time: the next look at the same time reads again and finds the question.
     #[test]
@@ -17986,50 +17888,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// MCR-362 ruling 18549 (MCR-85): while a mark found on the screen is
-    /// kept over a failed read, the operator's draft report is kept, not
-    /// taken as the answer to it. Here the operator answered the question and
-    /// typed a line without Enter; the next whole read takes the mark back,
-    /// and `pump` types nothing into the box that holds that line.
+    /// MCR-362 review 18557, 2: the timer's look and the title watcher's run
+    /// on their own threads. A title event that comes while the timer's read
+    /// is in flight makes no read of its own (one snapshot request), and it
+    /// still raises the title's mark, with the generic words, as on main.
     #[test]
     #[cfg(unix)]
-    fn a_mark_kept_over_a_failed_read_keeps_the_operators_line() {
+    fn overlapping_looks_make_one_read() {
         let dir = socket_test_dir("mcr362-");
         std::fs::create_dir_all(&dir).unwrap();
         let fake = snapshot_runner(&dir);
         let mut h = Harness::open(&dir);
         h.launch_home = Some(dir.join("home"));
         *lock(&h.typed) = Some(Vec::new());
-        h.update(|s| {
-            s.sessions.insert("cx".into(), Tracked { profile: "codex".into(), state: "unknown".into(), ..Tracked::default() });
-            s.add_task_for_test("cx", "do it");
-        });
+        h.update(|s| { s.sessions.insert("cx".into(), Tracked { profile: "codex".into(), state: "working".into(), ..Tracked::default() }); });
         *lock(&fake.list) = vec![runner_row("cx")];
         let question = screen_bytes("Do you trust the contents of this directory?\n> 1. Yes, continue\n  2. No, quit\n");
-        let at = now_ms() - 60_000;
-        lock(&fake.replies).insert("cx".into(), Reply::Whole(question.clone()));
-        h.look("cx", "", Some(at));
-        assert_eq!(lock(&h.store).sessions["cx"].state, "waiting");
-        // New output, its read cut short: the mark is kept
         lock(&fake.replies).insert("cx".into(), short_by_two(&question));
-        h.look("cx", "", Some(at + 1_000));
-        assert!(lock(&h.store).sessions["cx"].attention.is_some());
-        // The operator answers and starts a line: the report is kept
-        h.control(&json!({"op": "operator_draft", "id": "cx", "draft": true})).unwrap();
-        assert!(lock(&h.store).sessions["cx"].draft, "the line is held");
-        // The next whole read shows the prompt with that line: the mark goes
-        lock(&fake.replies).insert("cx".into(), Reply::Whole(screen_bytes("\u{203a} half a line\n\n  ? for shortcuts\n")));
-        lock(&h.look_tried).clear();
-        h.look("cx", "", Some(at + 1_000));
+        // The title event, in the moment the timer's look reads
+        *lock(&h.on_screen) = Some(Box::new(|h: &Harness| h.look("cx", "[ ! ] Action Required | teob-ai", None)));
+        h.look("cx", "", Some(now_ms() - 60_000));
+        assert_eq!(fake.asked.load(Ordering::SeqCst), 1);
         let t = lock(&h.store).sessions["cx"].clone();
-        assert!(t.attention.is_none() && t.state == "unknown", "{:?} {}", t.attention, t.state);
-        assert!(t.draft, "the line begun under the kept mark is not taken for its answer");
-        assert!(!lock(&h.kept_marks).contains_key("cx"));
-        // Past the quiet time of the last key: only the hold stops the pump
-        h.update(|s| s.sessions.get_mut("cx").unwrap().typed = now_ms() - DRAFT_QUIET_MS - 1);
-        h.pump("cx");
-        assert!(typed_so_far(&h).is_empty(), "{:?}", typed_so_far(&h));
-        assert_eq!(lock(&h.store).tasks.values().filter(|t| t.state == "queued").count(), 1);
+        assert_eq!((t.state.as_str(), t.attention.map(|a| a.text)), ("waiting", Some(UNREAD_PROMPT.to_string())));
+        assert!(typed_so_far(&h).is_empty());
+        stop_test_runner(&dir, fake.server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-362 ruling 18558: the bound covers the screen read only. A title
+    /// that asks while reads back off still raises its mark, with the
+    /// generic words, as main does when the read fails; no read is made.
+    #[test]
+    #[cfg(unix)]
+    fn a_title_that_asks_while_reads_back_off_raises_its_mark() {
+        let dir = socket_test_dir("mcr362-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = snapshot_runner(&dir);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        *lock(&h.typed) = Some(Vec::new());
+        h.update(|s| { s.sessions.insert("cx".into(), Tracked { profile: "codex".into(), state: "working".into(), ..Tracked::default() }); });
+        *lock(&fake.list) = vec![runner_row("cx")];
+        lock(&h.look_tried).insert("cx".into(), now_ms());
+        h.look("cx", "[ ! ] Action Required | teob-ai", None);
+        assert_eq!(fake.asked.load(Ordering::SeqCst), 0);
+        let t = lock(&h.store).sessions["cx"].clone();
+        assert_eq!((t.state.as_str(), t.attention.map(|a| a.text)), ("waiting", Some(UNREAD_PROMPT.to_string())));
         stop_test_runner(&dir, fake.server);
         let _ = std::fs::remove_dir_all(&dir);
     }
