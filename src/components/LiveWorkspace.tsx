@@ -239,13 +239,16 @@ function useOnScreen(ref: React.RefObject<HTMLElement | null>, watching: boolean
   return shown;
 }
 
-/** A session pane's body: the terminal attaches only while the body is on screen with some size. */
-function PaneBody({ watching, terminal, children }: { watching: boolean; terminal: () => React.ReactNode; children?: React.ReactNode }) {
+/**
+ * A session pane's body: the terminal attaches only while the body is on screen with some size.
+ * The panes beside it are told the same, so they read nothing while it is clipped (review 18379).
+ */
+function PaneBody({ watching, terminal, children }: { watching: boolean; terminal: () => React.ReactNode; children: (onScreen: boolean) => React.ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
   const onScreen = useOnScreen(ref, watching);
   return <div className="hs-pane-body" ref={ref}>
     {watching && onScreen && terminal()}
-    {children}
+    {children(watching && onScreen)}
   </div>;
 }
 
@@ -1436,9 +1439,11 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                       const selectedPane = selected === h.id && focusedItem?.kind === 'session' && focusedItem.id === h.id;
                       return <TerminalPane key={h.id} id={h.id} name={sessionLabel(h)} active={active} focusOnMount={selectedPane && !(cardKeeps && isSupervisor(h))} onQuit={() => quit(h)} isSession={isSession} onSession={follow} needs={needsOf(h.id)} onNeed={followNeed} focusAt={selectedPane && linked?.id === h.id ? linked.at : undefined} onFocused={() => setLinked(l => l?.id === h.id ? null : l)}/>;
                     }}>
-                      {!parked && stats && isFocused && <SessionStats session={h} active={active}/>}
-                      {!parked && side === 'changes' && isFocused && <ChangesPane session={h} active={active}/>}
-                      {!parked && side === 'documents' && isFocused && <DocumentsPane folder={h.cwd} active={active}/>}
+                      {onScreen => <>
+                        {!parked && stats && isFocused && <SessionStats session={h} active={active} onScreen={onScreen}/>}
+                        {!parked && side === 'changes' && isFocused && <ChangesPane session={h} active={active}/>}
+                        {!parked && side === 'documents' && isFocused && <DocumentsPane folder={h.cwd} active={active}/>}
+                      </>}
                     </PaneBody>
                   </>
                 );
