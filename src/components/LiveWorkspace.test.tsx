@@ -915,6 +915,47 @@ describe('Live workspace', () => {
     expect(localStorage.getItem('hs-dirs')).toBe('[]');
   });
 
+  it('offers plan mode in the New agent dialog for a harness that plans first, on unless turned off (MCR-318)', async () => {
+    let controller: LiveControllerContext | undefined;
+    pluginRegistry.register(createPlugin({ id: 'mcr-318-dialog', name: 'Dialog', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
+    try {
+      vi.mocked(harnessApi.list).mockResolvedValue([]);
+      const status = await vi.mocked(harnessApi.status)();
+      vi.mocked(harnessApi.status).mockResolvedValue({ ...status, profiles: status.profiles.map(p => p.id === 'claude' ? { ...p, planFirst: true, command: 'claude --permission-mode acceptEdits' } : p) });
+      vi.mocked(harnessApi.spawn).mockResolvedValue({ ...running, cwd: '/Users/me/new' });
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={['/Users/me/new']}/>)); await flush();
+      const inDialog = (text: string) => [...document.querySelectorAll('button')].find(b => b.textContent?.trim() === text) as HTMLButtonElement;
+      const check = () => [...document.querySelectorAll('label')].find(l => l.textContent === 'Start in plan mode')?.querySelector('input') as HTMLInputElement | undefined;
+      const open = async () => { await act(async () => controller!.sidebarState!.openNewAgentInDir('/Users/me/new')); await flush(); };
+      await open();
+      expect(check()?.checked).toBe(true);
+      // The harness's own tooltip names the line the start will be, for the one that plans first only
+      const tip = (label: string) => ([...document.querySelectorAll('[role="radio"]')].find(b => b.textContent === label) as HTMLButtonElement).title;
+      const codexTip = tip('Codex');
+      expect(tip('Claude')).toBe('claude --permission-mode plan');
+      expect(codexTip).not.toContain('plan');
+      await act(async () => inDialog('Start Claude Code').click()); await flush();
+      expect(harnessApi.spawn).toHaveBeenLastCalledWith('claude', '/Users/me/new', 120, 32, undefined, undefined, true);
+      // Turned off, the session starts as it did before
+      await open();
+      await act(async () => check()!.click());
+      expect([tip('Claude'), tip('Codex')]).toEqual(['claude --permission-mode acceptEdits', codexTip]);
+      await act(async () => inDialog('Start Claude Code').click()); await flush();
+      expect(harnessApi.spawn).toHaveBeenLastCalledWith('claude', '/Users/me/new', 120, 32, undefined, undefined, false);
+      // That was for the one session: the next dialog offers it on again
+      await open();
+      expect(check()?.checked).toBe(true);
+      await act(async () => inDialog('Start Claude Code').click()); await flush();
+      expect(harnessApi.spawn).toHaveBeenLastCalledWith('claude', '/Users/me/new', 120, 32, undefined, undefined, true);
+      // A harness without it is not asked, and nothing is sent for it
+      await open();
+      await act(async () => ([...document.querySelectorAll('[role="radio"]')].find(b => b.textContent === 'Codex') as HTMLButtonElement).click());
+      expect(check()).toBeUndefined();
+      await act(async () => inDialog('Start Codex').click()); await flush();
+      expect(harnessApi.spawn).toHaveBeenLastCalledWith('codex', '/Users/me/new', 120, 32);
+    } finally { pluginRegistry.unregister('mcr-318-dialog'); }
+  });
+
   it.each(['claude', 'codex', 'antigravity', 'pi', 'opencode', 'shell'])('adds a project folder and starts %s inside it', async profile => {
     vi.mocked(harnessApi.list).mockResolvedValue([]);
     vi.mocked(harnessApi.spawn).mockResolvedValue({ ...running, cwd: '/Users/me/new' });
@@ -1730,5 +1771,21 @@ describe('a missing agent (MCR-281)', () => {
     vi.mocked(harnessApi.install).mockResolvedValue(installer);
     await act(async () => byText('Install for me').click()); await flush();
     expect(harnessApi.install).toHaveBeenCalledWith('claude-native', '/Users/me', 120, 32);
+  });
+
+  it('starts again after such an end in plan mode or not, as the ended session was started (MCR-318)', async () => {
+    for (const planning of [true, false]) {
+      vi.mocked(harnessApi.spawn).mockClear();
+      vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: false, check: without });
+      const ended = { ...running, harness: { ...running.harness!, ...(planning ? { planning } : {}) }, exit: { code: 127, signal: null, at: 900 }, missingAgent: 'claude' };
+      vi.mocked(harnessApi.list).mockResolvedValue([running]);
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+      await act(async () => rows().find(r => r.textContent?.includes('Fixing tests'))!.querySelector('button')!.click()); await flush();
+      vi.mocked(harnessApi.list).mockResolvedValue([ended]);
+      await focus();
+      await act(async () => byText('Start anyway').click()); await flush();
+      expect(harnessApi.spawn).toHaveBeenLastCalledWith('claude', '/work/repo', 120, 32, undefined, undefined, planning);
+      await act(async () => root.render(<></>));
+    }
   });
 });
