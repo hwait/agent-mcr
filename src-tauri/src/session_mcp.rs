@@ -327,7 +327,7 @@ impl Service {
                     Ok(None) => break,
                     Err(e) if e.starts_with("Invalid JSON:") => {
                         let reply = json!({"jsonrpc":"2.0","id":Value::Null,"error":{"code":-32700,"message":"Parse error"}});
-                        if writeln!(writer, "{reply}").is_err() {
+                        if crate::ipc::write_line(&mut writer, &reply).is_err() {
                             break;
                         }
                         continue;
@@ -338,7 +338,7 @@ impl Service {
                 if let Some(reply) =
                     protocol.dispatch(v, |name, args| self.call(&index, &client, name, args))
                 {
-                    if writeln!(writer, "{reply}").is_err() || writer.flush().is_err() {
+                    if crate::ipc::write_line(&mut writer, &reply).is_err() || writer.flush().is_err() {
                         break;
                     }
                 }
