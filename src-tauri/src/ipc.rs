@@ -11,7 +11,10 @@ pub use uds_windows::{UnixListener as Listener, UnixStream as Stream};
 /// (MCR-337). `writeln!(w, "{value}")` gives the same bytes, but `Display`
 /// for a `Value` writes each key, quote and escaped piece on its own, and on
 /// an unbuffered socket each of those is a system call: a runner `list`
-/// reply was thousands. Every JSON line sent on a socket or pipe goes here.
+/// reply was thousands. Every JSON line built from a `Value` and sent on
+/// a socket or pipe goes here. Lines already held as bytes (the stdio MCP
+/// bridges' forwarded and replayed lines, `harness::bridge`'s own JSON-RPC
+/// failure replies) are sent with one `write_all` of those bytes instead.
 pub fn write_line<W: std::io::Write + ?Sized>(w: &mut W, value: &serde_json::Value) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(value).map_err(std::io::Error::other)?;
     line.push(b'\n');
