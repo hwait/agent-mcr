@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const MAX_LINE: u64 = 16 * 1024 * 1024;
 const MAX_EVENTS: usize = 300;
@@ -407,6 +407,15 @@ struct Indexed {
     /// The event tail and parser maps are in the persisted checkpoint.
     #[serde(skip)]
     parked: bool,
+    /// Changes whenever a walk changed what this file's row shows, never
+    /// otherwise: the Journal's stamps compare it instead of hashing the
+    /// summary (MCR-332).
+    #[serde(skip)]
+    revision: u64,
+    /// What the row showed when its revision was last decided
+    /// (`Indexed::shown`); 0 before the first read in this process.
+    #[serde(skip)]
+    shown_hash: u64,
 }
 impl Indexed {
     fn new(path: &Path, provider: &str) -> Self {
@@ -462,6 +471,8 @@ impl Indexed {
             reset: false,
             dirty: false,
             parked: false,
+            revision: 0,
+            shown_hash: 0,
         }
     }
     /// Adds the positive increments of a response's usage over what was
@@ -932,6 +943,17 @@ impl Indexed {
             _ => {}
         }
     }
+    /// A hash of what the item's row shows: its session without the event
+    /// tail. A function of what `read` stored only, with no clock and no
+    /// other input (MCR-332).
+    fn shown(&mut self) -> u64 {
+        use std::hash::Hasher;
+        let events = std::mem::take(&mut self.session.events);
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        hash.write(&serde_json::to_vec(&self.session).unwrap_or_default());
+        self.session.events = events;
+        hash.finish()
+    }
     fn park(&mut self) {
         self.session.events = VecDeque::new();
         self.session.pending_events = Vec::new();
@@ -940,11 +962,14 @@ impl Indexed {
         self.parked = true;
     }
 
-    fn read(&mut self, path: &Path, db: Option<&mut Database>) -> Result<u64, String> {
+    /// `counted` gets the metadata calls made, the file opened and the
+    /// checkpoint reloaded (MCR-332).
+    fn read(&mut self, path: &Path, db: Option<&mut Database>, counted: &mut ScanCounters) -> Result<u64, String> {
         if self.parser_version != PARSER_VERSION {
             *self = Self::new(path, &self.session.provider);
             self.reset = true;
         }
+        counted.stats += 1;
         if fs::symlink_metadata(path)
             .map_err(|e| e.to_string())?
             .file_type()
@@ -953,6 +978,9 @@ impl Indexed {
             return Err("Transcript replaced by a symlink".into());
         }
         let mut file = open_transcript(path)?;
+        // The open, the `fstat` inside it and the one below
+        counted.opens += 1;
+        counted.stats += 2;
         let meta = file.metadata().map_err(|e| e.to_string())?;
         let modified = meta
             .modified()
@@ -996,6 +1024,7 @@ impl Indexed {
             let rows = db.rows("SELECT checkpoint FROM files WHERE path=?1", &[path.to_string_lossy().as_ref()])?;
             let checkpoint = rows.first().ok_or("Missing checkpoint")?;
             *self = serde_json::from_str(&checkpoint[0]).map_err(|e| format!("Read index checkpoint: {e}"))?;
+            counted.reloads += 1;
         }
         self.identity = identity;
         self.modified = modified;
@@ -1189,6 +1218,10 @@ fn value_text(v: &Value) -> String {
         v.to_string()
     }
 }
+/// How long a complete walk of the transcript folders answers the scans
+/// after it (MCR-332): the Journal, the Live list, the stats pane and the
+/// analysis scanner each ask for a walk on their own timers.
+pub const SCAN_REUSE: Duration = Duration::from_millis(1500);
 #[derive(Default)]
 pub struct Index {
     files: HashMap<PathBuf, Indexed>,
@@ -1198,6 +1231,54 @@ pub struct Index {
     pub generation: u64,
     pub last_scan: u64,
     pub scan_errors: usize,
+    /// How long a complete walk answers later scans; zero walks at every
+    /// scan. The app's index uses `SCAN_REUSE` (`Index::shared`).
+    pub reuse: Duration,
+    walked: Option<Walked>,
+    revisions: u64,
+    counters: ScanCounters,
+    /// The app's index: it publishes its counters (`published`).
+    shared: bool,
+    /// Tells this opening of the index from any other, in this process or
+    /// another: the generation saved lags the one in memory, so a reopened
+    /// index can reach a generation again (MCR-332).
+    opening: String,
+    /// Tests: called after reading this transcript, before its save.
+    #[cfg(test)]
+    pub(crate) after_read: Option<(PathBuf, Box<dyn Fn() + Send>)>,
+}
+/// The last walk, when it was complete (no error, nothing pending): the
+/// scans within `reuse` of it answer from it (MCR-332).
+struct Walked {
+    at: Instant,
+    /// The home it walked: another home walks.
+    home: PathBuf,
+    scanned: usize,
+}
+/// The index's own work since the app started (MCR-332), counted where the
+/// index does it: scans and walks, the scans that reused a walk, metadata
+/// calls (`lstat`/`fstat`) and transcripts opened, checkpoints reloaded from
+/// and saved to SQLite. Not counted: the `metadata` of the pending check,
+/// and an open whose own `fstat` check failed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanCounters {
+    pub scans: u64,
+    pub walks: u64,
+    pub reused: u64,
+    pub stats: u64,
+    pub opens: u64,
+    pub reloads: u64,
+    pub checkpoints: u64,
+    pub bytes_read: u64,
+    pub walk_micros: u64,
+}
+/// The app index's counters after its last scan, for `app_counters`: the
+/// lock is held only to copy them, never with another (MCR-332).
+static PUBLISHED: std::sync::Mutex<Option<ScanCounters>> = std::sync::Mutex::new(None);
+/// The app index's counters, if it has scanned.
+pub fn published() -> Option<ScanCounters> {
+    *PUBLISHED.lock().unwrap_or_else(|e| e.into_inner())
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1211,6 +1292,9 @@ pub struct Snapshot {
     pub restored_files: usize,
     pub bytes_read: u64,
     pub current_directory: String,
+    /// Each session's row revision, in the order of `sessions` (MCR-332).
+    #[serde(skip)]
+    pub revisions: Vec<u64>,
 }
 /// Lists the transcripts below `root`. Whatever could not be listed (a
 /// folder, an entry, an entry's type) is an error, so the scan prunes
@@ -1306,13 +1390,19 @@ impl Index {
             let mut indexed: Indexed =
                 serde_json::from_str(&row[1]).map_err(|e| format!("Read index checkpoint: {e}"))?;
             indexed.parked = true;
+            self.revisions += 1;
+            indexed.revision = self.revisions;
             restored.insert(PathBuf::from(&row[0]), indexed);
         }
+        self.walked = None;
         self.generation = db.rows("SELECT generation FROM analysis_meta WHERE id=1", &[])?[0][0]
             .parse()
             .map_err(|e: std::num::ParseIntError| e.to_string())?;
         self.restored_files = restored.len();
         self.files = restored;
+        static OPENINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        self.opening = format!("{}:{now}:{}", std::process::id(), OPENINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         self.database_path = Some(path.into());
         self.database = Some(db);
         Ok(())
@@ -1323,8 +1413,22 @@ impl Index {
         }
         self.generation += 1;
         self.files.clear();
+        self.walked = None;
         self.restored_files = 0;
         Ok(())
+    }
+    /// The app's index: scans within `SCAN_REUSE` of a complete walk reuse
+    /// it, and it publishes its counters (MCR-332).
+    pub fn shared() -> Self {
+        Self { reuse: SCAN_REUSE, shared: true, ..Self::default() }
+    }
+    #[cfg(test)]
+    pub fn counters(&self) -> ScanCounters {
+        self.counters
+    }
+    /// This opening of the index; analysis cursors are bound to it.
+    pub fn opening(&self) -> &str {
+        &self.opening
     }
     fn checkpoint(&mut self, path: &Path) -> Result<(), String> {
         let item = self.files.get_mut(path).ok_or("Missing checkpoint")?;
@@ -1335,10 +1439,12 @@ impl Index {
                 let json=serde_json::to_string(item).map_err(|e|e.to_string())?;
                 db.execute("INSERT INTO files(path,checkpoint) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET checkpoint=excluded.checkpoint",&[key.as_ref(),&json])?;
                 for event in &item.session.pending_events {db.execute("INSERT OR REPLACE INTO events(path,seq,body) VALUES(?1,?2,?3)",&[key.as_ref(),&event.seq.to_string(),&serde_json::to_string(event).map_err(|e|e.to_string())?])?;}
-                db.batch("UPDATE analysis_meta SET generation=generation+1 WHERE id=1")?;
+                // The generation in memory, which the walk also moves (MCR-332)
+                db.execute("UPDATE analysis_meta SET generation=?1 WHERE id=1",&[&(self.generation + 1).to_string()])?;
                 Ok(())
             })?;
             item.park();
+            self.counters.checkpoints += 1;
         } else {
             item.session.pending_events.clear();
         }
@@ -1460,6 +1566,14 @@ impl Index {
     /// `scan`, with only the sessions `keep` takes summarised into the
     /// snapshot: the index is brought up to date all the same (MCR-139).
     pub fn scan_where(&mut self, home: &Path, workspace: Option<&Path>, keep: impl Fn(&Session) -> bool) -> Snapshot {
+        self.counters.scans += 1;
+        // Within `reuse` of a complete walk of this home: no transcript is
+        // opened or asked, nothing is pruned (MCR-332)
+        if let Some(walked) = self.walked.as_ref().filter(|w| w.at.elapsed() < self.reuse && w.home == home) {
+            let scanned = walked.scanned;
+            self.counters.reused += 1;
+            return self.summarise(home, workspace, keep, Vec::new(), scanned, 0, 0);
+        }
         let mut errors = vec![];
         let mut paths = vec![];
         let began = std::time::Instant::now();
@@ -1491,6 +1605,7 @@ impl Index {
                     continue;
                 }
                 let modified = path.metadata().ok().and_then(|m| m.modified().ok());
+                self.counters.stats += 1;
                 discovered.push((path, provider, modified));
             }
         }
@@ -1498,10 +1613,19 @@ impl Index {
         let mut pending_files = 0;
         let mut bytes_read = 0;
         for (path, provider, _) in discovered {
+            // A transcript found moves the generation before it is read:
+            // queries list it already (MCR-332)
+            if !self.files.contains_key(&path) {
+                self.revisions += 1;
+                self.generation += 1;
+            }
             let item = self
                 .files
                 .entry(path.clone())
                 .or_insert_with(|| Indexed::new(&path, provider));
+            if item.revision == 0 {
+                item.revision = self.revisions;
+            }
             if began.elapsed() < std::time::Duration::from_millis(750) {
                 let old = (
                     item.offset,
@@ -1509,9 +1633,18 @@ impl Index {
                     item.observed_size,
                     item.caught_up,
                 );
-                match item.read(&path, self.database.as_mut()) {
+                // `read` may replace the item (a reset, or its checkpoint
+                // reloaded), which holds no revision
+                let (revision, shown) = (item.revision, item.shown_hash);
+                match item.read(&path, self.database.as_mut(), &mut self.counters) {
                     Ok(bytes) => bytes_read += bytes,
                     Err(e) => errors.push(format!("{}: {e}", path.display())),
+                }
+                #[cfg(test)]
+                if let Some((hooked, hook)) = &self.after_read {
+                    if *hooked == path {
+                        hook();
+                    }
                 }
                 let changed =
                     old != (
@@ -1523,6 +1656,18 @@ impl Index {
                 if changed {
                     item.dirty = true;
                 }
+                // A new revision, and a new generation, only when what the row
+                // shows changed. Unchanged figures mean an unchanged row: what
+                // it shows is a function of what `read` stored (MCR-332)
+                let now = if changed { item.shown() } else { shown };
+                if now != shown {
+                    self.revisions += 1;
+                    item.revision = self.revisions;
+                    self.generation += 1;
+                } else {
+                    item.revision = revision;
+                }
+                item.shown_hash = now;
                 if item.dirty {
                     if let Err(e) = self.checkpoint(&path) {
                         errors.push(format!("Persist {}: {e}", path.display()));
@@ -1564,6 +1709,32 @@ impl Index {
                 self.generation += 1;
             }
         }
+        self.last_scan = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        self.scan_errors = errors.len();
+        self.counters.walks += 1;
+        self.counters.bytes_read += bytes_read;
+        self.counters.walk_micros += began.elapsed().as_micros() as u64;
+        self.walked = (errors.is_empty() && pending_files == 0).then(|| Walked { at: began, home: home.to_path_buf(), scanned: paths.len() });
+        self.summarise(home, workspace, keep, errors, paths.len(), pending_files, bytes_read)
+    }
+
+    /// The snapshot of what the index holds, `keep`'s sessions only, for a
+    /// walk or for a scan that reuses one: the end of `scan_where` before
+    /// MCR-332. Its time is the walk's (`last_scan`).
+    #[allow(clippy::too_many_arguments)]
+    fn summarise(
+        &mut self,
+        home: &Path,
+        workspace: Option<&Path>,
+        keep: impl Fn(&Session) -> bool,
+        errors: Vec<String>,
+        scanned: usize,
+        pending_files: usize,
+        bytes_read: u64,
+    ) -> Snapshot {
+        if self.shared {
+            *PUBLISHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.counters);
+        }
         let mut sessions: Vec<_> = self
             .files
             .values()
@@ -1580,15 +1751,14 @@ impl Index {
                 if s.status == "working" && age > 120_000 {
                     s.status = "stale".into();
                 }
-                s
+                (s, i.revision)
             })
             .collect();
-        sessions.sort_by(|a, b| b.modified.cmp(&a.modified)
+        sessions.sort_by(|(a, _), (b, _)| b.modified.cmp(&a.modified)
             .then_with(|| a.provider.cmp(&b.provider))
             .then_with(|| a.id.cmp(&b.id))
             .then_with(|| a.source.cmp(&b.source)));
-        self.last_scan = chrono::Utc::now().timestamp_millis().max(0) as u64;
-        self.scan_errors = errors.len();
+        let (sessions, revisions): (Vec<_>, Vec<_>) = sessions.into_iter().unzip();
         Snapshot {
             sessions,
             errors,
@@ -1605,8 +1775,9 @@ impl Index {
                 .to_string_lossy()
                 .into(),
             pending_files,
-            scanned_files: paths.len(),
-            indexed_at: chrono::Utc::now().timestamp_millis().max(0) as u64,
+            scanned_files: scanned,
+            indexed_at: self.last_scan,
+            revisions,
         }
     }
 }
@@ -2214,19 +2385,19 @@ mod tests {
         ));
         fs::write(&path, b"{\"type\":\"user\"").unwrap();
         let mut i = Indexed::new(&path, "claude");
-        i.read(&path, None).unwrap();
+        i.read(&path, None, &mut ScanCounters::default()).unwrap();
         assert_eq!(i.offset, 0);
         fs::write(
             &path,
             b"{\"type\":\"user\",\"message\":{\"content\":\"CORE-123 hello\"}}\n",
         )
         .unwrap();
-        i.read(&path, None).unwrap();
-        i.read(&path, None).unwrap();
+        i.read(&path, None, &mut ScanCounters::default()).unwrap();
+        i.read(&path, None, &mut ScanCounters::default()).unwrap();
         assert_eq!(i.session.event_count, 1);
         assert!(i.session.tickets.contains("CORE-123"));
         fs::write(&path, b"{}\n").unwrap();
-        i.read(&path, None).unwrap();
+        i.read(&path, None, &mut ScanCounters::default()).unwrap();
         assert_eq!(i.session.event_count, 0);
         fs::remove_file(path).unwrap();
     }
@@ -2245,7 +2416,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut index = Indexed::new(&pipe, "claude");
-            let _ = tx.send((index.read(&pipe, None).is_err(), events_before(&pipe, "claude", 1).is_err()));
+            let _ = tx.send((index.read(&pipe, None, &mut ScanCounters::default()).is_err(), events_before(&pipe, "claude", 1).is_err()));
         });
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the index waited on a pipe"), (true, true));
     }
@@ -2290,6 +2461,502 @@ mod tests {
         assert!(gone.errors.is_empty(), "{:?}", gone.errors);
         assert!(gone.sessions.is_empty());
         drop(reopened);
+        fs::remove_dir_all(home).unwrap();
+    }
+    fn claude_usage(id: &str, input: u64) -> Value {
+        json!({"type":"assistant","message":{"id":id,"model":"opus","usage":{"input_tokens":input,"output_tokens":1},"content":[{"type":"text","text":format!("reply {id}")}]}})
+    }
+    /// Within the window of a complete walk a scan opens and asks nothing,
+    /// answers with that walk's rows and time, and prunes nothing (MCR-332).
+    #[test]
+    fn a_second_scan_inside_the_window_opens_no_file() {
+        let (home, path, cache) = persistent_fixture("reuse");
+        let other = home.join(".claude/projects/other/session-2.jsonl");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        for p in [&path, &other] {
+            append(p, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s","message":{"content":"first"}}));
+        }
+        let mut index = Index::shared();
+        // A window no scheduling delay closes
+        let window = Duration::from_secs(3600);
+        index.reuse = window;
+        index.open_cache(&cache).unwrap();
+        let first = index.scan(&home, None);
+        assert_eq!(first.sessions.len(), 2);
+        // Per transcript: the walk's metadata; read's lstat, open, the fstat
+        // in `open_transcript` and its own
+        let after_first = index.counters();
+        assert_eq!((after_first.walks, after_first.opens, after_first.stats), (1, 2, 8));
+        append(&path, json!({"type":"user","message":{"content":"second"}}));
+        // Inside the window: no walk, no metadata call, no file opened, and
+        // the rows are those of the walk, by every caller, with its time
+        std::thread::sleep(Duration::from_millis(5));
+        let reused = index.scan(&home, None);
+        assert_eq!(reused.indexed_at, first.indexed_at, "the walk's time");
+        let picked = index.scan_where(&home, None, |s| s.source == path.to_string_lossy());
+        let now = index.counters();
+        assert_eq!((now.scans, now.walks, now.opens, now.stats, now.reused), (3, 1, 2, 8, 2));
+        assert_eq!(reused.scanned_files, 2);
+        assert_eq!(reused.bytes_read, 0);
+        assert_eq!(picked.sessions.len(), 1);
+        assert_eq!(reused.revisions, first.revisions);
+        assert!(reused.sessions.iter().all(|s| s.event_count == 1));
+        // A walk opens every transcript, as on main; the grown one is read,
+        // reloaded from its checkpoint, saved and parked
+        index.reuse = Duration::ZERO;
+        let before = index.counters();
+        let next = index.scan(&home, None);
+        let now = index.counters();
+        assert_eq!((now.opens - before.opens, now.stats - before.stats), (2, 8));
+        assert_eq!((now.reloads - before.reloads, now.checkpoints - before.checkpoints), (1, 1));
+        assert!(index.files[&path].parked);
+        let grown = next.sessions.iter().position(|s| s.source == path.to_string_lossy()).unwrap();
+        assert_eq!(next.sessions[grown].event_count, 2);
+        assert_ne!(next.revisions[grown], first.revisions[first.sessions.iter().position(|s| s.source == path.to_string_lossy()).unwrap()]);
+        // Nothing changed: the same revisions
+        let quiet = index.scan(&home, None);
+        assert_eq!(quiet.revisions, next.revisions);
+        // The reuse path never prunes: a deleted file stays until a walk
+        index.reuse = window;
+        fs::remove_file(&other).unwrap();
+        assert_eq!(index.scan(&home, None).sessions.len(), 2);
+        index.reuse = Duration::ZERO;
+        assert_eq!(index.scan(&home, None).sessions.len(), 1);
+        drop(index);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// Only a complete walk of the same home is reused: one that left a
+    /// transcript pending or had an error is not, so the Journal's retry
+    /// while ingestion is pending walks and gets the rows, as on main
+    /// (MCR-332).
+    #[test]
+    fn only_a_complete_walk_of_the_same_home_is_reused() {
+        let (home, first, _) = persistent_fixture("complete");
+        let second = home.join(".claude/projects/other/second.jsonl");
+        fs::create_dir_all(second.parent().unwrap()).unwrap();
+        append(&second, json!({"type":"user","cwd":home.join("repo"),"sessionId":"b","message":{"content":"one"}}));
+        let older = std::time::SystemTime::now() - Duration::from_secs(60);
+        fs::File::options().append(true).open(&second).unwrap().set_modified(older).unwrap();
+        append(&first, json!({"type":"user","cwd":home.join("repo"),"sessionId":"a","message":{"content":"one"}}));
+        let mut index = Index::shared();
+        index.reuse = Duration::from_secs(3600);
+        // The first transcript's read spends main's 750 ms: the second, new,
+        // is not read and is pending
+        index.after_read = Some((first.clone(), Box::new(|| std::thread::sleep(Duration::from_millis(800)))));
+        let partial = index.scan(&home, None);
+        index.after_read = None;
+        assert_eq!((partial.pending_files, partial.sessions.len()), (1, 1));
+        // The retry, inside the window, walks and gets both rows
+        let retry = index.scan(&home, None);
+        assert_eq!(index.counters().walks, 2);
+        assert_eq!((retry.pending_files, retry.sessions.len()), (0, 2));
+        // Complete: reused
+        index.scan(&home, None);
+        assert_eq!((index.counters().walks, index.counters().reused), (2, 1));
+        // Another home walks, and answers with its own sessions
+        let (other, transcript, _) = persistent_fixture("complete-other");
+        append(&transcript, json!({"type":"user","cwd":other.join("repo"),"sessionId":"c","message":{"content":"one"}}));
+        let elsewhere = index.scan(&other, None);
+        assert_eq!(index.counters().walks, 3);
+        assert_eq!(elsewhere.sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["c"]);
+        // A walk with an error is not reused
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            append(&transcript, json!({"type":"user","message":{"content":"two"}}));
+            fs::set_permissions(&transcript, fs::Permissions::from_mode(0o000)).unwrap();
+            // Past the window of the complete walk before it
+            let window = std::mem::replace(&mut index.reuse, Duration::ZERO);
+            let failed = index.scan(&other, None);
+            index.reuse = window;
+            fs::set_permissions(&transcript, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(failed.errors.len(), 1, "{:?}", failed.errors);
+            let walks = index.counters().walks;
+            let next = index.scan(&other, None);
+            assert_eq!(index.counters().walks, walks + 1);
+            assert!(next.errors.is_empty(), "{:?}", next.errors);
+        }
+        fs::remove_dir_all(other).unwrap();
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// A transcript that grows after its read, before its save, is pending,
+    /// as on main (its metadata after the save): the walk is not reused, and
+    /// the retry gets the new event (MCR-332).
+    #[test]
+    fn growth_during_a_save_is_pending() {
+        let (home, path, cache) = persistent_fixture("grows");
+        append(&path, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"one"}}));
+        let mut index = Index::shared();
+        index.reuse = Duration::from_secs(3600);
+        index.open_cache(&cache).unwrap();
+        index.scan(&home, None);
+        // Past the window of that complete walk
+        index.walked = None;
+        append(&path, json!({"type":"user","message":{"content":"two"}}));
+        let grown = path.clone();
+        index.after_read = Some((path.clone(), Box::new(move || append(&grown, json!({"type":"user","message":{"content":"three"}})))));
+        let walks = index.counters().walks;
+        let scan = index.scan(&home, None);
+        index.after_read = None;
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        assert_eq!(scan.sessions[0].event_count, 2);
+        assert_eq!(scan.pending_files, 1);
+        // The retry, inside the window, walks and gets the third event
+        let retry = index.scan(&home, None);
+        assert_eq!(index.counters().walks, walks + 2);
+        assert_eq!((retry.sessions[0].event_count, retry.pending_files), (3, 0));
+        assert_eq!(index.cached_events("claude", "s1", 10).unwrap().unwrap().len(), 3);
+        drop(index);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// A transcript replaced by a copy with the same content and time keeps
+    /// its revision (the Journal resends nothing, as main's row hash), while
+    /// the generation moves: its stored history is replaced (MCR-332).
+    #[test]
+    fn a_replacement_with_the_same_content_keeps_the_revision() {
+        let (home, path, cache) = persistent_fixture("copy");
+        append(&path, json!({"type":"user","timestamp":"2026-01-01T00:00:00Z","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"the same"}}));
+        let mut index = Index::default();
+        index.open_cache(&cache).unwrap();
+        let first = drain(&mut index, &home);
+        let generation = index.generation;
+        let copy = path.with_extension("copy");
+        fs::copy(&path, &copy).unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::File::options().append(true).open(&copy).unwrap().set_modified(modified).unwrap();
+        fs::rename(&copy, &path).unwrap();
+        let replaced = index.scan(&home, None);
+        assert!(replaced.errors.is_empty(), "{:?}", replaced.errors);
+        assert!(!index.files[&path].dirty && !index.files[&path].reset, "read and saved");
+        assert_eq!(serde_json::to_value(&replaced.sessions).unwrap(), serde_json::to_value(&first.sessions).unwrap());
+        assert_eq!(replaced.revisions, first.revisions);
+        assert!(index.generation > generation);
+        drop(index);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// The counters count what happened: no save without a database, and
+    /// no open (nor `fstat`) for a transcript that could not be opened
+    /// (MCR-332).
+    #[cfg(unix)]
+    #[test]
+    fn counters_count_only_what_happened() {
+        use std::os::unix::fs::PermissionsExt;
+        let (home, path, _) = persistent_fixture("counted");
+        append(&path, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"one"}}));
+        let mut index = Index::default();
+        let first = index.scan(&home, None);
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
+        let c = index.counters();
+        // The walk's metadata; read's lstat, open and two fstats
+        assert_eq!((c.opens, c.stats, c.checkpoints), (1, 4, 0));
+        append(&path, json!({"type":"user","message":{"content":"two"}}));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let refused = index.scan(&home, None);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(refused.errors.len(), 1, "{:?}", refused.errors);
+        let d = index.counters();
+        // The walk's metadata and read's lstat; the open failed
+        assert_eq!((d.opens - c.opens, d.stats - c.stats), (0, 2));
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// A transcript whose save failed is saved by the next walk, though its
+    /// file did not change, as on main (it stays dirty).
+    #[test]
+    fn a_save_that_failed_is_made_by_the_next_walk() {
+        let (home, path, cache) = persistent_fixture("retry");
+        append(&path, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"one"}}));
+        let mut index = Index::default();
+        index.open_cache(&cache).unwrap();
+        drain(&mut index, &home);
+        index.database.as_mut().unwrap().batch("CREATE TRIGGER no_update BEFORE UPDATE ON files BEGIN SELECT RAISE(ABORT,'rejected'); END;").unwrap();
+        append(&path, json!({"type":"user","message":{"content":"two"}}));
+        let refused = index.scan(&home, None);
+        assert!(refused.errors.iter().any(|e| e.starts_with("Persist")), "{:?}", refused.errors);
+        assert!(index.files[&path].dirty);
+        assert_eq!(refused.sessions[0].event_count, 2, "shown, not saved");
+        index.database.as_mut().unwrap().batch("DROP TRIGGER no_update;").unwrap();
+        let before = index.counters();
+        let saved = index.scan(&home, None);
+        assert!(saved.errors.is_empty(), "{:?}", saved.errors);
+        let after = index.counters();
+        assert_eq!((after.opens - before.opens, after.checkpoints - before.checkpoints), (1, 1));
+        assert!(!index.files[&path].dirty && index.files[&path].parked);
+        assert_eq!(saved.pending_files, 0);
+        drop(index);
+        let mut reopened = Index::default();
+        reopened.open_cache(&cache).unwrap();
+        assert_eq!(reopened.files[&path].session.event_count, 2);
+        assert_eq!(reopened.cached_events("claude", "s1", 10).unwrap().unwrap().len(), 2);
+        drop(reopened);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// A row gets a new revision for what it shows: not for a record the
+    /// parser skips, and once for a reset, not again while its save is
+    /// refused and retried. Every save moves the generation, as on main,
+    /// and the walk moves it when the row changes (MCR-332).
+    #[test]
+    fn only_what_a_row_shows_moves_its_revision() {
+        use std::io::Write;
+        let (home, path, cache) = persistent_fixture("shown");
+        append(&path, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"first"}}));
+        let mut index = Index::default();
+        index.open_cache(&cache).unwrap();
+        let first = drain(&mut index, &home);
+        let generation = index.generation;
+        // A record the parser skips, with the time kept
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "{}", json!({"type":"progress","data":{"message":"working"}})).unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+        let skipped = index.scan(&home, None);
+        assert!(skipped.errors.is_empty(), "{:?}", skipped.errors);
+        assert_eq!(index.files[&path].observed_size, fs::metadata(&path).unwrap().len(), "read");
+        assert_eq!(serde_json::to_value(&skipped.sessions).unwrap(), serde_json::to_value(&first.sessions).unwrap());
+        assert_eq!(skipped.revisions, first.revisions);
+        assert_eq!(index.generation, generation + 1, "its save, as on main");
+        // A reset whose save SQLite refuses: one new revision
+        index.database.as_mut().unwrap().batch("CREATE TRIGGER no_insert BEFORE INSERT ON files BEGIN SELECT RAISE(ABORT,'rejected'); END;
+            CREATE TRIGGER no_update BEFORE UPDATE ON files BEGIN SELECT RAISE(ABORT,'rejected'); END;").unwrap();
+        let replacement = path.with_extension("new");
+        fs::write(&replacement, format!("{}\n", json!({"type":"user","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"replaced"}}))).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        let reset = index.scan(&home, None);
+        assert!(reset.errors.iter().any(|e| e.contains("rejected")), "{:?}", reset.errors);
+        assert_ne!(reset.revisions, first.revisions);
+        assert!(index.generation > generation);
+        let generation = index.generation;
+        // Retried and refused again, then saved: the row is the same
+        let retried = index.scan(&home, None);
+        assert!(retried.errors.iter().any(|e| e.contains("rejected")), "{:?}", retried.errors);
+        assert_eq!(retried.revisions, reset.revisions);
+        assert_eq!(index.generation, generation);
+        index.database.as_mut().unwrap().batch("DROP TRIGGER no_insert; DROP TRIGGER no_update;").unwrap();
+        let saved = index.scan(&home, None);
+        assert!(saved.errors.is_empty(), "{:?}", saved.errors);
+        assert!(!index.files[&path].dirty && !index.files[&path].reset);
+        assert_eq!(saved.revisions, reset.revisions);
+        assert_eq!(index.generation, generation + 1, "the save");
+        assert_eq!(index.cached_events("claude", "s1", 10).unwrap().unwrap().iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["replaced"]);
+        drop(index);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// A record the parser takes that changes nothing the row shows (the
+    /// same record again) keeps the revision; its save moves the generation,
+    /// as on main (MCR-332).
+    #[test]
+    fn a_record_that_changes_nothing_keeps_the_revision() {
+        let (home, path, cache) = persistent_fixture("same");
+        let record = json!({"type":"user","timestamp":"2026-01-01T00:00:00Z","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"the same words"}});
+        append(&path, record.clone());
+        let mut index = Index::default();
+        index.open_cache(&cache).unwrap();
+        let first = drain(&mut index, &home);
+        let generation = index.generation;
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        append(&path, record);
+        fs::File::options().append(true).open(&path).unwrap().set_modified(modified).unwrap();
+        let again = index.scan(&home, None);
+        assert_eq!(index.files[&path].observed_size, fs::metadata(&path).unwrap().len(), "read");
+        assert_eq!(serde_json::to_value(&again.sessions).unwrap(), serde_json::to_value(&first.sessions).unwrap());
+        assert_eq!(again.revisions, first.revisions);
+        assert_eq!(index.generation, generation + 1);
+        drop(index);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// Bytes of an unfinished record with the time kept change no row: the
+    /// revision stays; their save moves the generation, as on main (MCR-332).
+    #[test]
+    fn an_unfinished_append_keeps_the_revision() {
+        use std::io::Write;
+        let (home, path, cache) = persistent_fixture("unfinished");
+        append(&path, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"done"}}));
+        let mut index = Index::default();
+        index.open_cache(&cache).unwrap();
+        let first = drain(&mut index, &home);
+        let generation = index.generation;
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"{\"type\":\"user\",").unwrap();
+        file.set_modified(modified).unwrap();
+        let partial = index.scan(&home, None);
+        assert_eq!(partial.revisions, first.revisions);
+        assert_eq!(index.generation, generation + 1);
+        file.write_all(b"\"message\":{\"content\":\"more\"}}\n").unwrap();
+        drop(file);
+        let finished = index.scan(&home, None);
+        assert_ne!(finished.revisions, first.revisions);
+        assert!(index.generation > generation);
+        assert_eq!(finished.sessions[0].event_count, first.sessions[0].event_count + 1, "{:?}", index.detail("claude", "s1").unwrap().unwrap().events.iter().map(|e| (e.seq, e.kind.clone(), e.text.clone())).collect::<Vec<_>>());
+        drop(index);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// The index file of 0.2.3 opens, and what this build writes is what
+    /// 0.2.3 reads: no schema change, the same checkpoint keys (MCR-332).
+    #[test]
+    fn an_older_index_file_still_opens() {
+        let (home, path, cache) = persistent_fixture("older");
+        append(&path, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"from 0.2.3"}}));
+        let line = fs::metadata(&path).unwrap().len();
+        // As 0.2.3 (v0.2.3, sessions.rs:1045-1056) made it, with its checkpoint of that line
+        let mut reading = Indexed::new(&path, "claude");
+        reading.read(&path, None, &mut ScanCounters::default()).unwrap();
+        let mut old = serde_json::to_value(&reading).unwrap();
+        old["session"]["events"] = json!([]);
+        fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        {
+            let mut db = Database::open(&cache, false, false).unwrap();
+            db.batch("PRAGMA journal_mode=WAL;
+                CREATE TABLE files(path TEXT PRIMARY KEY, checkpoint TEXT NOT NULL);
+                CREATE TABLE events(path TEXT NOT NULL REFERENCES files(path) ON DELETE CASCADE, seq INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(path,seq));
+                CREATE TABLE analysis_meta(id INTEGER PRIMARY KEY, generation INTEGER NOT NULL);
+                INSERT INTO analysis_meta VALUES(1,41);
+                PRAGMA user_version=1;").unwrap();
+            db.execute("INSERT INTO files(path,checkpoint) VALUES(?1,?2)", &[path.to_string_lossy().as_ref(), &old.to_string()]).unwrap();
+        }
+        let mut index = Index::shared();
+        index.open_cache(&cache).unwrap();
+        assert_eq!(index.generation, 41);
+        assert_eq!(index.files[&path].offset, line);
+        append(&path, claude_usage("m1", 4));
+        let shown = index.scan(&home, None);
+        assert!(shown.errors.is_empty(), "{:?}", shown.errors);
+        assert_eq!(shown.sessions[0].usage.input, 4);
+        assert_eq!(shown.sessions[0].event_count, 2);
+        let db = index.database.as_mut().unwrap();
+        assert_eq!(db.rows("PRAGMA user_version", &[]).unwrap()[0][0], "1");
+        let tables = db.rows("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name", &[]).unwrap();
+        assert_eq!(tables.concat(), ["analysis_meta", "events", "files"]);
+        let written: Value = serde_json::from_str(&db.rows("SELECT checkpoint FROM files", &[]).unwrap()[0][0]).unwrap();
+        let mut keys: Vec<_> = written.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        // The fields of 0.2.3's Indexed that it saves
+        assert_eq!(keys, ["calls", "caught_up", "cumulative", "has_records", "identity", "modified", "observed_size", "offset", "parser_version", "prefix_hash", "records", "session", "tail_hash"]);
+        drop(index);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// Event reads only read SQLite, as on main: none waits for another
+    /// writer under the grant and index locks, and revocation is not held
+    /// up (MCR-332).
+    #[test]
+    fn event_reads_do_not_wait_for_a_writer() {
+        use crate::session_analysis::Grant;
+        use crate::session_mcp::Service;
+        use std::sync::{Arc, Mutex};
+        const BOUND: Duration = Duration::from_millis(250);
+        let (home, path, cache) = persistent_fixture("writer");
+        append(&path, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"start"}}));
+        let mut index = Index::default();
+        index.open_cache(&cache).unwrap();
+        drain(&mut index, &home);
+        append(&path, claude_usage("m1", 1));
+        index.scan(&home, None);
+        append(&path, json!({"type":"assistant","message":{"id":"m2","model":"opus","content":[{"type":"tool_use","id":"t1","name":"memory","input":{"note":"x"}}]}}));
+        append(&path, claude_usage("m3", 1));
+        index.scan(&home, None);
+        assert!(!index.files[&path].dirty, "saved by the walk that read it");
+        let count = index.files[&path].session.event_count;
+        let mut other = Database::open(&cache, false, false).unwrap();
+        other.batch("BEGIN IMMEDIATE").unwrap();
+        let began = Instant::now();
+        let events = index.analysis_events("claude", "s1", 0, 100).unwrap();
+        let recent = index.cached_events("claude", "s1", count).unwrap().unwrap();
+        let memory = index.memory_events("claude", "s1").unwrap();
+        assert!(began.elapsed() < BOUND, "{:?}", began.elapsed());
+        assert_eq!(events.iter().map(|e| e.seq).collect::<Vec<_>>(), (1..=count).collect::<Vec<_>>());
+        assert_eq!(recent.iter().map(|e| e.seq).collect::<Vec<_>>(), (1..=count).collect::<Vec<_>>());
+        assert_eq!(events.last().unwrap().text, "reply m3");
+        assert_eq!(memory.len(), 1);
+        // An MCP client reading that session while the grant is revoked
+        let index = Arc::new(Mutex::new(index));
+        let service = Arc::new(Service::default());
+        *service.grant.lock().unwrap() = Grant { enabled: true, excerpts: true, ..Grant::default() };
+        let began = Instant::now();
+        service.call(&index, "test", "get_session", json!({"session":"claude:s1"})).unwrap();
+        assert!(began.elapsed() < BOUND, "{:?}", began.elapsed());
+        let (answering, answered_once) = std::sync::mpsc::channel();
+        let reader = {
+            let (service, index) = (service.clone(), index.clone());
+            std::thread::spawn(move || {
+                let mut answered = 0;
+                while service.call(&index, "test", "get_session", json!({"session":"claude:s1"})).is_ok() {
+                    answered += 1;
+                    let _ = answering.send(());
+                }
+                answered
+            })
+        };
+        // Revoked while the reader is answering
+        answered_once.recv().unwrap();
+        let began = Instant::now();
+        service.revoke();
+        assert!(began.elapsed() < BOUND, "{:?}", began.elapsed());
+        assert!(reader.join().unwrap() > 0);
+        other.batch("ROLLBACK").unwrap();
+        drop(other);
+        drop(index);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// A save that failed stops no other save: the next transcript read in
+    /// the walk is saved too, as on main.
+    #[test]
+    fn a_save_that_failed_stops_no_other() {
+        let (home, first, cache) = persistent_fixture("other");
+        let second = home.join(".claude/projects/other/second.jsonl");
+        fs::create_dir_all(second.parent().unwrap()).unwrap();
+        append(&first, json!({"type":"user","cwd":home.join("repo"),"sessionId":"a","message":{"content":"one"}}));
+        append(&second, json!({"type":"user","cwd":home.join("repo"),"sessionId":"b","message":{"content":"one"}}));
+        let mut index = Index::default();
+        index.open_cache(&cache).unwrap();
+        drain(&mut index, &home);
+        let refused = first.to_string_lossy().to_string();
+        index.database.as_mut().unwrap().batch(&format!("CREATE TRIGGER no_update BEFORE UPDATE ON files WHEN NEW.path='{refused}' BEGIN SELECT RAISE(ABORT,'rejected'); END;")).unwrap();
+        // The refused one is newer, so it is read and saved first
+        append(&second, json!({"type":"user","message":{"content":"two"}}));
+        let older = std::time::SystemTime::now() - Duration::from_secs(60);
+        fs::File::options().append(true).open(&second).unwrap().set_modified(older).unwrap();
+        append(&first, json!({"type":"user","message":{"content":"two"}}));
+        let scan = index.scan(&home, None);
+        assert_eq!(scan.errors.len(), 1, "{:?}", scan.errors);
+        assert!(scan.errors[0].contains(&refused), "{:?}", scan.errors);
+        assert!(!index.files[&second].dirty, "saved");
+        assert_eq!(index.cached_events("claude", "b", 10).unwrap().unwrap().len(), 2);
+        drop(index);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// A walk with a read error prunes nothing, as on main: under a held
+    /// writer it begins no deletion, so it does not wait.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_error_prunes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let (home, path, cache) = persistent_fixture("unreadable");
+        let gone = home.join(".claude/projects/other/gone.jsonl");
+        fs::create_dir_all(gone.parent().unwrap()).unwrap();
+        append(&path, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"one"}}));
+        append(&gone, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s2","message":{"content":"one"}}));
+        let mut index = Index::default();
+        index.open_cache(&cache).unwrap();
+        drain(&mut index, &home);
+        fs::remove_file(&gone).unwrap();
+        append(&path, json!({"type":"user","message":{"content":"two"}}));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let mut other = Database::open(&cache, false, false).unwrap();
+        other.batch("BEGIN IMMEDIATE").unwrap();
+        let began = Instant::now();
+        let scan = index.scan(&home, None);
+        let took = began.elapsed();
+        other.batch("ROLLBACK").unwrap();
+        drop(other);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(scan.errors.len(), 1, "{:?}", scan.errors);
+        assert!(scan.errors[0].contains("ermission"), "{:?}", scan.errors);
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        assert!(index.files.contains_key(&gone), "pruned nothing");
+        let next = index.scan(&home, None);
+        assert!(next.errors.is_empty(), "{:?}", next.errors);
+        assert!(!index.files.contains_key(&gone));
+        drop(index);
         fs::remove_dir_all(home).unwrap();
     }
 }

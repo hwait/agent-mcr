@@ -5,7 +5,7 @@
 //!
 //! Each part of the answer is one entry of `parts`. A part another module
 //! keeps is one more entry there: the sessions index's scan counts (MCR-332)
-//! go into the `index` slot, which answers null until then.
+//! are the `index` part, null until the app's index has scanned.
 
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -101,16 +101,14 @@ fn parts() -> Vec<(&'static str, Value)> {
     vec![
         ("liveList", LIVE_LIST.read()),
         ("attach", ATTACH.read()),
-        // MCR-332: the sessions index's scan counts, from its getter in sessions.rs,
-        // as `part(&index.counters())`
-        ("index", Value::Null),
+        // MCR-332: the app index's scan counts as it published them after its
+        // last scan; the index lock is not taken
+        ("index", crate::sessions::published().map_or(Value::Null, |c| part(&c))),
     ]
 }
 
 /// A part kept as a struct of plain numbers (`Serialize`, as MCR-332's
-/// `ScanCounters`): its fields as they serialise; null if it cannot. Unused
-/// outside tests until MCR-332 fills the `index` slot.
-#[allow(dead_code)]
+/// `ScanCounters`): its fields as they serialise; null if it cannot.
 pub fn part(counts: &impl serde::Serialize) -> Value {
     serde_json::to_value(counts).unwrap_or(Value::Null)
 }
@@ -119,7 +117,9 @@ fn answer(parts: Vec<(&'static str, Value)>) -> Value {
     Value::Object(parts.into_iter().map(|(k, v)| (k.to_string(), v)).collect::<Map<_, _>>())
 }
 
-/// The app process's counters as they are now. Reads atomics only: no service call, no lock.
+/// The app process's counters as they are now. Reads atomics and the index's
+/// published copy (a lock held only to copy it): no service call, never the
+/// index lock.
 #[tauri::command]
 pub fn app_counters() -> Value {
     answer(parts())
@@ -196,13 +196,25 @@ mod tests {
         assert!(all["index"].as_object().unwrap().values().all(Value::is_u64));
     }
 
+    /// After the app's index scanned, the `index` part is its counters
+    /// (MCR-332). The home has no transcript folders: nothing is created.
+    #[test]
+    fn the_index_part_is_the_app_index_counters() {
+        let home = std::env::temp_dir().join(format!("agent-mcr-app-counters-{}", std::process::id()));
+        crate::sessions::Index::shared().scan(&home, None);
+        let index = &app_counters()["index"];
+        assert!(index["scans"].as_u64().is_some_and(|n| n >= 1), "{index}");
+        assert!(index.as_object().unwrap().values().all(Value::is_u64));
+    }
+
     #[test]
     fn the_answer_has_one_key_per_part_and_a_slot_for_the_index() {
         let all = app_counters();
         let mut keys: Vec<_> = all.as_object().unwrap().keys().cloned().collect();
         keys.sort();
         assert_eq!(keys, ["attach", "index", "liveList"]);
-        assert!(all["index"].is_null());
+        // Null until the app's index scanned; tests in parallel may have scanned one
+        assert!(all["index"].is_null() || all["index"].as_object().unwrap().values().all(Value::is_u64));
         assert_eq!(answer(vec![("a", json!(1)), ("b", json!({"n": 2}))]), json!({"a": 1, "b": {"n": 2}}));
     }
 }
