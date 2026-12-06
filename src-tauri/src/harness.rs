@@ -5106,15 +5106,17 @@ impl Harness {
         if own && !self.own_conversation_shown(session) {
             return Err(UNPROVEN_LINE.into());
         }
-        // Agents always turn it on, and their old output may have left the scrollback
+        // Agents always turn it on, and their old output may have left the
+        // scrollback. Any other program says so on its screen: without a
+        // whole screen nothing is typed (MCR-362), not even unbracketed
         let agent = lock(&self.store).sessions.get(session).is_some_and(|t| adapter(&t.profile).is_agent());
+        let bracketed = agent || wants_bracketed_paste(&self.snapshot(session)?);
         // The prompt that follows is the harness's own, not the operator's answer
         self.update(|s| {
             if let Some(t) = s.sessions.get_mut(session) {
                 t.injected = now_ms();
             }
         });
-        let bracketed = agent || self.snapshot(session).is_ok_and(|bytes| wants_bracketed_paste(&bytes));
         let writes = submit_writes(text, bracketed);
         let enter = writes.len() - 1;
         let mut armed = None;
@@ -7012,6 +7014,11 @@ impl Harness {
 
     /// A session's scrollback from the runner, counted (MCR-330).
     fn snapshot(&self, id: &str) -> Result<Vec<u8>, String> {
+        // A test's screen stands in for the runner's here too, as in `screen_lines`
+        #[cfg(test)]
+        if let Some(text) = lock(&self.shown).get(id) {
+            return Ok(text.clone().into_bytes());
+        }
         let bytes = runner::snapshot(&runner_socket(&self.dir), id)?;
         self.perf.screen_read(bytes.len());
         Ok(bytes)
@@ -16537,6 +16544,215 @@ mod tests {
             assert_eq!(returned, Some(true));
             assert!(!finished_before, "the update had not finished before the site table was released");
         });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// How a fake runner answers a snapshot (MCR-362).
+    #[cfg(unix)]
+    #[derive(Clone)]
+    enum Reply {
+        /// The header announces these bytes and all of them follow
+        Whole(Vec<u8>),
+        /// The header announces the first, only the second follows, then a clean end
+        Short(Vec<u8>, Vec<u8>),
+        /// The header announces the first, the second follows (more than announced)
+        Over(Vec<u8>, Vec<u8>),
+        /// A header without a length, then the bytes
+        Unsized(Vec<u8>),
+    }
+
+    /// A fake runner for MCR-362: `list` gives the test's rows, `snapshot`
+    /// answers as the test says, `write` is never expected (tests record writes).
+    #[cfg(unix)]
+    struct SnapshotRunner {
+        list: Arc<Mutex<Vec<Value>>>,
+        replies: Arc<Mutex<BTreeMap<String, Reply>>>,
+        server: std::thread::JoinHandle<()>,
+    }
+
+    #[cfg(unix)]
+    fn snapshot_runner(dir: &Path) -> SnapshotRunner {
+        let listener = Listener::bind(dir.join("runner.sock")).unwrap();
+        let list = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let replies = Arc::new(Mutex::new(BTreeMap::<String, Reply>::new()));
+        let (l, r) = (list.clone(), replies.clone());
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let out = match req["op"].as_str().unwrap() {
+                    "stop-test" => break,
+                    "hello" => json!({"protocol": runner::PROTOCOL}),
+                    "list" => json!({"sessions": lock(&l).clone()}),
+                    "snapshot" => {
+                        let reply = lock(&r).get(req["id"].as_str().unwrap()).cloned().unwrap_or(Reply::Whole(Vec::new()));
+                        let (header, sent) = match reply {
+                            Reply::Whole(b) => (json!({"ok": true, "len": b.len()}), b),
+                            Reply::Short(all, part) | Reply::Over(all, part) => (json!({"ok": true, "len": all.len()}), part),
+                            Reply::Unsized(b) => (json!({"ok": true}), b),
+                        };
+                        writeln!(stream, "{header}").unwrap();
+                        stream.write_all(&sent).unwrap();
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        continue;
+                    }
+                    other => panic!("unexpected runner call {other}"),
+                };
+                writeln!(stream, "{out}").unwrap();
+            }
+        });
+        SnapshotRunner { list, replies, server }
+    }
+
+    #[cfg(unix)]
+    fn runner_row(id: &str) -> Value {
+        json!({"id": id, "pid": null, "argv": [], "cwd": "/", "started": 1, "cols": 100, "rows": 30, "title": "", "lastOutput": 1, "exit": null, "meta": {}})
+    }
+
+    /// Terminal bytes of a screen: what an agent's output would be.
+    #[cfg(unix)]
+    fn screen_bytes(screen: &str) -> Vec<u8> {
+        screen.replace('\n', "\r\n").into_bytes()
+    }
+
+    /// A drawn screen (`first`), then the screen cleared and `then` drawn: a
+    /// prefix of these bytes shows `first`, the whole shows `then`.
+    #[cfg(unix)]
+    fn redrawn(first: &str, then: &str) -> (Vec<u8>, Vec<u8>) {
+        let prefix = screen_bytes(first);
+        let mut all = prefix.clone();
+        all.extend_from_slice(b"\x1b[2J\x1b[H");
+        all.extend_from_slice(&screen_bytes(then));
+        (all, prefix)
+    }
+
+    /// MCR-362: a snapshot is the bytes its header announced, all of them and
+    /// no more, or an error. A reply without a length is an error too: every
+    /// runner since the first sends one.
+    #[test]
+    #[cfg(unix)]
+    fn a_snapshot_is_the_announced_bytes_or_an_error() {
+        let dir = socket_test_dir("mcr362-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = snapshot_runner(&dir);
+        let socket = dir.join("runner.sock");
+        let all = b"line one\r\nline two\r\n".to_vec();
+        let set = |reply: Reply| { lock(&fake.replies).insert("s".into(), reply); };
+        set(Reply::Whole(all.clone()));
+        assert_eq!(runner::snapshot(&socket, "s").unwrap(), all);
+        set(Reply::Whole(Vec::new()));
+        assert_eq!(runner::snapshot(&socket, "s").unwrap(), Vec::<u8>::new());
+        set(Reply::Short(all.clone(), all[..9].to_vec()));
+        assert!(runner::snapshot(&socket, "s").unwrap_err().contains("9 bytes where it announced 20"));
+        set(Reply::Short(all.clone(), Vec::new()));
+        assert!(runner::snapshot(&socket, "s").is_err());
+        set(Reply::Over(all.clone(), [all.clone(), b"more".to_vec()].concat()));
+        assert!(runner::snapshot(&socket, "s").unwrap_err().contains("21 bytes where it announced 20"));
+        set(Reply::Unsized(all));
+        assert!(runner::snapshot(&socket, "s").unwrap_err().contains("did not say its length"));
+        stop_test_runner(&dir, fake.server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-362 with MCR-85: a held line whose snapshot is cut short keeps its
+    /// hold, and the task queued behind it is not typed. Both ways round: a
+    /// prefix that shows an empty box over a screen with the line (main
+    /// cleared the hold and typed the task), and a prefix with the line over
+    /// an empty box (nothing is decided on the error either).
+    #[test]
+    #[cfg(unix)]
+    fn a_short_snapshot_keeps_a_hold_and_types_no_task() {
+        let empty = claude_idle_screen();
+        let with_line = claude_idle_screen().replace("\u{276f}\n", "\u{276f} half a line\n");
+        for (first, then) in [(&empty, &with_line), (&with_line, &empty)] {
+            let dir = socket_test_dir("mcr362-");
+            std::fs::create_dir_all(&dir).unwrap();
+            let fake = snapshot_runner(&dir);
+            let mut h = Harness::open(&dir);
+            h.launch_home = Some(dir.join("home"));
+            *lock(&h.typed) = Some(Vec::new());
+            h.update(|s| {
+                s.sessions.insert("held".into(), Tracked { profile: "claude".into(), state: "idle".into(), hooked: true, precise: true, agent_session: Some("c1".into()), draft: true, typed: now_ms() - DRAFT_CHECK_MS, ..Tracked::default() });
+                s.add_task_for_test("held", "do it");
+            });
+            *lock(&fake.list) = vec![runner_row("held")];
+            let (all, prefix) = redrawn(first, then);
+            lock(&fake.replies).insert("held".into(), Reply::Short(all, prefix));
+            h.check_drafts();
+            assert!(lock(&h.store).sessions["held"].draft, "the hold stands on a short snapshot");
+            // As the review did: the hold's quiet time over, the tick's pump
+            h.update(|s| s.sessions.get_mut("held").unwrap().typed = now_ms() - DRAFT_CHECK_MS);
+            h.pump("held");
+            assert!(typed_so_far(&h).is_empty(), "{:?}", typed_so_far(&h));
+            assert_eq!(lock(&h.store).tasks.values().filter(|t| t.state == "queued").count(), 1);
+            stop_test_runner(&dir, fake.server);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// MCR-362: a Codex session not yet sure of its prompt takes a task only
+    /// when its screen shows the prompt. A snapshot cut short where the prompt
+    /// was drawn before a question replaced it types nothing; neither does the
+    /// other way round. A whole snapshot of the prompt still takes the task.
+    #[test]
+    #[cfg(unix)]
+    fn a_short_snapshot_is_not_a_prompt() {
+        let prompt = "\u{203a} \n\n  ? for shortcuts\n";
+        let question = "Do you trust the contents of this directory?\n> 1. Yes, continue\n  2. No, quit\n";
+        for (reply, typed) in [
+            (Reply::Short(redrawn(prompt, question).0, redrawn(prompt, question).1), false),
+            (Reply::Short(redrawn(question, prompt).0, redrawn(question, prompt).1), false),
+            (Reply::Whole(redrawn(question, prompt).0), true),
+        ] {
+            let dir = socket_test_dir("mcr362-");
+            std::fs::create_dir_all(&dir).unwrap();
+            let fake = snapshot_runner(&dir);
+            let mut h = Harness::open(&dir);
+            h.launch_home = Some(dir.join("home"));
+            *lock(&h.typed) = Some(Vec::new());
+            h.update(|s| {
+                s.sessions.insert("cx".into(), Tracked { profile: "codex".into(), state: "unknown".into(), ..Tracked::default() });
+                s.add_task_for_test("cx", "do it");
+            });
+            *lock(&fake.list) = vec![runner_row("cx")];
+            lock(&fake.replies).insert("cx".into(), reply);
+            h.pump("cx");
+            assert_eq!(!typed_so_far(&h).is_empty(), typed, "{:?}", typed_so_far(&h));
+            stop_test_runner(&dir, fake.server);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// MCR-362: a task for a shell is typed bracketed or not as its screen
+    /// says; on a short snapshot it is not typed at all (main typed it
+    /// unbracketed), and the task fails with the runner's reason.
+    #[test]
+    #[cfg(unix)]
+    fn a_short_snapshot_types_nothing_into_a_shell() {
+        let dir = socket_test_dir("mcr362-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = snapshot_runner(&dir);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        *lock(&h.typed) = Some(Vec::new());
+        h.update(|s| {
+            s.sessions.insert("sh".into(), Tracked { profile: "shell".into(), state: "idle".into(), ..Tracked::default() });
+            s.add_task_for_test("sh", "ls");
+        });
+        *lock(&fake.list) = vec![runner_row("sh")];
+        let all = b"$ \x1b[?2004h".to_vec();
+        lock(&fake.replies).insert("sh".into(), Reply::Short(all.clone(), b"$ ".to_vec()));
+        h.pump("sh");
+        assert!(typed_so_far(&h).is_empty(), "{:?}", typed_so_far(&h));
+        assert!(lock(&h.store).tasks.values().any(|t| t.state == "failed" && t.result.as_deref().is_some_and(|r| r.contains("announced"))));
+        // A whole snapshot: typed, bracketed as the shell asked
+        h.update(|s| s.add_task_for_test("sh", "pwd"));
+        lock(&fake.replies).insert("sh".into(), Reply::Whole(all));
+        h.pump("sh");
+        assert_eq!(typed_so_far(&h).first().map(|(_, d)| d.as_str()), Some("\x1b[200~pwd\x1b[201~"));
+        stop_test_runner(&dir, fake.server);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1210,11 +1210,20 @@ pub fn replay_from(total: u64, held: usize, since: Option<u64>) -> (u64, usize) 
     }
 }
 
-/// A session's scrollback bytes (what a new view would be replayed).
+/// A session's scrollback bytes (what a new view would be replayed). The
+/// runner's reply says how many follow (`len`, in every runner since the
+/// first): fewer, more, or no length is an error and never a screen
+/// (MCR-362). A screen cut short can show an empty input box where the
+/// operator has a line, and callers decide typing and holds on it (MCR-85).
 pub fn snapshot(socket: &Path, id: &str) -> Result<Vec<u8>, String> {
-    let (mut reader, _stream) = open_stream(socket, json!({"op": "snapshot", "id": id}))?;
+    let (reader, _stream, reply) = open_stream_reply(socket, json!({"op": "snapshot", "id": id}))?;
+    let len = reply["len"].as_u64().ok_or("The runner's snapshot did not say its length")?;
     let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    // One byte more than announced is enough to tell an overrun
+    reader.take(len.saturating_add(1)).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 != len {
+        return Err(format!("The runner's snapshot had {} bytes where it announced {len}", bytes.len()));
+    }
     Ok(bytes)
 }
 
@@ -1975,6 +1984,11 @@ mod tests {
         let (mut late, _w) = open_stream(&socket, json!({"op": "attach", "id": "t1"})).unwrap();
         let replay = read_until(&mut late, "got hello runner");
         assert!(replay.contains("ready"));
+
+        // The runner's own snapshot reply (its header unchanged since the first
+        // runner, so also an N-1 runner's) passes the length check whole (MCR-362)
+        let shot = String::from_utf8(snapshot(&socket, "t1").unwrap()).unwrap();
+        assert!(shot.contains("ready") && shot.contains("got hello runner"), "{shot:?}");
 
         let list = control.call(json!({"op": "list"})).unwrap();
         assert_eq!(list["sessions"][0]["exit"]["code"], 3);
