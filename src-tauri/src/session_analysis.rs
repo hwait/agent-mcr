@@ -639,6 +639,8 @@ mod tests {
         assert_eq!(i.summary_of("claude", "b").unwrap().event_count, before + 1, "the append is shown");
         let refused = page(&mut i, Some(&cursor)).unwrap_err();
         assert!(refused.contains("Cursor expired"), "{refused}");
+        // Windows does not remove a database file that is still open
+        drop(i);
         fs::remove_dir_all(root).unwrap();
     }
     /// A transcript replaced while SQLite refuses its save: the old history
@@ -669,6 +671,8 @@ mod tests {
         assert!(saved.errors.is_empty(), "{:?}", saved.errors);
         let refused = query(&mut i, &grant(), "get_session", json!({"session":"claude:b","limit":1,"cursor":cursor})).unwrap_err();
         assert!(refused.contains("Cursor expired"), "{refused}");
+        // Windows does not remove a database file that is still open
+        drop(i);
         fs::remove_dir_all(root).unwrap();
     }
     fn call(id: &str, at: &str) -> Value {

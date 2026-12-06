@@ -1703,6 +1703,20 @@ struct Store {
     asked: BTreeMap<String, Asked>,
     #[serde(skip)]
     version: u64,
+    /// The bytes of the last write whose temporary file was written and
+    /// renamed into place (MCR-335): `write` skips an image equal to them.
+    /// Only a successful write sets it, so after a failed one the same image
+    /// is written again. None until this run's first successful write
+    #[serde(skip)]
+    written: Option<Vec<u8>>,
+    /// Whether the image of the last `write` is on disk: true after a
+    /// successful or skipped write, false after a failed one, in a `frozen`
+    /// run, and before the first write of a run. Read under the store lock
+    /// (MCR-293, "published means written"). Assumes one service per state
+    /// folder: a second writer of the file makes it wrong (MCR-385)
+    #[serde(skip)]
+    #[cfg_attr(not(test), allow(dead_code))]
+    on_disk: bool,
 }
 
 /// A question's asker and asked peer, as `post` saw them (MCR-291).
@@ -4369,44 +4383,53 @@ impl Harness {
             // and without the parts left out: the next start finds a file it
             // reads whole, keeps no second copy, and still says what
             // happened. `write` does nothing in a run that kept no file
-            harness.write(&lock(&harness.store));
+            harness.write(&mut lock(&harness.store));
         }
         harness
     }
 
     /// The store to its file: a temporary file, then a rename over it. Not
     /// in a run that could not keep an unread file aside (`frozen`): that
-    /// file is the only copy of what it holds.
+    /// file is the only copy of what it holds. Skipped when the image equals
+    /// the last one written whole (`Store.written`, MCR-335); a skipped
+    /// write counts as on disk (`Store.on_disk`). No other file-system call.
     ///
     /// Returns whether what was serialised differs from the store serialised before
-    /// (`Perf::saved`, MCR-330); None when nothing was serialised. Counted
-    /// only: the file is written either way.
-    fn write(&self, store: &Store) -> Option<bool> {
+    /// (`Perf::saved`, MCR-330); None when nothing was serialised.
+    fn write(&self, store: &mut Store) -> Option<bool> {
+        store.on_disk = false;
         if self.frozen {
             return None;
         }
         let serialising = Instant::now();
         let bytes = saved(store).ok()?;
         let serialised = serialising.elapsed();
-        let writing = Instant::now();
-        let tmp = self.dir.join("harness-state.json.tmp");
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let written = opts.open(&tmp).and_then(|mut f| f.write_all(&bytes));
-        if written.is_ok() {
-            let _ = std::fs::rename(&tmp, self.dir.join(STATE_FILE));
-            self.perf.written(bytes.len(), writing.elapsed());
+        if store.written.as_deref() == Some(bytes.as_slice()) {
+            store.on_disk = true;
+        } else {
+            let writing = Instant::now();
+            let tmp = self.dir.join("harness-state.json.tmp");
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let written = opts.open(&tmp).and_then(|mut f| f.write_all(&bytes)).and_then(|()| std::fs::rename(&tmp, self.dir.join(STATE_FILE)));
+            if written.is_ok() {
+                self.perf.written(bytes.len(), writing.elapsed());
+                store.written = Some(bytes.clone());
+                store.on_disk = true;
+            }
         }
         Some(self.perf.saved(bytes, serialised))
     }
 
-    /// A change of the store, written to its file. Counted per source line
-    /// of its caller (`#[track_caller]`, MCR-330).
+    /// A change of the store, written to its file unless its image is the
+    /// one last written (MCR-335). Every call raises `version` and wakes the
+    /// waiters, written or not. Counted per source line of its caller
+    /// (`#[track_caller]`, MCR-330).
     #[track_caller]
     fn update<T>(&self, f: impl FnOnce(&mut Store) -> T) -> T {
         let line = std::panic::Location::caller().line();
@@ -4415,7 +4438,7 @@ impl Harness {
         let out = f(&mut store);
         store.trim();
         store.version += 1;
-        let changed = self.write(&store);
+        let changed = self.write(&mut store);
         let held = held.elapsed();
         drop(store);
         // Waiters first: a `stats` reader may hold the site table a while
@@ -9528,6 +9551,8 @@ mod tests {
             h.update(|s| s.outside_supervisors = true);
             assert!(lock(&h.store).outside_supervisors);
             assert_eq!(std::fs::read(dir.join(STATE_FILE)).unwrap(), damaged);
+            // Nothing is on disk, and no baseline is kept to skip against (MCR-335)
+            assert!(!lock(&h.store).on_disk && lock(&h.store).written.is_none());
             // The notice cannot be put away while nothing is saved
             assert_eq!(h.control(&json!({"op": "settings", "storeNoticeSeen": true})).unwrap()["storeNotice"]["frozen"], true);
             let _ = std::fs::remove_dir_all(&dir);
@@ -17347,9 +17372,10 @@ mod tests {
         let stats = h.control(&json!({"op": "stats"})).unwrap();
         assert!(crate::harness_perf::fixed_numbers_only(&stats["stats"]), "{stats}");
         let store = &stats["stats"]["store"];
-        assert_eq!((store["updates"].as_u64(), store["changed"].as_u64(), store["writes"].as_u64()), (Some(7), Some(2), Some(7)), "every update still writes: {stats}");
+        // Only the two changes are written: the rest are skipped (MCR-335)
+        assert_eq!((store["updates"].as_u64(), store["changed"].as_u64(), store["writes"].as_u64()), (Some(7), Some(2), Some(2)), "{stats}");
         assert_eq!(store["lastBytes"].as_u64(), Some(std::fs::metadata(dir.join(STATE_FILE)).unwrap().len()));
-        assert_eq!(store["bytesWritten"].as_u64(), Some(7 * store["lastBytes"].as_u64().unwrap() - 6 * 3), "six files with \"idle\", three bytes shorter than \"working\": {stats}");
+        assert_eq!(store["bytesWritten"].as_u64(), Some(2 * store["lastBytes"].as_u64().unwrap() - 3), "one file with \"idle\", three bytes shorter than \"working\": {stats}");
         // A hook is counted, whatever it does: here, for no session, nothing
         h.hook("nobody", "PostToolUse", &json!({}));
         assert_eq!(h.control(&json!({"op": "stats"})).unwrap()["stats"]["hooks"], 1);
@@ -17432,7 +17458,7 @@ mod tests {
         let h = Harness::open(&dir);
         assert!(lock(&h.store).notice.is_some());
         h.update(|_| ());
-        assert_eq!(counts(&h), (1, 2, 0), "the write at open is the baseline");
+        assert_eq!(counts(&h), (1, 1, 0), "the write at open is the baseline, and the same store is not written again (MCR-335)");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -18140,6 +18166,136 @@ mod tests {
                 assert!(typed_so_far(&h).is_empty());
             }
             stop_test_runner(&dir, fake.server);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// MCR-335: an update that leaves the store's image as last written
+    /// writes no file, and still raises `version` and wakes a waiter. Every
+    /// write renames a new file into place, so the file's inode tells a
+    /// write; sentinel bytes at the temporary file's path tell a temporary
+    /// file written without a rename (review 18613, 2). The waiter says it is ready under the store guard, so the
+    /// update can only come once it waits. `wait_for` looks once more when
+    /// its time is up, so the test asserts that the waiter returned long
+    /// before that: only a notification ends its wait in time.
+    #[cfg(unix)]
+    #[test]
+    fn an_unchanged_store_is_not_written_and_still_wakes_its_waiters() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = state_dir(None);
+        let h = Harness::open(&dir);
+        let file = dir.join(STATE_FILE);
+        let inode = || std::fs::metadata(&file).unwrap().ino();
+        let writes = || h.control(&json!({"op": "stats"})).unwrap()["stats"]["store"]["writes"].as_u64().unwrap();
+        h.update(|s| s.outside_supervisors = true);
+        let first = inode();
+        assert_eq!(writes(), 1);
+        let tmp = dir.join("harness-state.json.tmp");
+        std::fs::write(&tmp, b"sentinel").unwrap();
+        let seen = lock(&h.store).version;
+        let (ready, waiting) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| {
+                let mut first = Some(ready);
+                h.wait_for(Duration::from_secs(30), |store| {
+                    if let Some(ready) = first.take() {
+                        ready.send(()).unwrap();
+                    }
+                    (store.version != seen).then_some(store.version)
+                })
+            });
+            waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+            let updated = Instant::now();
+            h.update(|s| s.outside_supervisors = true);
+            assert_eq!(waiter.join().unwrap(), Some(seen + 1), "the version raised");
+            assert!(updated.elapsed() < Duration::from_secs(20), "woken by the update, not by the time limit");
+        });
+        assert_eq!((inode(), writes()), (first, 1), "no file was written");
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"sentinel", "no temporary file was written");
+        assert!(lock(&h.store).on_disk, "a skipped write counts as on disk");
+        // A change is a new file again
+        h.update(|s| s.outside_supervisors = false);
+        assert_ne!(inode(), first);
+        assert_eq!(writes(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-335: a change is on disk when `update` returns, also a change that
+    /// only `trim` makes after the closure (a note that expired since the
+    /// last write): the image is serialised after `trim`. The final update
+    /// starts from a clean baseline (review 18613, 3): an expired note is put
+    /// in under the store guard and written by the real `write`, so the file
+    /// and `Store.written` both hold it, and only `trim` changes the image.
+    /// No clock decides the steps. `read_store` keeps an expired note, so a
+    /// reopen tells whether the file still holds it.
+    #[test]
+    fn a_changed_store_is_on_disk_when_the_update_returns() {
+        let dir = state_dir(None);
+        let h = Harness::open(&dir);
+        let notes = || lock(&Harness::open(&dir).store).notes.len();
+        h.update(|s| { s.notes.insert("n".into(), Note { id: "n".into(), text: "t".into(), expires: now_ms() + 3_600_000, ..Note::default() }); });
+        assert_eq!(notes(), 1);
+        // Unchanged while the note lasts: nothing written
+        h.update(|_| ());
+        assert_eq!(h.control(&json!({"op": "stats"})).unwrap()["stats"]["store"]["writes"], 1);
+        {
+            let mut store = lock(&h.store);
+            store.notes.insert("old".into(), Note { id: "old".into(), text: "t".into(), expires: 1, ..Note::default() });
+            h.write(&mut store);
+            assert!(store.on_disk);
+        }
+        assert_eq!(notes(), 2, "the file and the baseline hold the expired note");
+        // The closure changes nothing; `trim` drops the expired note, and that is written
+        h.update(|_| ());
+        assert!(!lock(&h.store).notes.contains_key("old") && lock(&h.store).on_disk);
+        assert_eq!(notes(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-335, 18296 and 18530 (MCR-293 D5 and D6): the skip compares with
+    /// the last write whose temporary file was written AND renamed, never with
+    /// the last image serialised (`Perf::saved`). A failed write leaves that
+    /// baseline: the same store is written by the next update, the failed
+    /// one is not counted as written, and the on-disk mark is false until a
+    /// write succeeds. An image that goes back to the last one written is
+    /// skipped and on disk, with no file touched. A folder in the temporary
+    /// file's or the state file's place makes the write or the rename fail,
+    /// also as root.
+    #[test]
+    fn a_failed_write_is_written_again_by_the_next_update() {
+        for blocked in ["harness-state.json.tmp", STATE_FILE] {
+            let dir = state_dir(None);
+            let h = Harness::open(&dir);
+            let writes = || h.control(&json!({"op": "stats"})).unwrap()["stats"]["store"]["writes"].as_u64().unwrap();
+            let on_disk = || lock(&h.store).on_disk;
+            let block = || {
+                // For STATE_FILE this deletes the real file, and the skip below
+                // still counts as on disk: the documented limit, a deletion from
+                // outside is not noticed until the image changes
+                let _ = std::fs::remove_file(dir.join(blocked));
+                std::fs::create_dir_all(dir.join(blocked).join("in")).unwrap();
+            };
+            let unblock = || std::fs::remove_dir_all(dir.join(blocked)).unwrap();
+            h.update(|s| s.outside_supervisors = true);
+            assert!(on_disk() && writes() == 1, "{blocked}");
+            // A change that cannot be written
+            block();
+            h.update(|s| s.codex_hooks = true);
+            assert!(!on_disk(), "{blocked}");
+            assert_eq!(writes(), 1, "a failed write is not counted: {blocked}");
+            h.update(|_| ());
+            assert!(!on_disk(), "tried again, and failed again: {blocked}");
+            // The same store, once it can be written, is written
+            unblock();
+            h.update(|_| ());
+            assert!(on_disk() && writes() == 2, "{blocked}");
+            assert!(lock(&Harness::open(&dir).store).codex_hooks, "{blocked}");
+            // A failed change, then back to the image last written: skipped, and on disk
+            block();
+            h.update(|s| s.outside_supervisors = false);
+            assert!(!on_disk(), "{blocked}");
+            h.update(|s| s.outside_supervisors = true);
+            assert!(on_disk() && writes() == 2, "{blocked}");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

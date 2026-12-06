@@ -1803,10 +1803,20 @@ pub fn events_before(path: &Path, provider: &str, before: u64) -> Result<Vec<Eve
 mod tests {
     use super::*;
     use serde_json::json;
+    /// A Claude transcript's path, built as the walk builds it: its root is
+    /// joined as one string, ".claude/projects" (`Index::scan_where`, its
+    /// `home.join(relative)`, sessions.rs:1557 at MCR-382), and the rest by
+    /// components, as `read_dir` adds them. On Windows the
+    /// walked path's text is `<home>\.claude/projects\<project>\<file>`, and a
+    /// test that compares it as text (SQLite keys, a trigger's `NEW.path`,
+    /// a source) needs that same text (MCR-382).
+    fn claude_transcript(home: &Path, project: &str, file: &str) -> PathBuf {
+        home.join(".claude/projects").join(project).join(file)
+    }
     fn persistent_fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
         let home =
             std::env::temp_dir().join(format!("mdviewer-sqlite-{name}-{}", std::process::id()));
-        let transcript = home.join(".claude/projects/project/session.jsonl");
+        let transcript = claude_transcript(&home, "project", "session.jsonl");
         fs::create_dir_all(transcript.parent().unwrap()).unwrap();
         let cache = home.join("cache/index.sqlite");
         (home, transcript, cache)
@@ -2393,7 +2403,7 @@ mod tests {
     fn an_enumeration_error_keeps_the_files() {
         use std::os::unix::fs::PermissionsExt;
         let (home, path, cache) = persistent_fixture("enumeration");
-        let other = home.join(".claude/projects/other/session-2.jsonl");
+        let other = claude_transcript(&home, "other", "session-2.jsonl");
         fs::create_dir_all(other.parent().unwrap()).unwrap();
         for p in [&path, &other] {
             append(p, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s","message":{"content":"kept"}}));
@@ -2479,7 +2489,7 @@ mod tests {
     #[test]
     fn a_second_scan_inside_the_window_opens_no_file() {
         let (home, path, cache) = persistent_fixture("reuse");
-        let other = home.join(".claude/projects/other/session-2.jsonl");
+        let other = claude_transcript(&home, "other", "session-2.jsonl");
         fs::create_dir_all(other.parent().unwrap()).unwrap();
         for p in [&path, &other] {
             append(p, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s","message":{"content":"first"}}));
@@ -2535,7 +2545,7 @@ mod tests {
     #[test]
     fn only_a_complete_walk_of_the_same_home_is_reused() {
         let (home, first, _) = persistent_fixture("complete");
-        let second = home.join(".claude/projects/other/second.jsonl");
+        let second = claude_transcript(&home, "other", "second.jsonl");
         fs::create_dir_all(second.parent().unwrap()).unwrap();
         append(&second, json!({"type":"user","cwd":home.join("repo"),"sessionId":"b","message":{"content":"one"}}));
         let older = std::time::SystemTime::now() - Duration::from_secs(60);
@@ -2676,7 +2686,7 @@ mod tests {
     #[test]
     fn a_walk_that_skipped_a_transcript_is_not_reused() {
         let (home, first, _) = persistent_fixture("skipped");
-        let second = home.join(".claude/projects/other/second.jsonl");
+        let second = claude_transcript(&home, "other", "second.jsonl");
         fs::create_dir_all(second.parent().unwrap()).unwrap();
         append(&first, json!({"type":"user","cwd":home.join("repo"),"sessionId":"a","message":{"content":"the newer one"}}));
         let line = |title: &str| format!("{}\n", json!({"type":"user","cwd":home.join("repo"),"sessionId":"b","message":{"content":title}}));
@@ -2715,7 +2725,7 @@ mod tests {
     #[test]
     fn a_walk_that_left_a_save_is_not_reused() {
         let (home, first, cache) = persistent_fixture("outstanding");
-        let second = home.join(".claude/projects/other/second.jsonl");
+        let second = claude_transcript(&home, "other", "second.jsonl");
         fs::create_dir_all(second.parent().unwrap()).unwrap();
         append(&first, json!({"type":"user","cwd":home.join("repo"),"sessionId":"a","message":{"content":"one"}}));
         append(&second, json!({"type":"user","cwd":home.join("repo"),"sessionId":"b","message":{"content":"one"}}));
@@ -2773,7 +2783,7 @@ mod tests {
     fn a_walk_with_a_listing_error_is_not_reused() {
         use std::os::unix::fs::PermissionsExt;
         let (home, path, _) = persistent_fixture("listing");
-        let other = home.join(".claude/projects/other/session-2.jsonl");
+        let other = claude_transcript(&home, "other", "session-2.jsonl");
         fs::create_dir_all(other.parent().unwrap()).unwrap();
         for p in [&path, &other] {
             append(p, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s","message":{"content":"one"}}));
@@ -2902,7 +2912,7 @@ mod tests {
     #[test]
     fn a_save_that_failed_stops_no_other() {
         let (home, first, cache) = persistent_fixture("other");
-        let second = home.join(".claude/projects/other/second.jsonl");
+        let second = claude_transcript(&home, "other", "second.jsonl");
         fs::create_dir_all(second.parent().unwrap()).unwrap();
         append(&first, json!({"type":"user","cwd":home.join("repo"),"sessionId":"a","message":{"content":"one"}}));
         append(&second, json!({"type":"user","cwd":home.join("repo"),"sessionId":"b","message":{"content":"one"}}));
@@ -2931,7 +2941,7 @@ mod tests {
     fn a_read_error_prunes_nothing() {
         use std::os::unix::fs::PermissionsExt;
         let (home, path, cache) = persistent_fixture("unreadable");
-        let gone = home.join(".claude/projects/other/gone.jsonl");
+        let gone = claude_transcript(&home, "other", "gone.jsonl");
         fs::create_dir_all(gone.parent().unwrap()).unwrap();
         append(&path, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"one"}}));
         append(&gone, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s2","message":{"content":"one"}}));
