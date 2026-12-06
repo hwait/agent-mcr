@@ -24,7 +24,8 @@ pub(crate) struct Site {
 pub struct Perf {
     /// When the service started, in ms since 1970
     started: AtomicU64,
-    /// State files written (the temporary file was written whole). Read
+    /// State files written (the temporary file was written whole and renamed
+    /// into place; a write skipped as unchanged, MCR-335, is not one). Read
     /// apart from the site table: a `stats` answer may count here the
     /// writes of updates still in flight, and the write of `open`
     /// for a file kept aside
@@ -43,7 +44,8 @@ pub struct Perf {
     sites: Mutex<BTreeMap<u32, Site>>,
     /// The store as last serialised (by `saved` in harness.rs, so without the
     /// text of unsaved prompts), to tell a change from none. Kept here only
-    /// to count: the write itself is not skipped (that is MCR-335)
+    /// to count. Not the baseline of MCR-335's skip, `Store.written`: a
+    /// failed write sets this one too
     last_saved: Mutex<Option<Vec<u8>>>,
     /// `Harness::sessions` builds and their time
     session_builds: AtomicU64,
