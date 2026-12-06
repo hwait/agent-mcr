@@ -5259,13 +5259,23 @@ impl Harness {
     /// refuses, and only after `DRAFT_QUIET_MS` with no word from the app: a
     /// person typing says so again every second. Gives the hold's stamp and
     /// the last word, which `place` asks again after reading the screen.
-    fn stale_hold(&self, session: &str, now: u64) -> Option<(u64, u64)> {
-        // The order is store, then words, as in `check_drafts`
-        let store = lock(&self.store);
+    fn stale_hold(&self, store: &Store, session: &str, now: u64) -> Option<(u64, u64)> {
+        // The caller holds the store; the order is store, then words, as in `check_drafts`
         let t = store.sessions.get(session)?;
         let word = lock(&self.draft_words).get(session).copied().unwrap_or(0);
         let stale = t.draft && adapter(&t.profile).shows_empty_input_box() && now.saturating_sub(t.typed.max(word)) >= DRAFT_QUIET_MS;
-        (stale && Self::place_obstacle_with(&store, session, now, false).is_none()).then_some((t.typed, word))
+        (stale && Self::place_obstacle_with(store, session, now, false).is_none()).then_some((t.typed, word))
+    }
+
+    /// The box on screen, empty by the adapter's own proof (`empty_input_box`)
+    /// as well as found (`input_box`): what a stale hold is ended on
+    fn empty_box(&self, session: &str) -> BoxSeen {
+        let profile = lock(&self.store).sessions.get(session).map(|t| t.profile.clone()).unwrap_or_default();
+        let agent = adapter(&profile);
+        match self.screen(session) {
+            Some(text) if agent.input_box(&text) && agent.empty_input_box(&text) => BoxSeen::Ready,
+            _ => BoxSeen::NotFound,
+        }
     }
 
     /// Put a line in a session's input box and do not send it: one bracketed
@@ -5281,19 +5291,22 @@ impl Harness {
         let Ok(_typing) = writer.try_lock() else { return refuse("the harness is typing into that session right now; try again in a few seconds") };
         let now = now_ms();
         // A hold the screen may end (MCR-354): its stamp and word, asked again under the lock that places
-        let refusal = Self::place_refusal(&lock(&self.store), session, now);
-        let stale = match &refusal {
-            None => None,
-            Some(why) => match self.stale_hold(session, now) {
-                Some(before) => Some(before),
-                None => return refuse(why),
-            },
+        let (refusal, stale) = {
+            let store = lock(&self.store);
+            let refusal = Self::place_refusal(&store, session, now);
+            let stale = refusal.as_ref().and_then(|_| self.stale_hold(&store, session, now));
+            (refusal, stale)
         };
+        if let (Some(why), None) = (&refusal, stale) {
+            return refuse(why);
+        }
         if lock(&self.wrote).get(session).is_some_and(|at| now.saturating_sub(*at) < PLACE_QUIET_MS) {
             return refuse("the harness typed into that session a moment ago; try again in a few seconds");
         }
         // What the store cannot know: that the box is there. A menu takes letters and digits as keys
-        match (self.input_box(session), &refusal) {
+        // A stale hold ends only on the adapter's proof of an empty box, never on `input_box` alone
+        let seen = if stale.is_some() { self.empty_box(session) } else { self.input_box(session) };
+        match (seen, &refusal) {
             (BoxSeen::Ready, _) => {}
             // A hold the screen did not end keeps its own words
             (_, Some(why)) => return refuse(why),
@@ -12782,6 +12795,14 @@ mod tests {
         // A word told while the screen is read is a line begun: refused, nothing typed
         *lock(&harness.on_screen) = Some(Box::new(|h: &Harness| { h.control(&json!({"op": "operator_draft", "id": "ex", "draft": true})).unwrap(); }));
         unsent(click().unwrap_err());
+        // The operator ends the hold while the screen is read (Clear hold; no word): the line just
+        // went, and the click waits out the quiet time as after any other end of a line
+        lock(&harness.draft_words).remove("ex");
+        let since = lock(&harness.store).sessions["ex"].typed;
+        *lock(&harness.on_screen) = Some(Box::new(move |h: &Harness| { h.control(&json!({"op": "clear_draft", "id": "ex", "since": since})).unwrap(); }));
+        let err = click().unwrap_err();
+        assert!(err.contains("a line was just cleared"), "{err}");
+        harness.update(stale);
         // An agent whose screen cannot prove an empty box keeps the hold
         lock(&harness.draft_words).insert("ex".into(), now_ms() - DRAFT_QUIET_MS - 1_000);
         harness.update(|s| s.sessions.get_mut("ex").unwrap().profile = "codex".into());
