@@ -407,15 +407,6 @@ struct Indexed {
     /// The event tail and parser maps are in the persisted checkpoint.
     #[serde(skip)]
     parked: bool,
-    /// Changes whenever a walk changed what this file's row shows, never
-    /// otherwise: the Journal's stamps compare it instead of hashing the
-    /// summary (MCR-332).
-    #[serde(skip)]
-    revision: u64,
-    /// What the row showed when its revision was last decided
-    /// (`Indexed::shown`); 0 before the first read in this process.
-    #[serde(skip)]
-    shown_hash: u64,
 }
 impl Indexed {
     fn new(path: &Path, provider: &str) -> Self {
@@ -471,8 +462,6 @@ impl Indexed {
             reset: false,
             dirty: false,
             parked: false,
-            revision: 0,
-            shown_hash: 0,
         }
     }
     /// Adds the positive increments of a response's usage over what was
@@ -943,17 +932,6 @@ impl Indexed {
             _ => {}
         }
     }
-    /// A hash of what the item's row shows: its session without the event
-    /// tail. A function of what `read` stored only, with no clock and no
-    /// other input (MCR-332).
-    fn shown(&mut self) -> u64 {
-        use std::hash::Hasher;
-        let events = std::mem::take(&mut self.session.events);
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        hash.write(&serde_json::to_vec(&self.session).unwrap_or_default());
-        self.session.events = events;
-        hash.finish()
-    }
     fn park(&mut self) {
         self.session.events = VecDeque::new();
         self.session.pending_events = Vec::new();
@@ -1235,7 +1213,6 @@ pub struct Index {
     /// scan. The app's index uses `SCAN_REUSE` (`Index::shared`).
     pub reuse: Duration,
     walked: Option<Walked>,
-    revisions: u64,
     counters: ScanCounters,
     /// The app's index: it publishes its counters (`published`).
     shared: bool,
@@ -1243,8 +1220,8 @@ pub struct Index {
     #[cfg(test)]
     pub(crate) after_read: Option<(PathBuf, Box<dyn Fn() + Send>)>,
 }
-/// The last walk, when it was complete (no error, nothing pending): the
-/// scans within `reuse` of it answer from it (MCR-332).
+/// The last walk, when it was complete (no error, nothing pending, no row
+/// left to save): the scans within `reuse` of it answer from it (MCR-332).
 struct Walked {
     at: Instant,
     /// The wall clock at the same moment: `Instant` does not count the time
@@ -1257,7 +1234,8 @@ struct Walked {
 }
 /// The index's own work since the app started (MCR-332), counted where the
 /// index does it: scans and walks, the scans that reused a walk, metadata
-/// calls (`lstat`/`fstat`) and transcripts opened, checkpoints reloaded from
+/// calls of transcript discovery and of `read` (`lstat`/`fstat`; not the
+/// lookups of the roots) and transcripts opened, checkpoints reloaded from
 /// and saved to SQLite. Not counted: the `metadata` of the pending check,
 /// and an open whose own `fstat` check failed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -1295,9 +1273,6 @@ pub struct Snapshot {
     pub restored_files: usize,
     pub bytes_read: u64,
     pub current_directory: String,
-    /// Each session's row revision, in the order of `sessions` (MCR-332).
-    #[serde(skip)]
-    pub revisions: Vec<u64>,
 }
 /// Lists the transcripts below `root` (MCR-370). Absent, so empty and no
 /// error: a folder whose `read_dir` fails with `NotFound`, which is a
@@ -1399,8 +1374,6 @@ impl Index {
             let mut indexed: Indexed =
                 serde_json::from_str(&row[1]).map_err(|e| format!("Read index checkpoint: {e}"))?;
             indexed.parked = true;
-            self.revisions += 1;
-            indexed.revision = self.revisions;
             restored.insert(PathBuf::from(&row[0]), indexed);
         }
         self.walked = None;
@@ -1626,9 +1599,6 @@ impl Index {
                     item.observed_size,
                     item.caught_up,
                 );
-                // `read` may replace the item (a reset, or its checkpoint
-                // reloaded), which holds no revision
-                let (revision, shown) = (item.revision, item.shown_hash);
                 match item.read(&path, self.database.as_mut(), &mut self.counters) {
                     Ok(bytes) => bytes_read += bytes,
                     Err(e) => errors.push(format!("{}: {e}", path.display())),
@@ -1649,17 +1619,6 @@ impl Index {
                 if changed {
                     item.dirty = true;
                 }
-                // A new revision only when what the row shows changed; the
-                // generation is main's. Unchanged figures mean an unchanged row:
-                // what it shows is a function of what `read` stored (MCR-332)
-                let now = if changed { item.shown() } else { shown };
-                if now != shown {
-                    self.revisions += 1;
-                    item.revision = self.revisions;
-                } else {
-                    item.revision = revision;
-                }
-                item.shown_hash = now;
                 if item.dirty {
                     match self.checkpoint(&path) {
                         Ok(()) if self.database.is_some() => self.counters.checkpoints += 1,
@@ -1708,7 +1667,11 @@ impl Index {
         self.counters.walks += 1;
         self.counters.bytes_read += bytes_read;
         self.counters.walk_micros += began.elapsed().as_micros() as u64;
-        self.walked = (errors.is_empty() && pending_files == 0).then(|| Walked { at: began, wall: began_wall, home: home.to_path_buf(), scanned: paths.len() });
+        // Kept only with nothing left to do: no error, nothing pending, and no
+        // row whose save is outstanding (`dirty`, which `analysis_coverage`
+        // counts as pending and main's pending count does not)
+        let complete = errors.is_empty() && pending_files == 0 && !self.files.values().any(|i| i.dirty);
+        self.walked = complete.then(|| Walked { at: began, wall: began_wall, home: home.to_path_buf(), scanned: paths.len() });
         self.summarise(home, workspace, keep, errors, paths.len(), pending_files, bytes_read)
     }
 
@@ -1745,14 +1708,13 @@ impl Index {
                 if s.status == "working" && age > 120_000 {
                     s.status = "stale".into();
                 }
-                (s, i.revision)
+                s
             })
             .collect();
-        sessions.sort_by(|(a, _), (b, _)| b.modified.cmp(&a.modified)
+        sessions.sort_by(|a, b| b.modified.cmp(&a.modified)
             .then_with(|| a.provider.cmp(&b.provider))
             .then_with(|| a.id.cmp(&b.id))
             .then_with(|| a.source.cmp(&b.source)));
-        let (sessions, revisions): (Vec<_>, Vec<_>) = sessions.into_iter().unzip();
         Snapshot {
             sessions,
             errors,
@@ -1771,7 +1733,6 @@ impl Index {
             pending_files,
             scanned_files: scanned,
             indexed_at: self.last_scan,
-            revisions,
         }
     }
 }
@@ -2535,7 +2496,6 @@ mod tests {
         assert_eq!(reused.scanned_files, 2);
         assert_eq!(reused.bytes_read, 0);
         assert_eq!(picked.sessions.len(), 1);
-        assert_eq!(reused.revisions, first.revisions);
         assert!(reused.sessions.iter().all(|s| s.event_count == 1));
         // A walk opens every transcript, as on main; the grown one is read,
         // reloaded from its checkpoint, saved and parked
@@ -2548,10 +2508,6 @@ mod tests {
         assert!(index.files[&path].parked);
         let grown = next.sessions.iter().position(|s| s.source == path.to_string_lossy()).unwrap();
         assert_eq!(next.sessions[grown].event_count, 2);
-        assert_ne!(next.revisions[grown], first.revisions[first.sessions.iter().position(|s| s.source == path.to_string_lossy()).unwrap()]);
-        // Nothing changed: the same revisions
-        let quiet = index.scan(&home, None);
-        assert_eq!(quiet.revisions, next.revisions);
         // The reuse path never prunes: a deleted file stays until a walk
         index.reuse = window;
         fs::remove_file(&other).unwrap();
@@ -2645,31 +2601,6 @@ mod tests {
         drop(index);
         fs::remove_dir_all(home).unwrap();
     }
-    /// A transcript replaced by a copy with the same content and time keeps
-    /// its revision (the Journal resends nothing, as main's row hash), while
-    /// the generation moves: its stored history is replaced (MCR-332).
-    #[test]
-    fn a_replacement_with_the_same_content_keeps_the_revision() {
-        let (home, path, cache) = persistent_fixture("copy");
-        append(&path, json!({"type":"user","timestamp":"2026-01-01T00:00:00Z","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"the same"}}));
-        let mut index = Index::default();
-        index.open_cache(&cache).unwrap();
-        let first = drain(&mut index, &home);
-        let generation = index.generation;
-        let copy = path.with_extension("copy");
-        fs::copy(&path, &copy).unwrap();
-        let modified = fs::metadata(&path).unwrap().modified().unwrap();
-        fs::File::options().append(true).open(&copy).unwrap().set_modified(modified).unwrap();
-        fs::rename(&copy, &path).unwrap();
-        let replaced = index.scan(&home, None);
-        assert!(replaced.errors.is_empty(), "{:?}", replaced.errors);
-        assert!(!index.files[&path].dirty && !index.files[&path].reset, "read and saved");
-        assert_eq!(serde_json::to_value(&replaced.sessions).unwrap(), serde_json::to_value(&first.sessions).unwrap());
-        assert_eq!(replaced.revisions, first.revisions);
-        assert!(index.generation > generation);
-        drop(index);
-        fs::remove_dir_all(home).unwrap();
-    }
     /// The counters count what happened: no save without a database, and
     /// no open (nor `fstat`) for a transcript that could not be opened
     /// (MCR-332).
@@ -2726,104 +2657,60 @@ mod tests {
         drop(reopened);
         fs::remove_dir_all(home).unwrap();
     }
-    /// A row gets a new revision for what it shows: not for a record the
-    /// parser skips, and once for a reset, not again while its save is
-    /// refused and retried. Revisions never move the generation: every
-    /// save does, as on main (MCR-332).
+    /// A walk that leaves a row to save is not reused, though it had no error
+    /// and nothing pending (MCR-332 review 18551, 3): a save refused once,
+    /// then a walk that reaches the row after the read budget. The next scan
+    /// walks and saves it.
     #[test]
-    fn only_what_a_row_shows_moves_its_revision() {
-        use std::io::Write;
-        let (home, path, cache) = persistent_fixture("shown");
-        append(&path, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"first"}}));
-        let mut index = Index::default();
+    fn a_walk_that_left_a_save_is_not_reused() {
+        let (home, first, cache) = persistent_fixture("outstanding");
+        let second = home.join(".claude/projects/other/second.jsonl");
+        fs::create_dir_all(second.parent().unwrap()).unwrap();
+        append(&first, json!({"type":"user","cwd":home.join("repo"),"sessionId":"a","message":{"content":"one"}}));
+        append(&second, json!({"type":"user","cwd":home.join("repo"),"sessionId":"b","message":{"content":"one"}}));
+        let older = std::time::SystemTime::now() - Duration::from_secs(60);
+        let age = |p: &Path| fs::File::options().append(true).open(p).unwrap().set_modified(older).unwrap();
+        age(&second);
+        let mut index = Index::shared();
+        index.reuse = Duration::from_secs(3600);
         index.open_cache(&cache).unwrap();
-        let first = drain(&mut index, &home);
-        let generation = index.generation;
-        // A record the parser skips, with the time kept
-        let modified = fs::metadata(&path).unwrap().modified().unwrap();
-        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
-        writeln!(file, "{}", json!({"type":"progress","data":{"message":"working"}})).unwrap();
-        file.set_modified(modified).unwrap();
-        drop(file);
-        let skipped = index.scan(&home, None);
-        assert!(skipped.errors.is_empty(), "{:?}", skipped.errors);
-        assert_eq!(index.files[&path].observed_size, fs::metadata(&path).unwrap().len(), "read");
-        assert_eq!(serde_json::to_value(&skipped.sessions).unwrap(), serde_json::to_value(&first.sessions).unwrap());
-        assert_eq!(skipped.revisions, first.revisions);
-        assert_eq!(index.generation, generation + 1, "its save, as on main");
-        // A reset whose save SQLite refuses: one new revision
-        index.database.as_mut().unwrap().batch("CREATE TRIGGER no_insert BEFORE INSERT ON files BEGIN SELECT RAISE(ABORT,'rejected'); END;
-            CREATE TRIGGER no_update BEFORE UPDATE ON files BEGIN SELECT RAISE(ABORT,'rejected'); END;").unwrap();
-        let replacement = path.with_extension("new");
-        fs::write(&replacement, format!("{}\n", json!({"type":"user","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"replaced"}}))).unwrap();
-        fs::rename(&replacement, &path).unwrap();
-        let reset = index.scan(&home, None);
-        assert!(reset.errors.iter().any(|e| e.contains("rejected")), "{:?}", reset.errors);
-        assert_ne!(reset.revisions, first.revisions);
-        assert_eq!(index.generation, generation + 1, "the skipped record's save only, as on main");
-        let generation = index.generation;
-        // Retried and refused again, then saved: the row is the same
-        let retried = index.scan(&home, None);
-        assert!(retried.errors.iter().any(|e| e.contains("rejected")), "{:?}", retried.errors);
-        assert_eq!(retried.revisions, reset.revisions);
-        assert_eq!(index.generation, generation);
-        index.database.as_mut().unwrap().batch("DROP TRIGGER no_insert; DROP TRIGGER no_update;").unwrap();
+        drain(&mut index, &home);
+        let stored = |index: &mut Index| {
+            let rows = index.database.as_mut().unwrap().rows("SELECT count(*) FROM events WHERE path=?1", &[second.to_string_lossy().as_ref()]).unwrap();
+            rows[0][0].clone()
+        };
+        // The second's next event is read, and its save refused once
+        let refused = second.to_string_lossy().to_string();
+        index.database.as_mut().unwrap().batch(&format!("CREATE TRIGGER no_update BEFORE UPDATE ON files WHEN NEW.path='{refused}' BEGIN SELECT RAISE(ABORT,'rejected'); END;")).unwrap();
+        append(&second, json!({"type":"user","message":{"content":"two"}}));
+        age(&second);
+        index.walked = None;
+        let failed = index.scan(&home, None);
+        assert!(failed.errors.iter().any(|e| e.starts_with("Persist")), "{:?}", failed.errors);
+        assert!(index.files[&second].dirty);
+        index.database.as_mut().unwrap().batch("DROP TRIGGER no_update;").unwrap();
+        // The first, newer, spends the read budget: the walk reaches the
+        // second after it, so neither reads nor saves it
+        append(&first, json!({"type":"user","message":{"content":"two"}}));
+        index.after_read = Some((first.clone(), Box::new(|| std::thread::sleep(Duration::from_millis(800)))));
+        let quiet = index.scan(&home, None);
+        index.after_read = None;
+        assert!(quiet.errors.is_empty(), "{:?}", quiet.errors);
+        assert_eq!(quiet.pending_files, 0, "main's pending count");
+        assert_eq!(index.analysis_coverage()["pendingFiles"], 1);
+        assert!(index.files[&second].dirty);
+        assert_eq!(stored(&mut index), "1");
+        // The next scan, inside the window, walks and saves it
+        let walks = index.counters().walks;
         let saved = index.scan(&home, None);
+        assert_eq!(index.counters().walks, walks + 1, "reused a walk that left a save");
         assert!(saved.errors.is_empty(), "{:?}", saved.errors);
-        assert!(!index.files[&path].dirty && !index.files[&path].reset);
-        assert_eq!(saved.revisions, reset.revisions);
-        assert_eq!(index.generation, generation + 1, "the save");
-        assert_eq!(index.cached_events("claude", "s1", 10).unwrap().unwrap().iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["replaced"]);
-        drop(index);
-        fs::remove_dir_all(home).unwrap();
-    }
-    /// A record the parser takes that changes nothing the row shows (the
-    /// same record again) keeps the revision; its save moves the generation,
-    /// as on main (MCR-332).
-    #[test]
-    fn a_record_that_changes_nothing_keeps_the_revision() {
-        let (home, path, cache) = persistent_fixture("same");
-        let record = json!({"type":"user","timestamp":"2026-01-01T00:00:00Z","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"the same words"}});
-        append(&path, record.clone());
-        let mut index = Index::default();
-        index.open_cache(&cache).unwrap();
-        let first = drain(&mut index, &home);
-        let generation = index.generation;
-        let modified = fs::metadata(&path).unwrap().modified().unwrap();
-        append(&path, record);
-        fs::File::options().append(true).open(&path).unwrap().set_modified(modified).unwrap();
-        let again = index.scan(&home, None);
-        assert_eq!(index.files[&path].observed_size, fs::metadata(&path).unwrap().len(), "read");
-        assert_eq!(serde_json::to_value(&again.sessions).unwrap(), serde_json::to_value(&first.sessions).unwrap());
-        assert_eq!(again.revisions, first.revisions);
-        assert_eq!(index.generation, generation + 1);
-        drop(index);
-        fs::remove_dir_all(home).unwrap();
-    }
-    /// Bytes of an unfinished record with the time kept change no row: the
-    /// revision stays; their save moves the generation, as on main (MCR-332).
-    #[test]
-    fn an_unfinished_append_keeps_the_revision() {
-        use std::io::Write;
-        let (home, path, cache) = persistent_fixture("unfinished");
-        append(&path, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"done"}}));
-        let mut index = Index::default();
-        index.open_cache(&cache).unwrap();
-        let first = drain(&mut index, &home);
-        let generation = index.generation;
-        let modified = fs::metadata(&path).unwrap().modified().unwrap();
-        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
-        file.write_all(b"{\"type\":\"user\",").unwrap();
-        file.set_modified(modified).unwrap();
-        let partial = index.scan(&home, None);
-        assert_eq!(partial.revisions, first.revisions);
-        assert_eq!(index.generation, generation + 1);
-        file.write_all(b"\"message\":{\"content\":\"more\"}}\n").unwrap();
-        drop(file);
-        let finished = index.scan(&home, None);
-        assert_ne!(finished.revisions, first.revisions);
-        assert!(index.generation > generation);
-        assert_eq!(finished.sessions[0].event_count, first.sessions[0].event_count + 1, "{:?}", index.detail("claude", "s1").unwrap().unwrap().events.iter().map(|e| (e.seq, e.kind.clone(), e.text.clone())).collect::<Vec<_>>());
+        assert!(!index.files[&second].dirty);
+        assert_eq!(stored(&mut index), "2");
+        assert_eq!(index.analysis_coverage()["pendingFiles"], 0);
+        // Now complete: reused
+        index.scan(&home, None);
+        assert_eq!(index.counters().walks, walks + 1);
         drop(index);
         fs::remove_dir_all(home).unwrap();
     }
