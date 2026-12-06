@@ -320,8 +320,8 @@ export interface CockpitRead {
 /**
  * The one read of the cockpit (MCR-219, no second poller: MCR-207). The panel
  * over the Supervisor's terminal and the need links in every terminal take
- * it from here. `active`: read at all (the Live view is shown and a Supervisor
- * runs). Every two seconds while the panel is open and `shown` (its pane is
+ * it from here, and the rows of the Live list count their boards from it.
+ * `active`: read at all (the Live view is shown). Every two seconds while the panel is open and `shown` (its pane is
  * in the layout), every fifteen seconds otherwise, and not while the window
  * is hidden; at once when the window comes back or the panel opens.
  *

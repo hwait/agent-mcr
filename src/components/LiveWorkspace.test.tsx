@@ -1008,8 +1008,9 @@ describe('Live workspace', () => {
     vi.mocked(harnessApi.list).mockResolvedValue([parent]);
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
     expect(host.textContent).toContain('2 unread');
-    // What it is doing, in its own words, after how long it has been at it
-    expect(host.querySelector('.hs-status')?.textContent).toMatch(/^Working \d+h \d+mrunning the regrade$/);
+    // What it is doing, in its own words; how long it has been at it is in the state mark of the meter column
+    expect(host.querySelector('.hs-status')?.textContent).toBe('running the regrade');
+    expect(host.querySelector('.hs-meters .hs-state.working')?.textContent).toMatch(/^Working \d+h \d+m$/);
     // A shell command it left running, with how long
     const shell = [...host.querySelectorAll('.hs-shells li')];
     expect(shell.map(li => li.className)).toEqual(['active', 'quiet', 'stopped']);

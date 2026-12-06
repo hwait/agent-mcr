@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { actionSource, ageTitle, attachTrack, belowCount, clickable, hasEntries, ownBoard, foldRows, harnessChips, harnessSaw, heldFor, isOld, liveFacts, named, harnessMarks, needsYouRows, oneView, ROOT_PART, ROWS_PER_PUBLISHER, STALE_AFTER_MS, staleMarks, stillAwaits, shownUrgency, trackPublisher, trackStateShown, trackWaits, urgencyRank } from './cockpit';
+import { actionSource, ageTitle, attachTrack, belowCount, boardCounts, clickable, hasEntries, ownBoard, foldRows, harnessChips, harnessSaw, heldFor, isOld, liveFacts, named, harnessMarks, needsYouRows, oneView, ROOT_PART, ROWS_PER_PUBLISHER, STALE_AFTER_MS, staleMarks, stillAwaits, shownUrgency, trackPublisher, trackStateShown, trackWaits, urgencyRank } from './cockpit';
 import type { Cockpit, CockpitAction, CockpitTrack, Hosted } from './harness';
 
 const NOW = 100 * 3600_000;
@@ -341,5 +341,36 @@ describe('session boards', () => {
     expect(belowCount('peer', hosted)).toBe(0);
     // A loop in the relation ends
     expect(belowCount('lead', [below('p', 'q'), below('q', 'p')])).toBe(0);
+  });
+  it('counts what each session\'s board holds from the one whole read, for the mark on its row', () => {
+    const below = (id: string, up: string) => session(id, { harness: { ...session(id).harness!, supervisor: up } });
+    const hosted = [session('lead'), below('x', 'lead'), below('y', 'x'), session('peer')];
+    const track = (id: string, by: string): CockpitTrack => ({ id, title: id, lead: by, state: 'moving', by });
+    const doc = cockpit({
+      tracks: [track('t1', 'lead'), track('t2', 'y'), track('root', ROOT_PART)],
+      actions: [
+        // Published by y: on y's board and on those of the sessions above it
+        action('go', { by: 'y' }),
+        // Behind (the operator typed since): an entry, no longer one that waits
+        action('old', { by: 'x', ownerTyped: 5 }),
+        // A prompt in x: on the board of the lead above it, not on x's own, whose terminal is under its board
+        action('prompt:x', { kind: 'answer_prompt', derived: 'prompt', where: { session: 'x' }, by: undefined }),
+        // An open report of x is on its own board too
+        action('report:1', { kind: 'report', derived: 'report', where: { session: 'x' }, by: undefined }),
+        // A need the root asked names peer as the session that acts: shown to peer, on no other board
+        action('need', { by: 'peer', need: true, where: { session: 'peer' } }),
+        // The root Supervisor's own part is on no session's board
+        action('order', { by: ROOT_PART, where: { session: 'lead' } }),
+      ],
+    });
+    const counts = boardCounts(doc, hosted);
+    expect(counts.get('y')).toEqual({ entries: 2, needs: 1 });
+    expect(counts.get('x')).toEqual({ entries: 4, needs: 2 });
+    expect(counts.get('lead')).toEqual({ entries: 6, needs: 3 });
+    expect(counts.get('peer')).toEqual({ entries: 1, needs: 1 });
+    expect(counts.has(ROOT_PART)).toBe(false);
+    // Nothing read, nothing claimed; a loop in the relation ends
+    expect(boardCounts(null, hosted).size).toBe(0);
+    expect(boardCounts(cockpit({ tracks: [track('t', 'p')] }), [below('p', 'q'), below('q', 'p')]).get('q')).toEqual({ entries: 1, needs: 0 });
   });
 });

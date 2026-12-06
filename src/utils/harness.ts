@@ -959,6 +959,27 @@ export function sessionSummary(h: Hosted, now: number): { lead: string; text: st
   return status ? { lead: '', text: status, full } : null;
 }
 
+/** What a row's state mark says: `done` is an idle session that left a message, `idle` one that left none. */
+export type StateMarkKind = 'working' | 'done' | 'idle' | 'waiting' | 'starting' | 'running' | 'exited' | 'failed';
+
+/**
+ * The state of a session as the one mark of its row: the kind, which draws
+ * working and done apart, and the words with since when. The same times as
+ * `sessionSummary`'s lead, which the row no longer repeats.
+ */
+export function stateMark(h: Hosted, now: number): { kind: StateMarkKind; label: string } {
+  const state = hostedState(h);
+  const t = h.harness;
+  if (state === 'working' && t) return { kind: 'working', label: `Working ${runningFor(t.since, now)}` };
+  if (state === 'idle' && t) {
+    return t.lastMessage?.trim()
+      ? { kind: 'done', label: `Done ${runningFor(t.lastMessageAt || t.since, now)} ago` }
+      : { kind: 'idle', label: `Idle ${runningFor(t.since, now)}` };
+  }
+  if (state === 'waiting') return { kind: 'waiting', label: 'Waiting for you' };
+  return { kind: state, label: state[0].toUpperCase() + state.slice(1) };
+}
+
 /** A shell whose processor time has not moved for this long is shown as quiet. */
 export const SHELL_QUIET_MS = 120_000;
 

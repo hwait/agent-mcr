@@ -353,3 +353,49 @@ export function belowCount(session: string, hosted: Hosted[]): number {
     return false;
   }).length;
 }
+
+/** What a session's board holds, for the mark on its row in the Live list. */
+export interface BoardCount {
+  /** Tracks and actions together */
+  entries: number;
+  /** Actions that still wait for the person */
+  needs: number;
+}
+
+/**
+ * How much each session's board holds, counted from the one whole read of the
+ * cockpit (no read per row). A session's board is its own part and those of
+ * the sessions below it, so an entry counts for its publisher and for every
+ * session above that one by the Live list's `supervisor` relation; a row the
+ * harness derived counts for the session it is about, and a need also for the
+ * session it names. The root Supervisor's part is on no session's board, and
+ * a session's own prompt and unsent line are left out as `ownBoard` does.
+ * The board itself is read from the service, which decides what it shows:
+ * this count follows the same rule but is not that read.
+ */
+export function boardCounts(cockpit: Cockpit | null, hosted: Hosted[]): Map<string, BoardCount> {
+  const counts = new Map<string, BoardCount>();
+  if (!cockpit) return counts;
+  const byId = new Map(hosted.map(h => [h.id, h]));
+  /** The session and every session above it */
+  const upFrom = (id: string) => {
+    const chain = new Set<string>();
+    for (let at: string | undefined = id; at && !chain.has(at); at = byId.get(at)?.harness?.supervisor ?? undefined) chain.add(at);
+    return chain;
+  };
+  const add = (id: string, need: boolean) => {
+    const held = counts.get(id) ?? { entries: 0, needs: 0 };
+    counts.set(id, { entries: held.entries + 1, needs: held.needs + (need ? 1 : 0) });
+  };
+  for (const t of cockpit.tracks) if (t.by && t.by !== ROOT_PART) for (const id of upFrom(t.by)) add(id, false);
+  for (const a of cockpit.actions) {
+    const about = a.where?.session;
+    const part = a.derived ? about : a.by;
+    if (!part || part === ROOT_PART) continue;
+    const readers = upFrom(part);
+    if (a.need && about) readers.add(about);
+    if ((a.derived === 'prompt' || a.derived === 'held') && about) readers.delete(about);
+    for (const id of readers) add(id, stillAwaits(a));
+  }
+  return counts;
+}
