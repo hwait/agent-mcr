@@ -921,7 +921,7 @@ describe('Live workspace', () => {
     try {
       vi.mocked(harnessApi.list).mockResolvedValue([]);
       const status = await vi.mocked(harnessApi.status)();
-      vi.mocked(harnessApi.status).mockResolvedValue({ ...status, profiles: status.profiles.map(p => p.id === 'claude' ? { ...p, planFirst: true } : p) });
+      vi.mocked(harnessApi.status).mockResolvedValue({ ...status, profiles: status.profiles.map(p => p.id === 'claude' ? { ...p, planFirst: true, command: 'claude --permission-mode acceptEdits' } : p) });
       vi.mocked(harnessApi.spawn).mockResolvedValue({ ...running, cwd: '/Users/me/new' });
       await act(async () => root.render(<LiveWorkspace active recentDirectories={['/Users/me/new']}/>)); await flush();
       const inDialog = (text: string) => [...document.querySelectorAll('button')].find(b => b.textContent?.trim() === text) as HTMLButtonElement;
@@ -929,11 +929,17 @@ describe('Live workspace', () => {
       const open = async () => { await act(async () => controller!.sidebarState!.openNewAgentInDir('/Users/me/new')); await flush(); };
       await open();
       expect(check()?.checked).toBe(true);
+      // The harness's own tooltip names the line the start will be, for the one that plans first only
+      const tip = (label: string) => ([...document.querySelectorAll('[role="radio"]')].find(b => b.textContent === label) as HTMLButtonElement).title;
+      const codexTip = tip('Codex');
+      expect(tip('Claude')).toBe('claude --permission-mode plan');
+      expect(codexTip).not.toContain('plan');
       await act(async () => inDialog('Start Claude Code').click()); await flush();
       expect(harnessApi.spawn).toHaveBeenLastCalledWith('claude', '/Users/me/new', 120, 32, undefined, undefined, true);
       // Turned off, the session starts as it did before
       await open();
       await act(async () => check()!.click());
+      expect([tip('Claude'), tip('Codex')]).toEqual(['claude --permission-mode acceptEdits', codexTip]);
       await act(async () => inDialog('Start Claude Code').click()); await flush();
       expect(harnessApi.spawn).toHaveBeenLastCalledWith('claude', '/Users/me/new', 120, 32, undefined, undefined, false);
       // That was for the one session: the next dialog offers it on again

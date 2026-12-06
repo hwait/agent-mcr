@@ -424,7 +424,7 @@ input.hs-memory-name, input.hs-memory-address { min-width: 0; max-width: 100%; h
 .hs-board li:not(.open) .hs-board-text { color: var(--text-muted); }
 .hs-board[aria-label='Bulletin board'] li .hs-board-text, .hs-board li.status .hs-board-text, .hs-board li.plan .hs-board-text { color: var(--text); }
 /* A long plan shows its start until the person asks for all of it */
-.hs-board-text.clamped { display: block; max-height: 17.4em; overflow: hidden; }
+.hs-board-text.clamped { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 12; line-clamp: 12; overflow: hidden; }
 .hs-board-more { margin: calc(var(--sp-1) / 2) 0 0 calc(var(--sp-4) + var(--sp-1) / 2); }
 /* Reports by supervisor: a head per group, executors' reports indented under the supervisor's own */
 .hs-board-group + .hs-board-group { margin-top: 12px; }

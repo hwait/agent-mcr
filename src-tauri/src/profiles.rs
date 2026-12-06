@@ -388,7 +388,8 @@ impl AgentProfile {
     /// way to show its plan and leave the mode (review of 4e6c87d, 1)
     pub fn presents_plans(&self) -> bool {
         let tool = crate::harness::PLAN_TOOL;
-        self.tools.only.as_ref().is_none_or(|only| only.iter().any(|t| t == tool)) && !self.tools.deny.iter().any(|t| t == tool)
+        // `default` is Claude Code's word for its whole default set (read in the program file of 2.1.337)
+        self.tools.only.as_ref().is_none_or(|only| only.iter().any(|t| t == tool || t == "default")) && !self.tools.deny.iter().any(|t| t == tool)
     }
 
     /// Pushes and merges its own track's work (MCR-136)
@@ -1488,7 +1489,9 @@ mod tests {
         for tools in ["[tools]\nonly = [\"Read\", \"Grep\"]\n", "[tools]\ndeny = [\"ExitPlanMode\"]\n"] {
             assert!(refused(&format!("{}{tools}", with("claude", "acceptEdits", "plan"))).contains("permissions.start: plan needs the tool ExitPlanMode"), "{tools}");
         }
-        assert!(parse(&format!("{}[tools]\nonly = [\"Read\", \"ExitPlanMode\"]\n", with("claude", "acceptEdits", "plan")), Origin::Operator).unwrap().plans_first());
+        for only in ["\"Read\", \"ExitPlanMode\"", "\"default\""] {
+            assert!(parse(&format!("{}[tools]\nonly = [{only}]\n", with("claude", "acceptEdits", "plan")), Origin::Operator).unwrap().plans_first(), "{only}");
+        }
         // Qwen Code has a plan mode, and Codex a read-only sandbox, but neither starts in plan apart from its mode
         for (adapter, mode) in [("qwen", "auto-edit"), ("codex", "workspace-write")] {
             assert!(refused(&with(adapter, mode, "plan")).contains("permissions.start"), "{adapter}");

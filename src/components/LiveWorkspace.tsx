@@ -1085,7 +1085,9 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
           <div className="hs-pills" role="radiogroup" aria-label="Launch profile">
             {status?.profiles.length === 0 && <p>Enable a harness in Settings → Harnesses.</p>}
             {(status?.profiles ?? []).map(p => (
-              <button key={p.id} type="button" role="radio" aria-checked={profile === p.id} className={`hs-pill${profile === p.id ? ' active' : ''}`} onClick={() => setProfile(p.id)} title={p.command}>
+              <button key={p.id} type="button" role="radio" aria-checked={profile === p.id} className={`hs-pill${profile === p.id ? ' active' : ''}`} onClick={() => setProfile(p.id)}
+                // The line as the start will be: in plan mode while the box below is checked (MCR-318)
+                title={p.planFirst && planFirst ? p.command.replace(/(--permission-mode )\S+/, '$1plan') : p.command}>
                 <AgentMark profile={p.id} size={13}/>
                 <span>{p.id === 'claude' ? 'Claude' : p.id === 'antigravity' ? 'Antigravity' : p.label}</span>
               </button>
