@@ -22,6 +22,10 @@ pub struct Profile {
     pub optional: bool,
     pub can_supervise: bool,
     pub task_tracking: bool,
+    /// A bare session of it the operator starts by hand starts in plan mode
+    /// unless they say otherwise (MCR-318): `Expresses::plan_first`, for the app
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub plan_first: bool,
 }
 
 pub fn sh(s: &str) -> String {
@@ -318,6 +322,12 @@ pub struct Launch<'a> {
     /// server and its allow rule. Off, it gets neither, so a person's own
     /// server of that name is never pre-approved (MCR-80)
     pub memory: bool,
+    /// Claude starts in plan mode whatever its profile's mode is (MCR-318):
+    /// the session plans first and the operator answers its plan. The mode
+    /// stays the ceiling for its executors, and a root still applies, so the
+    /// session is as without this once the operator leaves plan. Set by the
+    /// harness alone; no other adapter reads it
+    pub plan_first: bool,
 }
 
 // The root override promotes acceptEdits and manual. Plan keeps its mode (MCR-160).
@@ -378,9 +388,18 @@ pub const CODEX_CACHES_CLOSED: &[&str] = &["~", "~/.cargo", "~/.cargo/bin", "~/.
 
 impl Launch<'_> {
     fn claude_mode(&self) -> &str {
-        if self.claude_uses_auto() { "auto" } else { self.profile_mode().unwrap_or("acceptEdits") }
+        if self.plan_first {
+            "plan"
+        } else if self.claude_uses_auto() {
+            "auto"
+        } else {
+            self.profile_mode().unwrap_or("acceptEdits")
+        }
     }
 
+    /// A root applies to this Claude session: it starts in auto, or with
+    /// `plan_first` in plan with the root's allow rules and folder trust
+    /// already in place for the mode the operator chooses after the plan
     pub fn claude_uses_auto(&self) -> bool {
         self.profile == "claude"
             && self.auto_root.is_some()
@@ -441,6 +460,10 @@ impl Launch<'_> {
             None if self.profile_mode().is_some() => "profile".into(),
             None => "adapter default".into(),
         };
+        // The mode it starts in, not the one it is in later: the operator chooses that at the plan
+        if self.profile == "claude" && self.plan_first {
+            reason = format!("at start, {reason}");
+        }
         for note in notes {
             reason.push_str(", ");
             reason.push_str(note);
@@ -463,6 +486,9 @@ pub struct Expresses {
     pub modes: &'static [&'static str],
     /// Tool deny and only lists
     pub tools: bool,
+    /// It can start in plan mode while its profile names the mode it works
+    /// in afterwards, and its hook gives the harness the plan (MCR-318)
+    pub plan_first: bool,
 }
 
 /// How the current turn of an agent is stopped.
@@ -745,7 +771,7 @@ fn claude_input_box_with_text(screen: &str) -> bool {
 
 impl Adapter for Claude {
     fn profile(&self) -> Profile {
-        Profile { id: "claude", label: "Claude Code", command: "claude --permission-mode acceptEdits", optional: false, can_supervise: true, task_tracking: true }
+        Profile { id: "claude", label: "Claude Code", command: "claude --permission-mode acceptEdits", optional: false, can_supervise: true, task_tracking: true, plan_first: true }
     }
     fn input_box(&self, screen: &str) -> bool {
         claude_input_box(screen)
@@ -762,7 +788,7 @@ impl Adapter for Claude {
     }
     #[cfg(any(unix, test))]
     fn command_line(&self, base: &str, l: &Launch) -> Result<String, String> {
-        let mut cmd = if l.agent.is_some() || l.auto_root.is_some() {
+        let mut cmd = if l.agent.is_some() || l.auto_root.is_some() || l.plan_first {
             format!("exec {} {}", base.split(' ').next().unwrap_or(base), self.launch_words(l, false).iter().map(|w| sh(w)).collect::<Vec<_>>().join(" "))
         } else {
             format!("exec {base}")
@@ -857,6 +883,7 @@ impl Adapter for Claude {
             efforts: &["low", "medium", "high", "xhigh", "max"],
             modes: &["plan", "manual", "acceptEdits", "auto"],
             tools: true,
+            plan_first: true,
         }
     }
     fn profile_words(&self, p: &crate::profiles::AgentProfile) -> Result<Vec<String>, String> {
@@ -966,7 +993,7 @@ impl Claude {
 
 impl Adapter for Codex {
     fn profile(&self) -> Profile {
-        Profile { id: "codex", label: "Codex", command: "codex --sandbox workspace-write --ask-for-approval on-request", optional: false, can_supervise: true, task_tracking: true }
+        Profile { id: "codex", label: "Codex", command: "codex --sandbox workspace-write --ask-for-approval on-request", optional: false, can_supervise: true, task_tracking: true, plan_first: false }
     }
     #[cfg(any(unix, test))]
     fn command_line(&self, base: &str, l: &Launch) -> Result<String, String> {
@@ -1108,7 +1135,7 @@ impl Adapter for Codex {
     /// (codex-cli 0.170; the effort key is still to verify live). No
     /// fallback model and no tool lists: Codex has no flag for them
     fn expresses(&self) -> Expresses {
-        Expresses { model: true, fallback_model: false, efforts: &["low", "medium", "high"], modes: &["read-only", "workspace-write"], tools: false }
+        Expresses { model: true, fallback_model: false, efforts: &["low", "medium", "high"], modes: &["read-only", "workspace-write"], tools: false, plan_first: false }
     }
     /// The sandbox with `on-request` in place of the bare pair, then `-m` and
     /// the effort as a TOML literal (`model_reasoning_effort` is a config key
@@ -1489,7 +1516,7 @@ fn qwen_subagents_in(tail: &str, since: u64) -> Vec<Subagent> {
 /// one folder deeper.
 impl Adapter for Qwen {
     fn profile(&self) -> Profile {
-        Profile { id: "qwen", label: "Qwen Code", command: "qwen --approval-mode auto-edit", optional: false, can_supervise: false, task_tracking: true }
+        Profile { id: "qwen", label: "Qwen Code", command: "qwen --approval-mode auto-edit", optional: false, can_supervise: false, task_tracking: true, plan_first: false }
     }
     /// The two variables are set in the line, after the login shell read its
     /// startup files: an `export` there cannot take the hooks file away, and
@@ -1628,7 +1655,7 @@ impl Adapter for Qwen {
     /// are in no profile. No tool lists: its tool names are not Claude
     /// Code's, and a deny rule copied over would deny nothing
     fn expresses(&self) -> Expresses {
-        Expresses { model: true, fallback_model: true, efforts: &[], modes: &["plan", "default", QWEN_MODE], tools: false }
+        Expresses { model: true, fallback_model: true, efforts: &[], modes: &["plan", "default", QWEN_MODE], tools: false, plan_first: false }
     }
     /// The model and the fallback are one word with their flag: the flags
     /// take lists, and a value is never read as an option
@@ -1653,7 +1680,7 @@ impl Adapter for Qwen {
 
 impl Adapter for Shell {
     fn profile(&self) -> Profile {
-        Profile { id: "shell", label: "Terminal", command: "", optional: false, can_supervise: false, task_tracking: false }
+        Profile { id: "shell", label: "Terminal", command: "", optional: false, can_supervise: false, task_tracking: false, plan_first: false }
     }
     fn is_plain_terminal(&self) -> bool {
         true
@@ -2403,13 +2430,16 @@ mod tests {
             assert_eq!(hooks["hooks"].as_object().unwrap().len(), QWEN_HOOKS.len());
             // Claude Code's events, and a subagent's failed tool and end (MCR-310)
             assert_eq!(QWEN_HOOKS.to_vec(), [crate::harness::REPORT_HOOKS.as_slice(), crate::harness::CHILD_HOOKS.as_slice()].concat());
-            // Claude Code's hooks stay its five: it is not asked for the subagents' events
+            // Claude Code's hooks stay its five and the plan tool's start (MCR-318): it is not asked for the subagents' events
             let claude = crate::harness::claude_settings("/Apps/Agent MCR.app/agent-mcr", false, memory);
             let mut events: Vec<&str> = claude["hooks"].as_object().unwrap().keys().map(String::as_str).collect();
             events.sort_unstable();
-            let mut five = crate::harness::REPORT_HOOKS.to_vec();
-            five.sort_unstable();
-            assert_eq!(events, five);
+            let mut own = crate::harness::REPORT_HOOKS.to_vec();
+            own.push("PreToolUse");
+            own.sort_unstable();
+            assert_eq!(events, own);
+            // Qwen Code is not asked for a plan: its adapter does not plan first
+            assert!(hooks["hooks"]["PreToolUse"].is_null() && !Qwen.expresses().plan_first);
             let mcp: serde_json::Value = serde_json::from_str(&files[1].1).unwrap();
             let servers: Vec<&String> = mcp["mcpServers"].as_object().unwrap().keys().collect();
             assert_eq!(servers, if memory { vec!["mcr", "mcr-memory"] } else { vec!["mcr"] });
@@ -2933,5 +2963,20 @@ mod tests {
         assert!(!claude.codex_sockets() && claude.claude_uses_auto());
         let codex = Launch { profile: "codex", auto_root: Some("~/work"), ..Default::default() };
         assert!(!codex.claude_uses_auto());
+    }
+
+    /// MCR-318: the app learns which agent plans first from the adapter, and
+    /// only an adapter with a plan mode says so
+    #[test]
+    fn the_launch_profile_says_what_the_adapter_expresses_of_plan_first() {
+        for a in adapters() {
+            assert_eq!(a.profile().plan_first, a.expresses().plan_first, "{}", a.id());
+            assert!(!a.expresses().plan_first || a.expresses().modes.contains(&"plan"), "{}", a.id());
+        }
+        assert!(Claude.expresses().plan_first);
+        // Only another adapter's launch is as before, whatever the harness asks
+        let codex = Launch { profile: "codex", plan_first: true, ..Default::default() };
+        assert_eq!(codex.effective_mode_on(&[], "linux").unwrap(), "workspace-write (adapter default)");
+        assert!(command_line(&codex).unwrap().starts_with("exec codex --sandbox workspace-write --ask-for-approval on-request"));
     }
 }

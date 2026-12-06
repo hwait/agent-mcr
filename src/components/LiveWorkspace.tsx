@@ -35,7 +35,7 @@ import { formatSessionTitle, sessionApi, type Session } from '../utils/sessions'
 class AgentMissing extends Error {}
 
 /** A start that found its agent missing (MCR-281): what to start once it is installed; `supervisor` for a new executor */
-interface MissingStart { agent: string; profile: string; cwd: string; resume: string; supervisor?: string; check?: AgentCheck }
+interface MissingStart { agent: string; profile: string; cwd: string; resume: string; supervisor?: string; check?: AgentCheck; plan?: boolean }
 
 /** Whether `agent` may start in `folder` (MCR-281); null when the check could not be asked, which never stops a start */
 const askAgent = (agent: string, folder: string) => Promise.resolve().then(() => harnessApi.agentReady(agent, folder)).catch(() => null);
@@ -297,6 +297,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const [pastSessions, setResumable] = useState<Resumable[]>([]);
   const resumable = useMemo(() => pastSessions.filter(r => status?.profiles.some(p => p.id === r.agent)), [pastSessions, status]);
   const [resume, setResume] = useState('');
+  /** New agent dialog: start in plan mode, where the harness can (MCR-318). On unless the person turns it off */
+  const [planFirst, setPlanFirst] = useState(true);
   const [copied, setCopied] = useState(false);
   const [referenced, setReferenced] = useState('');
   const [newAgentOpen, setNewAgentOpen] = useState(false);
@@ -682,7 +684,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
    * The check runs in the folder the session is for; `check` false (Start
    * anyway) starts without it, and the backstop after the exit stays.
    */
-  const start = async (overrideProfile?: string, overrideCwd?: string, overrideResume?: string, from: 'app' | 'plugin' = 'app', check = true) => {
+  const start = async (overrideProfile?: string, overrideCwd?: string, overrideResume?: string, from: 'app' | 'plugin' = 'app', check = true, plan?: boolean) => {
     const p = overrideProfile ?? profile;
     const dir = overrideCwd ?? cwd;
     const res = overrideResume ?? resume;
@@ -698,12 +700,13 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
         if (asked && !asked.ready) {
           const name = AGENT_NAMES[agent] ?? agent;
           if (from === 'plugin') throw new AgentMissing(`${name} is not installed: the ${agent} command was not found. Install it, then start the session again.`);
-          setMissing({ agent, profile: p, cwd: folder, resume: res, check: asked.check });
+          setMissing({ agent, profile: p, cwd: folder, resume: res, check: asked.check, plan });
           setNewAgentOpen(false);
           return;
         }
       }
-      const h = res ? await harnessApi.spawn('', '', 120, 32, res) : await harnessApi.spawn(p, dir, 120, 32);
+      // The choice of the New agent dialog only: any other start leaves plan mode to the service (MCR-318)
+      const h = res ? await harnessApi.spawn('', '', 120, 32, res) : plan === undefined ? await harnessApi.spawn(p, dir, 120, 32) : await harnessApi.spawn(p, dir, 120, 32, undefined, undefined, plan);
       setResume(''); setNewAgentOpen(false); setMissing(null); await refresh(); select(h.id); loadResumable();
       pluginRegistry.emitEvent('session:started', { id: h.id, profile: p, cwd: h.cwd });
     }
@@ -744,7 +747,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const startAgain = (target: MissingStart, check = true) => {
     setMissing(null);
     if (target.supervisor) void startExecutor(target.cwd, target.supervisor, target.profile, check);
-    else void start(target.profile, target.cwd, target.resume, 'app', check);
+    else void start(target.profile, target.cwd, target.resume, 'app', check, target.plan);
   };
   const supervisor = hosted.find(h => !h.exit && isSupervisor(h));
   // The one read of the cockpit (MCR-219): its panel over the Supervisor's terminal, and the need links in every terminal
@@ -1006,10 +1009,12 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const sessionHeaderOverride = pluginRegistry.getOverride('live:session-header');
 
   const closeNewAgent = () => { setNewAgentOpen(false); setProjectFilter(''); setResume(''); };
+  /** The chosen harness can start in plan mode, and a new session is asked for (MCR-318) */
+  const plansFirst = !selectedResume && !!status?.profiles.find(p => p.id === profile)?.planFirst;
   const defaultNewAgent = () => (
     <Dialog open={newAgentOpen} onClose={closeNewAgent} title="New agent" size="lg" footerLayout="spread" footer={<>
       <Button variant="ghost" size="sm" onClick={closeNewAgent}>Cancel</Button>
-      <Button variant="primary" size="sm" icon={<Play size={12}/>} disabled={!status || (!selectedResume && !status.profiles.some(p => p.id === profile)) || (!cwd && !selectedResume) || starting} onClick={() => void start(profile, cwd, selectedResume?.id ?? '')}>
+      <Button variant="primary" size="sm" icon={<Play size={12}/>} disabled={!status || (!selectedResume && !status.profiles.some(p => p.id === profile)) || (!cwd && !selectedResume) || starting} onClick={() => void start(profile, cwd, selectedResume?.id ?? '', 'app', true, plansFirst ? planFirst : undefined)}>
         {starting ? 'Starting…' : selectedResume ? `Resume ${agentShort(selectedResume.agent)}` : `Start ${(status?.profiles ?? []).find(p => p.id === profile)?.label ?? profile}`}
       </Button>
     </>}>
@@ -1084,6 +1089,10 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
               </button>
             ))}
           </div>
+          {plansFirst && <label className="hs-modal-check" title="The session explores and shows you its plan before it changes anything. You answer the plan in its terminal; it is also under Reports">
+            <input type="checkbox" checked={planFirst} onChange={e => setPlanFirst(e.target.checked)}/>
+            <span>Start in plan mode</span>
+          </label>}
         </div>}
         <input type="hidden" aria-label="Working folder" value={cwd} readOnly/>
       </div>

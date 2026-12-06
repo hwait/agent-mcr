@@ -145,6 +145,9 @@ Call it when you judge it necessary; nobody has to ask.
 - Supervisors can use `overview` for the latest open report and attention in each session of their tree.
 - The supervisor session reads reports too (`reports_list`), so a report is also how you report back on a task it gave you.
 
+## A plan: the harness reports it for you
+A session may start in plan mode (`effectiveMode` in `whoami` says `plan (at start, ...)`): look around, change nothing, and write your plan. When you present it with your plan tool (Claude Code: `ExitPlanMode`), the harness puts the plan under Reports as it is, marks your session as waiting, and tells your supervisor. Only the operator answers it, in your terminal. Do not send the plan as a `report` as well. Write it for a reader who has none of your context, and keep secrets and tokens out of it: a plan that looks as if it held one is not shown. The first 20,000 characters are kept; your next plan replaces it.
+
 ## Cockpit: what the operator sees of your tracks
 The cockpit is the operator's one view of all work: tracks (what moves, who does it, what it waits on) and the actions that are theirs to take. Every session may publish its own tracks there, in this structure and no other: a supervising session the tracks it leads or its executors lead, a session without executors its own task. The Supervisor adds the order and what crosses tracks. If your supervisor already publishes the track you work on, do not publish it a second time: report to it instead.
 - `cockpit_publish` replaces everything you published (your needs stay); `cockpit_patch` changes one track, item or action; `cockpit_read` shows your part as the operator sees it, and `cockpit_read` with `view: "needs"` only what waits for the operator, in one ranked list, with the needs that name you as their actor.
@@ -347,11 +350,27 @@ pub const REPORT_HOOKS: [&str; 5] = ["SessionStart", "UserPromptSubmit", "PostTo
 /// subagent's `agent_id`; a refused call sends no hook at all
 pub const CHILD_HOOKS: [&str; 2] = ["PostToolUseFailure", "SubagentStop"];
 
+/// Claude Code's tool that shows the operator a plan and asks to leave plan mode
+pub const PLAN_TOOL: &str = "ExitPlanMode";
+/// The longest plan kept, in characters: the rest is in the session's terminal
+const MAX_PLAN: usize = 20_000;
+/// What a plan that was cut ends with
+const PLAN_CUT: &str = "\n\n[The plan is longer: the rest is in the session's terminal.]";
+/// The mark of a session whose plan waits for the operator's answer. Fixed
+/// text: the plan itself is a report (`Store::plan_report`), never a mark
+const PLAN_ASKS: &str = "It asks you to approve its plan: read it in its terminal or under Reports, and answer it in its terminal";
+/// In place of a plan that looks as if it held a credential (MCR-125)
+const PLAN_WITHHELD: &str = "The plan is not shown here: a part of it looks like a credential. Read it in the session's terminal.";
+
 /// Claude Code hooks for one launch (`--settings`): each reports to this
 /// service and prints nothing, so it never changes what the agent does.
 /// `memory`: memory is turned on (MCR-246), and its server allowed.
 pub fn claude_settings(exe: &str, supervisor: bool, memory: bool) -> Value {
-    let hooks = report_hooks(exe);
+    let mut hooks = report_hooks(exe);
+    // Before the plan dialog (MCR-318): the one tool whose start is reported,
+    // by its matcher, so no other tool call runs a hook twice. Silent like
+    // the others: the operator answers the plan, never the hook (D6)
+    hooks.insert("PreToolUse".into(), json!([{ "matcher": PLAN_TOOL, "hooks": [{ "type": "command", "command": claude_hook_command(exe, "PreToolUse", cfg!(windows)), "timeout": 5 }] }]));
     // The harness tools need no approval: they only reach other sessions' inboxes.
     // The memory tools need none either (owner's decision of 2026-11-19, MCR-49):
     // they read and write the connected memory and run nothing here. The rule names
@@ -1281,6 +1300,10 @@ pub struct Tracked {
     /// The mode and its reason at launch. An older session has no launch record.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effective_mode: Option<String>,
+    /// It is in plan mode (MCR-318): started so, or its agent's last hook
+    /// said so. A restart starts it in plan again. Claude only
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub planning: bool,
     /// The operator or the supervisor named it (output only)
     #[serde(skip_deserializing)]
     pub named: bool,
@@ -1431,7 +1454,8 @@ pub struct Report {
     pub session: String,
     pub name: String,
     pub cwd: String,
-    /// needs_human | done | status
+    /// needs_human | done | status, or plan: the plan the agent asked the
+    /// operator to approve, recorded by the harness from its hook (MCR-318)
     pub kind: String,
     pub text: String,
     pub created: u64,
@@ -1443,6 +1467,10 @@ pub struct Report {
     /// service knew them at that moment
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub executors: Vec<ExecutorLine>,
+    /// A plan: when the agent's hook said its tool went through, which is
+    /// the operator's approval in the terminal (MCR-318)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approved: Option<u64>,
 }
 
 /// One executor in a status report. Taken from the store, never from what
@@ -2141,6 +2169,48 @@ impl Store {
         notes
     }
 
+    /// The plan a session asks the operator to approve (MCR-318), as its
+    /// agent's hook gave it: the agent's own message, like its last one, and
+    /// never a mark. It replaces the session's earlier plan and marks
+    /// nothing: the prompt's mark shows the session. Text that looks like a
+    /// credential is not kept
+    fn plan_report(&mut self, session: &str, plan: &str) {
+        let Some(tracked) = self.sessions.get(session) else { return };
+        let clean: String = plan.trim().chars().map(|c| if c == '\t' { ' ' } else { c }).filter(|c| !c.is_control() || *c == '\n').collect();
+        if clean.is_empty() {
+            return;
+        }
+        let text = if crate::secret_shape::looks_secret(&clean) {
+            PLAN_WITHHELD.to_string()
+        } else if clean.chars().count() > MAX_PLAN {
+            clean.chars().take(MAX_PLAN).chain(PLAN_CUT.chars()).collect()
+        } else {
+            clean
+        };
+        let report = Report {
+            id: format!("r{}", &runner::random_id()[..10]),
+            session: session.into(),
+            name: label(tracked),
+            cwd: tracked.cwd.clone(),
+            kind: "plan".into(),
+            text,
+            created: now_ms(),
+            supervisor: tracked.supervisor.clone(),
+            executors: Vec::new(),
+            approved: None,
+        };
+        self.reports.retain(|r| !(r.kind == "plan" && r.session == session));
+        self.reports.push(report);
+        self.trim_reports(session);
+    }
+
+    /// The session's plan went through: the operator approved it in the terminal
+    fn plan_approved(&mut self, session: &str) {
+        if let Some(r) = self.reports.iter_mut().rev().find(|r| r.kind == "plan" && r.session == session) {
+            r.approved.get_or_insert(now_ms());
+        }
+    }
+
     /// Keeps the list within its bounds without losing what the operator still
     /// has to read: a session's status history is `STATUS_HISTORY` long, and
     /// when the whole list is over `MAX_REPORTS`, status reports that a later
@@ -2257,6 +2327,7 @@ impl Store {
             created: now,
             supervisor: tracked.supervisor.clone(),
             executors,
+            approved: None,
         };
         if !status {
             if tracked.attention.as_ref().is_some_and(|a| a.kind == "permission") {
@@ -3708,6 +3779,11 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
         tracked.transcript = Some(path.to_string());
     }
     tracked.hooked = true;
+    // The mode its own hooks name (MCR-318): in plan or out of it. Not at
+    // the start of the process, which a restart begins as it was
+    if let Some(mode) = payload["permission_mode"].as_str().filter(|_| event != "SessionStart" && foreign.is_none()) {
+        tracked.planning = mode == "plan";
+    }
     // The session's own turn started: it took what the harness typed
     // (MCR-292). A subagent's hook is not the session's turn, and what an
     // old turn can still send (tool use, a prompt, its end) is no sign
@@ -3751,12 +3827,33 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
                 tracked.pending_report = None;
             }
             store.set_state(session, "working");
+            if event == "PostToolUse" && payload["tool_name"].as_str() == Some(PLAN_TOOL) {
+                store.plan_approved(session);
+            }
+            false
+        }
+        // The plan dialog is about to open (MCR-318): a prompt only the
+        // operator answers (D6), so the session waits as at any other. The
+        // plan goes to the Board as a report; the mark has fixed text
+        "PreToolUse" => {
+            if payload["tool_name"].as_str() != Some(PLAN_TOOL) {
+                return false;
+            }
+            tracked.precise = true;
+            keep_behind_prompt(tracked, &open);
+            tracked.attention = Some(Attention { kind: "permission".into(), text: PLAN_ASKS.into(), since: now_ms(), ..Attention::default() });
+            store.set_state(session, "waiting");
+            if let Some(plan) = payload["plan"].as_str() {
+                store.plan_report(session, plan);
+            }
             false
         }
         "Notification" => {
             let kind = payload["notification_type"].as_str().unwrap_or("");
             if kind == "permission_prompt" || kind == "elicitation_dialog" {
-                let message = text(&payload["message"]).unwrap_or_else(|| "The agent is waiting for your answer".into());
+                // The plan's own mark says more than the agent's general line for it
+                let plan = tracked.attention.as_ref().is_some_and(|a| a.kind == "permission" && a.text == PLAN_ASKS);
+                let message = if plan { PLAN_ASKS.into() } else { text(&payload["message"]).unwrap_or_else(|| "The agent is waiting for your answer".into()) };
                 keep_behind_prompt(tracked, &open);
                 tracked.attention = Some(Attention { kind: "permission".into(), text: message, since: now_ms(), ..Attention::default() });
                 store.set_state(session, "waiting");
@@ -4396,7 +4493,14 @@ impl Harness {
     fn create(&self, req: &Value, origin: Origin) -> Result<Value, String> {
         // Who assigns and who created is known from the caller's process, never from
         // what the app or a supervisor sends: only `executor_create` sets it
-        self.create_as(&without_assigner(req), false, None, origin)
+        let mut req = without_assigner(req);
+        // Whether a session plans first is the operator's choice at its start, or its profile's (MCR-318)
+        if origin == Origin::Agent {
+            if let Some(fields) = req.as_object_mut() {
+                fields.remove("plan");
+            }
+        }
+        self.create_as(&req, false, None, origin)
     }
 
     /// End a session's agent and continue its conversation in a new process,
@@ -4471,6 +4575,9 @@ impl Harness {
             Some(conversation) => req["resume"] = json!(conversation),
             None => req["profile"] = json!(profile),
         }
+        // Back into plan only if it was still planning (MCR-318): a session
+        // the operator let out of plan is not put back by a restart
+        req["plan"] = json!(lock(&self.store).sessions.get(id).is_some_and(|t| t.planning));
         Ok(Resume { id: id.to_string(), req, supervisor: old["meta"]["role"] == "supervisor", launch, resumed: resume.is_some() })
     }
 
@@ -4844,8 +4951,24 @@ impl Harness {
         if let Some(reason) = sockets_refused {
             eprintln!("harness: Codex unix sockets refused in {}: {reason}", dir.display());
         }
+        // Plan first (MCR-318). A restart says which it was; otherwise a new
+        // conversation plans first when its profile says so, or when it is a
+        // bare session the operator starts by hand with nothing to do yet:
+        // that one explores. Never the root Supervisor, which acts on the
+        // operator's requests, and never an executor given its task
+        let plan_first = agent.expresses().plan_first
+            && !supervisor
+            && install.is_none()
+            && match req["plan"].as_bool() {
+                Some(asked) => asked,
+                None => resume.is_none() && match &chosen {
+                    Some(c) => c.profile.plans_first(),
+                    None => origin == Origin::Operator && above.is_none() && task.is_none(),
+                },
+            };
         let launch = Launch {
             supervisor,
+            plan_first,
             plugin: &plugin.display().to_string(),
             note: agent.takes_note(&home),
             profile: &profile,
@@ -4990,6 +5113,7 @@ impl Harness {
                     worktree,
                     agent_profile: chosen.as_ref().map(|c| c.reference()),
                     effective_mode,
+                    planning: plan_first,
                     ..Tracked::default()
                 },
             );
@@ -7962,7 +8086,7 @@ fn supervisor_tools() -> Value {
         tool("messages_list", "Messages, newest last. Full objects for small lists; brief returns compact rows with columns and a session-name dictionary; source is set for a message no session sent (from Slack, or a notice of the harness). Text is cut at Unicode characters; truncated is explicit. Filters apply before limit.", json!({"session": {"type": "string"}, "pair": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 2, "description": "Both directions between exactly these two session ids"}, "since": {"type": ["number", "string"], "description": "Last N minutes (number), or strictly after a message id (string); unknown ids are errors"}, "brief": {"type": ["boolean", "integer"], "description": "First N characters (1..500), true = 48, false = full text. Defaults to 48 above 20 returned messages"}, "limit": {"type": "integer", "description": "Default 50, at most 500"}}), &[]),
         tool("attention_list", "Sessions with something for the human operator: a prompt they wait on (kind permission), or their own report (`report` is needs_human or done).", json!({}), &[]),
         tool("attention_wait", "Wait until some session has something for the operator (a prompt, or a report that it needs them or finished a piece of work) or the time is up.", json!({"timeout_seconds": wait}), &[]),
-        tool("reports_list", "Reports (needs_human, done or status), newest last, filtered before limit. Status entries remain in history; the Board shows the latest. Open means the latest report matching the session's current report attention mark (the same rule as the Board); cleared or superseded marks are not open.", json!({"session": {"type": "string"}, "since": {"type": ["number", "string"], "description": "Last N minutes (number), or strictly after a report id (string)"}, "kind": {"type": "string", "enum": ["needs_human", "done", "status"]}, "open": {"type": "boolean", "description": "true: only open; false: only closed; omitted: all"}, "limit": {"type": "integer", "description": "Default 50, at most 500"}}), &[]),
+        tool("reports_list", "Reports (needs_human, done or status, and plan: the plan a session asked the operator to approve, recorded by the harness, its latest only), newest last, filtered before limit. Status entries remain in history; the Board shows the latest. Open means the latest report matching the session's current report attention mark (the same rule as the Board); cleared or superseded marks are not open.", json!({"session": {"type": "string"}, "since": {"type": ["number", "string"], "description": "Last N minutes (number), or strictly after a report id (string)"}, "kind": {"type": "string", "enum": ["needs_human", "done", "status", "plan"]}, "open": {"type": "boolean", "description": "true: only open; false: only closed; omitted: all"}, "limit": {"type": "integer", "description": "Default 50, at most 500"}}), &[]),
         tool("bulletin_list", "Every live note on the bulletin board: who left it, for which folder, when it expires.", json!({}), &[]),
         tool("bulletin_post", "Leave a note that sessions read when they start and while it lasts. With `cwd` it is for sessions in that folder, its subfolders and the folders above; without, for every session.", json!({"text": {"type": "string"}, "expires_hours": {"type": "integer", "description": "How long it stays true: 1 to 336"}, "cwd": {"type": "string", "description": "Folder it is about (absolute path)"}}), &["text", "expires_hours"]),
         tool("bulletin_remove", "Take a note off the bulletin board.", json!({"note": {"type": "string", "description": "Note id from bulletin_list"}}), &["note"]),
@@ -8348,12 +8472,23 @@ pub fn tool_cli(dir: &Path, name: &str, arguments: Option<String>, supervisor: b
 }
 
 /// What of a hook's input goes to the service: the fact, not the tool's input
-/// and output. Of a Codex approval request the command and Codex's reason
+/// and output. Of Claude's plan tool the plan is kept. Of a Codex approval request the command and Codex's reason
 /// are kept, cut short: that is what the operator is asked.
 fn trim_hook(event: &str, payload: &mut Value) {
     let Some(obj) = payload.as_object_mut() else { return };
     let input = obj.remove("tool_input").unwrap_or(Value::Null);
     obj.remove("tool_response");
+    // Only what is put there below is a plan
+    obj.remove("plan");
+    // Of the plan tool, the plan: what the agent wrote for the operator to
+    // read (MCR-318), cut short. Claude Code fills it in from its plan file;
+    // no path the payload names is read here
+    if event == "PreToolUse" && obj.get("tool_name").and_then(Value::as_str) == Some(PLAN_TOOL) {
+        if let Some(plan) = input["plan"].as_str() {
+            let cut: String = plan.chars().take(MAX_PLAN + 1).collect();
+            obj.insert("plan".into(), json!(cut));
+        }
+    }
     if event != crate::agents::CODEX_HOOK {
         return;
     }
@@ -9843,22 +9978,23 @@ mod tests {
         std::fs::write(dir.join("auto-mode.json"), br#"{"roots":["~"]}"#).unwrap();
         let guarded = h.tool("session_create", &json!({"profile": "implementer@claude-opus", "cwd": guarded_checkout})).unwrap();
         assert_eq!(guarded["effectiveMode"], "acceptEdits (profile, ignored auto-mode root \"~\" because it is the home folder or an ancestor)");
-        assert_eq!(lead["effectiveMode"], effective_auto);
+        // The lead plans first (MCR-318): under the root too, with its folder trusted for what follows; its executors do not
+        assert_eq!(lead["effectiveMode"], "plan (at start, root ~/work)");
         assert_eq!(executor["effectiveMode"], effective_auto);
         let me = h.agent_tool(executor_id, "whoami", &json!({})).unwrap();
         assert_eq!(me["effectiveMode"], effective_auto);
         assert_eq!(me["profileDetails"]["mode"], "acceptEdits");
         assert_eq!(me["profileDetails"]["ownerWords"], json!(crate::profiles::OWNER_WORDS));
         let overview = h.agent_tool(lead_id, "overview", &json!({})).unwrap();
-        assert_eq!(overview["sessions"][0]["effectiveMode"], effective_auto);
+        assert_eq!(overview["sessions"][0]["effectiveMode"], "plan (at start, root ~/work)");
         assert_eq!(overview["sessions"][0]["executors"][0]["effectiveMode"], effective_auto);
 
         let spawned = lock(&spawned);
-        let modes = ["auto", "auto", "manual", "manual", "auto", "auto", "auto", "acceptEdits"];
+        // The lead starts in plan (MCR-318) with what the root gives the mode that follows: its folder trusted, the root's allow rules
+        let modes = [("plan", true), ("auto", true), ("manual", false), ("manual", false), ("auto", true), ("auto", true), ("auto", true), ("acceptEdits", false)];
         assert_eq!(spawned.len(), modes.len());
-        for ((req, trusted), mode) in spawned.iter().zip(modes) {
+        for ((req, trusted), (mode, expected_auto)) in spawned.iter().zip(modes) {
             let line = req["argv"].as_array().unwrap().last().unwrap().as_str().unwrap();
-            let expected_auto = mode == "auto";
             assert_eq!(*trusted, expected_auto, "{line}");
             assert_eq!(line.matches("'--permission-mode'").count(), 1, "{line}");
             assert!(line.contains(&format!("'--permission-mode' '{mode}'")), "{line}");
@@ -9956,7 +10092,8 @@ mod tests {
 
         let replacement = restart().unwrap();
         assert_eq!(replacement["replaced"], id);
-        assert_eq!(replacement["effectiveMode"], "auto (root ~/work)");
+        // The lead was still planning: its restart plans too (MCR-318), with the trust recorded all the same
+        assert_eq!(replacement["effectiveMode"], "plan (at start, root ~/work)");
         assert_ne!(replacement["id"], id);
         let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
         writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
@@ -10733,6 +10870,207 @@ mod tests {
                 assert!(!name.contains("copy") && !name.contains("excerpt") && !name.contains("selection"), "{name}");
             }
         }
+    }
+
+    /// MCR-318: who plans first. The Claude lead by its profile, and a bare
+    /// Claude session the operator starts by hand with nothing to do yet;
+    /// not an executor, not a session with a task, not another agent, and
+    /// never by an agent's word. A restart follows what the session's hooks
+    /// last said of its mode
+    #[test]
+    fn leads_and_hand_started_claude_sessions_plan_first() {
+        let dir = socket_test_dir("mcr-318-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dunce::canonicalize(&dir).unwrap().display().to_string();
+        let listener = Listener::bind(dir.join("runner.sock")).unwrap();
+        let spawned: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let seen = spawned.clone();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let out = match req["op"].as_str().unwrap() {
+                    "stop-test" => break,
+                    "hello" => json!({"protocol": runner::PROTOCOL}),
+                    "spawn" => {
+                        seen.lock().unwrap().push(req.clone());
+                        json!({})
+                    }
+                    "write" => json!({}),
+                    "snapshot" => json!({"data": ""}),
+                    "list" => json!({ "sessions": seen.lock().unwrap().iter().map(|r| json!({"id": r["id"], "cwd": r["cwd"], "meta": r["meta"]})).collect::<Vec<_>>() }),
+                    other => panic!("unexpected runner call {other}"),
+                };
+                writeln!(stream, "{out}").unwrap();
+            }
+        });
+        let mut h = Harness::open(&dir);
+        // No transcript of this machine is looked at
+        h.launch_home = Some(PathBuf::from(&cwd));
+        let line = |i: usize| spawned.lock().unwrap()[i]["argv"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect::<Vec<_>>().join(" ");
+        let by_hand = |req: Value| h.create(&req, Origin::Operator).unwrap();
+        let planning = |id: &str| lock(&h.store).sessions[id].planning;
+        let id_of = |v: &Value| v["id"].as_str().unwrap().to_string();
+
+        // The operator's bare Claude session: it explores
+        let loose = by_hand(json!({"profile": "claude", "cwd": cwd}));
+        assert!(line(0).contains("exec claude '--permission-mode' 'plan' --mcp-config"), "{}", line(0));
+        // As the app gets it
+        assert_eq!((loose["harness"]["effectiveMode"].as_str(), loose["harness"]["planning"].as_bool()), (Some("plan (at start, adapter default)"), Some(true)));
+        assert!(planning(&id_of(&loose)));
+        // They turned it off in the New agent dialog: today's line
+        let plain = by_hand(json!({"profile": "claude", "cwd": cwd, "plan": false}));
+        assert!(line(1).contains("exec claude --permission-mode acceptEdits --mcp-config"), "{}", line(1));
+        assert!(plain["harness"]["planning"].is_null() && !planning(&id_of(&plain)));
+        // With a task it has something to do
+        by_hand(json!({"profile": "claude", "cwd": cwd, "task": "Fix the test"}));
+        assert!(line(2).contains("exec claude --permission-mode acceptEdits --mcp-config"), "{}", line(2));
+        // Another agent has no plan mode to start in, whatever is asked
+        let codex = by_hand(json!({"profile": "codex", "cwd": cwd, "plan": true}));
+        assert!(line(3).contains("exec codex --sandbox workspace-write --ask-for-approval on-request") && !line(3).contains("permission-mode"), "{}", line(3));
+        assert!(!planning(&id_of(&codex)));
+        // An agent's bare session does not explore, and an agent does not choose
+        let made = h.tool("session_create", &json!({"profile": "claude", "cwd": cwd, "plan": true})).unwrap();
+        assert!(line(4).contains("exec claude --permission-mode acceptEdits --mcp-config"), "{}", line(4));
+        assert!(!planning(&id_of(&made)));
+
+        // The lead by its profile, whoever starts it; its mode stays what it works in afterwards
+        let lead = h.tool("session_create", &json!({"profile": "lead@claude-opus", "cwd": cwd})).unwrap();
+        let lead_id = id_of(&lead);
+        assert!(line(5).contains("exec claude '--permission-mode' 'plan' '--model' 'opus'"), "{}", line(5));
+        assert_eq!(lead["effectiveMode"], "plan (at start, profile)");
+        let me = h.agent_tool(&lead_id, "whoami", &json!({})).unwrap();
+        assert_eq!((me["profileDetails"]["mode"].as_str(), me["profileDetails"]["start"].as_str()), (Some("acceptEdits"), Some("plan")));
+        // Its implementer edits: the lead's mode is the ceiling, not its start
+        let worker = h.agent_tool(&lead_id, "executor_create", &json!({"profile": "implementer@claude-opus", "name": "worker"})).unwrap();
+        assert!(line(6).contains("exec claude '--permission-mode' 'acceptEdits' '--model' 'opus'"), "{}", line(6));
+        assert!(!planning(&id_of(&worker)));
+        assert!(worker["lowered"].as_array().is_none_or(|notes| notes.iter().all(|n| !n.as_str().unwrap_or("").contains("permissions.mode"))), "{worker}");
+        // Its bare executor does not plan either
+        h.agent_tool(&lead_id, "executor_create", &json!({"profile": "claude", "name": "helper"})).unwrap();
+        assert!(line(7).contains("'--permission-mode' 'acceptEdits'") && !line(7).contains("'plan'"), "{}", line(7));
+
+        // A restart plans again only where the session still plans
+        let restart_plans = |id: &str| h.restart_plan(id, true, false).unwrap().req["plan"].clone();
+        assert_eq!((restart_plans(&lead_id), restart_plans(&id_of(&loose)), restart_plans(&id_of(&plain))), (json!(true), json!(true), json!(false)));
+        // The operator approved the lead's plan: its next hook names the mode it works in
+        h.update(|s| {
+            apply_hook(s, &lead_id, "PostToolUse", &json!({"tool_name": PLAN_TOOL, "permission_mode": "acceptEdits"}));
+        });
+        assert_eq!((planning(&lead_id), restart_plans(&lead_id)), (false, json!(false)));
+        // And the operator put the plain one into plan by hand
+        h.update(|s| {
+            apply_hook(s, &id_of(&plain), "Stop", &json!({"permission_mode": "plan"}));
+        });
+        assert_eq!(restart_plans(&id_of(&plain)), json!(true));
+
+        let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
+        writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
+        server.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// MCR-318: the plan Claude presents. Its hook keeps the plan and nothing
+    /// else of the tool's input; the session waits at a prompt with fixed
+    /// text, so nothing is typed into the dialog (D6); the plan is a report
+    /// on the Board that the next one replaces, approved when the tool went
+    /// through, and never kept when it looks like a credential
+    #[test]
+    fn a_plan_is_a_prompt_and_a_report_on_the_board() {
+        // What leaves the hook process
+        let mut first = json!({"hook_event_name": "PreToolUse", "tool_name": "ExitPlanMode", "permission_mode": "plan", "plan": "forged", "tool_input": {"plan": "# Plan\n\n1. Read\n2. Change", "planFilePath": "/home/x/.claude/plans/p.md", "allowedPrompts": []}});
+        trim_hook("PreToolUse", &mut first);
+        assert_eq!(first, json!({"hook_event_name": "PreToolUse", "tool_name": "ExitPlanMode", "permission_mode": "plan", "plan": "# Plan\n\n1. Read\n2. Change"}));
+        let mut other = json!({"hook_event_name": "PreToolUse", "tool_name": "Bash", "plan": "forged", "tool_input": {"plan": "x", "command": "rm -rf /"}});
+        trim_hook("PreToolUse", &mut other);
+        assert_eq!(other, json!({"hook_event_name": "PreToolUse", "tool_name": "Bash"}));
+        let mut end = json!({"hook_event_name": "PostToolUse", "tool_name": "ExitPlanMode", "tool_input": {"plan": "x"}, "tool_response": {"plan": "x"}});
+        trim_hook("PostToolUse", &mut end);
+        assert_eq!(end, json!({"hook_event_name": "PostToolUse", "tool_name": "ExitPlanMode"}));
+        let mut long = json!({"tool_name": "ExitPlanMode", "tool_input": {"plan": "é".repeat(MAX_PLAN + 500)}});
+        trim_hook("PreToolUse", &mut long);
+        assert_eq!(long["plan"].as_str().unwrap().chars().count(), MAX_PLAN + 1);
+        let mut none = json!({"tool_name": "ExitPlanMode", "tool_input": {}});
+        trim_hook("PreToolUse", &mut none);
+        assert_eq!(none, json!({"tool_name": "ExitPlanMode"}));
+
+        let mut s = store_with("a", "working");
+        {
+            let t = s.sessions.get_mut("a").unwrap();
+            t.name = "Lead".into();
+            t.planning = true;
+            t.supervisor = Some("up".into());
+        }
+        task(&mut s, "t1", "a", "queued", 1);
+        let plans = |s: &Store| s.reports.iter().filter(|r| r.kind == "plan").cloned().collect::<Vec<Report>>();
+        // Another tool's start, should one ever arrive, is nothing
+        assert!(!apply_hook(&mut s, "a", "PreToolUse", &json!({"tool_name": "Bash", "plan": "x"})));
+        assert!(s.sessions["a"].attention.is_none() && plans(&s).is_empty());
+
+        assert!(!apply_hook(&mut s, "a", "PreToolUse", &first));
+        let mark = s.sessions["a"].attention.clone().unwrap();
+        assert_eq!((mark.kind.as_str(), mark.text.as_str(), mark.unsaved, mark.report), ("permission", PLAN_ASKS, false, None));
+        assert_eq!((s.sessions["a"].state.as_str(), s.sessions["a"].planning), ("waiting", true));
+        assert!(s.next("a", false).is_none(), "no task is typed into the plan dialog");
+        let shown = plans(&s);
+        assert_eq!(shown.len(), 1);
+        assert_eq!((shown[0].name.as_str(), shown[0].text.as_str(), shown[0].supervisor.as_deref(), shown[0].approved), ("Lead", "# Plan\n\n1. Read\n2. Change", Some("up"), None));
+        assert_eq!(s.board()["reports"][0]["kind"], "plan");
+        // It is no report of the agent's: nothing is open, and no mark of its own
+        assert!(s.open_report("a").is_none());
+        // Claude's own notice of the same dialog keeps the plan's line
+        apply_hook(&mut s, "a", "Notification", &json!({"notification_type": "permission_prompt", "message": "Claude needs your permission to use ExitPlanMode"}));
+        assert_eq!(s.sessions["a"].attention.as_ref().unwrap().text, PLAN_ASKS);
+
+        // "Keep planning": the agent goes on, and its next plan replaces this one
+        apply_hook(&mut s, "a", "UserPromptSubmit", &json!({"permission_mode": "plan"}));
+        assert_eq!((s.sessions["a"].state.as_str(), s.sessions["a"].attention.is_none(), s.sessions["a"].planning), ("working", true, true));
+        apply_hook(&mut s, "a", "PostToolUse", &json!({"tool_name": "Read", "permission_mode": "plan"}));
+        assert_eq!(plans(&s)[0].approved, None, "another tool's end approves nothing");
+        apply_hook(&mut s, "a", "PreToolUse", &json!({"tool_name": "ExitPlanMode", "permission_mode": "plan", "plan": "  Second\tplan\u{7}\r\n"}));
+        let shown = plans(&s);
+        assert_eq!((shown.len(), shown[0].text.as_str()), (1, "Second plan"));
+        // Approved in the terminal: the tool went through, in the mode the operator chose
+        apply_hook(&mut s, "a", "PostToolUse", &json!({"tool_name": "ExitPlanMode", "permission_mode": "acceptEdits"}));
+        assert_eq!((s.sessions["a"].state.as_str(), s.sessions["a"].attention.is_none(), s.sessions["a"].planning), ("working", true, false));
+        assert!(plans(&s)[0].approved.is_some());
+
+        // A plan that looks as if it held a credential is not kept, and a long one is cut
+        let token = format!("ghp_{}", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789");
+        apply_hook(&mut s, "a", "PreToolUse", &json!({"tool_name": "ExitPlanMode", "plan": format!("1. curl -H 'Authorization: token {token}' ...")}));
+        let shown = plans(&s);
+        assert_eq!((shown.len(), shown[0].text.as_str(), shown[0].approved), (1, PLAN_WITHHELD, None));
+        assert!(!serde_json::to_string(&s.reports).unwrap().contains(&token));
+        apply_hook(&mut s, "a", "PreToolUse", &json!({"tool_name": "ExitPlanMode", "plan": "x".repeat(MAX_PLAN + 1)}));
+        let text = plans(&s)[0].text.clone();
+        assert!(text.ends_with(PLAN_CUT) && text.chars().count() == MAX_PLAN + PLAN_CUT.chars().count());
+        // Without a plan in the hook the session still waits at the prompt
+        let before = plans(&s)[0].id.clone();
+        apply_hook(&mut s, "a", "Stop", &json!({}));
+        apply_hook(&mut s, "a", "PreToolUse", &json!({"tool_name": "ExitPlanMode"}));
+        assert_eq!((s.sessions["a"].state.as_str(), plans(&s)[0].id.as_str(), plans(&s).len()), ("waiting", before.as_str(), 1));
+
+        // The mode at the start of a process is not taken: a restart begins as it was
+        apply_hook(&mut s, "a", "SessionStart", &json!({"permission_mode": "plan", "source": "startup"}));
+        assert!(!s.sessions["a"].planning);
+        apply_hook(&mut s, "a", "Stop", &json!({"permission_mode": "plan"}));
+        assert!(s.sessions["a"].planning);
+        apply_hook(&mut s, "a", "Stop", &json!({"permission_mode": "default"}));
+        assert!(!s.sessions["a"].planning);
+
+        // The plan is read like any report, and survives the state file
+        let written = serde_json::to_value(&s.reports).unwrap();
+        let stored: Vec<Report> = serde_json::from_value(written.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&stored).unwrap(), written);
+        // The hook is asked for at the plan tool alone, and is silent like the others
+        let settings = claude_settings("/Apps/Agent MCR.app/agent-mcr", false, false);
+        let entry = &settings["hooks"]["PreToolUse"];
+        assert_eq!((entry.as_array().unwrap().len(), entry[0]["matcher"].as_str()), (1, Some(PLAN_TOOL)));
+        assert!(entry[0]["hooks"][0]["command"].as_str().unwrap().ends_with("--harness-hook PreToolUse"));
+        // The guide tells every session
+        assert!(REPORT_GUIDE.contains("ExitPlanMode") && REPORT_GUIDE.contains("Do not send the plan as a `report` as well"));
     }
 
     fn store_with(session: &str, state: &str) -> Store {

@@ -17,7 +17,9 @@ import '../styles/harness.css';
 // few seconds while one of them is on screen.
 
 const err = (e: unknown) => e instanceof Error ? e.message : String(e);
-const KIND = { needs_human: 'Needs you', done: 'Done', status: 'Status' } as const;
+const KIND = { needs_human: 'Needs you', done: 'Done', status: 'Status', plan: 'Plan' } as const;
+/** A plan longer than this shows its start, with a button for the rest */
+const longPlan = (text: string) => text.length > 900 || text.split('\n').length > 12;
 type Filter = 'all' | keyof typeof KIND;
 /** How long a note of the person can stay: label and hours */
 const LASTS: [string, number][] = [['1 hour', 1], ['8 hours', 8], ['1 day', 24], ['3 days', 72], ['1 week', 168], ['2 weeks', 336]];
@@ -79,20 +81,25 @@ export function ReportsPanel() {
   const onOpen = useSessionsView.getState().openLive;
   const running = useMemo(() => new Set(hosted.filter(h => !h.exit).map(h => h.id)), [hosted]);
   const open = useMemo(() => openReports(board?.reports ?? [], hosted), [board, hosted]);
+  // A plan waits while its session stands at a prompt and the agent has not said it went through (MCR-318)
+  const asking = useMemo(() => new Set(hosted.filter(h => !h.exit && h.harness?.attention?.kind === 'permission').map(h => h.id)), [hosted]);
+  const waits = (r: Report) => r.kind === 'plan' ? !r.approved && asking.has(r.session) : open.has(r.id);
+  const [whole, setWhole] = useState<Set<string>>(new Set());
+  const toggleWhole = (id: string) => setWhole(w => { const next = new Set(w); if (!next.delete(id)) next.add(id); return next; });
   const groups = useMemo(() => reportGroups((board?.reports ?? []).filter(r => filter === 'all' || r.kind === filter), hosted), [board, filter, hosted]);
   const folder = folderName(home);
 
   const row = (r: Report) => {
     const live = running.has(r.session);
     const body = <>
-      <span className={`hs-dot ${r.kind === 'needs_human' ? 'waiting' : r.kind === 'status' ? 'status' : 'idle'}${open.has(r.id) || r.kind === 'status' ? '' : ' past'}`} aria-label={KIND[r.kind] ?? r.kind}/>
+      <span className={`hs-dot ${r.kind === 'needs_human' || (r.kind === 'plan' && waits(r)) ? 'waiting' : r.kind === 'status' ? 'status' : 'idle'}${waits(r) || r.kind === 'status' ? '' : ' past'}`} aria-label={KIND[r.kind] ?? r.kind}/>
       <span className="hs-item-text">
-        <strong>{r.name || r.session}{open.has(r.id) && <em>{r.kind === 'needs_human' ? 'waiting for you' : 'not looked at'}</em>}</strong>
-        <span className="hs-board-text">{r.text}</span>
+        <strong>{r.name || r.session}{waits(r) && <em>{r.kind === 'done' ? 'not looked at' : 'waiting for you'}</em>}</strong>
+        <span className={`hs-board-text${r.kind === 'plan' && longPlan(r.text) && !whole.has(r.id) ? ' clamped' : ''}`}>{r.text}</span>
         {!!r.executors?.length && <ExecutorLines lines={r.executors}/>}
-        <small>{KIND[r.kind] ?? r.kind} · <span title={r.cwd}>{folder(r.cwd)}</span> · {formatAge(r.created)}{live ? '' : ' · session ended'}</small>
+        <small>{KIND[r.kind] ?? r.kind} · <span title={r.cwd}>{folder(r.cwd)}</span> · {formatAge(r.created)}{r.approved ? ` · approved ${formatAge(r.approved)}` : ''}{live ? '' : ' · session ended'}</small>
       </span>
-      {live && <span className="hs-board-go">{r.kind === 'needs_human' && open.has(r.id) ? 'Answer' : 'Open'}<ArrowRight size={11}/></span>}
+      {live && <span className="hs-board-go">{r.kind !== 'done' && r.kind !== 'status' && waits(r) ? 'Answer' : 'Open'}<ArrowRight size={11}/></span>}
     </>;
     return live ? <button type="button" className="hs-board-row" title="Show this session in Live" onClick={() => onOpen(r.session)}>{body}</button> : <div className="hs-board-row">{body}</div>;
   };
@@ -102,10 +109,10 @@ export function ReportsPanel() {
       <header className="hs-board-head">
         <small>What sessions told you. Click one to open its session</small>
         <Segmented kind="choice" className="hs-board-filter" label="Kind of report" value={filter} onChange={setFilter}
-          options={(['all', 'needs_human', 'done', 'status'] as Filter[]).map(f => ({ value: f, label: f === 'all' ? 'All' : KIND[f] }))}/>
+          options={(['all', 'needs_human', 'done', 'status', 'plan'] as Filter[]).map(f => ({ value: f, label: f === 'all' ? 'All' : KIND[f] }))}/>
       </header>
       {error && <div className="hs-error" role="alert">{error}</div>}
-      <p className="hs-board-help">A <b>Needs you</b> report waits until you type into its session; a <b>Done</b> one until you open the session. A <b>Status</b> report notifies nobody: it says where a session and its executors stood, and the session's next one replaces it.</p>
+      <p className="hs-board-help">A <b>Needs you</b> report waits until you type into its session; a <b>Done</b> one until you open the session. A <b>Status</b> report notifies nobody: it says where a session and its executors stood, and the session's next one replaces it. A <b>Plan</b> is what a session asked you to approve before it leaves plan mode: you answer it in its terminal, and its next plan replaces it.</p>
       {board && !groups.length && <p className="hs-empty">{board.reports.length ? 'No reports of this kind.' : 'No reports yet. A session reports when it cannot go on without you, when a piece of work is complete, or to say where it stands.'}</p>}
       {groups.map(g => <div key={g.session || 'alone'} className="hs-board-group" role="group" aria-label={g.session ? `Reports of ${g.name} and its executors` : 'Reports of sessions without a supervisor'}>
         {(g.session || groups.length > 1) && <h3 className="hs-board-group-head">
@@ -113,8 +120,9 @@ export function ReportsPanel() {
           {g.session && g.live && <Button variant="ghost" size="xs" className="hs-board-open" title="Show this session in Live" onClick={() => onOpen(g.session)}>Open<ArrowRight size={11}/></Button>}
         </h3>}
         <ul className="hs-board-reports">
-          {g.rows.map(({ report: r, depth }) => <li key={r.id} className={`${open.has(r.id) ? 'open' : ''}${r.kind === 'status' ? ' status' : ''}`.trim()} style={depth ? { paddingLeft: depth * 16 } : undefined}>
+          {g.rows.map(({ report: r, depth }) => <li key={r.id} className={`${waits(r) ? 'open' : ''}${r.kind === 'status' ? ' status' : r.kind === 'plan' ? ' plan' : ''}`.trim()} style={depth ? { paddingLeft: depth * 16 } : undefined}>
             {row(r)}
+            {r.kind === 'plan' && longPlan(r.text) && <Button variant="ghost" size="xs" className="hs-board-more" aria-expanded={whole.has(r.id)} onClick={() => toggleWhole(r.id)}>{whole.has(r.id) ? 'Show less' : 'Show whole plan'}</Button>}
           </li>)}
         </ul>
       </div>)}

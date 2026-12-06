@@ -879,6 +879,7 @@ pub async fn harness_spawn(
     resume: Option<String>,
     supervisor: Option<String>,
     install: Option<String>,
+    plan: Option<bool>,
     access: State<'_, AccessState>,
     sessions: State<'_, SessionState>,
 ) -> Result<Value, String> {
@@ -914,7 +915,12 @@ pub async fn harness_spawn(
     if !known {
         return Err("Start sessions in a folder you opened, your home folder, or a folder an agent worked in".into());
     }
-    blocking(move || service(json!({"op": "create", "profile": profile, "cwd": dir.display().to_string(), "cols": cols, "rows": rows, "supervisor": supervisor, "role": if supervisor.is_some() { "executor" } else { "" }, "install": install}))).await
+    let mut create = json!({"op": "create", "profile": profile, "cwd": dir.display().to_string(), "cols": cols, "rows": rows, "supervisor": supervisor, "role": if supervisor.is_some() { "executor" } else { "" }, "install": install});
+    // The operator's choice in the New agent dialog (MCR-318); left out, the service decides
+    if let Some(plan) = plan {
+        create["plan"] = json!(plan);
+    }
+    blocking(move || service(create)).await
 }
 
 /// Connect a running session to a supervising one, or detach it (`supervisor` empty).

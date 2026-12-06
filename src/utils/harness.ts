@@ -4,7 +4,11 @@ import { Channel, invoke } from '@tauri-apps/api/core';
 import type { Platform } from './platform';
 
 /** A launch profile held by the backend; the webview can only pick one by id. */
-export interface Profile { id: string; label: string; command: string; optional: boolean; canSupervise: boolean; taskTracking: boolean }
+export interface Profile {
+  id: string; label: string; command: string; optional: boolean; canSupervise: boolean; taskTracking: boolean;
+  /** A session of it that the person starts by hand starts in plan mode unless they say otherwise (MCR-318) */
+  planFirst?: boolean;
+}
 export interface HarnessPreferences { profiles: Profile[]; enabledProfiles: string[]; supervisorProfile: string | null }
 export const HARNESS_PREFERENCES_CHANGED = 'harness-preferences-changed';
 /**
@@ -247,7 +251,10 @@ export interface ExecutorLine { session: string; name: string; state: string; ne
 export interface Report {
   id: string; session: string; name: string; cwd: string; text: string; created: number;
   /** `status` notifies nobody and marks nothing; the board holds the latest one of each session */
-  kind: 'needs_human' | 'done' | 'status';
+  /** `plan`: the plan a session asked the person to approve, recorded by the harness from the agent's hook; the board holds each session's latest */
+  kind: 'needs_human' | 'done' | 'status' | 'plan';
+  /** A plan: when the agent said it went through, which is the person's approval in the terminal */
+  approved?: number;
   /** The session it worked for when it reported (id) */
   supervisor?: string;
   /** On a status report of a supervising session */
@@ -651,7 +658,8 @@ export const harnessApi = {
   /** The app's banner hold as it is now (MCR-180, utils/bannerHold.ts) */
   banner: () => invoke<{ at: number; held: boolean; session: string | null }>('harness_banner'),
   /** `supervisor`: the session the new one works for, as its executor */
-  spawn: (profile: string, cwd: string, cols: number, rows: number, resume?: string, supervisor?: string) => invoke<Hosted>('harness_spawn', { profile, cwd, cols, rows, resume, supervisor: supervisor ?? null }),
+  /** `plan`: start in plan mode or not, where the agent can; left out, the service decides (MCR-318) */
+  spawn: (profile: string, cwd: string, cols: number, rows: number, resume?: string, supervisor?: string, plan?: boolean) => invoke<Hosted>('harness_spawn', { profile, cwd, cols, rows, resume, supervisor: supervisor ?? null, ...(plan === undefined ? {} : { plan }) }),
   /** Connect a session to a supervising one (asked in a native dialog; null when the person said no), or detach it */
   bind: (id: string, supervisor: string | null) => invoke<Hosted | null>('harness_bind', { id, supervisor }),
   /** The hosted supervisor session: the running one, or a new one */

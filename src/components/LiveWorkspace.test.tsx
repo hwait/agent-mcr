@@ -915,6 +915,36 @@ describe('Live workspace', () => {
     expect(localStorage.getItem('hs-dirs')).toBe('[]');
   });
 
+  it('offers plan mode in the New agent dialog for a harness that plans first, on unless turned off (MCR-318)', async () => {
+    let controller: LiveControllerContext | undefined;
+    pluginRegistry.register(createPlugin({ id: 'mcr-318-dialog', name: 'Dialog', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
+    try {
+      vi.mocked(harnessApi.list).mockResolvedValue([]);
+      const status = await vi.mocked(harnessApi.status)();
+      vi.mocked(harnessApi.status).mockResolvedValue({ ...status, profiles: status.profiles.map(p => p.id === 'claude' ? { ...p, planFirst: true } : p) });
+      vi.mocked(harnessApi.spawn).mockResolvedValue({ ...running, cwd: '/Users/me/new' });
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={['/Users/me/new']}/>)); await flush();
+      const inDialog = (text: string) => [...document.querySelectorAll('button')].find(b => b.textContent?.trim() === text) as HTMLButtonElement;
+      const check = () => [...document.querySelectorAll('label')].find(l => l.textContent === 'Start in plan mode')?.querySelector('input') as HTMLInputElement | undefined;
+      const open = async () => { await act(async () => controller!.sidebarState!.openNewAgentInDir('/Users/me/new')); await flush(); };
+      await open();
+      expect(check()?.checked).toBe(true);
+      await act(async () => inDialog('Start Claude Code').click()); await flush();
+      expect(harnessApi.spawn).toHaveBeenLastCalledWith('claude', '/Users/me/new', 120, 32, undefined, undefined, true);
+      // Turned off, the session starts as it did before
+      await open();
+      await act(async () => check()!.click());
+      await act(async () => inDialog('Start Claude Code').click()); await flush();
+      expect(harnessApi.spawn).toHaveBeenLastCalledWith('claude', '/Users/me/new', 120, 32, undefined, undefined, false);
+      // A harness without it is not asked, and nothing is sent for it
+      await open();
+      await act(async () => ([...document.querySelectorAll('[role="radio"]')].find(b => b.textContent === 'Codex') as HTMLButtonElement).click());
+      expect(check()).toBeUndefined();
+      await act(async () => inDialog('Start Codex').click()); await flush();
+      expect(harnessApi.spawn).toHaveBeenLastCalledWith('codex', '/Users/me/new', 120, 32);
+    } finally { pluginRegistry.unregister('mcr-318-dialog'); }
+  });
+
   it.each(['claude', 'codex', 'antigravity', 'pi', 'opencode', 'shell'])('adds a project folder and starts %s inside it', async profile => {
     vi.mocked(harnessApi.list).mockResolvedValue([]);
     vi.mocked(harnessApi.spawn).mockResolvedValue({ ...running, cwd: '/Users/me/new' });

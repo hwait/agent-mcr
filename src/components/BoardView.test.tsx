@@ -64,6 +64,39 @@ describe('Board view', () => {
     expect([...host.querySelectorAll('section[aria-label="Reports"] .hs-board-text')].map(e => e.textContent)).toEqual(['Merged', 'Tests pass']);
   });
 
+  it('shows the plan a session asked to approve: its start first, waiting at its prompt, and when it was approved (MCR-318)', async () => {
+    const long = Array.from({ length: 20 }, (_, i) => `${i + 1}. step`).join('\n');
+    vi.mocked(harnessApi.list).mockResolvedValue([{ ...session, harness: { ...session.harness!, attention: { kind: 'permission', text: 'It asks you to approve its plan', since: 1 } } }]);
+    vi.mocked(harnessApi.board).mockResolvedValue({ ...board, reports: [
+      { id: 'p0', session: 'gone', name: 'Old one', cwd: '/Users/me/repo', kind: 'plan', text: 'Short plan', created: 1, approved: 2 },
+      { id: 'r1', session: 's1', name: 'Fixing tests', cwd: '/Users/me/repo', kind: 'done', text: 'Tests pass', created: 2 },
+      { id: 'p1', session: 's1', name: 'Fixing tests', cwd: '/Users/me/repo', kind: 'plan', text: long, created: 3 },
+    ] });
+    const onOpen = vi.fn();
+    await act(async () => renderBoard(onOpen)); await flush();
+    const rows = () => [...host.querySelectorAll('section[aria-label="Reports"] li')];
+    expect(rows().map(li => li.className)).toEqual(['open plan', '', 'plan']);
+    const [waiting, , approved] = rows();
+    expect(waiting.textContent).toContain('waiting for you');
+    expect(waiting.querySelector('.hs-board-go')?.textContent).toBe('Answer');
+    expect(waiting.querySelector('.hs-board-text')?.className).toBe('hs-board-text clamped');
+    const more = waiting.querySelector('.hs-board-more') as HTMLButtonElement;
+    expect([more.textContent, more.getAttribute('aria-expanded')]).toEqual(['Show whole plan', 'false']);
+    // The whole plan, without leaving the pane
+    await act(async () => more.click());
+    expect(onOpen).not.toHaveBeenCalled();
+    expect(rows()[0].querySelector('.hs-board-text')?.className).toBe('hs-board-text');
+    expect(rows()[0].querySelector('.hs-board-more')?.textContent).toBe('Show less');
+    // A short one is whole; an approved one says so, and its ended session is text only
+    expect(approved.querySelector('.hs-board-more')).toBeNull();
+    expect(approved.textContent).toContain('Plan · ~/repo · just now · approved just now · session ended');
+    await act(async () => (rows()[0].querySelector('button.hs-board-row') as HTMLButtonElement).click());
+    expect(onOpen).toHaveBeenCalledWith('s1');
+    const plans = [...host.querySelectorAll('.hs-board-filter button')].find(b => b.textContent === 'Plan') as HTMLButtonElement;
+    await act(async () => plans.click());
+    expect(rows().map(li => li.className)).toEqual(['open plan', 'plan']);
+  });
+
   it('groups reports by supervisor, with the status first and the executors under it', async () => {
     const lead: Hosted = { ...session, id: 'lead', title: 'Lead', harness: { ...session.harness!, attention: null } };
     const worker: Hosted = { ...session, id: 'w1', title: 'Worker', harness: { ...session.harness!, attention: null, supervisor: 'lead' } };
