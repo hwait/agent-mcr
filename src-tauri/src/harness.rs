@@ -4135,11 +4135,18 @@ impl Harness {
         let held = held.elapsed();
         drop(store);
         // Waiters first: a `stats` reader may hold the site table a while
+        self.wake_waiters();
+        self.perf.update(line, changed, held);
+        out
+    }
+
+    /// Wakes the store's waiters (`wait_for`). Under `cfg(test)` it also
+    /// records the wake on this thread (`Perf::step`), in the same call, so
+    /// the record cannot be moved apart from the wake (MCR-330 review 18369).
+    fn wake_waiters(&self) {
         self.changed.notify_all();
         #[cfg(test)]
         self.perf.step("notified");
-        self.perf.update(line, changed, held);
-        out
     }
 
     /// `cockpit_patch` as a hosted session's, on the store alone: the tool itself asks the runner first.
@@ -16440,11 +16447,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// MCR-330 review 18309, 2, 18329, 1 and 18360, 1: an update wakes the
+    /// MCR-330 review 18309, 2, 18329, 1, 18360, 1 and 18369, 1: an update wakes the
     /// store's waiters before it counts, so a `stats` reader that holds the
     /// site table delays no inbox or task waiter. The updater's own steps
-    /// are recorded on its thread (`Perf::step`: right after `notify_all`,
-    /// and as `Perf::update` begins, before it takes the site table) and
+    /// are recorded on its thread (`Perf::step`: in `wake_waiters`, right
+    /// after `notify_all`, and as `Perf::update` begins, before it takes the
+    /// site table) and
     /// their order is asserted once it has finished, so no waiter's
     /// scheduling, time limit or spurious wake can decide the result.
     #[test]
