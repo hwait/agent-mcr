@@ -11,6 +11,7 @@ import TerminalPane, { keep } from './TerminalPane';
 import { harnessApi, type Hosted } from '../utils/harness';
 import { MAX_KEPT } from '../utils/terminalKeep';
 import { useSessionsLayout } from '../sessionsLayout';
+import { attachCounts, attachKind } from '../utils/attachCount';
 
 const made = vi.hoisted(() => ({ terms: [] as unknown[] }));
 vi.mock('@xterm/xterm', async () => {
@@ -41,7 +42,7 @@ vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<o
 } }));
 vi.mock('../utils/tauri', async importOriginal => ({ ...await importOriginal<object>(), isTauri: () => true }));
 
-type On = { start: (from: number | null) => void; data: (bytes: Uint8Array) => void };
+type On = { start: (from: number | null, replay?: number | null) => void; data: (bytes: Uint8Array) => void };
 let views: { id: string; since: number | null; on: On }[] = [];
 let root: Root; let host: HTMLDivElement;
 const bytes = (text: string) => new TextEncoder().encode(text);
@@ -417,5 +418,68 @@ describe('a pane on a real terminal (review 17086)', () => {
     // The first terminal is not kept beside the one shown
     await hide(); await parsed();
     expect(keep.ids).toEqual(['a']);
+  });
+});
+
+describe('the attach counter of a pane (MCR-155)', () => {
+  // The runner as it answers: from `since` when it still holds it, else from where its ring starts,
+  // and says how many of the bytes it writes are replay
+  const ring = (all: string, start = 0) => (asked: { since: number | null; on: On }) => {
+    const ok = asked.since !== null && asked.since >= start && asked.since <= start + all.length;
+    const from = ok ? asked.since! : start;
+    const replay = all.slice(from - start);
+    act(() => { asked.on.start(from, replay.length); asked.on.data(bytes(replay)); });
+    return from;
+  };
+  const counted = (id: string) => { const c = attachCounts.get(id)!; return { kind: attachKind(c), since: c.since, from: c.from, said: c.said, replay: c.replay, done: c.done }; };
+
+  it('counts a fresh attach as the whole ring, and live output after it as no replay', async () => {
+    await show('fresh-1');
+    ring('one\r\ntwo\r\n')(views[0]);
+    // Live output in a later frame
+    act(() => { views[0].on.data(bytes('live\r\n')); });
+    expect(counted('fresh-1')).toEqual({ kind: 'fresh', since: null, from: 0, said: 10, replay: 10, done: true });
+  });
+
+  it('counts a pane switched away and back as a since attach whose replay is the output since it left, not the ring', async () => {
+    const before = 'x'.repeat(5000) + '\r\n';
+    await show('since-1');
+    ring(before)(views[0]);
+    await hide(); await parsed();
+    // Output while the pane was away
+    const all = before + 'missed\r\n';
+    await show('since-1');
+    const asked = views[views.length - 1];
+    expect(asked.since).toBe(before.length);
+    ring(all)(asked);
+    await parsed();
+    expect(counted('since-1')).toEqual({ kind: 'since', since: before.length, from: before.length, said: 8, replay: 8, done: true });
+    expect(attachCounts.get('since-1')?.n).toBe(2);
+    expect(lines(last()).slice(-1)).toEqual(['missed']);
+  });
+
+  it('counts a stale since that falls back to the full ring once, on the view the new terminal takes over', async () => {
+    await show('stale-1');
+    ring('old line\r\n')(views[0]);
+    await hide(); await parsed();
+    await show('stale-1');
+    const asked = views[views.length - 1];
+    expect(asked.since).toBe(10);
+    // The runner no longer holds offset 10: its ring starts further on
+    ring('new line\r\n', 5_000_000)(asked);
+    await frame(); await parsed();
+    expect(views).toHaveLength(2);
+    expect(counted('stale-1')).toEqual({ kind: 'fell back', since: 10, from: 5_000_000, said: 10, replay: 10, done: true });
+    expect(lines(last())).toEqual(['new line']);
+  });
+
+  it('marks the replay as not said by a runner before MCR-155, and estimates it from the first burst', async () => {
+    let now = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    await show('legacy-1');
+    act(() => { views[0].on.start(0, null); views[0].on.data(bytes('ring\r\n')); });
+    now = 500;
+    act(() => { views[0].on.data(bytes('repaint')); });
+    expect(counted('legacy-1')).toEqual({ kind: 'fresh', since: null, from: 0, said: null, replay: 6, done: true });
   });
 });

@@ -4,9 +4,11 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import SessionStats from './SessionStats';
 import { sessionApi, type Session } from '../utils/sessions';
-import type { Hosted } from '../utils/harness';
+import { harnessApi, type Hosted } from '../utils/harness';
+import { attachCounts } from '../utils/attachCount';
 
 vi.mock('../utils/sessions', async importOriginal => ({ ...await importOriginal<object>(), sessionApi: { stats: vi.fn() } }));
+vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { appCounters: vi.fn() } }));
 
 const hosted = (profile: string, agentSession: string | null): Hosted => ({
   id: 'h1', pid: 1, argv: [], cwd: '/work/repo', started: 1, cols: 80, rows: 24, title: '', lastOutput: 1, exit: null, meta: { profile },
@@ -22,6 +24,7 @@ let root: Root; let host: HTMLDivElement;
 const flush = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); }); };
 beforeEach(() => {
   vi.resetAllMocks();
+  vi.mocked(harnessApi.appCounters).mockRejectedValue('not in a test');
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   host = document.createElement('div'); document.body.appendChild(host); root = createRoot(host);
 });
@@ -93,5 +96,23 @@ describe('Session usage pane', () => {
     expect(host.textContent).toContain('No conversation yet');
     await act(async () => root.render(<SessionStats session={hosted('shell', null)} active/>)); await flush();
     expect(host.textContent).toContain('A shell has no usage');
+  });
+
+  it('shows what the last terminal attach got and the app counters, also for a shell (MCR-155)', async () => {
+    vi.mocked(harnessApi.appCounters).mockResolvedValue({
+      liveList: { full: 3, unchanged: 40, fullBytes: 3 * 1024 },
+      attach: { fresh: 1, since: 2, fellBack: 0, replayBytes: 100, replayUnknown: 0 },
+      index: null,
+    });
+    await act(async () => root.render(<SessionStats session={hosted('shell', null)} active/>)); await flush();
+    expect(host.textContent).toContain('Not attached in this window yet.');
+    // The pane attaches while the panel is open: the line follows
+    const counter = attachCounts.begin('h1', 4096);
+    await act(async () => { counter.start(4096, 12, 0); counter.data(12, 1); attachCounts.changed(); });
+    const text = host.textContent ?? '';
+    expect(text).toContain('#1 · since · since 4096 → from 4096 · replay 12 B');
+    expect(text).toContain('Live list, full3 · 3 KB');
+    expect(text).toContain('unchanged40');
+    expect(text).toContain('Attaches1 · 2 · 0');
   });
 });

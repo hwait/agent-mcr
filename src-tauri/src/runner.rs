@@ -976,7 +976,9 @@ impl Runner {
         };
         // However this view ends, a failed handshake included, its sender leaves the session (review 17086)
         let _leave = Leave { session: &session, view };
-        writeln!(stream, "{}", json!({"ok": true, "from": from}))?;
+        // `replay`: the bytes written next, before any live output (MCR-155); an
+        // optional field, taken under the same lock as `from`, PROTOCOL unchanged
+        writeln!(stream, "{}", json!({"ok": true, "from": from, "replay": scrollback.len()}))?;
         stream.write_all(&scrollback)?;
 
         let mut input = stream.try_clone()?;
@@ -1937,6 +1939,48 @@ mod tests {
         let all = read_until(&mut whole, "two");
         assert!(all.contains("one"), "{all:?}");
         control.call(json!({"op": "signal", "id": "s1", "signal": "KILL"})).unwrap();
+    }
+
+    /// The attach reply says how many bytes of replay come before live output
+    /// (MCR-155): the ring from `from`, or what follows a `since` the ring
+    /// still holds; never output that arrives after the reply.
+    #[cfg(unix)]
+    #[test]
+    fn the_attach_reply_says_how_much_of_the_stream_is_replay() {
+        let socket = temp_socket("replay");
+        serve_in_background(&socket);
+        let mut control = Client::connect(&socket).unwrap();
+        control.call(json!({"op": "spawn", "id": "r1", "argv": ["/bin/sh", "-c", "printf 'one\\n'; read line; printf 'two\\n'; read line"], "cwd": "/tmp", "cols": 80, "rows": 24})).unwrap();
+        let (mut first, _w, _) = open_stream_reply(&socket, json!({"op": "attach", "id": "r1"})).unwrap();
+        read_until(&mut first, "one");
+        // Quiet now until a line is typed
+        std::thread::sleep(Duration::from_millis(200));
+        drop(first);
+        let exact = |reader: &mut BufReader<Stream>, n: u64| {
+            let mut bytes = vec![0u8; n as usize];
+            reader.read_exact(&mut bytes).unwrap();
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        // Fresh: the whole ring, from its start
+        let (mut fresh, _w, reply) = open_stream_reply(&socket, json!({"op": "attach", "id": "r1"})).unwrap();
+        let ring = reply["replay"].as_u64().unwrap();
+        assert_eq!(reply["from"], 0);
+        assert!(exact(&mut fresh, ring).contains("one"));
+        drop(fresh);
+        // `since` the ring still holds: only what follows it
+        let (mut tail, _w, reply) = open_stream_reply(&socket, json!({"op": "attach", "id": "r1", "since": ring - 2})).unwrap();
+        assert_eq!((reply["from"].as_u64(), reply["replay"].as_u64()), (Some(ring - 2), Some(2)));
+        assert_eq!(exact(&mut tail, 2).len(), 2);
+        drop(tail);
+        // A stale `since`: the full ring again, from where it starts
+        let (_stale, _w, reply) = open_stream_reply(&socket, json!({"op": "attach", "id": "r1", "since": ring + 1_000_000})).unwrap();
+        assert_eq!((reply["from"].as_u64(), reply["replay"].as_u64()), (Some(0), Some(ring)));
+        // Up to date: no replay, and output after the reply is live, not counted
+        let (mut live, mut input, reply) = open_stream_reply(&socket, json!({"op": "attach", "id": "r1", "since": ring})).unwrap();
+        assert_eq!((reply["from"].as_u64(), reply["replay"].as_u64()), (Some(ring), Some(0)));
+        input.write_all(b"x\n").unwrap();
+        read_until(&mut live, "two");
+        control.call(json!({"op": "signal", "id": "r1", "signal": "KILL"})).unwrap();
     }
 
     #[cfg(unix)]

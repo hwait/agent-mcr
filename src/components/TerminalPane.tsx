@@ -14,6 +14,7 @@ import TaskCopyDialog from './TaskCopyDialog';
 import { MAX_KEPT, TerminalKeep } from '../utils/terminalKeep';
 import { disableOutputScrollbarReveal, tryWebgl } from '../utils/terminalRenderer';
 import { isBannerRefusal, isHeldRefusal, madeByTerminal, useBannerHold } from '../utils/bannerHold';
+import { attachCounts } from '../utils/attachCount';
 
 /** How long the pane's size must stay the same before the terminal is fitted to it. */
 export const RESIZE_SETTLE_MS = 200;
@@ -70,14 +71,18 @@ class TerminalView {
   pause() { this.receiver = undefined; }
 
   open(id: string, since: number | null) {
+    // What this attach got, for the Usage pane (MCR-155): numbers only
+    const counter = attachCounts.begin(id, since);
     void harnessApi.attach(id, since, {
-      start: from => {
+      start: (from, replay) => {
         if (this.closed) return;
+        if (counter.start(from, replay ?? null, performance.now())) attachCounts.changed();
         this.from = from;
         this.receiver?.start(from);
       },
       data: bytes => {
         if (this.closed) return;
+        if (counter.data(bytes.length, performance.now())) attachCounts.changed();
         if (this.receiver) this.receiver.data(bytes);
         else this.queued.push(bytes);
       },
