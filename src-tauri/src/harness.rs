@@ -5879,8 +5879,10 @@ impl Harness {
         if delivered.is_err() {
             self.update(|s| {
                 // A notice delivered by an earlier call stays delivered (MCR-362 review 18543, 5)
-                for m in marked.iter().filter_map(|id| s.messages.get_mut(id)).filter(|m| m.read == 0) {
-                    m.notified = false;
+                for id in &marked {
+                    if let Some(m) = s.messages.get_mut(id).filter(|m| m.read == 0) {
+                        m.notified = false;
+                    }
                 }
                 if !untracked {
                     s.set_state(session, "idle");
