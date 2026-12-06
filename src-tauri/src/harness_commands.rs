@@ -712,9 +712,11 @@ pub async fn harness_board() -> Result<Value, String> {
 
 /// The cockpit (MCR-95): what sessions published for the person,
 /// joined with what the service knows. Text only: the page shows it.
+/// `session`: a session board, that session's part and those of the
+/// sessions below it; none reads it all.
 #[tauri::command]
-pub async fn harness_cockpit() -> Result<Value, String> {
-    blocking(|| service(json!({"op": "cockpit"}))).await
+pub async fn harness_cockpit(session: Option<String>) -> Result<Value, String> {
+    blocking(move || service(json!({"op": "cockpit", "session": session}))).await
 }
 
 /// A click in the cockpit (MCR-97). The page names the action (`by`, `id`,

@@ -105,6 +105,29 @@
 .hs-actions { display: flex; flex: 0 0 auto; padding-right: 4px; opacity: 0.45; transition: opacity .12s ease; }
 .hs-list li:hover .hs-actions, .hs-list li.selected .hs-actions, .hs-supervisor:hover .hs-actions, .hs-actions:focus-within { opacity: 1; }
 .hs-supervisor-open strong .hs-dot { display: inline-block; margin: 0 0 1px 7px; }
+/* A session's row: its words on the left, its meters in one fixed column on the right, so they line up down the list.
+   The Actions button stands over the end of the name, out of sight until the row is pointed at or the button has the keyboard */
+.hs-item-text:has(+ .hs-meters) { flex: 1 1 0; }
+.hs-meters { flex: 0 0 var(--hs-meter-w, 122px); min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.hs-list li.hs-row { position: relative; }
+.hs-list li.hs-row > .hs-actions { position: absolute; top: 3px; right: calc(var(--hs-meter-w, 122px) + 14px); padding: 0; border-radius: 6px; background: var(--surface-2); opacity: 0; }
+.hs-list li.hs-row:hover > .hs-actions, .hs-list li.hs-row > .hs-actions:focus-within { opacity: 1; }
+/* The state mark: working is filled, done is an outline with a check, so the two are told apart at a glance and without colour.
+   Its dot keeps the three ripples of a session that starts working and no animation that runs for good (MCR-139) */
+.hs-state { display: flex; align-items: center; justify-content: center; gap: 5px; height: 18px; box-sizing: border-box; padding: 0 6px; border: 1px solid var(--line-strong); border-radius: 9px; overflow: hidden; color: var(--text-muted); font-size: 10.5px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.hs-state > svg { flex: 0 0 auto; }
+.hs-state-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.hs-state .hs-dot { width: 6px; height: 6px; margin-top: 0; }
+.hs-state.working { border-color: transparent; background: var(--accent-fill); color: var(--text-on-accent); }
+.hs-state.working .hs-dot, .hs-state.working .hs-dot::after { background: currentColor; }
+.hs-state.working .hs-dot { box-shadow: 0 0 0 2px color-mix(in srgb, currentColor 35%, transparent); }
+.hs-state.done { border-color: var(--ok-line); color: var(--ok); }
+.hs-state.waiting { border-color: var(--warn-line); background: var(--warn-bg); color: var(--text); }
+.hs-state.failed { border-color: var(--danger-line); color: var(--danger); }
+/* A session whose board holds anything: the board itself is over its terminal */
+.hs-board-mark { display: flex; align-items: center; justify-content: center; gap: 4px; height: 17px; box-sizing: border-box; padding: 0 6px; border: 1px solid var(--accent-line); border-radius: 9px; overflow: hidden; color: var(--accent); font-size: 10.5px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.hs-board-mark > svg { flex: 0 0 auto; }
+.hs-board-needs { display: inline-flex; align-items: center; gap: 2px; margin-left: 3px; color: var(--warn); }
 .session-cockpit .hs-actions > button { padding: 4px; border-color: transparent; background: transparent; color: var(--text-muted); }
 .session-cockpit .hs-actions > button:hover { color: var(--text); }
 .hs-empty { padding: 10px 8px; color: var(--text-muted); font-size: 12px; }
@@ -336,17 +359,11 @@ input.hs-memory-name, input.hs-memory-address { min-width: 0; max-width: 100%; h
 .hs-background-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 
 /* Session telemetry stays readable independently of the activity dot. */
-.hs-metrics { display: flex; align-items: center; gap: 7px; margin: 3px 0 1px; overflow: hidden; color: var(--text-muted); font-size: 10px; font-variant-numeric: tabular-nums; line-height: 1.5; }
-.hs-metrics > span { white-space: nowrap; }
-.hs-metrics > span + span::before { content: '·'; margin-right: 7px; opacity: .6; }
-.hs-metrics.old { opacity: .6; }
-.hs-metric-context { display: inline-flex; align-items: center; gap: 5px; }
-.hs-metric-context.high { color: var(--warn); }
-.hs-metric-bar { width: 32px; height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
-.hs-metric-bar i { display: block; height: 100%; background: var(--accent); }
-.hs-metric-context.high .hs-metric-bar i { background: var(--warn); }
-.hs-metric-context b { font-weight: 600; color: var(--text); }
-.hs-metric-context.high b { color: inherit; }
+.hs-metrics { display: flex; flex-direction: column; gap: 3px; min-width: 0; color: var(--text-muted); font-size: 10px; font-variant-numeric: tabular-nums; line-height: 1.5; }
+/* The context: filled to its share of the limit (`--used`), the token count in the middle. Both halves are dim enough for the text to be read over either */
+.hs-ctx { --ctx-fill: color-mix(in srgb, var(--accent-fill) 55%, var(--surface-2)); display: flex; align-items: center; justify-content: center; height: 15px; border-radius: 4px; background: linear-gradient(90deg, var(--ctx-fill) var(--used, 0%), color-mix(in srgb, var(--text-muted) 24%, transparent) var(--used, 0%)); color: var(--text); font-weight: 600; white-space: nowrap; }
+.hs-ctx.high { --ctx-fill: var(--warn-bg); }
+.hs-figures { display: flex; align-items: center; justify-content: space-between; gap: 6px; overflow: hidden; white-space: nowrap; }
 .hs-metric-cache { display: inline-flex; align-items: center; gap: 2px; color: var(--cat-orange); }
 .hs-metric-cache.cold { color: inherit; font-style: italic; }
 
@@ -504,6 +521,7 @@ input.hs-memory-name, input.hs-memory-address { min-width: 0; max-width: 100%; h
 .ck-head strong { font-weight: 600; }
 .ck-count { color: var(--text-muted); white-space: nowrap; }
 .ck-count.needs { color: var(--danger); font-weight: 600; }
+.ck-scope { color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .ck-age { margin-left: auto; color: var(--text-muted); font-size: 11px; white-space: nowrap; }
 .session-cockpit .ck-expand, .ck-expand { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; padding: 0; border: 0; background: transparent; color: var(--text-muted); flex-shrink: 0; }
 .ck-expand:disabled { opacity: .3; }
