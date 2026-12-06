@@ -961,7 +961,7 @@ impl Runner {
     fn attach(&self, id: &str, since: Option<u64>, mut stream: Stream) -> std::io::Result<()> {
         let session = match self.get(id) {
             Ok(s) => s,
-            Err(e) => return writeln!(stream, "{}", json!({ "error": e })),
+            Err(e) => return ipc::write_line(&mut stream, &json!({ "error": e })),
         };
         let (tx, rx) = sync_channel::<Arc<[u8]>>(VIEW_QUEUE);
         let (view, from, scrollback): (u64, u64, Vec<u8>) = {
@@ -976,7 +976,9 @@ impl Runner {
         };
         // However this view ends, a failed handshake included, its sender leaves the session (review 17086)
         let _leave = Leave { session: &session, view };
-        writeln!(stream, "{}", json!({"ok": true, "from": from}))?;
+        // `replay`: the bytes written next, before any live output (MCR-155); an
+        // optional field, taken under the same lock as `from`, PROTOCOL unchanged
+        ipc::write_line(&mut stream, &json!({"ok": true, "from": from, "replay": scrollback.len()}))?;
         stream.write_all(&scrollback)?;
 
         let mut input = stream.try_clone()?;
@@ -1017,10 +1019,10 @@ impl Runner {
     fn snapshot(&self, id: &str, mut stream: Stream) -> std::io::Result<()> {
         let session = match self.get(id) {
             Ok(s) => s,
-            Err(e) => return writeln!(stream, "{}", json!({ "error": e })),
+            Err(e) => return ipc::write_line(&mut stream, &json!({ "error": e })),
         };
         let bytes: Vec<u8> = lock(&session.output).ring.iter().copied().collect();
-        writeln!(stream, "{}", json!({"ok": true, "len": bytes.len()}))?;
+        ipc::write_line(&mut stream, &json!({"ok": true, "len": bytes.len()}))?;
         stream.write_all(&bytes)?;
         stream.shutdown(std::net::Shutdown::Both)
     }
@@ -1028,9 +1030,9 @@ impl Runner {
     fn watch(&self, mut stream: Stream) -> std::io::Result<()> {
         let (tx, rx) = sync_channel::<Value>(1024);
         lock(&self.watchers).push(tx);
-        writeln!(stream, "{}", json!({"ok": true}))?;
+        ipc::write_line(&mut stream, &json!({"ok": true}))?;
         for event in rx {
-            writeln!(stream, "{event}")?;
+            ipc::write_line(&mut stream, &event)?;
         }
         Ok(())
     }
@@ -1065,12 +1067,12 @@ impl Runner {
             let req: Value = match serde_json::from_slice(&line) {
                 Ok(v) => v,
                 Err(_) => {
-                    writeln!(writer, "{}", json!({"error": "Invalid request"}))?;
+                    ipc::write_line(&mut writer, &json!({"error": "Invalid request"}))?;
                     return Ok(());
                 }
             };
             if !trusted && req["op"] != "hello" {
-                return writeln!(writer, "{}", json!({"error": "Refused: terminals take requests only from Agent MCR itself"}));
+                return ipc::write_line(&mut writer, &json!({"error": "Refused: terminals take requests only from Agent MCR itself"}));
             }
             match req["op"].as_str() {
                 // Both turn the connection into a stream; nothing was read past the line
@@ -1079,7 +1081,7 @@ impl Runner {
                 Some("snapshot") => return self.snapshot(req["id"].as_str().unwrap_or(""), writer),
                 _ => {
                     let reply = self.control(&req).unwrap_or_else(|e| json!({ "error": e }));
-                    writeln!(writer, "{reply}")?;
+                    ipc::write_line(&mut writer, &reply)?;
                 }
             }
         }
@@ -1153,7 +1155,7 @@ impl Client {
     }
 
     pub fn call(&mut self, req: Value) -> Result<Value, String> {
-        writeln!(self.writer, "{req}").map_err(|e| format!("Runner: {e}"))?;
+        ipc::write_line(&mut self.writer, &req).map_err(|e| format!("Runner: {e}"))?;
         let mut line = Vec::new();
         (&mut self.reader).take(64 * 1024 * 1024).read_until(b'\n', &mut line).map_err(|e| format!("Runner: {e}"))?;
         if line.last() != Some(&b'\n') {
@@ -1176,7 +1178,7 @@ pub fn open_stream(socket: &Path, req: Value) -> Result<(BufReader<Stream>, Stre
 /// `open_stream`, with the runner's first reply (an attach says `from` there).
 pub fn open_stream_reply(socket: &Path, req: Value) -> Result<(BufReader<Stream>, Stream, Value), String> {
     let mut stream = Stream::connect(socket).map_err(|e| format!("Runner unavailable: {e}"))?;
-    writeln!(stream, "{req}").map_err(|e| e.to_string())?;
+    ipc::write_line(&mut stream, &req).map_err(|e| e.to_string())?;
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
     let mut line = Vec::new();
     (&mut reader).take(64 * 1024).read_until(b'\n', &mut line).map_err(|e| e.to_string())?;
@@ -1893,6 +1895,36 @@ mod tests {
         runner.control(&json!({"op": "signal", "id": "q1", "signal": "KILL"})).unwrap();
     }
 
+    /// MCR-337: a `list` reply, written as one buffer, is on the socket byte
+    /// for byte what `writeln!(writer, "{reply}")` sent: compact JSON and a
+    /// newline, with non-ASCII, quotes and control characters escaped as before.
+    #[cfg(unix)]
+    #[test]
+    fn a_list_reply_on_the_socket_is_the_bytes_writeln_sent() {
+        let runner = Arc::new(Runner::default());
+        let odd = ["naïve \"quoted\" \\ back", "tab\there, bell\u{7}, esc\u{1b}[31m, nul\u{0}", "日本語 ✳ 🚀 \u{2028}"];
+        for (n, label) in odd.iter().enumerate() {
+            let id = format!("l{n}");
+            runner.control(&json!({"op": "spawn", "id": id, "argv": ["/bin/sh", "-c", "read line", "é"], "cwd": "/tmp", "cols": 80, "rows": 24, "meta": {"title": label, "ключ": "ü"}})).unwrap();
+        }
+        let list = json!({"op": "list"});
+        let before = runner.control(&list).unwrap();
+        let (server, mut client) = Stream::pair().unwrap();
+        let serving = runner.clone();
+        std::thread::spawn(move || serving.handle(server, crate::peer::accept_time()));
+        client.write_all(b"{\"op\":\"list\"}\n").unwrap();
+        let mut line = Vec::new();
+        BufReader::new(client.try_clone().unwrap()).read_until(b'\n', &mut line).unwrap();
+        let after = runner.control(&list).unwrap();
+        assert_eq!(before, after, "the sessions changed while the test read them");
+        assert_eq!(before["sessions"].as_array().unwrap().len(), odd.len());
+        assert_eq!(String::from_utf8_lossy(&line), format!("{before}\n"));
+        assert_eq!(line, format!("{before}\n").into_bytes());
+        for n in 0..odd.len() {
+            runner.control(&json!({"op": "signal", "id": format!("l{n}"), "signal": "KILL"})).unwrap();
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_view_whose_handshake_fails_leaves_no_sender_behind() {
@@ -1937,6 +1969,92 @@ mod tests {
         let all = read_until(&mut whole, "two");
         assert!(all.contains("one"), "{all:?}");
         control.call(json!({"op": "signal", "id": "s1", "signal": "KILL"})).unwrap();
+    }
+
+    /// The attach reply says how many bytes of replay come before live output
+    /// (MCR-155): the ring from `from`, or what follows a `since` the ring
+    /// still holds; never output that arrives after the reply.
+    #[cfg(unix)]
+    #[test]
+    fn the_attach_reply_says_how_much_of_the_stream_is_replay() {
+        let socket = temp_socket("replay");
+        serve_in_background(&socket);
+        let mut control = Client::connect(&socket).unwrap();
+        control.call(json!({"op": "spawn", "id": "r1", "argv": ["/bin/sh", "-c", "printf 'one\\n'; read line; printf 'two\\n'; read line"], "cwd": "/tmp", "cols": 80, "rows": 24})).unwrap();
+        let (mut first, _w, _) = open_stream_reply(&socket, json!({"op": "attach", "id": "r1"})).unwrap();
+        read_until(&mut first, "one");
+        // Quiet now until a line is typed
+        std::thread::sleep(Duration::from_millis(200));
+        drop(first);
+        let exact = |reader: &mut BufReader<Stream>, n: u64| {
+            let mut bytes = vec![0u8; n as usize];
+            reader.read_exact(&mut bytes).unwrap();
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        // Fresh: the whole ring, from its start
+        let (mut fresh, _w, reply) = open_stream_reply(&socket, json!({"op": "attach", "id": "r1"})).unwrap();
+        let ring = reply["replay"].as_u64().unwrap();
+        assert_eq!(reply["from"], 0);
+        assert!(exact(&mut fresh, ring).contains("one"));
+        drop(fresh);
+        // `since` the ring still holds: only what follows it
+        let (mut tail, _w, reply) = open_stream_reply(&socket, json!({"op": "attach", "id": "r1", "since": ring - 2})).unwrap();
+        assert_eq!((reply["from"].as_u64(), reply["replay"].as_u64()), (Some(ring - 2), Some(2)));
+        assert_eq!(exact(&mut tail, 2).len(), 2);
+        drop(tail);
+        // A `since` beyond the output: the full ring again, from where it starts
+        let (_stale, _w, reply) = open_stream_reply(&socket, json!({"op": "attach", "id": "r1", "since": ring + 1_000_000})).unwrap();
+        assert_eq!((reply["from"].as_u64(), reply["replay"].as_u64()), (Some(0), Some(ring)));
+        // Up to date: no replay, and output after the reply is live, not counted
+        let (mut live, mut input, reply) = open_stream_reply(&socket, json!({"op": "attach", "id": "r1", "since": ring})).unwrap();
+        assert_eq!((reply["from"].as_u64(), reply["replay"].as_u64()), (Some(ring), Some(0)));
+        input.write_all(b"x\n").unwrap();
+        // `read_until` also returns at the end of the stream
+        assert!(read_until(&mut live, "two").contains("two"));
+        control.call(json!({"op": "signal", "id": "r1", "signal": "KILL"})).unwrap();
+    }
+
+    /// A `since` the ring no longer holds, because more than `SCROLLBACK`
+    /// came after it: the reply starts at the ring's start, above zero, and
+    /// its `replay` is the ring, which is what the stream then carries
+    /// (MCR-155, review 18311).
+    #[cfg(unix)]
+    #[test]
+    fn a_since_evicted_from_the_ring_gets_the_ring_from_where_it_starts() {
+        let socket = temp_socket("evicted");
+        serve_in_background(&socket);
+        let mut control = Client::connect(&socket).unwrap();
+        let script = "printf 'one\\n'; read line; head -c 5000000 /dev/zero | tr '\\0' a; printf 'end\\n'; read line";
+        control.call(json!({"op": "spawn", "id": "e1", "argv": ["/bin/sh", "-c", script], "cwd": "/tmp", "cols": 80, "rows": 24})).unwrap();
+        let (mut first, mut input, _) = open_stream_reply(&socket, json!({"op": "attach", "id": "e1"})).unwrap();
+        assert!(read_until(&mut first, "one").contains("one"));
+        // The offset of a byte of "one", soon pushed out of the ring
+        let since = 1;
+        drop(first);
+        input.write_all(b"x\n").unwrap();
+        drop(input);
+        // Wait until the output is all there: the end of it stays put
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut seen = 0;
+        loop {
+            assert!(Instant::now() < deadline, "the output did not settle; at {seen}");
+            let (_r, _w, reply) = open_stream_reply(&socket, json!({"op": "attach", "id": "e1"})).unwrap();
+            let end = reply["from"].as_u64().unwrap() + reply["replay"].as_u64().unwrap();
+            if end > 5_000_000 && end == seen {
+                break;
+            }
+            seen = end;
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let (mut stale, _w, reply) = open_stream_reply(&socket, json!({"op": "attach", "id": "e1", "since": since})).unwrap();
+        let (from, replay) = (reply["from"].as_u64().unwrap(), reply["replay"].as_u64().unwrap());
+        assert!(from > since, "the ring starts past {since}: from {from}");
+        assert_eq!((from + replay, replay), (seen, SCROLLBACK as u64));
+        let mut bytes = vec![0u8; replay as usize];
+        stale.read_exact(&mut bytes).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains("one") && text.trim_end().ends_with("aend"), "{:?}", &text[text.len().saturating_sub(40)..]);
+        control.call(json!({"op": "signal", "id": "e1", "signal": "KILL"})).unwrap();
     }
 
     #[cfg(unix)]

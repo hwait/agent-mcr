@@ -8,8 +8,8 @@ import AgentMark from './AgentMark';
 import SessionStats from './SessionStats';
 import ChangesPane from './ChangesPane';
 import { DocumentsPane } from './SessionDocuments';
-import CockpitPanel, { useCockpit } from './CockpitPanel';
-import { ROOT_PART } from '../utils/cockpit';
+import CockpitPanel, { SessionBoard, useCockpit } from './CockpitPanel';
+import { boardCounts, ROOT_PART } from '../utils/cockpit';
 import { EarlierOffer, Welcome } from './Welcome';
 import { AGENT_NAMES, AGENTS, AgentInstall, InstallRun, agentToCheck } from './AgentInstall';
 import { useSessionsView } from '../sessionsView';
@@ -35,7 +35,7 @@ import { formatSessionTitle, sessionApi, type Session } from '../utils/sessions'
 class AgentMissing extends Error {}
 
 /** A start that found its agent missing (MCR-281): what to start once it is installed; `supervisor` for a new executor */
-interface MissingStart { agent: string; profile: string; cwd: string; resume: string; supervisor?: string; check?: AgentCheck }
+interface MissingStart { agent: string; profile: string; cwd: string; resume: string; supervisor?: string; check?: AgentCheck; plan?: boolean }
 
 /** Whether `agent` may start in `folder` (MCR-281); null when the check could not be asked, which never stops a start */
 const askAgent = (agent: string, folder: string) => Promise.resolve().then(() => harnessApi.agentReady(agent, folder)).catch(() => null);
@@ -56,7 +56,8 @@ export const EARLIER_RETRY_MS = 3000;
 const rowUsesClock = (h: Hosted, session?: Session) => {
   if (h.exit) return true;
   const t = h.harness;
-  const hasAge = t?.state === 'working' || ((t?.state === 'idle' || t?.state === 'waiting') && (t.status?.trim() || t.lastMessage?.trim()));
+  // The state mark of a working or idle row says since when
+  const hasAge = t?.state === 'working' || t?.state === 'idle' || (t?.state === 'waiting' && (t.status?.trim() || t.lastMessage?.trim()));
   return !!(hasAge || h.waits?.length || h.shells?.length || h.subagents?.some(a => !a.finished) || session?.context?.cacheAt);
 };
 
@@ -111,6 +112,9 @@ interface LiveSessionRowProps {
   peerNames: string;
   supervisorName: string;
   session?: Session;
+  /** What its board holds, as two numbers: an object would be a new one at every read and redraw every row */
+  boardEntries: number;
+  boardNeeds: number;
   /** A shared clock tick invalidates only rows with time-dependent indicators. */
   clock: number;
   choices: { here: [string, string][]; elsewhere: [string, string][] } | null;
@@ -120,7 +124,7 @@ interface LiveSessionRowProps {
 /** Row props describe one session so a selection only changes the old and new rows. */
 const LiveSessionRow = memo(function LiveSessionRow({
   h, depth, executors, section, elsewhereCwd, elsewhereLabel, home, label, selected, copied,
-  peerNames, supervisorName, session, choices, handlers,
+  peerNames, supervisorName, session, boardEntries, boardNeeds, choices, handlers,
 }: LiveSessionRowProps) {
   const now = Date.now();
   const choice = ([id, text]: [string, string]) => <option key={id} value={id}>{text}</option>;
@@ -132,17 +136,18 @@ const LiveSessionRow = memo(function LiveSessionRow({
   const subs = (h.subagents ?? []).filter(a => !a.finished);
   const shells = h.exit ? [] : h.shells ?? [];
   return <li key={h.id} style={depth ? { ['--level' as string]: Math.min(depth, 4) } : undefined} data-depth={depth || undefined}
-    className={[selected ? 'selected' : '', needsYou(h) ? 'needs-you' : '', !needsYou(h) && (state === 'idle' || h.exit) && !shells.length ? 'idle' : '', cacheClass(h, session, now), role, works, depth ? 'hs-nested' : ''].filter(Boolean).join(' ')}>
+    className={['hs-row', selected ? 'selected' : '', needsYou(h) ? 'needs-you' : '', !needsYou(h) && (state === 'idle' || h.exit) && !shells.length ? 'idle' : '', cacheClass(h, session, now), role, works, depth ? 'hs-nested' : ''].filter(Boolean).join(' ')}>
     <button className="hs-item" onClick={() => handlers.select(h.id)}
       draggable={!h.exit} onDragStart={e => { e.dataTransfer.setData(SESSION_DRAG_TYPE, h.id); e.dataTransfer.setData('text/plain', handlers.reference(h)); e.dataTransfer.effectAllowed = 'copy'; }}
       title={`${STATE_LABEL[state]} · pid ${h.pid ?? '?'}\n${h.argv.join(' ')}\n${h.cwd}${h.peers?.length ? `\nIn contact with: ${peerNames}` : ''}${h.exit ? '' : '\nDrag into a terminal to point its agent at this session'}`}>
-      <HostedRow hosted={h} label={label} session={session} detail={detail}
+      <HostedRow hosted={h} label={label} session={session} detail={detail} board={boardEntries ? { entries: boardEntries, needs: boardNeeds } : undefined}
         before={works && <span className="hs-rel executor" title={`Executor of ${supervisorName}${depth > 4 ? ` · level ${depth}` : ''}`} aria-label="Executor"><CornerDownRight size={11}/>{depth > 4 ? depth : ''}</span>}
         after={executors > 0 && <span className="hs-rel supervisor" title={`Supervises ${executors} executor${executors > 1 ? 's' : ''}`} aria-label={`Supervisor of ${executors}`}><Network size={11}/>{executors}</span>}
         // Its folder below the section's on a line of its own: in the name it would be the first thing the ellipsis cuts (MCR-133)
       under={elsewhereCwd !== undefined ? <small className="hs-under" title={elsewhereCwd}>under {elsewhereLabel} · {shortPath(tildePath(elsewhereCwd, home))}</small>
           : sub && <small className="hs-under"><span className="hs-rel subdir" title={`Works in ${sub.path}`}>{sub.tag}</span></small>}/>
     </button>
+    {/* Out of sight until the row is pointed at or the button has the keyboard: the meters stand where it stood */}
     <RowMenu label={`Actions for ${label}`} actions={() => handlers.actions(h)}/>
     {choices !== null && <form className="hs-bind" aria-label={`Connect ${label} to a supervisor`} onSubmit={e => e.preventDefault()}>
       <select aria-label="Supervisor" autoFocus defaultValue="" onChange={e => { if (e.target.value) handlers.connect(h.id, e.target.value); }}>
@@ -234,13 +239,16 @@ function useOnScreen(ref: React.RefObject<HTMLElement | null>, watching: boolean
   return shown;
 }
 
-/** A session pane's body: the terminal attaches only while the body is on screen with some size. */
-function PaneBody({ watching, terminal, children }: { watching: boolean; terminal: () => React.ReactNode; children?: React.ReactNode }) {
+/**
+ * A session pane's body: the terminal attaches only while the body is on screen with some size.
+ * The panes beside it are told the same, so they read nothing while it is clipped (review 18379).
+ */
+function PaneBody({ watching, terminal, children }: { watching: boolean; terminal: () => React.ReactNode; children: (onScreen: boolean) => React.ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
   const onScreen = useOnScreen(ref, watching);
   return <div className="hs-pane-body" ref={ref}>
     {watching && onScreen && terminal()}
-    {children}
+    {children(watching && onScreen)}
   </div>;
 }
 
@@ -297,9 +305,13 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const [pastSessions, setResumable] = useState<Resumable[]>([]);
   const resumable = useMemo(() => pastSessions.filter(r => status?.profiles.some(p => p.id === r.agent)), [pastSessions, status]);
   const [resume, setResume] = useState('');
+  /** New agent dialog: start in plan mode, where the harness can (MCR-318). On unless the person turns it off */
+  const [planFirst, setPlanFirst] = useState(true);
   const [copied, setCopied] = useState(false);
   const [referenced, setReferenced] = useState('');
   const [newAgentOpen, setNewAgentOpen] = useState(false);
+  // Each New agent dialog starts with it on: turning it off is for the one session
+  useEffect(() => { if (newAgentOpen) setPlanFirst(true); }, [newAgentOpen]);
   const [projectFilter, setProjectFilter] = useState('');
   const [pinned, setPinned] = useState<string[]>(() => { try { return JSON.parse(localStorage.getItem(PINNED_KEY) || '[]') as string[]; } catch { return []; } });
   const pin = (next: string[]) => { setPinned(next); try { localStorage.setItem(PINNED_KEY, JSON.stringify(next)); } catch { /* not kept */ } };
@@ -682,7 +694,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
    * The check runs in the folder the session is for; `check` false (Start
    * anyway) starts without it, and the backstop after the exit stays.
    */
-  const start = async (overrideProfile?: string, overrideCwd?: string, overrideResume?: string, from: 'app' | 'plugin' = 'app', check = true) => {
+  const start = async (overrideProfile?: string, overrideCwd?: string, overrideResume?: string, from: 'app' | 'plugin' = 'app', check = true, plan?: boolean) => {
     const p = overrideProfile ?? profile;
     const dir = overrideCwd ?? cwd;
     const res = overrideResume ?? resume;
@@ -698,12 +710,13 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
         if (asked && !asked.ready) {
           const name = AGENT_NAMES[agent] ?? agent;
           if (from === 'plugin') throw new AgentMissing(`${name} is not installed: the ${agent} command was not found. Install it, then start the session again.`);
-          setMissing({ agent, profile: p, cwd: folder, resume: res, check: asked.check });
+          setMissing({ agent, profile: p, cwd: folder, resume: res, check: asked.check, plan });
           setNewAgentOpen(false);
           return;
         }
       }
-      const h = res ? await harnessApi.spawn('', '', 120, 32, res) : await harnessApi.spawn(p, dir, 120, 32);
+      // The choice of the New agent dialog only: any other start leaves plan mode to the service (MCR-318)
+      const h = res ? await harnessApi.spawn('', '', 120, 32, res) : plan === undefined ? await harnessApi.spawn(p, dir, 120, 32) : await harnessApi.spawn(p, dir, 120, 32, undefined, undefined, plan);
       setResume(''); setNewAgentOpen(false); setMissing(null); await refresh(); select(h.id); loadResumable();
       pluginRegistry.emitEvent('session:started', { id: h.id, profile: p, cwd: h.cwd });
     }
@@ -744,12 +757,15 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const startAgain = (target: MissingStart, check = true) => {
     setMissing(null);
     if (target.supervisor) void startExecutor(target.cwd, target.supervisor, target.profile, check);
-    else void start(target.profile, target.cwd, target.resume, 'app', check);
+    else void start(target.profile, target.cwd, target.resume, 'app', check, target.plan);
   };
   const supervisor = hosted.find(h => !h.exit && isSupervisor(h));
   // The one read of the cockpit (MCR-219): its panel over the Supervisor's terminal, and the need links in every terminal
   const supervisorShown = !!supervisor && slotsOf(layout).some(l => { const item = itemOf(l.pane); return item?.kind === 'session' && item.id === supervisor.id; });
-  const cockpitRead = useCockpit(active && !!supervisor, supervisorShown);
+  // Read with no Supervisor too: the rows of the list mark a session whose board holds anything
+  const cockpitRead = useCockpit(active, supervisorShown);
+  // After a read that failed no row claims a board: the last good read may be out of date
+  const boards = useMemo(() => boardCounts(cockpitRead.error ? null : cockpitRead.cockpit, hosted), [cockpitRead.cockpit, cockpitRead.error, hosted]);
   // The open needs, as `<part>/<id>`: the same set keeps the same function, so terminals look at their links again only when it changes
   // After a read that failed nothing is a need link (review 17589): the last good read may name a need that closed since
   const needKeys = supervisor && !cockpitRead.error ? (cockpitRead.cockpit?.actions ?? []).filter(a => a.need && a.by).map(a => `${a.by}/${a.id}`).sort().join(' ') : '';
@@ -995,7 +1011,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
       label={sessionLabel(h)} selected={h.id === selected} copied={h.id === referenced}
       peerNames={h.peers?.map(id => names.get(id) ?? id).join(', ') ?? ''}
       supervisorName={names.get(h.harness?.supervisor ?? '') ?? 'a session'}
-      session={session} clock={rowUsesClock(h, session) ? rowClock : 0}
+      session={session} boardEntries={boards.get(h.id)?.entries ?? 0} boardNeeds={boards.get(h.id)?.needs ?? 0} clock={rowUsesClock(h, session) ? rowClock : 0}
       choices={binding === h.id ? bindingChoices : null} handlers={rowHandlers}/>;
   };
 
@@ -1006,10 +1022,12 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const sessionHeaderOverride = pluginRegistry.getOverride('live:session-header');
 
   const closeNewAgent = () => { setNewAgentOpen(false); setProjectFilter(''); setResume(''); };
+  /** The chosen harness can start in plan mode, and a new session is asked for (MCR-318) */
+  const plansFirst = !selectedResume && !!status?.profiles.find(p => p.id === profile)?.planFirst;
   const defaultNewAgent = () => (
     <Dialog open={newAgentOpen} onClose={closeNewAgent} title="New agent" size="lg" footerLayout="spread" footer={<>
       <Button variant="ghost" size="sm" onClick={closeNewAgent}>Cancel</Button>
-      <Button variant="primary" size="sm" icon={<Play size={12}/>} disabled={!status || (!selectedResume && !status.profiles.some(p => p.id === profile)) || (!cwd && !selectedResume) || starting} onClick={() => void start(profile, cwd, selectedResume?.id ?? '')}>
+      <Button variant="primary" size="sm" icon={<Play size={12}/>} disabled={!status || (!selectedResume && !status.profiles.some(p => p.id === profile)) || (!cwd && !selectedResume) || starting} onClick={() => void start(profile, cwd, selectedResume?.id ?? '', 'app', true, plansFirst ? planFirst : undefined)}>
         {starting ? 'Starting…' : selectedResume ? `Resume ${agentShort(selectedResume.agent)}` : `Start ${(status?.profiles ?? []).find(p => p.id === profile)?.label ?? profile}`}
       </Button>
     </>}>
@@ -1078,12 +1096,18 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
           <div className="hs-pills" role="radiogroup" aria-label="Launch profile">
             {status?.profiles.length === 0 && <p>Enable a harness in Settings → Harnesses.</p>}
             {(status?.profiles ?? []).map(p => (
-              <button key={p.id} type="button" role="radio" aria-checked={profile === p.id} className={`hs-pill${profile === p.id ? ' active' : ''}`} onClick={() => setProfile(p.id)} title={p.command}>
+              <button key={p.id} type="button" role="radio" aria-checked={profile === p.id} className={`hs-pill${profile === p.id ? ' active' : ''}`} onClick={() => setProfile(p.id)}
+                // The line as the start will be: in plan mode while the box below is checked (MCR-318)
+                title={p.planFirst && planFirst ? p.command.replace(/(--permission-mode )\S+/, '$1plan') : p.command}>
                 <AgentMark profile={p.id} size={13}/>
                 <span>{p.id === 'claude' ? 'Claude' : p.id === 'antigravity' ? 'Antigravity' : p.label}</span>
               </button>
             ))}
           </div>
+          {plansFirst && <label className="hs-modal-check" title="The session explores and shows you its plan before it changes anything. You answer the plan in its terminal; it is also under Reports">
+            <input type="checkbox" checked={planFirst} onChange={e => setPlanFirst(e.target.checked)}/>
+            <span>Start in plan mode</span>
+          </label>}
         </div>}
         <input type="hidden" aria-label="Working folder" value={cwd} readOnly/>
       </div>
@@ -1404,8 +1428,9 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                 const installStrip = !parked && h.meta.install
                   ? <InstallRun session={h} onStart={target ? () => startAgain(target) : undefined} onInstalled={() => setInstalled(n => n + 1)}/>
                   : null;
-                // The backstop: an agent that ended at once because its program was not found
-                const again: MissingStart | null = h.missingAgent ? { agent: h.missingAgent, profile: h.harness?.agentProfile?.id ?? h.missingAgent, cwd: h.cwd, resume: '' } : null;
+                // The backstop: an agent that ended at once because its program was not found. The start after it is
+                // in plan mode or not as that one was (`planning`: it ended before it could report another mode)
+                const again: MissingStart | null = h.missingAgent ? { agent: h.missingAgent, profile: h.harness?.agentProfile?.id ?? h.missingAgent, cwd: h.cwd, resume: '', plan: !!h.harness?.planning } : null;
                 const ended = !parked && h.exit && again
                   ? <AgentInstall agent={again.agent} why="ended" code={h.exit.code} folder={tildePath(h.cwd, status?.home ?? '')} cwd={h.cwd} installing={installing}
                     onInstall={id => void runInstall(id, again)} onStart={() => startAgain(again)} onStartAnyway={() => startAgain(again, false)}/>
@@ -1415,10 +1440,12 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                     {!parked && (sessionHeaderOverride
                       ? sessionHeaderOverride({ session: h, leafId: node.id, multiPane, isFocused, statsOpen: stats, toggleStats, changesOpen: side === 'changes', toggleChanges, documentsOpen: side === 'documents', toggleDocuments, controller, defaultRender: defaultHeader })
                       : defaultHeader())}
-                    {/* The cockpit sits over the Supervisor's own terminal and nowhere else (MCR-96) */}
+                    {/* The cockpit sits over the Supervisor's own terminal; a session's board over its own */}
                     {installStrip}
                     {ended}
                     {!parked && !h.exit && isSupervisor(h) && <CockpitPanel read={cockpitRead} hosted={hosted} label={sessionLabel} onSession={follow} focus={needFocus} onFocused={() => setNeedFocus(null)} onCardLeft={cardLeft}/>}
+                    {/* Every other session: its own board, what it and the sessions below it published */}
+                    {!parked && !h.exit && isAgent(h) && !isSupervisor(h) && <SessionBoard session={h.id} shown={active && visible} hosted={hosted} label={sessionLabel} onSession={follow}/>}
                     {/* The terminal attaches only while its body is on screen with some size (MCR-140) */}
                     <PaneBody watching={opened.includes(h.id) && active && visible} terminal={() => {
                       // Only the selected, focused pane takes the keyboard on mount, or a link's focus;
@@ -1426,9 +1453,11 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                       const selectedPane = selected === h.id && focusedItem?.kind === 'session' && focusedItem.id === h.id;
                       return <TerminalPane key={h.id} id={h.id} name={sessionLabel(h)} active={active} focusOnMount={selectedPane && !(cardKeeps && isSupervisor(h))} onQuit={() => quit(h)} isSession={isSession} onSession={follow} needs={needsOf(h.id)} onNeed={followNeed} focusAt={selectedPane && linked?.id === h.id ? linked.at : undefined} onFocused={() => setLinked(l => l?.id === h.id ? null : l)}/>;
                     }}>
-                      {!parked && stats && isFocused && <SessionStats session={h} active={active}/>}
-                      {!parked && side === 'changes' && isFocused && <ChangesPane session={h} active={active}/>}
-                      {!parked && side === 'documents' && isFocused && <DocumentsPane folder={h.cwd} active={active}/>}
+                      {onScreen => <>
+                        {!parked && stats && isFocused && <SessionStats session={h} active={active} onScreen={onScreen}/>}
+                        {!parked && side === 'changes' && isFocused && <ChangesPane session={h} active={active}/>}
+                        {!parked && side === 'documents' && isFocused && <DocumentsPane folder={h.cwd} active={active}/>}
+                      </>}
                     </PaneBody>
                   </>
                 );

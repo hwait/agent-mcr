@@ -7,6 +7,20 @@ pub use std::os::unix::net::{UnixListener as Listener, UnixStream as Stream};
 #[cfg(windows)]
 pub use uds_windows::{UnixListener as Listener, UnixStream as Stream};
 
+/// Write `value` as one JSON line, compact JSON and `\n`, in ONE `write_all`
+/// (MCR-337). `writeln!(w, "{value}")` gives the same bytes, but `Display`
+/// for a `Value` writes each key, quote and escaped piece on its own, and on
+/// an unbuffered socket each of those is a system call: a runner `list`
+/// reply was thousands. Every JSON line built from a `Value` and sent on
+/// a socket or pipe goes here. Lines already held as bytes (the stdio MCP
+/// bridges' forwarded and replayed lines, `harness::bridge`'s own JSON-RPC
+/// failure replies) are sent with one `write_all` of those bytes instead.
+pub fn write_line<W: std::io::Write + ?Sized>(w: &mut W, value: &serde_json::Value) -> std::io::Result<()> {
+    let mut line = serde_json::to_vec(value).map_err(std::io::Error::other)?;
+    line.push(b'\n');
+    w.write_all(&line)
+}
+
 /// Where the tests put Unix sockets on Unix (MCR-162): short, because a
 /// socket path holds about 100 bytes, and the one folder where a Codex session
 /// under an auto-mode root may bind them (`agents::CODEX_SOCKETS`, the same
@@ -607,5 +621,84 @@ mod win {
             }
             let _ = std::fs::remove_dir_all(&target);
         }
+    }
+}
+
+#[cfg(test)]
+mod write_line_tests {
+    use super::write_line;
+    use serde_json::{json, Value};
+
+    /// Counts the `write` calls a writer gets and keeps every byte.
+    #[derive(Default)]
+    struct Counting {
+        writes: usize,
+        bytes: Vec<u8>,
+    }
+
+    impl std::io::Write for Counting {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.writes += 1;
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// MCR-337: the bytes are those `writeln!(w, "{value}")` wrote, and they
+    /// leave in one `write`, where `writeln!` made one per JSON fragment.
+    #[test]
+    fn a_json_line_is_the_bytes_writeln_gave_in_one_write() {
+        let values: Vec<Value> = vec![
+            json!({}),
+            json!([]),
+            json!(null),
+            json!(true),
+            json!("plain"),
+            json!(0),
+            json!(-17),
+            json!(u64::MAX),
+            json!(i64::MIN),
+            json!(1.5),
+            json!(1e300),
+            json!(-0.0),
+            json!(0.1),
+            json!({"quote": "say \"hi\"", "backslash": "C:\\dir\\", "slash": "a/b"}),
+            json!({"control": "\u{0}\u{1}\u{7}\u{8}\t\n\u{b}\u{c}\r\u{1b}[31m\u{1f}\u{7f}"}),
+            json!({"non-ASCII": "Grüße, café, 日本語, emoji 🚀, \u{2028}\u{2029}, \u{feff}, \u{85}"}),
+            json!({"ключ ü": ["é", {"深い": {"nested": [1, [2, [3, {"x": null}]]]}}]}),
+            json!({"sessions": [{"id": "a", "argv": ["/bin/sh", "-c", "echo 'x' \"y\""], "cols": 80, "rows": 24, "exit": null, "meta": {"title": "✳ Claude Code"}}]}),
+        ];
+        for value in &values {
+            let mut old = Counting::default();
+            std::io::Write::write_fmt(&mut old, format_args!("{value}\n")).unwrap();
+            let mut new = Counting::default();
+            write_line(&mut new, value).unwrap();
+            assert_eq!(new.bytes, format!("{value}\n").into_bytes(), "{value}");
+            assert_eq!(new.bytes, old.bytes, "{value}");
+            assert_eq!(new.writes, 1, "{value}");
+        }
+        // What the change is for: a reply with many keys and strings took many writes
+        let mut old = Counting::default();
+        std::io::Write::write_fmt(&mut old, format_args!("{}\n", values[17])).unwrap();
+        assert!(old.writes > 20, "writeln! wrote {} times", old.writes);
+    }
+
+    /// A write error comes back as it came from the writer.
+    #[test]
+    fn a_write_error_is_returned() {
+        struct Broken;
+        impl std::io::Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "gone"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let error = write_line(&mut Broken, &json!({"ok": true})).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
     }
 }

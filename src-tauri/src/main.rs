@@ -28,6 +28,7 @@ mod secret_shape;
 mod changes;
 mod task_copy;
 mod harness;
+mod harness_perf;
 mod upgrade;
 mod banner;
 mod git;
@@ -44,6 +45,7 @@ mod harness_preferences;
 mod profiles;
 mod previews;
 mod harness_commands;
+mod app_counters;
 mod session_analysis;
 mod session_analysis_commands;
 mod session_mcp;
@@ -1347,6 +1349,11 @@ fn main() {
             install_app_menu(app)?;
             harness_commands::window_opened();
             session_analysis_commands::start_scanner(app.handle().clone());
+            // The bench's profiling build only (MCR-155): never in the default or release build
+            #[cfg(feature = "profiling")]
+            if let Some(window) = app.get_webview_window("main") {
+                window.open_devtools();
+            }
             Ok(())
         })
         .register_uri_scheme_protocol("localfile", |ctx, request| {
@@ -1365,6 +1372,7 @@ fn main() {
             harness_commands::harness_list,
             harness_commands::harness_clear_draft,
             harness_commands::harness_list_since,
+            app_counters::app_counters,
             harness_commands::harness_banner,
             harness_commands::harness_spawn,
             harness_commands::harness_bind,

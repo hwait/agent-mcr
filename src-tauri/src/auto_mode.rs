@@ -399,6 +399,55 @@ mod tests {
         }
     }
 
+    /// MCR-318: with plan first the session starts in plan whatever its
+    /// mode, and gets the rules of the mode that follows: a root's allow
+    /// list, a lead's delivery. Without it every line is as before
+    #[test]
+    fn plan_first_starts_in_plan_with_the_rules_of_the_mode_that_follows() {
+        use crate::agents::{command_line, windows_args, Launch};
+        let home = tempfile::tempdir().unwrap();
+        let lead = crate::profiles::choose(home.path(), "lead@claude-opus").unwrap();
+        assert!(lead.profile.plans_first());
+        assert_eq!(lead.profile.permissions.mode.as_deref(), Some("acceptEdits"));
+        let delivery = ["Bash(git push origin *)", "Bash(gh pr merge --merge -- *)"];
+        let root_rules = ["mcp__teob-memory", "mcp__teob-harness", "mcp__mcr-memory", "mcp__atlassian"];
+        for (agent, root, reason, expected) in [
+            (None, None, "at start, adapter default", vec![]),
+            (None, Some("~/work"), "at start, root ~/work", root_rules.to_vec()),
+            (Some(&lead.profile), None, "at start, profile", delivery.to_vec()),
+            (Some(&lead.profile), Some("~/work"), "at start, root ~/work", [delivery.as_slice(), root_rules.as_slice()].concat()),
+        ] {
+            let launch = Launch { profile: "claude", agent, auto_root: root, plan_first: true, settings: "claude-hooks.json", memory: true, ..Default::default() };
+            let args = windows_args(&launch).unwrap();
+            assert_eq!(&args[1..3], ["--permission-mode", "plan"]);
+            assert_eq!(args.iter().filter(|arg| *arg == "--permission-mode").count(), 1);
+            assert_eq!(launch.effective_mode(&[]).unwrap(), format!("plan ({reason})"));
+            let allowed: Vec<_> = args.iter().skip_while(|arg| *arg != "--allowedTools").skip(1).take_while(|arg| !arg.starts_with("--")).map(String::as_str).collect();
+            assert_eq!(allowed, expected, "{reason}");
+            // A root still applies: the folder trust is recorded for the mode that follows
+            assert_eq!(launch.claude_uses_auto(), root.is_some());
+            let line = command_line(&launch).unwrap();
+            assert!(line.starts_with("exec claude '--permission-mode' 'plan' "), "{line}");
+            assert_eq!(line.matches("--permission-mode").count(), 1, "{line}");
+            // Without it: the line of before
+            let plain = Launch { plan_first: false, ..launch };
+            let mode = if root.is_some() { "auto" } else { "acceptEdits" };
+            assert_eq!(&windows_args(&plain).unwrap()[1..3], ["--permission-mode", mode]);
+            // What the session's plan bit begins as
+            assert!(launch.starts_in_plan() && !plain.starts_in_plan());
+        }
+        // A profile whose mode is plan already says nothing new
+        let custom = crate::profiles::parse("id = \"custom@mode\"\nversion = 1\nrole = \"custom\"\nadapter = \"claude\"\n[permissions]\nmode = \"plan\"\nstart = \"plan\"", crate::profiles::Origin::Operator).unwrap();
+        let launch = Launch { profile: "claude", agent: Some(&custom), auto_root: Some("~/work"), plan_first: true, settings: "claude-hooks.json", ..Default::default() };
+        assert!(!launch.claude_uses_auto());
+        assert_eq!(launch.effective_mode(&[]).unwrap(), "plan (at start, profile mode kept under root ~/work)");
+        // Its mode alone starts it in plan, and the plan bit says so from
+        // the start (review of 4e6c87d, 2); another agent never is
+        let by_mode = Launch { plan_first: false, ..launch };
+        assert!(by_mode.starts_in_plan() && windows_args(&by_mode).unwrap()[1..3] == ["--permission-mode", "plan"]);
+        assert!(!Launch { profile: "codex", plan_first: true, ..Default::default() }.starts_in_plan());
+    }
+
     #[test]
     fn trust_merges_after_a_claude_writer_and_keeps_other_fields() {
         let home = tempfile::tempdir().unwrap();
