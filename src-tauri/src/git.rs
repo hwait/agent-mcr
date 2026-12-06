@@ -345,6 +345,7 @@ fn git_program(timeout: Duration) -> io::Result<PathBuf> {
             "cannot find the developer tools' Git: no developer folder is selected (xcode-select -p failed)",
         )
     };
+    let start = Instant::now();
     let mut ask = Command::new(XCODE_SELECT);
     strip_git_env(&mut ask);
     #[cfg(test)]
@@ -370,8 +371,42 @@ fn git_program(timeout: Duration) -> io::Result<PathBuf> {
     {
         return Err(none());
     }
-    trusted_git(developer, &Host)
-        .map_err(|why| io::Error::other(format!("refuses the developer tools' Git: {why}")))
+    let developer = developer.to_path_buf();
+    #[cfg(test)]
+    let stall = tests::STALL.with(|stall| stall.get());
+    // The check reads the developer tools' volume, which can stall: the
+    // call waits for it only as long as its deadline allows.
+    in_time(timeout.saturating_sub(start.elapsed()), move || {
+        #[cfg(test)]
+        thread::sleep(stall);
+        trusted_git(&developer, &Host)
+    })?
+    .map_err(|why| io::Error::other(format!("refuses the developer tools' Git: {why}")))
+}
+
+/// `work`'s result if it comes within `timeout`, else a time-out error; with
+/// no time left, nothing starts. The work runs on a thread of its own. When
+/// the time runs out, that thread is left to finish, holding only what
+/// `work` owns, and its result is dropped: nothing keeps it for a later
+/// call.
+#[cfg(target_os = "macos")]
+fn in_time<T: Send + 'static>(
+    timeout: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> io::Result<T> {
+    use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+    if timeout.is_zero() {
+        return Err(timed_out());
+    }
+    // One slot, so the late thread's send never blocks
+    let (send, receive) = sync_channel(1);
+    thread::Builder::new().spawn(move || {
+        let _ = send.send(work());
+    })?;
+    receive.recv_timeout(timeout).map_err(|error| match error {
+        RecvTimeoutError::Timeout => timed_out(),
+        RecvTimeoutError::Disconnected => io::Error::other("the check of Git stopped"),
+    })
 }
 
 /// What `trusted_git` reads of one path, without following a link.
@@ -414,7 +449,8 @@ const ADMIN_GID: u32 = 80;
 /// where Xcode lives; an admin can replace Xcode there, but a sandboxed
 /// session cannot write it. Any ACL entry refuses, whatever it grants: the
 /// developer folders carry none. The path returned, the canonical one, is
-/// the one the runner starts. The error is the reason, with its path.
+/// the one the runner starts, and never `/usr/bin/git`. The error is the
+/// reason, with its path.
 #[cfg(any(target_os = "macos", all(test, unix)))]
 fn trusted_git(developer: &Path, files: &impl Files) -> Result<PathBuf, String> {
     let named = developer.join("usr/bin/git");
@@ -427,6 +463,15 @@ fn trusted_git(developer: &Path, files: &impl Files) -> Result<PathBuf, String> 
             named.display(),
             git.display(),
             folder.display()
+        ));
+    }
+    // Invariant: never the system's `/usr/bin/git`, Apple's stub, which
+    // runs what xcrun's per-user cache names. A developer folder that
+    // resolves to `/` leads there and passes every check below.
+    if git == Path::new("/usr/bin/git") {
+        return Err(format!(
+            "{} is the system's /usr/bin/git, which finds Git through xcrun",
+            named.display()
         ));
     }
     for (at, path) in git.ancestors().enumerate() {
@@ -495,10 +540,8 @@ fn has_acl(path: &Path) -> io::Result<bool> {
     use std::os::unix::ffi::OsStrExt;
     // <sys/acl.h>
     const ACL_TYPE_EXTENDED: c_int = 0x0000_0100;
-    const ACL_FIRST_ENTRY: c_int = 0;
     extern "C" {
         fn acl_get_link_np(path: *const c_char, kind: c_int) -> *mut c_void;
-        fn acl_get_entry(acl: *mut c_void, entry_id: c_int, entry: *mut *mut c_void) -> c_int;
         fn acl_free(object: *mut c_void) -> c_int;
     }
     let path = CString::new(path.as_os_str().as_bytes())?;
@@ -512,12 +555,47 @@ fn has_acl(path: &Path) -> io::Result<bool> {
             _ => Err(error),
         };
     }
-    let mut entry = std::ptr::null_mut();
     // SAFETY: `acl` is a live ACL from acl_get_link_np, freed once.
-    let any = unsafe { acl_get_entry(acl, ACL_FIRST_ENTRY, &mut entry) } == 0;
+    let any = unsafe { has_entry(acl) };
     // SAFETY: as above
     unsafe { acl_free(acl) };
-    Ok(any)
+    any
+}
+
+/// Whether the ACL `acl` has an entry.
+///
+/// # Safety
+/// `acl` is a live ACL of the system's ACL functions.
+#[cfg(target_os = "macos")]
+unsafe fn has_entry(acl: *mut std::ffi::c_void) -> io::Result<bool> {
+    use std::ffi::{c_int, c_void};
+    // <sys/acl.h>
+    const ACL_FIRST_ENTRY: c_int = 0;
+    extern "C" {
+        fn acl_get_entry(acl: *mut c_void, entry_id: c_int, entry: *mut *mut c_void) -> c_int;
+        fn acl_valid(acl: *mut c_void) -> c_int;
+    }
+    let mut entry = std::ptr::null_mut();
+    let got = acl_get_entry(acl, ACL_FIRST_ENTRY, &mut entry);
+    let error = io::Error::last_os_error();
+    // Asked only when there is no first entry, after the error was taken
+    let valid = got != 0 && acl_valid(acl) == 0;
+    first_entry(got, error, valid)
+}
+
+/// What `acl_get_entry(acl, ACL_FIRST_ENTRY, _)` returning `got` with
+/// `error` says, `valid` being whether `acl_valid` accepts the ACL. macOS
+/// fails with EINVAL both on an ACL without entries and on one that is not
+/// valid: only the first is "no entry". Any other result is an error, so
+/// the check fails closed.
+#[cfg(target_os = "macos")]
+fn first_entry(got: std::ffi::c_int, error: io::Error, valid: bool) -> io::Result<bool> {
+    match got {
+        0 => Ok(true),
+        -1 if valid && error.raw_os_error() == Some(libc::EINVAL) => Ok(false),
+        -1 => Err(error),
+        _ => Err(io::Error::other(format!("acl_get_entry returned {got}"))),
+    }
 }
 
 fn local_command(executable: &Path, cwd: &Path) -> Command {
@@ -588,6 +666,10 @@ fn strip_git_env(command: &mut Command) {
 }
 
 fn capture(mut command: Command, timeout: Duration, max_output: usize) -> Result<Output, Error> {
+    // An exhausted budget starts nothing
+    if timeout.is_zero() {
+        return Err(timed_out().into());
+    }
     let start = Instant::now();
     let mut child = command
         .stdin(Stdio::null())
@@ -691,6 +773,13 @@ pub mod tests {
         /// thread: `GIT_CONFIG_SYSTEM` and `GIT_CONFIG_GLOBAL`, so a test does
         /// not read the person's own files, or `DEVELOPER_DIR`.
         pub static TEST_ENV: std::cell::RefCell<Vec<(&'static str, std::path::PathBuf)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    #[cfg(target_os = "macos")]
+    thread_local! {
+        /// How long the identity check of the runner's Git stalls on this
+        /// thread's calls, as on a developer tools' volume that hangs.
+        pub static STALL: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
     }
 
     const TIMEOUT: Duration = Duration::from_secs(5);
@@ -864,18 +953,43 @@ pub mod tests {
     /// MCR-243: the runner neither reads nor writes xcrun's per-user cache,
     /// whose entries choose what `/usr/bin/git` and `xcrun --find` run. A
     /// lookup through xcrun, even with `--no-cache`, writes the file the
-    /// `xcrun_db` variable names.
+    /// `xcrun_db` variable names. Here that file is a FIFO without a writer:
+    /// an open for reading without `O_NONBLOCK`, by any process, waits for
+    /// one, which the test sees (it can open it for writing then), and a
+    /// replacement changes its inode.
     #[cfg(target_os = "macos")]
     #[test]
     fn the_runner_reads_and_writes_no_xcrun_cache() {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
         let fixture = tempfile::tempdir().unwrap();
         let db = fixture.path().join("xcrun_db");
-        let _env = test_env(vec![("xcrun_db", db.clone())]);
+        let fifo = std::ffi::CString::new(db.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let inode = std::fs::symlink_metadata(&db).unwrap().ino();
         let repo = fixture.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
-        ok(run(&repo, &["init", "-q"], TIMEOUT, 4096).unwrap());
-        ok(run(&repo, &["status", "--porcelain"], TIMEOUT, 4096).unwrap());
-        assert!(!db.exists());
+        let runs = {
+            let (db, repo) = (db.clone(), repo.clone());
+            thread::spawn(move || {
+                let _env = test_env(vec![("xcrun_db", db)]);
+                let first = run(&repo, &["init", "-q"], TIMEOUT, 4096).map(ok);
+                (first, run(&repo, &["status", "--porcelain"], TIMEOUT, 4096).map(ok))
+            })
+        };
+        let start = Instant::now();
+        while !runs.is_finished() && start.elapsed() < 4 * TIMEOUT {
+            // Succeeds only while a reader has the FIFO open or waits for a writer
+            let reader = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&db);
+            assert!(reader.is_err(), "the cache was opened for reading");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(runs.is_finished(), "the runner did not finish");
+        let (first, second) = runs.join().unwrap();
+        first.unwrap();
+        assert_eq!(second.unwrap(), "");
+        let meta = std::fs::symlink_metadata(&db).unwrap();
+        assert!(meta.file_type().is_fifo() && meta.ino() == inode, "the cache was replaced");
     }
 
     /// The selected developer tools' Git passes the check on this Mac, by
@@ -890,8 +1004,26 @@ pub mod tests {
         assert_eq!(git, std::fs::canonicalize(&git).unwrap());
     }
 
+    /// MCR-243 review 18243: the identity check reads the developer tools'
+    /// volume, which can stall; the call still ends at its deadline, as a
+    /// time-out (the validator's case: 922 ms on a 250 ms budget).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_stalled_identity_check_keeps_the_deadline() {
+        let fixture = tempfile::tempdir().unwrap();
+        STALL.with(|stall| stall.set(Duration::from_secs(2)));
+        let start = Instant::now();
+        let error = run(fixture.path(), &["init", "-q"], Duration::from_millis(250), 4096).unwrap_err();
+        let took = start.elapsed();
+        STALL.with(|stall| stall.set(Duration::ZERO));
+        assert!(matches!(&error, Error::Other(error) if error.kind() == io::ErrorKind::TimedOut), "{error}");
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        assert!(!fixture.path().join(".git").exists());
+    }
+
     /// The ACL reader sees an entry the user adds to a file of their own,
-    /// and none on a plain file.
+    /// and none on a plain file. The entry only allows, so the fixture
+    /// goes away.
     #[cfg(target_os = "macos")]
     #[test]
     fn an_acl_entry_is_seen() {
@@ -900,10 +1032,45 @@ pub mod tests {
         let listed = fixture.path().join("listed");
         std::fs::write(&plain, "").unwrap();
         std::fs::write(&listed, "").unwrap();
-        let added = Command::new("/bin/chmod").args(["+a", "everyone deny delete"]).arg(&listed).status().unwrap();
+        let added = Command::new("/bin/chmod").args(["+a", "everyone allow read"]).arg(&listed).status().unwrap();
         assert!(added.success());
         assert!(!has_acl(&plain).unwrap());
         assert!(has_acl(&listed).unwrap());
+        fixture.close().unwrap();
+    }
+
+    /// MCR-243 review 18243: only a valid ACL without entries reads as no
+    /// entry; any other failure of `acl_get_entry` is an error.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_acl_that_cannot_be_read_is_an_error() {
+        use std::ffi::{c_int, c_void};
+        extern "C" {
+            fn acl_init(count: c_int) -> *mut c_void;
+            fn acl_free(object: *mut c_void) -> c_int;
+        }
+        let einval = || io::Error::from_raw_os_error(libc::EINVAL);
+        assert!(first_entry(0, einval(), false).unwrap());
+        assert!(!first_entry(-1, einval(), true).unwrap());
+        assert_eq!(first_entry(-1, einval(), false).unwrap_err().raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(first_entry(-1, io::Error::from_raw_os_error(libc::ENOMEM), true).unwrap_err().raw_os_error(), Some(libc::ENOMEM));
+        assert!(first_entry(1, einval(), true).is_err());
+        // This Mac's library: a new ACL is valid and has no entry
+        // SAFETY: a new ACL, freed once
+        unsafe {
+            let empty = acl_init(1);
+            assert!(!empty.is_null());
+            let seen = has_entry(empty);
+            acl_free(empty);
+            assert!(!seen.unwrap());
+        }
+        // Not an ACL: the library checks an ACL's magic number first and
+        // fails both calls with EINVAL, writing nothing
+        let mut junk = [0u64; 64];
+        // SAFETY: memory of this test's own, only read
+        let seen = unsafe { has_entry(junk.as_mut_ptr().cast()) };
+        assert_eq!(seen.unwrap_err().raw_os_error(), Some(libc::EINVAL));
+        assert!(junk.iter().all(|word| *word == 0));
     }
 
     /// A file system for `trusted_git`: entries by canonical path, and
@@ -1003,6 +1170,25 @@ pub mod tests {
         assert!(refused(&fake, XCODE).contains("leads to /Library/Developer/CommandLineTools/usr/bin/git"));
         let fake = developer_tools();
         assert!(refused(&fake, "/Applications/Missing.app/Contents/Developer").starts_with("/Applications/Missing.app/Contents/Developer: "));
+    }
+
+    /// MCR-243 review 18243: a developer folder that resolves to `/` leads
+    /// to the system's `/usr/bin/git`, Apple's stub, root's alone like the
+    /// developer tools' Git: refused all the same, also through a link.
+    #[cfg(unix)]
+    #[test]
+    fn the_system_git_is_never_trusted() {
+        let mut fake = developer_tools();
+        for path in ["/usr", "/usr/bin"] {
+            fake.entries.insert(path.into(), ROOT_DIR);
+        }
+        fake.entries.insert("/usr/bin/git".into(), ROOT_FILE);
+        fake.links.insert("/Applications/Root".into(), "/".into());
+        assert_eq!(refused(&fake, "/"), "/usr/bin/git is the system's /usr/bin/git, which finds Git through xcrun");
+        assert!(refused(&fake, "/Applications/Root").ends_with("is the system's /usr/bin/git, which finds Git through xcrun"));
+        // The same on this Mac's own file system, reading metadata only
+        #[cfg(target_os = "macos")]
+        assert!(trusted_git(Path::new("/"), &Host).unwrap_err().ends_with("finds Git through xcrun"));
     }
 
     /// MCR-243: the file and every folder above it are root's alone; the
@@ -1666,5 +1852,35 @@ pub mod tests {
         let error = capture(command, Duration::from_millis(30), 4096).unwrap_err();
         assert!(matches!(error, Error::Other(error) if error.kind() == io::ErrorKind::TimedOut));
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    /// MCR-243 review 18243: an exhausted budget starts no process. A
+    /// program that does not exist would fail to start; the time-out
+    /// comes first.
+    #[test]
+    fn an_exhausted_budget_starts_nothing() {
+        let missing = std::env::temp_dir().join("agent-mcr-no-such-program");
+        let error = capture(Command::new(missing), Duration::ZERO, 4096).unwrap_err();
+        assert!(matches!(&error, Error::Other(error) if error.kind() == io::ErrorKind::TimedOut), "{error}");
+    }
+
+    /// With no time left the identity check does not start; with time, a
+    /// late answer is a time-out and the caller does not wait for it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_check_runs_only_within_its_time() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let ran = Arc::new(AtomicBool::new(false));
+        let mark = ran.clone();
+        let error = in_time(Duration::ZERO, move || mark.store(true, Ordering::SeqCst)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        thread::sleep(Duration::from_millis(100));
+        assert!(!ran.load(Ordering::SeqCst));
+        let start = Instant::now();
+        let late = in_time(Duration::from_millis(50), || thread::sleep(Duration::from_secs(2)));
+        assert_eq!(late.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(in_time(TIMEOUT, || 7).unwrap(), 7);
     }
 }
