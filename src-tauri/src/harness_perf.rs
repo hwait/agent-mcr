@@ -48,6 +48,9 @@ pub struct Perf {
     /// `Harness::sessions` builds and their time
     session_builds: AtomicU64,
     session_micros: AtomicU64,
+    /// Builds per source line of a call to `sessions` or `session` in
+    /// harness.rs (`#[track_caller]`, MCR-333). A leaf lock, like `sites`
+    session_sites: Mutex<BTreeMap<u32, u64>>,
     /// Screens read from the runner (its scrollback) and the bytes copied
     screen_reads: AtomicU64,
     screen_bytes: AtomicU64,
@@ -157,8 +160,10 @@ impl Perf {
         lock(&self.steps).iter().flatten().filter(|(t, _)| *t == thread).map(|(_, what)| *what).collect()
     }
 
-    pub fn session_build(&self) -> Timer<'_> {
+    /// One build of the session list, asked at `line`.
+    pub fn session_build(&self, line: u32) -> Timer<'_> {
         add(&self.session_builds, 1);
+        *lock(&self.session_sites).entry(line).or_default() += 1;
         Timer { total: &self.session_micros, start: Instant::now() }
     }
 
@@ -196,6 +201,7 @@ impl Perf {
         let updates: u64 = copied.iter().map(|(_, s)| s.calls).sum();
         let changed: u64 = copied.iter().map(|(_, s)| s.changed).sum();
         let sites: Vec<Value> = copied.iter().map(|(line, s)| json!({"line": line, "calls": s.calls, "changed": s.changed})).collect();
+        let session_sites: Vec<Value> = lock(&self.session_sites).iter().map(|(line, builds)| json!({"line": line, "builds": builds})).collect();
         json!({
             "started": get(&self.started),
             "now": now_ms(),
@@ -212,7 +218,8 @@ impl Perf {
                 "longestHoldMicros": get(&self.longest_hold_micros),
                 "sites": sites,
             },
-            "sessions": {"builds": get(&self.session_builds), "micros": get(&self.session_micros)},
+            // Builds per call site, read apart from the total: a build in flight may be in one and not yet the other
+            "sessions": {"builds": get(&self.session_builds), "micros": get(&self.session_micros), "sites": session_sites},
             "screens": {"reads": get(&self.screen_reads), "bytes": get(&self.screen_bytes)},
             "hooks": get(&self.hooks),
             "processTables": get(&self.process_tables),
@@ -240,12 +247,15 @@ pub fn fixed_numbers_only(stats: &Value) -> bool {
     let mut shape = zeroed(stats);
     let sites = shape["store"]["sites"].take();
     let site = json!({"line": 0, "calls": 0, "changed": 0});
+    let builds = shape["sessions"]["sites"].take();
+    let build = json!({"line": 0, "builds": 0});
     sites.as_array().is_some_and(|all| all.iter().all(|s| *s == site))
+        && builds.as_array().is_some_and(|all| all.iter().all(|s| *s == build))
         && shape
             == json!({
                 "started": 0, "now": 0,
                 "store": {"updates": 0, "changed": 0, "writes": 0, "bytesWritten": 0, "lastBytes": 0, "serialiseMicros": 0, "writeMicros": 0, "holdMicros": 0, "longestHoldMicros": 0, "sites": null},
-                "sessions": {"builds": 0, "micros": 0},
+                "sessions": {"builds": 0, "micros": 0, "sites": null},
                 "screens": {"reads": 0, "bytes": 0},
                 "hooks": 0, "processTables": 0, "runnerEvents": 0,
             })
@@ -292,11 +302,20 @@ mod tests {
     fn a_timer_adds_its_time_when_dropped() {
         let perf = Perf::new();
         {
-            let _t = perf.session_build();
+            let _t = perf.session_build(40);
             std::thread::sleep(Duration::from_millis(2));
         }
+        let _ = perf.session_build(12);
+        let _ = perf.session_build(40);
         let stats = perf.stats();
-        assert_eq!(stats["sessions"]["builds"], 1);
+        assert!(fixed_numbers_only(&stats), "{stats}");
+        assert_eq!(stats["sessions"]["builds"], 3);
         assert!(stats["sessions"]["micros"].as_u64().unwrap() >= 2000);
+        // Per call site, by source line (MCR-333)
+        assert_eq!(stats["sessions"]["sites"], json!([{"line": 12, "builds": 1}, {"line": 40, "builds": 2}]));
+        // A text in a build site is refused
+        let mut texted = stats.clone();
+        texted["sessions"]["sites"][0]["line"] = json!("/Users/someone");
+        assert!(!fixed_numbers_only(&texted));
     }
 }
