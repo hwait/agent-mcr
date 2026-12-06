@@ -1239,10 +1239,6 @@ pub struct Index {
     counters: ScanCounters,
     /// The app's index: it publishes its counters (`published`).
     shared: bool,
-    /// Tells this opening of the index from any other, in this process or
-    /// another: the generation saved lags the one in memory, so a reopened
-    /// index can reach a generation again (MCR-332).
-    opening: String,
     /// Tests: called after reading this transcript, before its save.
     #[cfg(test)]
     pub(crate) after_read: Option<(PathBuf, Box<dyn Fn() + Send>)>,
@@ -1402,9 +1398,6 @@ impl Index {
             .map_err(|e: std::num::ParseIntError| e.to_string())?;
         self.restored_files = restored.len();
         self.files = restored;
-        static OPENINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-        self.opening = format!("{}:{now}:{}", std::process::id(), OPENINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         self.database_path = Some(path.into());
         self.database = Some(db);
         Ok(())
@@ -1428,10 +1421,6 @@ impl Index {
     pub fn counters(&self) -> ScanCounters {
         self.counters
     }
-    /// This opening of the index; analysis cursors are bound to it.
-    pub fn opening(&self) -> &str {
-        &self.opening
-    }
     fn checkpoint(&mut self, path: &Path) -> Result<(), String> {
         let item = self.files.get_mut(path).ok_or("Missing checkpoint")?;
         if let Some(db) = self.database.as_mut() {
@@ -1441,12 +1430,10 @@ impl Index {
                 let json=serde_json::to_string(item).map_err(|e|e.to_string())?;
                 db.execute("INSERT INTO files(path,checkpoint) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET checkpoint=excluded.checkpoint",&[key.as_ref(),&json])?;
                 for event in &item.session.pending_events {db.execute("INSERT OR REPLACE INTO events(path,seq,body) VALUES(?1,?2,?3)",&[key.as_ref(),&event.seq.to_string(),&serde_json::to_string(event).map_err(|e|e.to_string())?])?;}
-                // The generation in memory, which the walk also moves (MCR-332)
-                db.execute("UPDATE analysis_meta SET generation=?1 WHERE id=1",&[&(self.generation + 1).to_string()])?;
+                db.batch("UPDATE analysis_meta SET generation=generation+1 WHERE id=1")?;
                 Ok(())
             })?;
             item.park();
-            self.counters.checkpoints += 1;
         } else {
             item.session.pending_events.clear();
         }
@@ -1615,17 +1602,12 @@ impl Index {
         let mut pending_files = 0;
         let mut bytes_read = 0;
         for (path, provider, _) in discovered {
-            // A transcript found moves the generation before it is read:
-            // queries list it already (MCR-332)
-            if !self.files.contains_key(&path) {
-                self.revisions += 1;
-                self.generation += 1;
-            }
             let item = self
                 .files
                 .entry(path.clone())
                 .or_insert_with(|| Indexed::new(&path, provider));
             if item.revision == 0 {
+                self.revisions += 1;
                 item.revision = self.revisions;
             }
             if began.elapsed() < std::time::Duration::from_millis(750) {
@@ -1658,21 +1640,22 @@ impl Index {
                 if changed {
                     item.dirty = true;
                 }
-                // A new revision, and a new generation, only when what the row
-                // shows changed. Unchanged figures mean an unchanged row: what
-                // it shows is a function of what `read` stored (MCR-332)
+                // A new revision only when what the row shows changed; the
+                // generation is main's. Unchanged figures mean an unchanged row:
+                // what it shows is a function of what `read` stored (MCR-332)
                 let now = if changed { item.shown() } else { shown };
                 if now != shown {
                     self.revisions += 1;
                     item.revision = self.revisions;
-                    self.generation += 1;
                 } else {
                     item.revision = revision;
                 }
                 item.shown_hash = now;
                 if item.dirty {
-                    if let Err(e) = self.checkpoint(&path) {
-                        errors.push(format!("Persist {}: {e}", path.display()));
+                    match self.checkpoint(&path) {
+                        Ok(()) if self.database.is_some() => self.counters.checkpoints += 1,
+                        Ok(()) => {}
+                        Err(e) => errors.push(format!("Persist {}: {e}", path.display())),
                     }
                 }
             }
@@ -2694,8 +2677,8 @@ mod tests {
     }
     /// A row gets a new revision for what it shows: not for a record the
     /// parser skips, and once for a reset, not again while its save is
-    /// refused and retried. Every save moves the generation, as on main,
-    /// and the walk moves it when the row changes (MCR-332).
+    /// refused and retried. Revisions never move the generation: every
+    /// save does, as on main (MCR-332).
     #[test]
     fn only_what_a_row_shows_moves_its_revision() {
         use std::io::Write;
@@ -2726,7 +2709,7 @@ mod tests {
         let reset = index.scan(&home, None);
         assert!(reset.errors.iter().any(|e| e.contains("rejected")), "{:?}", reset.errors);
         assert_ne!(reset.revisions, first.revisions);
-        assert!(index.generation > generation);
+        assert_eq!(index.generation, generation + 1, "the skipped record's save only, as on main");
         let generation = index.generation;
         // Retried and refused again, then saved: the row is the same
         let retried = index.scan(&home, None);

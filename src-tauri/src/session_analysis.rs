@@ -395,10 +395,8 @@ pub fn query(index: &mut Index, grant: &Grant, name: &str, args: Value) -> Resul
         .filter(|s| grant.permits(s))
         .collect();
     let selected = select(&all, &a.cohort)?;
-    // Bound to this opening of the index too: a reopened index can reach a
-    // generation again with other rows (MCR-332 review 18361, 5)
     let binding = digest(
-        &json!({"tool":name,"cohort":a.cohort,"session":a.session,"limit":limit,"grant":grant,"index":index.opening()})
+        &json!({"tool":name,"cohort":a.cohort,"session":a.session,"limit":limit,"grant":grant})
             .to_string(),
     );
     let binding = &binding[..16];
@@ -670,88 +668,6 @@ mod tests {
         let saved = i.scan(&home, None);
         assert!(saved.errors.is_empty(), "{:?}", saved.errors);
         let refused = query(&mut i, &grant(), "get_session", json!({"session":"claude:b","limit":1,"cursor":cursor})).unwrap_err();
-        assert!(refused.contains("Cursor expired"), "{refused}");
-        fs::remove_dir_all(root).unwrap();
-    }
-    /// A page of one session from `find_sessions`.
-    fn one(i: &mut Index, cursor: Option<&str>) -> Result<Value, String> {
-        let mut args = json!({"limit":1});
-        if let Some(c) = cursor {
-            args["cursor"] = json!(c);
-        }
-        query(i, &grant(), "find_sessions", args)
-    }
-    /// The first page and its cursor: `claude:b` comes first of the fixture's.
-    fn first_page(i: &mut Index) -> String {
-        let first = one(i, None).unwrap();
-        assert_eq!(first["data"]["sessions"][0]["session"], "claude:b");
-        first["data"]["nextCursor"].as_str().unwrap().to_string()
-    }
-    /// `claude:0`, ahead of `claude:b`, as a transcript the walk finds
-    fn new_transcript(root: &std::path::Path) -> std::path::PathBuf {
-        let path = root.join("home/.claude/projects/demo/0.jsonl");
-        fs::write(&path, format!("{}\n", json!({"type":"user","timestamp":"2026-01-01T00:04:00Z","sessionId":"0","cwd":"/work/other","message":{"content":"new"}}))).unwrap();
-        path
-    }
-    /// A transcript the walk finds is in the results before it is read: its
-    /// discovery alone ends the cursors of the pages before it (MCR-332
-    /// review 18361, 1). Here it cannot be read.
-    #[cfg(unix)]
-    #[test]
-    fn an_unreadable_new_transcript_ends_the_cursor() {
-        use std::os::unix::fs::PermissionsExt;
-        let (mut i, root, _) = fixture();
-        let cursor = first_page(&mut i);
-        let new = new_transcript(&root);
-        fs::set_permissions(&new, fs::Permissions::from_mode(0o000)).unwrap();
-        let scan = i.scan(&root.join("home"), None);
-        assert!(!scan.errors.is_empty());
-        assert_eq!(i.summary_of("claude", "0").unwrap().event_count, 0, "listed, not read");
-        let refused = one(&mut i, Some(&cursor)).unwrap_err();
-        assert!(refused.contains("Cursor expired"), "{refused}");
-        fs::remove_dir_all(root).unwrap();
-    }
-    /// The same when the walk's time is spent before the new transcript is
-    /// read, and nothing else changes: a test hook makes the read of the
-    /// unchanged `codex:a` before it take longer than main's 750 ms (MCR-332).
-    #[test]
-    fn a_new_transcript_not_read_yet_ends_the_cursor() {
-        let (mut i, root, _) = fixture();
-        let home = root.join("home");
-        let cursor = first_page(&mut i);
-        let new = new_transcript(&root);
-        let older = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-        fs::File::options().append(true).open(&new).unwrap().set_modified(older).unwrap();
-        // The codex transcript, unchanged and newer, is read first and its
-        // read spends main's 750 ms: no save moves the generation
-        let codex = home.join(".codex/sessions/a.jsonl");
-        let shown = i.summary_of("codex", "a").unwrap().event_count;
-        i.after_read = Some((codex, Box::new(|| std::thread::sleep(std::time::Duration::from_millis(800)))));
-        let generation = i.generation;
-        let scan = i.scan(&home, None);
-        assert_eq!(i.generation, generation + 1, "moved by the discovery alone");
-        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
-        assert_eq!(i.summary_of("codex", "a").unwrap().event_count, shown, "no other change");
-        assert_eq!(i.summary_of("claude", "0").unwrap().event_count, 0, "listed, not read");
-        let refused = one(&mut i, Some(&cursor)).unwrap_err();
-        assert!(refused.contains("Cursor expired"), "{refused}");
-        fs::remove_dir_all(root).unwrap();
-    }
-    /// A cursor holds only for the opening of the index that gave it: a
-    /// reopened index can reach the same generation with other rows, as the
-    /// one saved lags the one in memory (MCR-332 review 18361, 5).
-    #[test]
-    fn a_reopened_index_ends_the_cursor() {
-        let (mut i, root, db) = fixture();
-        let cursor = first_page(&mut i);
-        assert!(one(&mut i, Some(&cursor)).is_ok());
-        let generation = i.generation;
-        drop(i);
-        let mut i = Index::default();
-        i.open_cache(&db).unwrap();
-        i.scan(&root.join("home"), None);
-        assert_eq!(i.generation, generation);
-        let refused = one(&mut i, Some(&cursor)).unwrap_err();
         assert!(refused.contains("Cursor expired"), "{refused}");
         fs::remove_dir_all(root).unwrap();
     }
