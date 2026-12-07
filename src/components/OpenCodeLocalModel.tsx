@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { SettingRow } from '@lambda-house/ui';
+import { Button, SettingRow } from '@lambda-house/ui';
 import { harnessApi, type OpenCodeLocalModel } from '../utils/harness';
 
 const EMPTY: OpenCodeLocalModel = { enabled: false, name: 'Local', baseUrl: 'http://127.0.0.1:11434/v1', models: [], defaultModel: null };
@@ -51,13 +51,13 @@ export default function OpenCodeLocalModelSettings() {
       </label>
     }/>
     <SettingRow label="Server name" description="As OpenCode's model list shows it." control={
-      <input type="text" aria-label="Local model server name" value={draft.name} maxLength={64} disabled={busy} onChange={e => setDraft({ ...draft, name: e.target.value })}/>
+      <input type="text" className="hs-local-field" aria-label="Local model server name" value={draft.name} maxLength={64} disabled={busy} onChange={e => setDraft({ ...draft, name: e.target.value })}/>
     }/>
     <SettingRow label="Base URL" description="The server's OpenAI-compatible address, http or https, with no user name, password or query. Ollama: http://127.0.0.1:11434/v1, LM Studio: http://127.0.0.1:1234/v1." control={
-      <input type="url" aria-label="Local model server base URL" value={draft.baseUrl} maxLength={512} placeholder="http://127.0.0.1:11434/v1" spellCheck={false} disabled={busy} onChange={e => setDraft({ ...draft, baseUrl: e.target.value })}/>
+      <input type="url" className="hs-local-field hs-local-url" aria-label="Local model server base URL" value={draft.baseUrl} maxLength={512} placeholder="http://127.0.0.1:11434/v1" spellCheck={false} disabled={busy} onChange={e => setDraft({ ...draft, baseUrl: e.target.value })}/>
     }/>
     <SettingRow label="Model ids" description="The ids the server serves, one per line, as its /v1/models lists them." control={
-      <textarea aria-label="Local model ids" value={ids} rows={Math.min(8, Math.max(2, ids.split('\n').length))} spellCheck={false} disabled={busy} onChange={e => setIds(e.target.value)}/>
+      <textarea className="hs-local-field hs-local-ids" aria-label="Local model ids" value={ids} rows={Math.min(8, Math.max(2, ids.split('\n').length))} spellCheck={false} disabled={busy} onChange={e => setIds(e.target.value)}/>
     }/>
     <SettingRow label="Default model" description="The model a new OpenCode session starts with. None: OpenCode's own choice." control={
       <select aria-label="Local default model" value={defaultModel ?? ''} disabled={busy} onChange={e => setDraft({ ...draft, defaultModel: e.target.value || null })}>
@@ -66,9 +66,9 @@ export default function OpenCodeLocalModelSettings() {
       </select>
     }/>
     <SettingRow label="OpenCode local model server" description={note || undefined} control={
-      <span>
-        <button type="button" disabled={busy || !changed} onClick={() => void save(next)}>Save</button>
-        {saved && <button type="button" disabled={busy} onClick={() => void save(null)}>Remove</button>}
+      <span className="hs-local-actions">
+        {saved && <Button size="sm" disabled={busy} onClick={() => void save(null)}>Remove</Button>}
+        <Button variant="primary" size="sm" disabled={busy || !changed} onClick={() => void save(next)}>Save</Button>
       </span>
     }/>
     {error && <p role="alert">{error}</p>}
