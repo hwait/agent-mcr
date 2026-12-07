@@ -101,7 +101,7 @@ beforeEach(() => {
   useSessionsLayout.getState().reset('live');
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   host = document.createElement('div'); document.body.appendChild(host); root = createRoot(host);
-  vi.mocked(harnessApi.status).mockResolvedValue({ runner: { protocol: 1, pid: 7, version: '0.1.0', exe: '/x' }, profiles: [{ id: 'claude', label: 'Claude Code', command: 'claude', optional: false, canSupervise: true, taskTracking: true }, { id: 'codex', label: 'Codex', command: 'codex', optional: false, canSupervise: true, taskTracking: true }, { id: 'antigravity', label: 'Antigravity', command: 'agy --mode accept-edits', optional: true, canSupervise: true, taskTracking: false }, { id: 'pi', label: 'Pi', command: 'pi', optional: true, canSupervise: true, taskTracking: false }, { id: 'opencode', label: 'OpenCode', command: 'opencode', optional: true, canSupervise: true, taskTracking: false }, { id: 'shell', label: 'Terminal', command: '', optional: false, canSupervise: false, taskTracking: false }], supervisorProfile: 'claude', home: '/Users/me' });
+  vi.mocked(harnessApi.status).mockResolvedValue({ runner: { protocol: 1, pid: 7, version: '0.1.0', exe: '/x' }, profiles: [{ id: 'claude', label: 'Claude Code', command: 'claude', optional: false, canSupervise: true, taskTracking: true }, { id: 'codex', label: 'Codex', command: 'codex', optional: false, canSupervise: true, taskTracking: true }, { id: 'antigravity', label: 'Antigravity', command: 'agy --mode auto', optional: true, canSupervise: true, taskTracking: false }, { id: 'pi', label: 'Pi', command: 'pi', optional: true, canSupervise: true, taskTracking: false }, { id: 'opencode', label: 'OpenCode', command: 'opencode', optional: true, canSupervise: true, taskTracking: false }, { id: 'shell', label: 'Terminal', command: '', optional: false, canSupervise: false, taskTracking: false }], supervisorProfile: 'claude', home: '/Users/me' });
   vi.mocked(harnessApi.list).mockResolvedValue([ended, running]);
   vi.mocked(harnessApi.listSince).mockImplementation(async held => {
     const sessions = (await harnessApi.list()).map(({ lastOutput: _, ...row }) => row);
@@ -515,7 +515,7 @@ describe('Live workspace', () => {
 
   it('an Antigravity session takes no executor and is offered as nobody\'s supervisor (MCR-320 review, 4)', async () => {
     // The install check knows Antigravity; the sessions that take executors are the start menu's
-    const agy: Hosted = { ...running, id: 'a1', started: 3, title: 'Agy work', argv: ['/bin/zsh', '-l', '-i', '-c', 'exec agy --mode accept-edits'], meta: { label: 'Antigravity', profile: 'antigravity' } };
+    const agy: Hosted = { ...running, id: 'a1', started: 3, title: 'Agy work', argv: ['/bin/zsh', '-l', '-i', '-c', 'exec agy --mode auto'], meta: { label: 'Antigravity', profile: 'antigravity' } };
     vi.mocked(harnessApi.list).mockResolvedValue([agy, running]);
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
     const items = () => [...host.querySelectorAll('[role="menuitem"]')].map(b => b.textContent?.trim());

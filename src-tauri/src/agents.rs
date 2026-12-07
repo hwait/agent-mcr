@@ -460,7 +460,7 @@ impl Launch<'_> {
             "codex" if self.codex_sockets_on(os) => "workspace-write + unix sockets",
             "codex" => self.profile_mode().unwrap_or("workspace-write"),
             "qwen" => self.profile_mode().unwrap_or(QWEN_MODE),
-            "antigravity" => "accept-edits",
+            "antigravity" => "auto",
             _ => return None,
         };
         let mut reason = match self.auto_root {
@@ -1894,7 +1894,7 @@ pub fn windows_args(l: &Launch) -> Result<Vec<String>, String> {
             args.extend(Qwen.words(l)?);
         }
         "antigravity" => {
-            args.extend(["agy", "--mode", "accept-edits"].into_iter().map(str::to_owned));
+            args.extend(["agy", "--mode", "auto"].into_iter().map(str::to_owned));
             if let Some(id) = l.resume {
                 args.extend(["--conversation".into(), id.to_owned()]);
             }
@@ -2665,7 +2665,7 @@ mod tests {
             resume: Some(id),
             ..Default::default()
         }).unwrap();
-        assert_eq!(agy, vec!["agy", "--mode", "accept-edits", "--conversation", id]);
+        assert_eq!(agy, vec!["agy", "--mode", "auto", "--conversation", id]);
         assert!(cmd_line(&agy).is_ok());
     }
 
