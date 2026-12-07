@@ -356,7 +356,7 @@ input.hs-memory-name, input.hs-memory-address { min-width: 0; max-width: 100%; h
 input.hs-local-field { height: 24px; }
 .hs-local-field:focus { border-color: var(--accent); }
 .hs-local-field:disabled { opacity: .6; }
-.hs-local-url, .hs-local-ids { font-family: "SF Mono", Menlo, monospace; }
+.hs-local-url, .hs-local-ids { font-family: var(--font-mono); }
 textarea.hs-local-ids { resize: vertical; line-height: 1.4; }
 .hs-local-actions { display: flex; gap: 6px; }
 .hs-local-error { color: var(--danger); }

@@ -17,6 +17,8 @@ export default function LocalModelServerSettings() {
   const [ids, setIds] = useState('');
   const [openCodeOn, setOpenCodeOn] = useState<boolean | null>(null);
   const [loaded, setLoaded] = useState(false);
+  // A server the page could not read is never written over
+  const [unread, setUnread] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [note, setNote] = useState('');
@@ -28,7 +30,7 @@ export default function LocalModelServerSettings() {
   };
   useEffect(() => {
     let active = true;
-    harnessApi.localModelServer().then(m => { if (active) { show(m); setLoaded(true); } }).catch(e => { if (active) { setError(String(e)); setLoaded(true); } });
+    harnessApi.localModelServer().then(m => { if (active) { show(m); setLoaded(true); } }).catch(e => { if (active) { setError(String(e)); setUnread(true); setLoaded(true); } });
     harnessApi.preferences().then(p => { if (active) setOpenCodeOn(p.enabledProfiles.includes('opencode')); }).catch(() => {});
     return () => { active = false; };
   }, []);
@@ -39,8 +41,11 @@ export default function LocalModelServerSettings() {
   const changed = JSON.stringify(next) !== JSON.stringify(saved);
   // What the service would refuse anyway, said before the click
   const missing = !next.name ? 'Give the server a name to save it.' : !next.baseUrl ? 'Give the base URL to save it.' : models.length === 0 ? 'Add at least one model id to save it.' : '';
+  // An edit makes the last refusal or note stale
+  const edit = (d: LocalModelServer) => { setDraft(d); if (!unread) setError(''); setNote(''); };
+  const editIds = (text: string) => { setIds(text); if (!unread) setError(''); setNote(''); };
   const gives = (agent: string) => draft.agents.includes(agent);
-  const give = (agent: string, on: boolean) => setDraft({ ...draft, agents: on ? [...draft.agents.filter(a => a !== agent), agent] : draft.agents.filter(a => a !== agent) });
+  const give = (agent: string, on: boolean) => edit({ ...draft, agents: on ? [...draft.agents.filter(a => a !== agent), agent] : draft.agents.filter(a => a !== agent) });
 
   const save = async (value: LocalModelServer | null) => {
     setBusy(true); setError(''); setNote('');
@@ -53,23 +58,23 @@ export default function LocalModelServerSettings() {
 
   if (!loaded) return null;
   const status = error
-    ? <span role="alert" className="hs-local-error">{error}</span>
+    ? <span role="alert" className="hs-local-error">{unread ? `The saved server could not be read, so nothing can be saved over it: ${error}` : error}</span>
     : missing && changed ? <span role="status">{missing}</span>
     : note ? <span role="status">{note}</span>
     : changed ? 'Not saved yet.' : saved ? 'Saved.' : 'Nothing is set.';
   return <SettingsSection title="Local model server" description={LOCAL_MODEL_DESCRIPTION}>
     <div className="settings-card">
       <SettingRow label="Name" description="As an agent's model list shows it." control={
-        <input type="text" className="hs-local-field" aria-label="Local model server name" value={draft.name} maxLength={64} disabled={busy} onChange={e => setDraft({ ...draft, name: e.target.value })}/>
+        <input type="text" className="hs-local-field" aria-label="Local model server name" value={draft.name} maxLength={64} disabled={busy} onChange={e => edit({ ...draft, name: e.target.value })}/>
       }/>
       <SettingRow label="Base URL" description="The server's OpenAI-compatible address, http or https, with no user name, password or query. Ollama: http://127.0.0.1:11434/v1, LM Studio: http://127.0.0.1:1234/v1, llama.cpp: http://127.0.0.1:8080/v1." control={
-        <input type="url" className="hs-local-field hs-local-url" aria-label="Local model server base URL" value={draft.baseUrl} maxLength={512} placeholder="http://127.0.0.1:11434/v1" spellCheck={false} disabled={busy} onChange={e => setDraft({ ...draft, baseUrl: e.target.value })}/>
+        <input type="url" className="hs-local-field hs-local-url" aria-label="Local model server base URL" value={draft.baseUrl} maxLength={512} placeholder="http://127.0.0.1:11434/v1" spellCheck={false} disabled={busy} onChange={e => edit({ ...draft, baseUrl: e.target.value })}/>
       }/>
       <SettingRow label="Model ids" description="The ids the server serves, one per line, as its /v1/models lists them. At least one." control={
-        <textarea className="hs-local-field hs-local-ids" aria-label="Local model ids" value={ids} placeholder="qwen3:8b" rows={Math.min(8, Math.max(2, ids.split('\n').length))} spellCheck={false} disabled={busy} onChange={e => setIds(e.target.value)}/>
+        <textarea className="hs-local-field hs-local-ids" aria-label="Local model ids" value={ids} placeholder="qwen3:8b" rows={Math.min(8, Math.max(2, ids.split('\n').length))} spellCheck={false} disabled={busy} onChange={e => editIds(e.target.value)}/>
       }/>
       <SettingRow label="Default model" description="The model an agent's new session starts with. None: the agent's own choice." control={
-        <select aria-label="Local default model" value={defaultModel ?? ''} disabled={busy} onChange={e => setDraft({ ...draft, defaultModel: e.target.value || null })}>
+        <select aria-label="Local default model" value={defaultModel ?? ''} disabled={busy} onChange={e => edit({ ...draft, defaultModel: e.target.value || null })}>
           <option value="">None</option>
           {models.map(id => <option key={id} value={id}>{id}</option>)}
         </select>
@@ -86,8 +91,8 @@ export default function LocalModelServerSettings() {
     <div className="settings-card">
       <SettingRow label="Changes" description={status} control={
         <span className="hs-local-actions">
-          {saved && <Button size="sm" disabled={busy} onClick={() => void save(null)}>Remove</Button>}
-          <Button variant="primary" size="sm" disabled={busy || !changed || !!missing} onClick={() => void save(next)}>Save</Button>
+          {saved && <Button size="sm" disabled={busy || unread} onClick={() => void save(null)}>Remove</Button>}
+          <Button variant="primary" size="sm" disabled={busy || unread || !changed || !!missing} onClick={() => void save(next)}>Save</Button>
         </span>
       }/>
     </div>

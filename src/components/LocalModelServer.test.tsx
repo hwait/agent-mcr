@@ -96,3 +96,22 @@ it('shows what the service refused and removes a saved server', async () => {
   expect(button('Remove')).toBeUndefined();
   expect(field<HTMLInputElement>('Give the local model server to OpenCode').checked).toBe(false);
 });
+
+it('never saves over a server it could not read', async () => {
+  vi.mocked(harnessApi.localModelServer).mockRejectedValue('Unknown request "local_model_server"');
+  await act(async () => root.render(<LocalModelServerSettings/>)); await flush();
+  await type(field('Local model ids'), 'm');
+  expect(button('Save')!.disabled).toBe(true);
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('could not be read');
+});
+
+it('drops a refusal once the form is edited, so the current reason shows', async () => {
+  await act(async () => root.render(<LocalModelServerSettings/>)); await flush();
+  await type(field('Local model ids'), 'm');
+  vi.mocked(harnessApi.saveLocalModelServer).mockRejectedValue('Base URL: a host name or address');
+  await act(async () => button('Save')!.click()); await flush();
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('a host name');
+  await type(field('Local model ids'), '');
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+  expect(host.textContent).toContain('Add at least one model id to save it.');
+});
