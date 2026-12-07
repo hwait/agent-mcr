@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { cacheState, compact, contextWindow, sessionApi, type Session, type Usage } from '../utils/sessions';
+import { cacheState, compact, contextWindow, isIndexedAgent, sessionApi, usageSource, type Session, type Usage } from '../utils/sessions';
 import { harnessApi, runningFor, type AppCounters, type Hosted } from '../utils/harness';
 import { attachCounts, attachLine, attachTitle, type AttachCount } from '../utils/attachCount';
 import { estimatedCost } from '../utils/sessionCost';
@@ -8,7 +8,7 @@ import { keepSame } from '@lambda-house/ui';
 const err = (e: unknown) => e instanceof Error ? e.message : String(e);
 const size = (bytes: number) => bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : bytes >= 1024 ? `${Math.round(bytes / 1024)} KB` : `${bytes} B`;
 const percent = (part: number, whole: number) => whole > 0 ? `${Math.round(100 * part / whole)}%` : '';
-const UNINDEXED_NAME: Record<string, string> = { antigravity: 'Antigravity', pi: 'Pi', opencode: 'OpenCode' };
+const UNINDEXED_NAME: Record<string, string> = { antigravity: 'Antigravity', pi: 'Pi' };
 
 function modelSummary(name: string, m: Usage): string {
   const cached = m.cacheWrite > 0 ? `${compact(m.cached)} cached, ${compact(m.cacheWrite)} written` : `${compact(m.cached)} cached`;
@@ -72,7 +72,7 @@ export function TerminalCounts({ id, active }: { id: string; active: boolean }) 
 
 /**
  * What the selected session spent and what fills its context, read from its
- * transcript by the Sessions index (so it needs the Sessions grant and is one
+ * transcript (OpenCode's: its session database) by the Sessions index (so it needs the Sessions grant and is one
  * model response behind). Tool output is shown in bytes: transcripts record
  * no tokens per tool.
  */
@@ -89,7 +89,7 @@ export default function SessionStats({ session, active, onScreen = true }: {
 
   useEffect(() => {
     setStats(null); setNote(''); setAllTools(false);
-    if (!active || !id || (provider !== 'claude' && provider !== 'codex' && provider !== 'qwen')) return;
+    if (!active || !id || !isIndexedAgent(provider)) return;
     let live = true;
     const load = () => sessionApi.stats(provider, id)
       .then(s => { if (live) { setStats(held => keepSame(held, s)); setNote(''); } })
@@ -101,13 +101,13 @@ export default function SessionStats({ session, active, onScreen = true }: {
 
   const body = () => {
     if (provider === 'shell' || !provider) return <p className="hs-stats-note">A shell has no usage to show.</p>;
-    if (provider !== 'claude' && provider !== 'codex' && provider !== 'qwen') {
+    if (!isIndexedAgent(provider)) {
       return <p className="hs-stats-note">Usage is not read for {UNINDEXED_NAME[provider] ?? (session.meta.label || provider)} sessions yet.</p>;
     }
     if (!id) return <p className="hs-stats-note">No conversation yet: figures appear after the first reply.</p>;
     if (!stats) {
-      if (note.includes('Enable session access')) return <p className="hs-stats-note">Usage is read from the session's transcript. Turn on session access in the History view to see it.</p>;
-      return <p className="hs-stats-note">{note && !note.includes('Not indexed') ? note : 'Reading the transcript…'}</p>;
+      if (note.includes('Enable session access')) return <p className="hs-stats-note">Usage is read from {usageSource(provider)}. Turn on session access in the History view to see it.</p>;
+      return <p className="hs-stats-note">{note && !note.includes('Not indexed') ? note : `Reading ${usageSource(provider).replace("the session's ", 'the ')}…`}</p>;
     }
     const c = stats.context ?? { now: 0, first: 0, peak: 0, window: 0, compactions: 0, toolBytes: {}, skills: {} };
     const u = stats.usage;
@@ -201,7 +201,7 @@ export default function SessionStats({ session, active, onScreen = true }: {
           {memoryRefs && <><dt title={stats.memoryRefs.join('\n')}>Memory refs</dt><dd title={stats.memoryRefs.join('\n')}>{memoryRefs}</dd></>}
         </dl>
       </section>}
-      <p className="hs-stats-note">From the transcript, as of the last reply.</p>
+      <p className="hs-stats-note">{provider === 'opencode' ? "From OpenCode's session database" : 'From the transcript'}, as of the last reply.</p>
     </>;
   };
 

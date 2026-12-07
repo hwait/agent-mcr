@@ -722,6 +722,12 @@ pub trait Adapter: Sync {
     fn takes_mcp(&self) -> bool {
         false
     }
+    /// The one hook event by which an agent without turn hooks tells which
+    /// conversation it started (OpenCode's plugin, `OPENCODE_HOOK`):
+    /// it binds the session's conversation and changes nothing else
+    fn conversation_hook(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// The last question on a screen that is followed by numbered answers: the
@@ -739,6 +745,10 @@ fn asked(screen: &str, is_question: impl Fn(&str) -> bool) -> Option<String> {
 /// The event name Codex's own hooks report under (`--harness-hook`); which
 /// hook it was is in the payload's `hook_event_name`.
 pub const CODEX_HOOK: &str = "codex-hook";
+
+/// The event name OpenCode's plugin reports under (`--harness-hook`): a
+/// conversation it started, `{"session_id": "ses_…"}`, and nothing more
+pub const OPENCODE_HOOK: &str = "opencode-session";
 
 /// The Codex hooks the harness asks for (Unix launches only, like `own_hooks`).
 #[cfg_attr(windows, allow(dead_code))]
@@ -2437,7 +2447,10 @@ mod tests {
         for other in adapters().filter(|a| a.id() != "qwen") {
             // OpenCode's config comes by environment on every system (`plugins::opencode`)
             assert_eq!(other.env(&l).is_empty(), other.id() != "opencode", "{}", other.id());
-            assert!(other.nested_marker().is_none() && other.title_prefix().is_none(), "{}", other.id());
+            // OpenCode's plugin reaches it through its config, as Qwen's hooks do (`plugins::opencode`)
+            assert_eq!(other.nested_marker().is_none(), other.id() != "opencode", "{}", other.id());
+            assert!(other.title_prefix().is_none(), "{}", other.id());
+            assert_eq!(other.conversation_hook(), (other.id() == "opencode").then_some(OPENCODE_HOOK), "{}", other.id());
         }
     }
 
@@ -2478,7 +2491,8 @@ mod tests {
         assert_ne!(Qwen.file_names(false, true).1, Qwen.file_names(false, false).1);
         // The files a launch names are its adapter's own
         assert_eq!(Claude.file_names(true, false), claude_file_names(true, false));
-        for a in adapters().filter(|a| !["claude", "qwen"].contains(&a.id())) {
+        // OpenCode's file is its plugin (`plugins::opencode`)
+        for a in adapters().filter(|a| !["claude", "qwen", "opencode"].contains(&a.id())) {
             assert_eq!(a.file_names(false, true), ("", ""), "{}", a.id());
         }
     }

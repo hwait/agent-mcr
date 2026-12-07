@@ -3660,6 +3660,30 @@ fn uuid7_ms(id: &str) -> Option<u64> {
     Some(high << 16 | low)
 }
 
+/// An OpenCode conversation id (`ses_` and 26 characters): its first 12
+/// hex digits are the complement of the low 48 bits of its creation time in
+/// milliseconds times 4096 plus a counter (OpenCode 2.4.5's descending ids;
+/// a store's ids checked against their `time_created` on 7 Dec 2026)
+fn opencode_id(id: &str) -> Option<u64> {
+    let rest = id.strip_prefix("ses_").filter(|r| r.len() == 26 && r.bytes().all(|b| b.is_ascii_alphanumeric()))?;
+    u64::from_str_radix(&rest[..12], 16).ok()
+}
+
+/// When an OpenCode conversation began, from its id: the id keeps only the
+/// time's low 36 bits (about 795 days), so it is the latest time at or
+/// before `now` that has them
+fn opencode_ms(id: &str, now: u64) -> Option<u64> {
+    const MASK: u64 = (1 << 48) - 1;
+    const SPAN: u64 = 1 << 36;
+    let low = (!opencode_id(id)? & MASK) >> 12;
+    Some(now.saturating_sub((now % SPAN + SPAN - low) % SPAN))
+}
+
+/// A conversation id an OpenCode hook may name, or nothing
+fn opencode_word(v: &Value) -> Option<String> {
+    v.as_str().filter(|id| opencode_id(id).is_some()).map(str::to_owned)
+}
+
 /// What the service found of a conversation whose id does not carry its
 /// time (Claude's ids), for `takes_conversation`.
 #[derive(Debug, PartialEq)]
@@ -3830,6 +3854,22 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
     let foreign = reported_conversation(event, payload).filter(|id| !takes_conversation(store, session, event, id, payload)).map(str::to_owned);
     // A hook that arrives after the end changes nothing: no mark, no state, no task typed
     let Some(tracked) = store.sessions.get_mut(session).filter(|t| t.state != ENDED) else { return false };
+    // OpenCode's plugin names the conversation its session started, and
+    // that is all it says: it binds the conversation (or marks one that is
+    // not the session's) and changes no state, no task and no `hooked`.
+    // From an agent that does not report so, it is nothing
+    if event == crate::agents::OPENCODE_HOOK {
+        let ours = adapter(&tracked.profile).conversation_hook() == Some(event);
+        match (reported_conversation(event, payload), &foreign) {
+            (Some(_), Some(conversation)) if ours => mark_foreign(tracked, conversation),
+            (Some(id), None) if ours => {
+                tracked.agent_session = Some(id.to_string());
+                back_on_course(tracked);
+            }
+            _ => {}
+        }
+        return false;
+    }
     let text = |v: &Value| v.as_str().map(|s| s.chars().take(MAX_TEXT).collect::<String>());
     // A tool's start is asked of Claude for its plan tool alone (MCR-318),
     // and is taken only as that: the foreground's, in the session's own
@@ -7292,6 +7332,13 @@ impl Harness {
         }
         // Whether a Codex turn end is the session's own thread or a subagent's
         let mut payload = payload.clone();
+        // An OpenCode conversation dates itself by its id, here by the
+        // service's clock (the payload holds nothing else, `opencode_payload`)
+        if event == crate::agents::OPENCODE_HOOK {
+            if let Some(at) = payload["session_id"].as_str().and_then(|id| opencode_ms(id, now_ms())) {
+                payload["conversation-found"] = found_value(&Found::Began(at));
+            }
+        }
         let thread = match event {
             "codex-notify" => payload["thread-id"].as_str(),
             crate::agents::CODEX_HOOK => payload["session_id"].as_str(),
@@ -7317,7 +7364,8 @@ impl Harness {
             moved(&mut lock(&self.store));
         }
         let (ready, waiting, foreign) = loop {
-            if let (true, Some(id), Some(home)) = (holding, id.as_deref(), dirs::home_dir()) {
+            // OpenCode's evidence is its id's date, given above
+            if let (true, Some(id), Some(home)) = (holding && event != crate::agents::OPENCODE_HOOK, id.as_deref(), dirs::home_dir()) {
                 conversation_evidence(&home, id, &known.2, &mut payload);
             }
             let writer = holding.then(|| self.writer(session));
@@ -9250,13 +9298,21 @@ const PLUGIN_HELLO: fn() -> Value = || json!({ "op": "hello", "plugin": true });
 
 /// The `plugin` part of the service's `hello`: only a process inside a hosted session
 fn hosted_reply(caller: &Caller) -> Value {
-    json!({ "hosted": matches!(caller, Caller::Session { .. }) })
+    json!({ "hosted": matches!(caller, Caller::Session { .. }), "hooks": [crate::agents::OPENCODE_HOOK] })
 }
 
 /// Whether a `hello` answer says the asking process is hosted: a service
 /// that does not know the plugin says nothing, which is no
 fn says_hosted(answer: &Value) -> bool {
     answer["plugin"]["hosted"] == true
+}
+
+/// Whether a `hello` answer says the asking process is hosted and the
+/// service knows the hook `event`: one of an earlier build would read an
+/// OpenCode hook as any agent's, and mark its conversation as not the
+/// session's own
+fn knows_hook(answer: &Value, event: &str) -> bool {
+    says_hosted(answer) && answer["plugin"]["hooks"].as_array().is_some_and(|hooks| hooks.iter().any(|h| h == event))
 }
 
 /// `--harness-mcp plugin`: the `mcr` server of the Antigravity plugin
@@ -9346,6 +9402,10 @@ pub fn tool_cli(dir: &Path, name: &str, arguments: Option<String>, supervisor: b
 fn trim_hook(event: &str, payload: &mut Value) {
     if event == crate::agent_plugin::HOOK {
         return trim_agy(payload);
+    }
+    if event == crate::agents::OPENCODE_HOOK {
+        *payload = opencode_payload(payload);
+        return;
     }
     let Some(obj) = payload.as_object_mut() else { return };
     let input = obj.remove("tool_input").unwrap_or(Value::Null);
@@ -9472,6 +9532,17 @@ fn agy_payload(payload: &Value) -> Value {
     Value::Object(out)
 }
 
+/// An OpenCode plugin's hook as the session rules read it: the conversation
+/// id, when it has the shape of one, and nothing a caller added (no
+/// `conversation-found`: the service dates the id itself). The same on both
+/// sides of the socket
+fn opencode_payload(payload: &Value) -> Value {
+    match opencode_word(&payload["session_id"]) {
+        Some(id) => json!({ "session_id": id }),
+        None => Value::Null,
+    }
+}
+
 /// The key under which the service says how deep in the session's process
 /// tree a hook ran
 const HOOK_DEPTH: &str = "hook-depth";
@@ -9481,7 +9552,11 @@ const HOOK_DEPTH: &str = "hook-depth";
 /// caller's process, from the kernel): whatever a caller wrote under that
 /// name is dropped, and it is absent where the depth is not known
 fn served_payload(event: &str, payload: &Value, depth: Option<u32>) -> Value {
-    let mut payload = if event == crate::agent_plugin::HOOK { agy_payload(payload) } else { payload.clone() };
+    let mut payload = match event {
+        crate::agent_plugin::HOOK => agy_payload(payload),
+        crate::agents::OPENCODE_HOOK => opencode_payload(payload),
+        _ => payload.clone(),
+    };
     if let Some(obj) = payload.as_object_mut() {
         obj.remove(HOOK_DEPTH);
         if let Some(depth) = depth {
@@ -9541,11 +9616,12 @@ fn send_hook(path: &Path, event: &str, request: &Value, within: Duration) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let Ok(answers) = stream.try_clone() else { return };
     let mut answers = BufReader::new(answers.take(4096));
-    if event == crate::agent_plugin::HOOK {
+    if event == crate::agent_plugin::HOOK || event == crate::agents::OPENCODE_HOOK {
         let mut line = String::new();
+        let agy = event == crate::agent_plugin::HOOK;
         let known = ipc::write_line(&mut stream, &PLUGIN_HELLO()).is_ok()
             && answers.read_line(&mut line).is_ok_and(|n| n > 0 && line.ends_with('\n'))
-            && serde_json::from_str::<Value>(&line).is_ok_and(|answer| says_hosted(&answer));
+            && serde_json::from_str::<Value>(&line).is_ok_and(|answer| if agy { says_hosted(&answer) } else { knows_hook(&answer, event) });
         if !known {
             return;
         }
@@ -9756,9 +9832,11 @@ mod tests {
         assert_eq!(replies[2]["error"]["message"], "Unknown tool", "{}", replies[2]);
         assert_eq!(replies[3]["result"], json!({}));
         // The service's answer: a process inside a hosted session, and nobody else
-        assert_eq!(hosted_reply(&Caller::Session { id: "a".into(), supervisor: false }), json!({"hosted": true}));
-        assert_eq!(hosted_reply(&Caller::Outside), json!({"hosted": false}));
-        assert_eq!(hosted_reply(&Caller::Unknown), json!({"hosted": false}));
+        // with the hooks besides Antigravity's it knows
+        let hooks = json!([crate::agents::OPENCODE_HOOK]);
+        assert_eq!(hosted_reply(&Caller::Session { id: "a".into(), supervisor: false }), json!({"hosted": true, "hooks": hooks}));
+        assert_eq!(hosted_reply(&Caller::Outside), json!({"hosted": false, "hooks": hooks}));
+        assert_eq!(hosted_reply(&Caller::Unknown), json!({"hosted": false, "hooks": hooks}));
         // An unhosted hook's payload is read to its end and dropped, whatever
         // its size: more than any buffer, and more than a payload may be
         assert_eq!(drain(&b"{\"conversationId\":\"x\"}"[..]), 22);
@@ -9915,6 +9993,75 @@ mod tests {
             h.hook("a", crate::agent_plugin::HOOK, &payload);
         }
         assert_eq!(serde_json::to_value(lock(&h.store).sessions.get("a").unwrap()).unwrap(), before);
+    }
+
+    /// An OpenCode id dates itself: what its store recorded as the
+    /// conversation's `time_created`, a few milliseconds after the id was made
+    #[test]
+    fn an_opencode_id_dates_itself() {
+        for (id, created) in [("ses_dad6d8579ffegCfNJF1f66m2SO", 1796681661064u64), ("ses_dad889bb4ffeHU3h4z0P03Vq9B", 1796679885966), ("ses_daf4e9c35ffe5Z9JFOIqYT9h8L", 1796650132434)] {
+            let at = opencode_ms(id, created + 86_400_000).unwrap();
+            assert!(at <= created && created - at < 100, "{id}: {at} for {created}");
+            // Past the span its bits keep it is the latest time that has them
+            assert_eq!(opencode_ms(id, created + (1 << 36) + 5_000).unwrap(), at + (1 << 36));
+        }
+        for id in ["ses_", "ses_dad6d8579ffegCfNJF1f66m2S", "ses_dad6d8579ffegCfNJF1f66m2SO-", "dad6d8579ffegCfNJF1f66m2SO1234", "ses_zad6d8579ffegCfNJF1f66m2SO", "0d9c8a52-6f0e-4d27-9c57-2a1b3c4d5e6f"] {
+            assert_eq!(opencode_ms(id, 1796681661064), None, "{id}");
+        }
+    }
+
+    /// OpenCode's plugin reports only a conversation id of OpenCode's shape:
+    /// whatever else a payload holds stays in its process, and the service
+    /// reads nothing else either, nor a date a caller made up
+    #[test]
+    fn an_opencode_hook_carries_its_conversation_id_only() {
+        let id = "ses_dad6d8579ffegCfNJF1f66m2SO";
+        let event = crate::agents::OPENCODE_HOOK;
+        let full = json!({"session_id": id, "conversation-found": {"began": 9_999_999_999_999u64}, "transcript_path": "/x.jsonl", "hook_event_name": "Stop"});
+        assert_eq!(hook_payload(event, &full.to_string()), json!({"session_id": id}));
+        assert_eq!(served_payload(event, &full, Some(3)), json!({"session_id": id, "hook-depth": 3}));
+        for bad in [json!({"session_id": "0d9c8a52-6f0e-4d27-9c57-2a1b3c4d5e6f"}), json!({"session_id": 7}), json!({}), json!("ses_dad6d8579ffegCfNJF1f66m2SO")] {
+            assert_eq!(hook_payload(event, &bad.to_string()), Value::Null, "{bad}");
+        }
+        // The hook goes only to a service that knows it
+        assert!(knows_hook(&json!({"plugin": {"hosted": true, "hooks": [event]}}), event));
+        assert!(!knows_hook(&json!({"plugin": {"hosted": true}}), event));
+        assert!(!knows_hook(&json!({"plugin": {"hosted": false, "hooks": [event]}}), event));
+    }
+
+    /// An OpenCode session takes the conversation its plugin reports when the
+    /// id dates itself after the launch, and nothing else changes: no state,
+    /// no `hooked`, no task. An older one is not the session's, and from an
+    /// agent of another kind the hook is nothing (MCR-179)
+    #[test]
+    fn an_opencode_hook_binds_a_conversation_younger_than_the_launch() {
+        let dir = state_dir(None);
+        let h = Harness::open(&dir);
+        let id = "ses_dad6d8579ffegCfNJF1f66m2SO";
+        let created = opencode_ms(id, now_ms()).unwrap();
+        h.update(|s| {
+            s.sessions.insert("oc".into(), Tracked { profile: "opencode".into(), state: "unknown".into(), launched: created - 5_000, ..Tracked::default() });
+            s.sessions.insert("late".into(), Tracked { profile: "opencode".into(), state: "unknown".into(), launched: created + 5_000, ..Tracked::default() });
+            s.sessions.insert("cl".into(), Tracked { profile: "claude".into(), state: "idle".into(), launched: created - 5_000, ..Tracked::default() });
+        });
+        let event = crate::agents::OPENCODE_HOOK;
+        let payload = served_payload(event, &json!({"session_id": id}), Some(4));
+        let before = |s: &str| serde_json::to_value(lock(&h.store).sessions.get(s).unwrap()).unwrap();
+        let claude = before("cl");
+        h.hook("cl", event, &payload);
+        assert_eq!(before("cl"), claude, "another agent's session takes nothing");
+        h.hook("oc", event, &payload);
+        let t = lock(&h.store).sessions.get("oc").cloned().unwrap();
+        assert_eq!(t.agent_session.as_deref(), Some(id));
+        assert_eq!((t.state.as_str(), t.hooked, t.precise, t.foreign.as_deref()), ("unknown", false, false, None));
+        // Launched after the conversation began: not this session's
+        h.hook("late", event, &payload);
+        let t = lock(&h.store).sessions.get("late").cloned().unwrap();
+        assert_eq!((t.agent_session.as_deref(), t.foreign.as_deref()), (None, Some(id)));
+        // A newer conversation of its own (OpenCode's /new) is followed
+        let newer = "ses_dad6d2498ffeSUoBQBBzCZ2qky";
+        h.hook("oc", event, &served_payload(event, &json!({"session_id": newer}), Some(4)));
+        assert_eq!(lock(&h.store).sessions.get("oc").unwrap().agent_session.as_deref(), Some(newer));
     }
 
     /// A service for a test of the plugin's question: for each answer one

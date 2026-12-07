@@ -41,7 +41,7 @@ pub fn session_access(access: State<'_, AccessState>) -> bool {
 /// is kept and where it is turned off. This app makes no remote ticket or
 /// memory requests from transcripts (MCR-24), so the dialog names none.
 const SESSIONS_TITLE: &str = "Show your earlier sessions?";
-const SESSIONS_QUESTION: &str = "Agent MCR reads the Claude Code, Codex and Qwen Code transcripts on this Mac, so you can search your earlier sessions and continue one here. It shows their messages, tool activity and token counts, and keeps a private index of them in its own folder. Transcript files are never changed. Credentials and agent settings are not read.\n\nYou can turn this off in Settings \u{2192} Session access, which also deletes the index.";
+const SESSIONS_QUESTION: &str = "Agent MCR reads the Claude Code, Codex and Qwen Code transcripts and OpenCode's session database on this Mac, so you can search your earlier sessions and continue one here. It shows their messages, tool activity and token counts, and keeps a private index of them in its own folder. Transcript files and OpenCode's database are never changed. Credentials and agent settings are not read.\n\nYou can turn this off in Settings \u{2192} Session access, which also deletes the index.";
 
 #[tauri::command]
 pub async fn enable_sessions(
@@ -511,9 +511,10 @@ mod grant_tests {
     fn the_sessions_question_names_what_is_kept_and_where_it_is_turned_off() {
         assert_eq!(SESSIONS_TITLE, "Show your earlier sessions?");
         assert!(SESSIONS_QUESTION.ends_with("You can turn this off in Settings \u{2192} Session access, which also deletes the index."), "{SESSIONS_QUESTION}");
-        assert!(SESSIONS_QUESTION.contains("Transcript files are never changed."));
-        // Every agent whose transcripts are indexed is named (MCR-287)
-        for name in ["Claude Code", "Codex", "Qwen Code"] {
+        assert!(SESSIONS_QUESTION.contains("Transcript files and OpenCode's database are never changed."));
+        // Every agent whose sessions are indexed is named (MCR-287), and
+        // OpenCode's, which are rows of its own database
+        for name in ["Claude Code", "Codex", "Qwen Code", "OpenCode's session database"] {
             assert!(SESSIONS_QUESTION.contains(name), "{name}");
         }
         // No remote requests are made from transcripts in this app

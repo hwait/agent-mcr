@@ -6,6 +6,9 @@
 
 - Settings has a Local model server tab: an OpenAI-compatible address (Ollama, LM Studio, llama.cpp, vLLM, on this Mac or another), its model ids and a default model, and the agents it is given to. New OpenCode sessions get it as the provider `mcr-local` when OpenCode is switched on there. No key is used or stored, and your own OpenCode configuration is not changed.
 - OpenCode sessions now get the `mcr` tools (and the memory tools while memory is on) as MCP servers. The `agent-mcr --harness-tool` shell form remains the fallback.
+- The Usage pane works for OpenCode sessions, and History lists them. OpenCode keeps no transcript; Agent MCR reads its session database (`~/.local/share/opencode/opencode.db`) read-only, with the same session access as the transcripts. It shows token counts (input, from cache, output, reasoning), context size, compactions and tools. It shows no cost, because OpenCode records none, and no context limit or cache state, because OpenCode records neither.
+- If you turned on session access before this version, your grant now also covers OpenCode's session database. You are not asked again. To turn it off, use Settings → Session access, which also deletes the index.
+- A new OpenCode session tells Agent MCR which conversation it started through a small plugin. Agent MCR writes the plugin to its own config folder and passes it in the config the session starts with; your own OpenCode configuration is not changed. The plugin reports only the conversation's id, and only for a conversation that began after the session was launched. A session started before this version shows its usage once it is restarted.
 
 ### Security
 
