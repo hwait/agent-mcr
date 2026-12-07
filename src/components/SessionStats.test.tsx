@@ -96,6 +96,38 @@ describe('Session usage pane', () => {
     expect(host.textContent).toContain('No conversation yet');
     await act(async () => root.render(<SessionStats session={hosted('shell', null)} active/>)); await flush();
     expect(host.textContent).toContain('A shell has no usage');
+    await act(async () => root.render(<SessionStats session={hosted('antigravity', null)} active/>)); await flush();
+    expect(host.textContent).toContain('Usage is not read for Antigravity sessions yet.');
+  });
+
+  it('shows estimated cost, single model, session metadata, and expands past 14 tools', async () => {
+    const tools = Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`Tool${i + 1}`, 16 - i]));
+    const toolBytes = Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`Tool${i + 1}`, (16 - i) * 1024]));
+    const detailed = {
+      provider: 'claude', id: 'c2', usageKnown: true,
+      usage: { input: 1_000_000, cached: 600_000, cacheWrite: 100_000, output: 10_000, reasoning: 0 },
+      models: { 'claude-opus-4-6': { input: 1_000_000, cached: 600_000, cacheWrite: 100_000, output: 10_000, reasoning: 0 } },
+      effort: 'high', eventCount: 42, started: '2026-01-01T10:00:00Z', updated: '2026-01-01T10:30:00Z',
+      tickets: ['MCR-101'], memoryRefs: ['mem-1'],
+      tools,
+      context: { now: 120_000, first: 20_000, peak: 140_000, window: 0, compactions: 1, toolBytes, skills: {} },
+    } as unknown as Session;
+    vi.mocked(sessionApi.stats).mockResolvedValue(detailed);
+    await act(async () => root.render(<SessionStats session={hosted('claude', 'c2')} active/>)); await flush();
+    const text = host.textContent ?? '';
+    expect(text).toContain('Estimated cost≈ $2.67');
+    expect(text).toContain('claude-opus-4-61M');
+    expect(text).toContain('Efforthigh');
+    expect(text).toContain('Events42');
+    expect(text).toContain('TicketsMCR-101');
+    expect(text).toContain('Memory refs1');
+    expect(text).not.toContain('Tool15');
+    const toggle = host.querySelector('.hs-stats-toggle') as HTMLButtonElement;
+    expect(toggle.textContent).toBe('Show all 16 tools (2 more)');
+    await act(async () => toggle.click());
+    expect(host.textContent).toContain('Tool15');
+    expect(host.textContent).toContain('Tool16');
+    expect(host.querySelector('.hs-stats-toggle')?.textContent).toBe('Show fewer tools');
   });
 
   it('shows what the last terminal attach got and the app counters, also for a shell (MCR-155)', async () => {

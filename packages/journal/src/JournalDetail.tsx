@@ -10,6 +10,7 @@ import { DETAIL_TABS, detailPanes, newDetail, type DetailTab } from './store';
 
 const label = (s: Session) => s.title || s.name || s.id;
 const date = (s: string) => s ? new Date(s).toLocaleString() : 'Unknown';
+const formatBytes = (bytes: number) => bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : bytes >= 1024 ? `${Math.round(bytes / 1024)} KB` : `${bytes} B`;
 const isMod = (event: MouseEvent) => event.metaKey || event.ctrlKey;
 
 export function Metric({ label, value, hint }: { label: string; value: string; hint: string }) {
@@ -173,10 +174,27 @@ export function JournalDetail({ pane, active }: { pane: string; active: boolean 
             {!chosen.usageKnown ? <p>No usage reported in this transcript.</p> : <>
               <div className="sc-usage-grid">{Object.entries(chosen.usage).map(([k, v]) => <Metric key={k} label={k.replace('cacheWrite', 'cache write')} value={v.toLocaleString()} hint="tokens" />)}</div>
               <h3>By model</h3>
-              <table><thead><tr><th>Model</th><th>Input</th><th>Cached</th><th>Output</th></tr></thead><tbody>{Object.entries(chosen.models).map(([m, u]) => <tr key={m}><td>{m || 'Unattributed'}</td><td>{compact(u.input)}</td><td>{compact(u.cached)}</td><td>{compact(u.output)}</td></tr>)}</tbody></table>
+              <table><thead><tr><th>Model</th><th>Input</th><th>Cached</th><th>Cache write</th><th>Output</th><th>Reasoning</th></tr></thead><tbody>{Object.entries(chosen.models).map(([m, u]) => <tr key={m}><td>{m || 'Unattributed'}</td><td>{compact(u.input)}</td><td>{compact(u.cached)}</td><td>{compact(u.cacheWrite)}</td><td>{compact(u.output)}</td><td>{compact(u.reasoning)}</td></tr>)}</tbody></table>
+            </>}
+            {chosen.context && <>
+              <h3>Context</h3>
+              <div className="sc-usage-grid">
+                <Metric label="current" value={compact(chosen.context.now)} hint={chosen.context.window > 0 ? `of ${compact(chosen.context.window)}` : 'tokens'} />
+                <Metric label="at start" value={compact(chosen.context.first)} hint="tokens" />
+                <Metric label="peak" value={compact(chosen.context.peak)} hint="tokens" />
+                <Metric label="compactions" value={chosen.context.compactions.toLocaleString()} hint="count" />
+                {(chosen.context.coldWakeups ?? 0) > 0 && <Metric label="cold wakeups" value={(chosen.context.coldWakeups ?? 0).toLocaleString()} hint={chosen.context.coldTokens ? `${compact(chosen.context.coldTokens)} uncached` : 'count'} />}
+              </div>
+              {Object.keys(chosen.context.skills).length > 0 && <>
+                <h3>Skills invoked</h3>
+                {Object.entries(chosen.context.skills).sort((a, b) => b[1] - a[1]).map(([skill, count]) => <div className="sc-tool-row" key={skill}><code>{skill}</code><span>{count}</span></div>)}
+              </>}
             </>}
             <h3>Tools used</h3>
-            {Object.entries(chosen.tools).sort((a, b) => b[1] - a[1]).map(([tool, count]) => <div className="sc-tool-row" key={tool}><code>{tool}</code><span>{count}</span></div>)}
+            {Object.entries(chosen.tools).sort((a, b) => b[1] - a[1]).map(([tool, count]) => {
+              const bytes = chosen.context?.toolBytes?.[tool];
+              return <div className="sc-tool-row" key={tool}><code>{tool}</code><span>{bytes ? `${count} · ${formatBytes(bytes)}` : count}</span></div>;
+            })}
             <details className="sc-provenance">
               <summary>Source & accounting provenance</summary>
               <p>{chosen.source}</p>
