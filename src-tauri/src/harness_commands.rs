@@ -337,21 +337,22 @@ pub async fn harness_agent_check() -> Result<crate::agent_check::Check, String> 
     blocking(|| Ok(crate::agent_check::check())).await
 }
 
-/// Whether a Claude Code or Codex session may start (MCR-281): asked by the
+/// Whether an agent of `agent_check::AGENTS` may start (MCR-281): asked by the
 /// app before it starts one, in `folder`, the folder the session is for: the
 /// login shell runs there as the session's line will, so a PATH that depends
 /// on the folder is seen. A folder that is not absolute is not used. An
-/// answer that found the agent is kept a few minutes; otherwise the login
-/// shell is asked again. `ready` is false only when the check ran and found
-/// the agent nowhere; the check comes along for the install panel.
+/// answer that found the agent is kept a few minutes; otherwise, and always
+/// with `fresh` (the install panel's own question), the login shell is asked
+/// again. `ready` is false only when the check ran and found the agent
+/// nowhere; the check comes along for the install panel.
 #[tauri::command]
-pub async fn harness_agent_ready(agent: String, folder: Option<String>) -> Result<Value, String> {
+pub async fn harness_agent_ready(agent: String, folder: Option<String>, fresh: Option<bool>) -> Result<Value, String> {
     if !crate::agent_check::AGENTS.contains(&agent.as_str()) {
         return Err(format!("Unknown agent {agent:?}"));
     }
     blocking(move || {
         let folder = folder.map(PathBuf::from).filter(|f| f.is_absolute());
-        let (ready, check) = crate::agent_check::ready(&agent, folder.as_deref());
+        let (ready, check) = crate::agent_check::ready(&agent, folder.as_deref(), fresh == Some(true));
         Ok(json!({ "ready": ready, "check": check }))
     })
     .await

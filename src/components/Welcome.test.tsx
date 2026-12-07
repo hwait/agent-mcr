@@ -102,6 +102,17 @@ describe('the card', () => {
     expect((line.querySelector('.hs-welcome-found') as HTMLElement).title).toBe('/Users/me/.local/bin/claude');
   });
 
+  // MCR-320: the check also knows Antigravity, an optional harness the card does not name
+  it('an agy alone is none of the card\'s agents: the install help stays', async () => {
+    const onlyAgy = checked(false, false);
+    onlyAgy.agents.push({ id: 'qwen', path: null, function: false, version: null }, { id: 'antigravity', path: '/opt/homebrew/bin/agy', function: false, version: '1.5.25' });
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(onlyAgy);
+    await show('new');
+    expect(card()!.querySelector('.hs-welcome-here')!.textContent).toBe('On this Mac: ✗ Claude Code not found · ✗ Codex not found · ✗ Qwen Code not found');
+    await show('allowed', false);
+    expect(card()!.querySelector('strong')!.textContent).toBe('No Claude Code, Codex or Qwen Code found');
+  });
+
   it('consent new, none found: two crosses, and step 2 after consent is the install help', async () => {
     vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(false, false));
     await show('new');

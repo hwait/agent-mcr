@@ -58,8 +58,12 @@ export function welcomeStep(consent: Consent, progress: Progress, sessions: bool
   return null;
 }
 
-/** The agents found, by id: a program on PATH, or a zsh function */
-const foundIds = (check: AgentCheck) => check.agents.filter(a => a.path || a.function).map(a => a.id);
+/**
+ * The card's agents found, by id: a program on PATH, or a zsh function. The
+ * check also knows Antigravity, an optional harness the card does not name
+ * (MCR-320): an `agy` alone leaves the card saying that none was found
+ */
+const foundIds = (check: AgentCheck) => check.agents.filter(a => CHECKED.includes(a.id) && (a.path || a.function)).map(a => a.id);
 
 /** "On this Mac": what the check found, and only its version numbers */
 function OnThisMac({ check }: { check: AgentCheck | null }) {

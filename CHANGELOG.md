@@ -32,6 +32,10 @@
 - Codex, Qwen Code and the other agents start as before: plan first is Claude Code's only.
 - A plan that looks as if it held a credential is not shown under Reports and never leaves the session; read it in the terminal.
 
+### Antigravity
+
+- When `agy` is not installed, starting an Antigravity session no longer ends in "command not found". Agent MCR shows the install panel instead: `brew install --cask antigravity-cli`, which Install for me runs in a terminal you watch, Google's installer to copy, and a link to Google's install guide. An `agy` installed in `~/.local/bin` that your PATH misses gets the PATH line to add. On Windows the installer is offered to copy only.
+
 ### Qwen Code
 
 - Qwen Code is a third agent in Live, beside Claude Code and Codex, and it is on by default. A folder's **+** menu starts it, an earlier Qwen Code conversation of the folder can be resumed there, and a session can be restarted.

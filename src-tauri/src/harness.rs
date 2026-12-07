@@ -4867,14 +4867,42 @@ impl Harness {
     /// The hosted supervisor session: the one already running, or a new one.
     /// The selected harness in its own folder with the supervisor tools wired in.
     fn supervisor(&self, req: &Value) -> Result<Value, String> {
-        if let Some(live) = self.sessions()?.into_iter().find(|s| s["exit"].is_null() && s["meta"]["role"] == "supervisor") {
-            return Ok(live);
+        // Before anything is asked: a Supervisor started after this moment
+        // was started for a request that ran beside this one
+        let asked = now_ms();
+        let live = |s: &Value| s["exit"].is_null() && s["meta"]["role"] == "supervisor";
+        // The list first, as ever, under no lock: it asks whether folders are
+        // there, and a share that went away can take long to answer
+        if let Some(found) = self.sessions()?.into_iter().find(|s| live(s)) {
+            return Ok(found);
         }
         let folder = self.dir.join("supervisor");
         let prefs = crate::harness_preferences::HarnessPreferences::load(&self.dir)?;
         let profile = prefs.supervisor_profile.ok_or("Choose a supervisor in Settings → Harnesses")?;
         std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-        self.create_as(&json!({"profile": profile, "cwd": folder.display().to_string(), "name": "Supervisor", "cols": req["cols"], "rows": req["rows"]}), true, None, Origin::Operator)
+        // Then the look again and the start under the one lock every start
+        // takes: of two requests at once the second finds the first one's
+        // Supervisor (MCR-320 review r3, 2), also one that has ended since
+        // (its agent was not found): one request, one start (r6, 4). This
+        // look asks the runner alone and no folder, so no other start waits
+        // behind a file system (r5, 3). Whether the runner is being restarted
+        // is asked where `create_as` asks it, right before the lock, and
+        // again with it (r6, 3)
+        let started = {
+            self.not_while_runner_restarts()?;
+            let _lifecycle = lock(&self.worktree_lifecycle);
+            self.not_while_runner_restarts()?;
+            let listed = self.runner(json!({"op": "list"}))?;
+            match supervisor_listed(&listed, asked) {
+                Some(id) => Err(id),
+                None => Ok(self.launch_as(&json!({"profile": profile, "cwd": folder.display().to_string(), "name": "Supervisor", "cols": req["cols"], "rows": req["rows"]}), true, None, None, Origin::Operator)?),
+            }
+        };
+        match started {
+            Ok(new) => Ok(new),
+            // The other request's, as the list shows it: asked with the lock given back
+            Err(id) => self.session(&id),
+        }
     }
 
     /// `origin`: the app's `create` op is the operator's launch, the
@@ -9230,6 +9258,21 @@ pub fn hook_bridge(event: &str, argument: Option<String>) {
     }
 }
 
+/// The Supervisor that a request which began at `asked` takes from the
+/// runner's list in place of starting one: a running one, or one started
+/// since the request began, also when it has ended already (its agent was
+/// not found, exit 127). Of two requests at once the second then shows the
+/// first one's ended session and its install help, and starts no second
+/// (MCR-320 review r6, 4). One that ended before the request began is not
+/// taken: the request is the person's next try
+fn supervisor_listed(listed: &Value, asked: u64) -> Option<String> {
+    let ours = |s: &&Value| s["meta"]["role"] == "supervisor" && (s["exit"].is_null() || s["started"].as_u64().is_some_and(|at| at >= asked));
+    let all = listed["sessions"].as_array()?;
+    // A running one before an ended one, then the newest
+    let found = all.iter().filter(ours).max_by_key(|s| (s["exit"].is_null(), s["started"].as_u64().unwrap_or(0)))?;
+    found["id"].as_str().map(str::to_owned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10333,6 +10376,7 @@ mod tests {
                             ended("fine", "codex", 0, 900, Value::Null),
                             ended("killed", "claude", 127, 900, json!("SIGHUP")),
                             ended("plain", "shell", 127, 900, Value::Null),
+                            ended("no-agy", "antigravity", 127, 700, Value::Null),
                         ];
                         sessions.extend(seen.lock().unwrap().iter().map(|r| json!({"id": r["id"], "cwd": r["cwd"], "meta": r["meta"]})));
                         json!({ "sessions": sessions })
@@ -10354,12 +10398,16 @@ mod tests {
         assert!(tool.unwrap_err().contains("only from the app"));
         assert!(h.control(&json!({"op": "create", "profile": "shell", "cwd": cwd, "install": "npm install -g evil"})).is_err());
         assert!(h.control(&json!({"op": "create", "profile": "claude", "cwd": cwd, "install": "claude-native"})).is_err());
+        // MCR-320: Antigravity's installer script edits the shell profile, so it is never run
+        assert!(h.control(&json!({"op": "create", "profile": "shell", "cwd": cwd, "install": "antigravity-script"})).is_err());
         assert_eq!(spawned.lock().unwrap().len(), 1);
         // The backstop: 127 or 9009 within seconds of the start, from an agent, ended by itself
         let all = h.control(&json!({"op": "sessions"})).unwrap();
         let missing = |id: &str| all["sessions"].as_array().unwrap().iter().find(|s| s["id"] == id).unwrap()["missingAgent"].clone();
         assert_eq!(missing("gone"), "claude");
         assert_eq!(missing("cmd"), "codex");
+        // MCR-320: an Antigravity session whose `agy` was not found is named too
+        assert_eq!(missing("no-agy"), "antigravity");
         for id in ["late", "fine", "killed", "plain"] {
             assert!(missing(id).is_null(), "{id}");
         }
@@ -10369,6 +10417,8 @@ mod tests {
         assert_eq!(brief("gone")["missingAgent"], "claude");
         assert!(brief("gone")["missingAgentNote"].as_str().unwrap().contains("Claude Code is probably not installed"));
         assert!(brief("fine").get("missingAgent").is_none() && brief("late").get("missingAgent").is_none());
+        let note = brief("no-agy")["missingAgentNote"].as_str().unwrap().to_owned();
+        assert!(note.contains("most likely `agy` itself, so Antigravity is probably not installed"), "{note}");
         let status = h.tool("session_status", &json!({"session": "cmd"})).unwrap();
         assert_eq!(status["missingAgent"], "codex");
         assert!(status["missingAgentNote"].as_str().unwrap().contains("exit 9009"));
@@ -10835,6 +10885,27 @@ mod tests {
             }
         });
         (spawned, server)
+    }
+
+    /// MCR-320 review r6, 4: which listed session a Supervisor request takes
+    #[test]
+    fn a_supervisor_request_takes_a_running_one_or_one_started_since_it_began() {
+        let row = |id: &str, role: &str, started: u64, exit: Value| json!({"id": id, "started": started, "exit": exit, "meta": {"role": role}});
+        let listed = |rows: Vec<Value>| json!({"sessions": rows});
+        // None, or none that is a Supervisor
+        assert_eq!(supervisor_listed(&json!({}), 100), None);
+        assert_eq!(supervisor_listed(&listed(vec![row("a", "", 150, Value::Null), row("e", "executor", 150, json!(127))]), 100), None);
+        // A running one, whenever it started
+        assert_eq!(supervisor_listed(&listed(vec![row("old", "supervisor", 5, Value::Null)]), 100).as_deref(), Some("old"));
+        // One that ended before the request began is the last try's: this request starts one
+        assert_eq!(supervisor_listed(&listed(vec![row("gone", "supervisor", 99, json!(127))]), 100), None);
+        // One started since the request began was started by a request beside it, also when it ended at once
+        assert_eq!(supervisor_listed(&listed(vec![row("gone", "supervisor", 99, json!(127)), row("theirs", "supervisor", 100, json!(127))]), 100).as_deref(), Some("theirs"));
+        // A running one before an ended one, and the newest of the ended
+        assert_eq!(supervisor_listed(&listed(vec![row("x", "supervisor", 130, json!(0)), row("run", "supervisor", 110, Value::Null), row("y", "supervisor", 120, json!(127))]), 100).as_deref(), Some("run"));
+        assert_eq!(supervisor_listed(&listed(vec![row("x", "supervisor", 130, json!(0)), row("y", "supervisor", 120, json!(127))]), 100).as_deref(), Some("x"));
+        // A row without a start time is taken only while it runs
+        assert_eq!(supervisor_listed(&json!({"sessions": [{"id": "n", "exit": 1, "meta": {"role": "supervisor"}}]}), 0), None);
     }
 
     #[cfg(unix)]
