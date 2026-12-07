@@ -1558,7 +1558,8 @@ mod tests {
         // Only Claude is safe as the supervisor (MCR-76)
         for a in adapters() {
             assert_eq!(supervisor_safe(a), a.id() == "claude", "{}", a.id());
-            assert_eq!(a.takes_mcp(), a.is_agent(), "{}: the agents take the mcr server, the others the command form", a.id());
+            // OpenCode takes the server in the config it is started with, though it tracks no turns
+            assert_eq!(a.takes_mcp(), a.is_agent() || a.id() == "opencode", "{}: the agents and OpenCode take the mcr server, the others the command form", a.id());
         }
     }
 

@@ -333,6 +333,9 @@ pub struct Launch<'a> {
     /// session is as without this once the operator leaves plan. Set by the
     /// harness alone; no other adapter reads it
     pub plan_first: bool,
+    /// OpenCode only: the local inference server from Settings → Harnesses,
+    /// when it is turned on (`opencode_local`)
+    pub opencode_local: Option<&'a crate::opencode_local::LocalModel>,
 }
 
 // The root override promotes acceptEdits and manual. Plan keeps its mode (MCR-160).
@@ -2432,7 +2435,9 @@ mod tests {
         // A free-text task is never in Windows argv (it is queued and typed)
         assert_eq!(windows_args(&Launch { task: Some("go"), ..qwen_launch() }).unwrap(), win);
         for other in adapters().filter(|a| a.id() != "qwen") {
-            assert!(other.env(&l).is_empty() && other.nested_marker().is_none() && other.title_prefix().is_none(), "{}", other.id());
+            // OpenCode's config comes by environment on every system (`plugins::opencode`)
+            assert_eq!(other.env(&l).is_empty(), other.id() != "opencode", "{}", other.id());
+            assert!(other.nested_marker().is_none() && other.title_prefix().is_none(), "{}", other.id());
         }
     }
 

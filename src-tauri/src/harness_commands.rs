@@ -316,6 +316,13 @@ pub async fn harness_preferences(app: tauri::AppHandle, preferences: Option<crat
     .await
 }
 
+/// The local model server new OpenCode sessions get: read it, set it
+/// (`localModel`), or take it away (`clear`). Validated by the service
+#[tauri::command]
+pub async fn harness_opencode_local(local_model: Option<crate::opencode_local::LocalModel>, clear: Option<bool>) -> Result<Value, String> {
+    blocking(move || service(json!({"op": "opencode_local", "localModel": local_model, "clear": clear == Some(true)}))).await
+}
+
 /// The background processes and whether the person allowed them. Starts nothing.
 #[tauri::command]
 pub async fn harness_background() -> Result<Value, String> {
