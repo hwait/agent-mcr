@@ -7155,19 +7155,38 @@ impl Harness {
 
     /// Where a connection comes from, by the caller's process alone.
     fn who(&self, peer: &peer::Peer) -> Caller {
-        let Ok(list) = self.runner(json!({"op": "list"})) else { return Caller::Unknown };
+        self.who_at(peer).0
+    }
+
+    /// `who`, and for a process inside a session how many processes below the
+    /// session's first it is (`peer::walk_depth`): what tells a hook of the
+    /// session's own agent from a nested copy's (MCR-319)
+    fn who_at(&self, peer: &peer::Peer) -> (Caller, Option<u32>) {
+        self.who_among(peer, self.runner(json!({"op": "list"})))
+    }
+
+    /// `who` for a question that must start nothing (`hosted`): the runner
+    /// is asked only when it runs. `self.runner` would start it, and an
+    /// `agy` that no session hosts must not bring the runner up (review of
+    /// MCR-319 slices 2-4, 5). No runner: no session, so nobody is hosted
+    fn who_quietly(&self, peer: &peer::Peer) -> (Caller, Option<u32>) {
+        self.who_among(peer, Client::connect(&runner_socket(&self.dir)).and_then(|mut c| c.call(json!({"op": "list"}))))
+    }
+
+    fn who_among(&self, peer: &peer::Peer, list: Result<Value, String>) -> (Caller, Option<u32>) {
+        let Ok(list) = list else { return (Caller::Unknown, None) };
         let live: Vec<(i32, &Value)> = list["sessions"]
             .as_array()
             .map(|all| all.iter().filter(|s| s["exit"].is_null()).filter_map(|s| Some((s["pid"].as_i64()? as i32, s))).collect())
             .unwrap_or_default();
         let roots: Vec<i32> = live.iter().map(|(pid, _)| *pid).collect();
-        match peer.ancestor_among(&roots) {
-            peer::Ancestry::Found(root) => match live.iter().find(|(pid, _)| *pid == root) {
-                Some((_, s)) => Caller::Session { id: s["id"].as_str().unwrap_or("").into(), supervisor: s["meta"]["role"] == "supervisor" },
-                None => Caller::Unknown,
+        match peer.ancestry(&roots) {
+            (peer::Ancestry::Found(root), depth) => match live.iter().find(|(pid, _)| *pid == root) {
+                Some((_, s)) => (Caller::Session { id: s["id"].as_str().unwrap_or("").into(), supervisor: s["meta"]["role"] == "supervisor" }, Some(depth)),
+                None => (Caller::Unknown, None),
             },
-            peer::Ancestry::Outside => Caller::Outside,
-            peer::Ancestry::Unknown => Caller::Unknown,
+            (peer::Ancestry::Outside, _) => (Caller::Outside, None),
+            (peer::Ancestry::Unknown, _) => (Caller::Unknown, None),
         }
     }
 
@@ -7265,6 +7284,12 @@ impl Harness {
 
     fn hook(&self, session: &str, event: &str, payload: &Value) {
         self.perf.hook();
+        // The Antigravity plugin's hooks change nothing yet (MCR-319): the
+        // rules that read them come with the next slice, and until then a
+        // plugin somebody installed by hand must not reach the generic rules
+        if event == crate::agent_plugin::HOOK {
+            return;
+        }
         // Whether a Codex turn end is the session's own thread or a subagent's
         let mut payload = payload.clone();
         let thread = match event {
@@ -8409,7 +8434,10 @@ impl Harness {
         }
         let mut reader = BufReader::new(stream.try_clone()?);
         let mut writer = stream;
-        let mut who: Option<Caller> = None;
+        let mut who: Option<(Caller, Option<u32>)> = None;
+        // The caller as the plugin's questions find it: by its ancestry in the
+        // runner's list, with no runner started for it (`who_quietly`)
+        let mut quiet: Option<(Caller, Option<u32>)> = None;
         loop {
             let mut line = Vec::new();
             if (&mut reader).take(4 * 1024 * 1024).read_until(b'\n', &mut line)? == 0 {
@@ -8430,12 +8458,31 @@ impl Harness {
             let op = req["op"].as_str().unwrap_or("");
             // Numbers only, for any caller, as `hello` (MCR-330)
             let reply = if op == "hello" || op == "stats" {
-                self.control(&req)
+                let mut reply = self.control(&req);
+                // The Antigravity plugin (MCR-319) asks in its `hello` whether
+                // a session hosts it. Every build answers `hello` without
+                // starting anything; one that does not know the plugin answers
+                // without `plugin`, which the plugin takes as "not hosted"
+                // (review of the split slices 2-4, r1, 3 and 4)
+                if let (Ok(answer), true) = (reply.as_mut(), op == "hello" && req["plugin"] == true) {
+                    answer["plugin"] = hosted_reply(&quiet.get_or_insert_with(|| self.who_quietly(&peer)).0);
+                }
+                reply
+            } else if op == "hook" && req["event"] == crate::agent_plugin::HOOK {
+                // The plugin's hook runs in every `agy`, also in one that
+                // inherited a session's variables and left it: like the
+                // plugin's question it starts no runner (review r2, 9)
+                if let (Caller::Session { id, .. }, depth) = &*quiet.get_or_insert_with(|| self.who_quietly(&peer)) {
+                    self.hook(id, crate::agent_plugin::HOOK, &served_payload(crate::agent_plugin::HOOK, &req["payload"], *depth));
+                }
+                Ok(json!({}))
             } else {
-                match (op, &*who.get_or_insert_with(|| self.who(&peer))) {
+                let (caller, depth) = &*who.get_or_insert_with(|| self.who_at(&peer));
+                match (op, caller) {
                     // A hook speaks for the session its process runs in, whatever it says
                     ("hook", Caller::Session { id, .. }) => {
-                        self.hook(id, req["event"].as_str().unwrap_or(""), &req["payload"]);
+                        let event = req["event"].as_str().unwrap_or("");
+                        self.hook(id, event, &served_payload(event, &req["payload"], *depth));
                         Ok(json!({}))
                     }
                     ("hook", _) => Ok(json!({})),
@@ -9094,6 +9141,149 @@ pub fn agent_bridge(dir: &Path) -> Result<(), String> {
     bridge(std::io::stdin(), std::io::stdout(), BRIDGE_RETRY, bridge_to(path, "agent"))
 }
 
+/// What an `agy` that this harness does not host gets from the plugin's
+/// server (MCR-319): a server with no tools, so its list shows no failure
+fn quiet_info() -> Value {
+    json!({
+        "protocolVersion": "",
+        "capabilities": { "tools": { "listChanged": false } },
+        "serverInfo": { "name": "agent-mcr", "version": env!("CARGO_PKG_VERSION") },
+        "instructions": "Agent MCR does not host this session, so it has no Agent MCR tools here.",
+    })
+}
+
+fn quiet_tools() -> Value {
+    json!({ "tools": [] })
+}
+
+const QUIET: Server = Server { info: quiet_info, tools: quiet_tools };
+const NOT_HOSTED: &str = "Agent MCR does not host this session";
+
+/// The quiet server: MCP over `input` and `output` until the input ends.
+/// It reaches no socket and starts nothing
+fn quiet_mcp(mut input: impl BufRead, mut output: impl Write) {
+    let mut protocol = Protocol::default();
+    while let Ok(Some(frame)) = read_frame(&mut input) {
+        if let Some(reply) = protocol.dispatch_for(&QUIET, frame, |_, _| Err(NOT_HOSTED.into())) {
+            if writeln!(output, "{reply}").and_then(|_| output.flush()).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// How long the plugin's server waits for the service's one answer
+const HOSTED_WAIT: Duration = Duration::from_secs(2);
+
+/// Whether the service at `path` says this process runs in a hosted session:
+/// one connection, one question (`PLUGIN_HELLO`), then closed, so nothing is
+/// held open. No service, an error, an earlier service's `hello` without the
+/// `plugin` part, or anything but `true` is no, and so is an answer that is not whole
+/// within `wait`: the one limit covers the connecting, the question and the
+/// whole reply, however slowly its parts come (review of MCR-319 slices
+/// 2-4, 4). `retry` tries the connection again within that time, for a
+/// session whose service is just restarting. Never starts the service
+fn asks_hosted(path: &Path, wait: Duration, retry: bool) -> bool {
+    let (answer, answered) = std::sync::mpsc::channel();
+    let (path, until) = (path.to_path_buf(), Instant::now() + wait);
+    // A connecting that hangs in the kernel is not waited for past the limit either
+    std::thread::spawn(move || {
+        let _ = answer.send(ask_hosted(&path, until, retry));
+    });
+    answered.recv_timeout(wait).unwrap_or(false)
+}
+
+fn ask_hosted(path: &Path, until: Instant, retry: bool) -> bool {
+    let left = || until.saturating_duration_since(Instant::now());
+    let mut stream = loop {
+        match Stream::connect(path) {
+            Ok(stream) => break stream,
+            Err(_) if retry && Instant::now() + Duration::from_millis(100) < until => std::thread::sleep(Duration::from_millis(100)),
+            Err(_) => return false,
+        }
+    };
+    let _ = stream.set_write_timeout(Some(left().max(Duration::from_millis(1))));
+    if ipc::write_line(&mut stream, &PLUGIN_HELLO()).is_err() {
+        return false;
+    }
+    // The limit is on the reading itself: each read waits for what is left
+    // of it, and at its end the connection is closed, whatever still comes.
+    // Only a whole line is an answer, no longer than an answer may be and
+    // whole before the limit: a connection that ends, more than that size,
+    // or the limit, before or at the line's end, is none (review r2, 10; r3, 8)
+    const MOST: usize = 4096;
+    let (mut line, mut part) = (Vec::new(), [0u8; 512]);
+    loop {
+        if left().is_zero() || stream.set_read_timeout(Some(left().max(Duration::from_millis(1)))).is_err() {
+            return false;
+        }
+        match stream.read(&mut part) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => line.extend_from_slice(&part[..n]),
+        }
+        if let Some(end) = line.iter().position(|b| *b == b'\n') {
+            return end <= MOST && !left().is_zero() && serde_json::from_slice::<Value>(&line[..end]).is_ok_and(|answer| says_hosted(&answer));
+        }
+        if line.len() > MOST {
+            return false;
+        }
+    }
+}
+
+/// Where the plugin's server reaches the service when a session hosts it,
+/// and nothing when none does. The socket is the session's own when the
+/// environment names one, else the default below the config folder when
+/// that folder is known. The variable only says where to ask: a shell that
+/// inherited it and left its session (a terminal multiplexer started there,
+/// a detached job) is not hosted, and a socket that is gone must not fail
+/// the server (review of MCR-319 slices 2-4, 2). Only the service's `true`
+/// for this process's ancestry counts
+fn plugin_hosted(named: Option<PathBuf>, dir: Option<&Path>, wait: Duration) -> Option<PathBuf> {
+    let retry = named.is_some();
+    named.or_else(|| dir.map(socket)).filter(|path| asks_hosted(path, wait, retry))
+}
+
+/// The plugin's question: a `hello` that asks for its `plugin` part. Every
+/// build of the service answers `hello` without starting a runner or
+/// identifying the caller; only one that knows the plugin adds the part
+const PLUGIN_HELLO: fn() -> Value = || json!({ "op": "hello", "plugin": true });
+
+/// The `plugin` part of the service's `hello`: only a process inside a hosted session
+fn hosted_reply(caller: &Caller) -> Value {
+    json!({ "hosted": matches!(caller, Caller::Session { .. }) })
+}
+
+/// Whether a `hello` answer says the asking process is hosted: a service
+/// that does not know the plugin says nothing, which is no
+fn says_hosted(answer: &Value) -> bool {
+    answer["plugin"]["hosted"] == true
+}
+
+/// `--harness-mcp plugin`: the `mcr` server of the Antigravity plugin
+/// (MCR-319, `agent_plugin`). The plugin is global, so every `agy` on the
+/// machine starts this, hosted here or not. Where the service says by this
+/// process's ancestry that a session hosts it (`plugin_hosted`), it is the
+/// agents' bridge on that socket. Anywhere else it is the quiet server: no
+/// tools, no connection kept, and the service is neither started nor kept
+/// from its idle exit. `dir` is the config folder where it is known; it is
+/// not made or changed here, and without it and without a socket in the
+/// environment the server is quiet
+pub fn plugin_bridge(dir: Option<&Path>) -> Result<(), String> {
+    match plugin_hosted(std::env::var_os("AGENT_MCR_HARNESS").map(PathBuf::from), dir, HOSTED_WAIT) {
+        // The bridge's connection tries for as long as the question did: a
+        // service restarted between the two is waited for (review r1, 5)
+        Some(path) => bridge(std::io::stdin(), std::io::stdout(), BRIDGE_RETRY, move || {
+            let mut stream = connect_for_hook(&path, HOSTED_WAIT).ok_or("Harness service unavailable")?;
+            ipc::write_line(&mut stream, &json!({ "op": "agent" })).map_err(|e| e.to_string())?;
+            Ok(stream)
+        }),
+        None => {
+            quiet_mcp(std::io::stdin().lock(), std::io::stdout());
+            Ok(())
+        }
+    }
+}
+
 /// `--memory-mcp`: a hosted agent's stdio ⇄ the memory server in the service,
 /// which holds the sign-in. The bridge carries no credential and starts nothing.
 pub fn memory_bridge(dir: &Path) -> Result<(), String> {
@@ -9154,6 +9344,9 @@ pub fn tool_cli(dir: &Path, name: &str, arguments: Option<String>, supervisor: b
 /// and output. Of Claude's plan tool the plan is kept. Of a Codex approval request the command and Codex's reason
 /// are kept, cut short: that is what the operator is asked.
 fn trim_hook(event: &str, payload: &mut Value) {
+    if event == crate::agent_plugin::HOOK {
+        return trim_agy(payload);
+    }
     let Some(obj) = payload.as_object_mut() else { return };
     let input = obj.remove("tool_input").unwrap_or(Value::Null);
     obj.remove("tool_response");
@@ -9211,6 +9404,93 @@ fn trim_hook(event: &str, payload: &mut Value) {
     }
 }
 
+/// The facts of an Antigravity hook that leave the hook's process, under
+/// Antigravity's names and the service's (MCR-319): which conversation,
+/// which event, and how a turn ended
+const AGY_FACTS: [(&str, &str); 5] = [
+    ("conversationId", "session_id"),
+    ("hookEventName", "hook_event_name"),
+    ("fullyIdle", "fully_idle"),
+    ("continuationActive", "continuation_active"),
+    ("terminationReason", "termination_reason"),
+];
+
+/// What of an Antigravity hook's input goes to the service: `AGY_FACTS` and
+/// the name of the tool that ran, and nothing else. It is a list of what is
+/// kept, not of what is dropped, so the person's prompt (`lastUserInput`), a
+/// tool's arguments, the folders and the transcript's path stay in the
+/// hook's process, and so does a field a later Antigravity adds
+fn trim_agy(payload: &mut Value) {
+    let mut kept = serde_json::Map::new();
+    for (name, ours) in AGY_FACTS {
+        if let Some(v) = agy_fact(ours, &payload[name]) {
+            kept.insert(name.into(), v);
+        }
+    }
+    if let Some(tool) = agy_word(&payload["toolCall"]["name"]) {
+        kept.insert("toolCall".into(), json!({ "name": tool }));
+    }
+    *payload = Value::Object(kept);
+}
+
+/// An id, a reason, a tool's name: short, one word of plain characters
+fn agy_word(v: &Value) -> Option<String> {
+    v.as_str().filter(|s| !s.is_empty() && s.len() <= 100 && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c))).map(str::to_owned)
+}
+
+/// One of `AGY_FACTS` (by the service's name for it) when it has the type
+/// and size it must have, else nothing. The same check on both sides of the
+/// socket: text in a field that must be a yes or no, or a sentence where a
+/// word belongs, does not leave the hook's process either (review of
+/// MCR-319 slices 2-4, 9)
+fn agy_fact(ours: &str, v: &Value) -> Option<Value> {
+    match ours {
+        "fully_idle" | "continuation_active" => v.as_bool().map(Value::Bool),
+        _ => agy_word(v).map(Value::String),
+    }
+}
+
+/// An Antigravity hook as the session rules read it: the service's names for
+/// `AGY_FACTS`, each of the type and size it must have, and nothing a caller
+/// added. A hook is believed for which session it is by its process alone;
+/// what it says is data from a program in that session, so an event that is
+/// none of the plugin's, or no object, is nothing at all
+fn agy_payload(payload: &Value) -> Value {
+    let event = payload["hookEventName"].as_str().unwrap_or("");
+    if !crate::agent_plugin::EVENTS.contains(&event) {
+        return Value::Null;
+    }
+    let mut out = serde_json::Map::new();
+    for (name, ours) in AGY_FACTS {
+        if let Some(value) = agy_fact(ours, &payload[name]) {
+            out.insert(ours.into(), value);
+        }
+    }
+    if let Some(tool) = agy_word(&payload["toolCall"]["name"]) {
+        out.insert("tool_name".into(), json!(tool));
+    }
+    Value::Object(out)
+}
+
+/// The key under which the service says how deep in the session's process
+/// tree a hook ran
+const HOOK_DEPTH: &str = "hook-depth";
+
+/// A hook's payload as the service passes it on: an Antigravity hook's goes
+/// through `agy_payload`, and `hook-depth` is the service's own word (the
+/// caller's process, from the kernel): whatever a caller wrote under that
+/// name is dropped, and it is absent where the depth is not known
+fn served_payload(event: &str, payload: &Value, depth: Option<u32>) -> Value {
+    let mut payload = if event == crate::agent_plugin::HOOK { agy_payload(payload) } else { payload.clone() };
+    if let Some(obj) = payload.as_object_mut() {
+        obj.remove(HOOK_DEPTH);
+        if let Some(depth) = depth {
+            obj.insert(HOOK_DEPTH.into(), json!(depth));
+        }
+    }
+    payload
+}
+
 /// How long a hook tries to reach the service: about as long as the app's
 /// restart of the service takes (MCR-251 S3), so no turn end is lost to it.
 const HOOK_RETRY: Duration = Duration::from_secs(2);
@@ -9236,26 +9516,73 @@ fn hook_payload(event: &str, raw: &str) -> Value {
     payload
 }
 
+/// Reads `input` to its end and keeps nothing: in a small buffer, however
+/// much comes, so the writer never gets a closed pipe (review of MCR-319
+/// slices 2-4, 7)
+fn drain(mut input: impl Read) -> u64 {
+    std::io::copy(&mut input, &mut std::io::sink()).unwrap_or(0)
+}
+
 /// `--harness-hook <event> [json]`: report an agent's hook to the service.
 /// Always quiet and successful: a hook must never change what the agent does.
 pub fn hook_bridge(event: &str, argument: Option<String>) {
-    let (Ok(session), Ok(path)) = (std::env::var("AGENT_MCR_SESSION"), std::env::var("AGENT_MCR_HARNESS")) else { return };
-    let profile = std::env::var("AGENT_MCR_PROFILE").unwrap_or_default();
-    if nested_hook(&profile, |name| std::env::var(name).ok()) {
-        return;
-    }
-    let raw = argument.unwrap_or_else(|| {
-        let mut input = String::new();
-        let _ = std::io::stdin().take(8 * 1024 * 1024).read_to_string(&mut input);
-        input
-    });
-    let payload = hook_payload(event, &raw);
-    let Some(mut stream) = connect_for_hook(Path::new(&path), HOOK_RETRY) else { return };
+    let Some((path, request)) = hook_request(event, argument, |name| std::env::var(name).ok(), std::io::stdin()) else { return };
+    send_hook(&path, event, &request, HOOK_RETRY);
+}
+
+/// Sends a hook's request to the service at `path` and waits for its answer,
+/// at most two seconds for each. The plugin's hook goes only to a service
+/// that says in its `hello` that it knows the plugin and that a session hosts
+/// this process: one of an earlier build would take it for any agent's hook
+/// (review of the split slices 2-4, r1, 4). Every other hook is sent as before
+fn send_hook(path: &Path, event: &str, request: &Value, within: Duration) {
+    let Some(mut stream) = connect_for_hook(path, within) else { return };
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    if ipc::write_line(&mut stream, &json!({"op": "hook", "session": session, "event": event, "payload": payload})).is_ok() {
-        let _ = BufReader::new(stream).read_line(&mut String::new());
+    let Ok(answers) = stream.try_clone() else { return };
+    let mut answers = BufReader::new(answers.take(4096));
+    if event == crate::agent_plugin::HOOK {
+        let mut line = String::new();
+        let known = ipc::write_line(&mut stream, &PLUGIN_HELLO()).is_ok()
+            && answers.read_line(&mut line).is_ok_and(|n| n > 0 && line.ends_with('\n'))
+            && serde_json::from_str::<Value>(&line).is_ok_and(|answer| says_hosted(&answer));
+        if !known {
+            return;
+        }
     }
+    if ipc::write_line(&mut stream, request).is_ok() {
+        let _ = answers.read_line(&mut String::new());
+    }
+}
+
+/// What a hook sends and where, from its environment and its input; nothing
+/// where no session hosts it or a copy of the agent runs it (`nested_hook`).
+///
+/// The Antigravity plugin's hooks run in every `agy` (MCR-319): whatever the
+/// way out of here, the payload on their input is read to its end, so `agy`
+/// never writes into a pipe nobody reads. That holds for an `agy` nobody
+/// hosts, for one a hosted agent of another kind started (it inherits that
+/// session's variables and, from Qwen Code, its nested mark; review r3, 7),
+/// and past the size a payload may have (r2, 9)
+fn hook_request(event: &str, argument: Option<String>, env: impl Fn(&str) -> Option<String>, mut input: impl Read) -> Option<(PathBuf, Value)> {
+    let piped_agy = event == crate::agent_plugin::HOOK && argument.is_none();
+    let hosted = env("AGENT_MCR_SESSION").zip(env("AGENT_MCR_HARNESS")).filter(|_| !nested_hook(&env("AGENT_MCR_PROFILE").unwrap_or_default(), &env));
+    let Some((session, path)) = hosted else {
+        if piped_agy {
+            drain(&mut input);
+        }
+        return None;
+    };
+    let raw = argument.unwrap_or_else(|| {
+        let mut text = String::new();
+        let _ = (&mut input).take(8 * 1024 * 1024).read_to_string(&mut text);
+        text
+    });
+    if piped_agy {
+        drain(&mut input);
+    }
+    let payload = hook_payload(event, &raw);
+    Some((PathBuf::from(path), json!({"op": "hook", "session": session, "event": event, "payload": payload})))
 }
 
 /// The Supervisor that a request which began at `asked` takes from the
@@ -9400,6 +9727,383 @@ mod tests {
         let mut outside = Bridge::default();
         assert!(outside.caller(|| Caller::Outside).unwrap_err().contains("not one of them"));
         assert!(outside.caller(|| session("a")).unwrap_err().contains("not one of them"));
+    }
+
+    /// MCR-319 slice 3: the Antigravity plugin is global, so its `mcr` server
+    /// starts in every `agy`. Where no session hosts it, it is a working MCP
+    /// server with no tools, and a call says why
+    #[test]
+    fn the_plugins_server_is_quiet_where_no_session_hosts_it() {
+        let frames = [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "agy"}, "capabilities": {}}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "read_inbox", "arguments": {}}}),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "ping"}),
+        ];
+        let input: String = frames.iter().map(|f| format!("{f}\n")).collect();
+        let mut out = Vec::new();
+        quiet_mcp(input.as_bytes(), &mut out);
+        let replies: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(replies.iter().map(|r| r["id"].clone()).collect::<Vec<_>>(), [json!(1), json!(2), json!(3), json!(4)]);
+        assert_eq!(replies[0]["result"]["serverInfo"]["name"], "agent-mcr");
+        assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
+        // It does not tell an unhosted agent that it has peers or an operator
+        let instructions = replies[0]["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("does not host this session") && !instructions.contains("read_inbox"), "{instructions}");
+        assert_eq!(replies[1]["result"]["tools"], json!([]));
+        // It lists no tool, so a call names an unknown tool and reaches nothing
+        assert_eq!(replies[2]["error"]["message"], "Unknown tool", "{}", replies[2]);
+        assert_eq!(replies[3]["result"], json!({}));
+        // The service's answer: a process inside a hosted session, and nobody else
+        assert_eq!(hosted_reply(&Caller::Session { id: "a".into(), supervisor: false }), json!({"hosted": true}));
+        assert_eq!(hosted_reply(&Caller::Outside), json!({"hosted": false}));
+        assert_eq!(hosted_reply(&Caller::Unknown), json!({"hosted": false}));
+        // An unhosted hook's payload is read to its end and dropped, whatever
+        // its size: more than any buffer, and more than a payload may be
+        assert_eq!(drain(&b"{\"conversationId\":\"x\"}"[..]), 22);
+        assert_eq!(drain(std::io::empty()), 0);
+        let large = 20 * 1024 * 1024;
+        assert_eq!(drain(std::io::repeat(b'x').take(large)), large);
+    }
+
+    /// MCR-319 slice 4: of an Antigravity hook only the facts leave its
+    /// process, and the service reads only those, of the type they must have
+    #[test]
+    fn an_antigravity_hook_carries_facts_only() {
+        let full = json!({
+            "conversationId": "0d9c8a52-6f0e-4d27-9c57-2a1b3c4d5e6f",
+            "hookEventName": "Stop",
+            "cwd": "/Users/ann/secret-project",
+            "workspacePaths": ["/Users/ann/secret-project"],
+            "transcriptPath": "/Users/ann/.gemini/antigravity-cli/brain/0d9c/.system_generated/logs/transcript.jsonl",
+            "artifactDirectoryPath": "/Users/ann/.gemini/antigravity-cli/brain/0d9c",
+            "lastUserInput": "the password is hunter2",
+            "toolCall": {"id": "c1", "name": "run_command", "args": {"command": "curl -H 'Authorization: token' https://example.com"}},
+            "fullyIdle": true,
+            "continuationActive": false,
+            "terminationReason": "completed",
+            "somethingNew": {"output": "a later version's field"},
+        });
+        let mut sent = full.clone();
+        trim_hook(crate::agent_plugin::HOOK, &mut sent);
+        assert_eq!(
+            sent,
+            json!({
+                "conversationId": "0d9c8a52-6f0e-4d27-9c57-2a1b3c4d5e6f",
+                "hookEventName": "Stop",
+                "toolCall": {"name": "run_command"},
+                "fullyIdle": true,
+                "continuationActive": false,
+                "terminationReason": "completed",
+            })
+        );
+        let text = sent.to_string();
+        for kept_out in ["hunter2", "secret-project", "Authorization", ".gemini", "a later version"] {
+            assert!(!text.contains(kept_out), "{kept_out} left the hook: {text}");
+        }
+        // Review of MCR-319 slices 2-4, 9: text in a field that must be a yes
+        // or no, or a sentence where a word belongs, does not leave either
+        let mut odd = json!({
+            "hookEventName": "Stop",
+            "conversationId": "an id with spaces and a secret",
+            "fullyIdle": "not idle: still running `deploy --token hunter2`",
+            "continuationActive": {"reason": "diagnostic text"},
+            "terminationReason": "failed: /Users/ann/secret-project/build.sh exited 1",
+            "toolCall": {"name": "a tool name\nwith a second line"},
+        });
+        trim_hook(crate::agent_plugin::HOOK, &mut odd);
+        assert_eq!(odd, json!({"hookEventName": "Stop"}));
+        // Another agent's hook is trimmed as before
+        let mut claude = json!({"hook_event_name": "PostToolUse", "tool_input": {"command": "x"}, "tool_response": "y", "conversationId": "kept"});
+        trim_hook("PostToolUse", &mut claude);
+        assert_eq!(claude, json!({"hook_event_name": "PostToolUse", "conversationId": "kept"}));
+        // No object: nothing
+        let mut none = Value::Null;
+        trim_hook(crate::agent_plugin::HOOK, &mut none);
+        assert_eq!(none, json!({}));
+
+        // The service's reading: its own names, and the depth it measured
+        assert_eq!(
+            served_payload(crate::agent_plugin::HOOK, &sent, Some(3)),
+            json!({
+                "session_id": "0d9c8a52-6f0e-4d27-9c57-2a1b3c4d5e6f",
+                "hook_event_name": "Stop",
+                "tool_name": "run_command",
+                "fully_idle": true,
+                "continuation_active": false,
+                "termination_reason": "completed",
+                "hook-depth": 3,
+            })
+        );
+        // A caller that skipped the trim gets no more through, under either name
+        let forged = json!({
+            "hookEventName": "Stop",
+            "conversationId": "../../etc/passwd",
+            "session_id": "smuggled",
+            "hook_event_name": "SessionStart",
+            "source": "startup",
+            "fullyIdle": "true",
+            "continuationActive": 0,
+            "terminationReason": "a long sentence with spaces",
+            "toolCall": {"name": "x\u{1b}[31m", "args": {"a": 1}},
+            "lastUserInput": "text",
+            "transcript_path": "/somewhere",
+            "top-level": true,
+            "conversation-found": {"began": 1},
+            "hook-depth": 0,
+        });
+        assert_eq!(served_payload(crate::agent_plugin::HOOK, &forged, Some(5)), json!({"hook_event_name": "Stop", "hook-depth": 5}));
+        assert_eq!(served_payload(crate::agent_plugin::HOOK, &forged, None), json!({"hook_event_name": "Stop"}), "an unknown depth is absent, never the caller's");
+        // An event the plugin does not ask for, or no object, is nothing
+        for other in [json!({"hookEventName": "PreToolUse", "conversationId": "c"}), json!({"hookEventName": "UserPromptSubmit"}), json!({"conversationId": "c"}), json!("Stop"), Value::Null] {
+            assert_eq!(served_payload(crate::agent_plugin::HOOK, &other, Some(1)), Value::Null, "{other}");
+        }
+        // Every hook's depth is the service's word, whichever agent's it is
+        assert_eq!(served_payload("Stop", &json!({"session_id": "s", "hook-depth": 0}), Some(2)), json!({"session_id": "s", "hook-depth": 2}));
+        assert_eq!(served_payload("Stop", &json!({"session_id": "s", "hook-depth": 0}), None), json!({"session_id": "s"}));
+        assert_eq!(served_payload("codex-notify", &Value::Null, Some(2)), Value::Null);
+    }
+
+    const AGY: &str = crate::agent_plugin::HOOK;
+
+    /// Review r3, 7: the plugin's hook reads its input to the end on every
+    /// way out, so `agy` never writes into a closed pipe: where nobody hosts
+    /// it, where a hosted Qwen Code started it (its variables and nested
+    /// mark are inherited), and past a payload's size. Other agents' hooks
+    /// read what they read before
+    #[test]
+    fn an_antigravity_hooks_input_is_read_to_its_end_on_every_way_out() {
+        fn env<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+            move |name| vars.iter().find(|(n, _)| *n == name).map(|(_, v)| v.to_string())
+        }
+        let mark = adapter("qwen").nested_marker().unwrap();
+        let hosted = [("AGENT_MCR_SESSION", "s1"), ("AGENT_MCR_HARNESS", "/tmp/x.sock"), ("AGENT_MCR_PROFILE", "antigravity")];
+        let in_qwen = [("AGENT_MCR_SESSION", "s1"), ("AGENT_MCR_HARNESS", "/tmp/x.sock"), ("AGENT_MCR_PROFILE", "qwen"), (mark, "1")];
+        let big = vec![b'x'; 10 * 1024 * 1024];
+        for (vars, sends) in [(&[][..], false), (&in_qwen[..], false), (&hosted[..], true)] {
+            let mut input = std::io::Cursor::new(big.clone());
+            let request = hook_request(AGY, None, env(vars), &mut input);
+            assert_eq!(request.is_some(), sends, "{vars:?}");
+            assert_eq!(input.position(), big.len() as u64, "{vars:?}");
+        }
+        // Its payload given as an argument: the input is not its
+        let mut input = std::io::Cursor::new(b"more".to_vec());
+        assert!(hook_request(AGY, Some("{}".into()), env(&in_qwen), &mut input).is_none());
+        assert_eq!(input.position(), 0);
+        // Another agent's hook: nothing read where it is not sent, and what it sends
+        let mut input = std::io::Cursor::new(b"{\"session_id\":\"c1\"}".to_vec());
+        assert!(hook_request("Stop", None, env(&in_qwen), &mut input).is_none());
+        assert!(hook_request("Stop", None, env(&[]), &mut input).is_none());
+        assert_eq!(input.position(), 0);
+        let (path, request) = hook_request("Stop", None, env(&hosted[..2]), &mut input).unwrap();
+        assert_eq!((path, request), (PathBuf::from("/tmp/x.sock"), json!({"op": "hook", "session": "s1", "event": "Stop", "payload": {"session_id": "c1"}})));
+    }
+
+    /// MCR-319 slice 4: until the rules that read them are there, an
+    /// Antigravity hook changes nothing of a session, whatever it says
+    #[test]
+    fn an_antigravity_hook_changes_nothing_yet() {
+        let dir = state_dir(None);
+        let h = Harness::open(&dir);
+        h.update(|s| {
+            s.sessions.insert("a".into(), Tracked { profile: "antigravity".into(), state: "unknown".into(), launched: 1, ..Tracked::default() });
+        });
+        let before = serde_json::to_value(lock(&h.store).sessions.get("a").unwrap()).unwrap();
+        for event in crate::agent_plugin::EVENTS {
+            let payload = served_payload(crate::agent_plugin::HOOK, &json!({"hookEventName": event, "conversationId": "0d9c8a52-6f0e-4d27-9c57-2a1b3c4d5e6f", "fullyIdle": true}), Some(2));
+            h.hook("a", crate::agent_plugin::HOOK, &payload);
+        }
+        assert_eq!(serde_json::to_value(lock(&h.store).sessions.get("a").unwrap()).unwrap(), before);
+    }
+
+    /// A service for a test of the plugin's question: for each answer one
+    /// connection in the order they come, the question read, the answer's
+    /// parts written with a pause before each. Gives the questions it was
+    /// asked, and for each connection whether the asker had closed it when
+    /// the last part was out (within three seconds)
+    fn hosted_service(path: &Path, answers: Vec<Vec<(u64, &'static str)>>) -> (std::thread::JoinHandle<()>, std::sync::mpsc::Receiver<String>, std::sync::mpsc::Receiver<bool>) {
+        let listener = Listener::bind(path).unwrap();
+        let (asked, requests) = std::sync::mpsc::channel::<String>();
+        let (closed, closures) = std::sync::mpsc::channel::<bool>();
+        let server = std::thread::spawn(move || {
+            let mut incoming = listener.incoming();
+            // Each connection is answered on its own, so a slow answer holds up no later one
+            let mut answering = Vec::new();
+            for answer in answers {
+                let mut stream = incoming.next().unwrap().unwrap();
+                let (asked, closed) = (asked.clone(), closed.clone());
+                answering.push(std::thread::spawn(move || {
+                    let mut line = String::new();
+                    BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                    asked.send(line).unwrap();
+                    let mut written = true;
+                    for (pause, part) in answer {
+                        std::thread::sleep(Duration::from_millis(pause));
+                        written = written && stream.write_all(part.as_bytes()).and_then(|_| stream.flush()).is_ok();
+                    }
+                    // The asker's end: a write that failed, or nothing more to read
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                    let gone = !written
+                        || match stream.read(&mut [0u8; 8]) {
+                            Ok(read) => read == 0,
+                            Err(e) => !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut),
+                        };
+                    let _ = closed.send(gone);
+                }));
+            }
+            for thread in answering {
+                thread.join().unwrap();
+            }
+        });
+        (server, requests, closures)
+    }
+
+    /// Review of the split slices 2-4, r1, 4: the plugin's hook reaches only a
+    /// service whose `hello` says it knows the plugin and hosts the caller.
+    /// An earlier service, which would take it for any agent's hook, and one
+    /// that says "not hosted", get the `hello` alone; every other agent's
+    /// hook is sent as before, with no `hello`
+    #[test]
+    fn the_plugins_hook_goes_only_to_a_service_that_knows_it() {
+        let dir = socket_test_dir("mcr-319-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("harness.sock");
+        let listener = Listener::bind(&path).unwrap();
+        let hello = ["{\"protocol\":9,\"plugin\":{\"hosted\":true}}\n", "{\"protocol\":9,\"pid\":1}\n", "{\"protocol\":9,\"plugin\":{\"hosted\":false}}\n", ""];
+        // Each connection: the lines it was sent, answered in turn (a `hello`
+        // with the case's answer, anything else with `{}`), until the sender closes
+        let (heard, lines) = std::sync::mpsc::channel::<Vec<Value>>();
+        let server = std::thread::spawn(move || {
+            for answer in hello.iter().copied().chain(std::iter::once("")) {
+                let mut stream = listener.incoming().next().unwrap().unwrap();
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut got = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    let reply = if request["op"] == "hello" { answer.to_string() } else { "{}\n".to_string() };
+                    got.push(request);
+                    if stream.write_all(reply.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+                heard.send(got).unwrap();
+            }
+        });
+        let hook = json!({"op": "hook", "session": "s", "event": crate::agent_plugin::HOOK, "payload": {"hookEventName": "Stop"}});
+        for (case, sent) in [("knows the plugin, hosted", true), ("an earlier service", false), ("not hosted", false), ("no answer", false)] {
+            send_hook(&path, crate::agent_plugin::HOOK, &hook, Duration::from_secs(2));
+            let got = lines.recv().unwrap();
+            assert_eq!(got[0], json!({"op": "hello", "plugin": true}), "{case}");
+            assert_eq!(got.get(1), sent.then_some(&hook), "{case}");
+            assert_eq!(got.len(), 1 + usize::from(sent), "{case}");
+        }
+        // Another agent's hook: the request alone, as ever
+        let other = json!({"op": "hook", "session": "s", "event": "Stop", "payload": {}});
+        send_hook(&path, "Stop", &other, Duration::from_secs(2));
+        assert_eq!(lines.recv().unwrap(), vec![other]);
+        server.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// MCR-319 slice 3: the question is one connection that is closed again,
+    /// and only `true` counts: no service, an earlier service's refusal, an
+    /// answer that is not JSON, or none in time is "not hosted"
+    #[test]
+    fn the_plugins_server_asks_the_service_once_and_takes_only_true() {
+        let dir = socket_test_dir("mcr-319-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("harness.sock");
+        let wait = Duration::from_millis(400);
+        assert!(!asks_hosted(&path, wait, false), "no service");
+        // An earlier service's `hello` (no `plugin` part), and the answer of the
+        // question this plugin once asked, are "not hosted" too
+        let answers = ["{\"protocol\":9,\"plugin\":{\"hosted\":true}}\n", "{\"plugin\":{\"hosted\":false}}\n", "{\"protocol\":9,\"pid\":1}\n", "{\"hosted\":true}\n", "{\"error\":\"Refused: only the Agent MCR app manages sessions\"}\n", "", "{\"plugin\":{\"hosted\":\"true\"}}\n", "not json\n"];
+        // A `true` whose line never ends is no answer, however the connection
+        // goes on or ends. Nor is one whose line ends past an answer's size
+        // (review r3, 8); space within that size is nothing
+        let long: &'static str = Box::leak(format!("{{\"plugin\":{{\"hosted\":true}}}}{}\n", " ".repeat(4300)).into_boxed_str());
+        let answers = answers.into_iter().chain(["{\"plugin\":{\"hosted\":true}}", "{\"plugin\":{\"hosted\":true}} ", long, "{\"plugin\":{\"hosted\":true}}   \n"]).collect::<Vec<_>>();
+        let (server, requests, _closures) = hosted_service(&path, answers.iter().map(|a| vec![(0, *a)]).collect());
+        let got: Vec<bool> = answers.iter().map(|_| asks_hosted(&path, wait, false)).collect();
+        assert_eq!(got, [true, false, false, false, false, false, false, false, false, false, false, true]);
+        for _ in &answers {
+            assert_eq!(serde_json::from_str::<Value>(&requests.recv().unwrap()).unwrap(), json!({"op": "hello", "plugin": true}));
+        }
+        server.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Review of MCR-319 slices 2-4, 4, and r2, 10 and 12: one limit for the
+    /// whole question, kept by the reading itself. A service that never
+    /// answers, and one whose `true` comes in parts that each arrive well
+    /// within the limit of the part before but together well after it, are
+    /// "not hosted"; the asker is told so at the limit, and the connection
+    /// is closed then, not held for what still comes. The margins are wide:
+    /// parts 300 ms apart against a limit of 500 ms, a whole answer after
+    /// 1.2 s, an asker that must be back within 1 s
+    #[test]
+    fn the_plugins_question_has_one_limit_for_the_whole_answer() {
+        let dir = socket_test_dir("mcr-319-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("harness.sock");
+        let wait = Duration::from_millis(500);
+        let slow = vec![(300, "{\"plugin\":{\"ho"), (300, "sted\""), (300, ":tr"), (300, "ue}}\n")];
+        let (server, _requests, closures) = hosted_service(&path, vec![vec![(2000, "{\"plugin\":{\"hosted\":true}}\n")], slow]);
+        for late in ["silent past the limit", "whole only after the limit"] {
+            let before = Instant::now();
+            assert!(!asks_hosted(&path, wait, false), "{late}");
+            assert!(before.elapsed() < Duration::from_millis(1000), "{late}: {:?}", before.elapsed());
+        }
+        server.join().unwrap();
+        assert_eq!(closures.try_iter().collect::<Vec<_>>(), [true, true], "each connection was closed at the limit");
+        std::fs::remove_dir_all(&dir).unwrap();
+        // In parts, but whole within a limit that is far off: an answer
+        std::fs::create_dir_all(&dir).unwrap();
+        let (server, _requests, _closures) = hosted_service(&path, vec![vec![(20, "{\"plugin\":{\"hos"), (20, "ted\":true}}\n")]]);
+        assert!(asks_hosted(&path, Duration::from_secs(10), false));
+        server.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Review of MCR-319 slices 2-4, 2: the socket the environment names is
+    /// where to ask, not an answer. An `agy` that inherited it and that no
+    /// session hosts gets the quiet server; a socket that is gone fails
+    /// nothing; and without a config folder there is nowhere to ask
+    #[test]
+    fn a_socket_in_the_environment_is_asked_like_any_other() {
+        let dir = socket_test_dir("mcr-319-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let named = dir.join("session.sock");
+        // Gone: quiet, after the time a restarting service is given. Only a
+        // lower bound: a loaded machine makes it longer, never shorter
+        let before = Instant::now();
+        assert_eq!(plugin_hosted(Some(named.clone()), None, Duration::from_millis(400)), None);
+        assert!(before.elapsed() >= Duration::from_millis(200), "{:?}", before.elapsed());
+        // No socket named: the default below the config folder, asked once and
+        // not waited for. With a limit of four seconds a retry would take
+        // nearly four; an unhosted start is back long before
+        let wait = Duration::from_secs(4);
+        let before = Instant::now();
+        assert_eq!(plugin_hosted(None, Some(&dir), wait), None, "no service there");
+        assert!(before.elapsed() < Duration::from_secs(2), "an unhosted start is not delayed: {:?}", before.elapsed());
+        // There, and it says no: quiet. It says yes: that socket
+        let (server, requests, _closures) = hosted_service(&named, vec![vec![(0, "{\"plugin\":{\"hosted\":false}}\n")], vec![(0, "{\"plugin\":{\"hosted\":true}}\n")]]);
+        assert_eq!(plugin_hosted(Some(named.clone()), Some(&dir), wait), None);
+        assert_eq!(plugin_hosted(Some(named.clone()), Some(&dir), wait), Some(named.clone()));
+        assert_eq!(requests.iter().take(2).count(), 2, "asked each time, on the socket the environment names");
+        server.join().unwrap();
+        let (server, _requests, _closures) = hosted_service(&socket(&dir), vec![vec![(0, "{\"plugin\":{\"hosted\":true}}\n")]]);
+        assert_eq!(plugin_hosted(None, Some(&dir), wait), Some(socket(&dir)));
+        server.join().unwrap();
+        // Neither a socket nor a config folder: quiet, nothing asked
+        assert_eq!(plugin_hosted(None, None, wait), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// MCR-129: an `mcr` bridge whose caller is unknown at connect is served

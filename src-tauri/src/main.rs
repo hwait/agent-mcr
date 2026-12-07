@@ -41,6 +41,7 @@ mod codex_sockets;
 mod bounded;
 mod agent_check;
 mod agent_install;
+mod agent_plugin;
 mod harness_preferences;
 mod opencode_local;
 mod profiles;
@@ -1262,6 +1263,18 @@ fn main() {
     }
     // The harness service, the supervisor's MCP bridge and the agents' hook reporter
     match std::env::args().nth(1).as_deref() {
+        // The Antigravity plugin's server line (MCR-319), in every `agy` on the
+        // machine: quiet where no session hosts it. The config folder is
+        // only named here, not made or secured, so a folder that cannot be
+        // written does not fail the server of an `agy` nobody hosts
+        Some("--harness-mcp") if std::env::args().nth(2).as_deref() == Some(agent_plugin::MCP_ARG) => {
+            let dir = config_dir_from(dirs::config_dir(), dirs::data_local_dir(), cfg!(windows));
+            if let Err(e) = harness::plugin_bridge(dir.as_deref()) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            return;
+        }
         Some(flag @ ("--harness" | "--supervise" | "--harness-mcp" | "--memory-mcp")) => {
             if flag == "--harness" {
                 runner::note_open_files("harness service");
