@@ -4506,12 +4506,10 @@ impl Harness {
                 let _ = rows;
             }
         }
-        let changed = self.perf.saved(bytes, serialised);
-        // `lastBytes` is the image the numbers were serialised in (MCR-293)
-        if let (Some(_), Some(len)) = (&store.numbers, store.run.image_len) {
-            self.perf.image(len);
-        }
-        Some(changed)
+        // `lastBytes` is the image the numbers were serialised in (MCR-293),
+        // kept with main's part under Perf's one lock (review 18637)
+        let image_len = store.numbers.as_ref().and(store.run.image_len);
+        Some(self.perf.saved(bytes, image_len, serialised))
     }
 
     /// A change of the store, written to its file unless its image is the
@@ -8631,8 +8629,19 @@ fn agent_tools() -> Value {
 
 const AGENT: Server = Server { info: agent_info, tools: agent_tools };
 
-/// Serve until idle. Refuses to start if another service answers on the socket.
-pub fn serve(dir: &Path) -> Result<(), String> {
+/// What `serve` holds once it has started: the owner lock of the state
+/// folder (MCR-293 D1), held for the life of the process, the socket it
+/// listens on and the store it opened.
+struct Started {
+    _owner: std::fs::File,
+    listener: Listener,
+    harness: Arc<Harness>,
+}
+
+/// `serve`'s first steps, up to the opened store; no thread is started and
+/// nothing is served. Its own function so that a test runs them as `serve`
+/// does (MCR-293 I8, review 18637).
+fn start(dir: &Path) -> Result<Started, String> {
     let path = socket(dir);
     ipc::private_dir(dir)?;
     // One owner of the state folder (MCR-293 D1), before the socket is
@@ -8659,6 +8668,14 @@ pub fn serve(dir: &Path) -> Result<(), String> {
         }
     }
     let harness = Arc::new(Harness::open(dir));
+    Ok(Started { _owner, listener, harness })
+}
+
+/// Serve until idle. Refuses to start if another service owns the state
+/// folder or answers on the socket.
+pub fn serve(dir: &Path) -> Result<(), String> {
+    // `_owner` is bound, not dropped: the lock is held until the process ends
+    let Started { _owner, listener, harness } = start(dir)?;
 
     let watching = harness.clone();
     std::thread::spawn(move || watching.watch_runner());

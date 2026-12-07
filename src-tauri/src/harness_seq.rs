@@ -1825,14 +1825,17 @@ mod tests {
     }
 
     /// I8: one owner. Run as a child process of the test binary by
-    /// `one_service_owns_a_state_folder`; does nothing otherwise.
+    /// `one_service_owns_a_state_folder`; does nothing otherwise. It takes
+    /// `serve`'s own first steps (`start`: the owner lock, the socket, the
+    /// store), so a `serve` that stops taking the lock fails the test
+    /// (review 18637).
     #[test]
     fn owner_child_process() {
         let Ok(d) = std::env::var("MCR_SEQ_OWNER_DIR") else { return };
         let d = PathBuf::from(d);
-        match own(&d) {
-            Ok(_lock) => {
-                let h = Harness::open(&d);
+        match super::super::start(&d) {
+            Ok(started) => {
+                let h = &started.harness;
                 h.update(|s| {
                     s.sessions.insert("o".into(), row("claude", "working"));
                 });
@@ -1844,10 +1847,12 @@ mod tests {
         }
     }
 
-    /// I8: two child processes run the ownership step and `open`; the
-    /// contender refuses and changes no file; it owns the folder once the
-    /// owner is killed. The folder is below `ipc::test_socket_dir`; the
-    /// children open no socket and reach no runner.
+    /// I8: two child processes run `serve`'s first steps (`start`); the
+    /// contender refuses at the owner lock, before the socket, and changes
+    /// no file; it owns the folder once the owner is killed (the owner's
+    /// socket is then stale and replaced). The folder and the children's
+    /// Unix sockets are below `ipc::test_socket_dir`; they serve nothing and
+    /// reach no runner.
     #[cfg(unix)]
     #[test]
     fn one_service_owns_a_state_folder() {
@@ -1878,7 +1883,9 @@ mod tests {
         let mut contender = child();
         let refused = read_until(&mut contender);
         let _ = contender.wait();
-        assert!(refused.starts_with("MCR-SEQ refused"), "{refused}");
+        // The owner lock refuses, not the socket check behind it: without
+        // the lock the contender would say "already listening"
+        assert_eq!(refused, "MCR-SEQ refused: Another harness service owns this state folder");
         assert_eq!(files(&d), before, "the contender changed no file");
         owner.kill().unwrap();
         let _ = owner.wait();
@@ -1975,19 +1982,28 @@ mod tests {
     /// old exited row and a row created in a run without numbers renumber.
     #[test]
     fn older_layouts_migrate_and_are_kept() {
-        let mut layout3 = json!({"schema": 3, "sessions": {
-            "x": {"profile": "claude", "state": "exited", "launched": 5, "launchConversation": "c0", "planning": true},
-            "y": {"profile": "claude", "state": "idle", "turnSeq": 4, "stateChangeSeq": 9, "completionSeq": 2, "promptSeq": 3, "turnAt": 1, "turnId": "t", "turnConversation": "c", "lastTurn": {}, "threadVerified": true},
-        }, "seq": 12, "seqEpoch": "abc"});
-        for (name, extra) in [("main", false), ("fdc56c0", true)] {
+        // A fresh fixture for each layout: main's shape, and `fdc56c0`'s with
+        // its private fields (review 18637: one fixture stripped for the
+        // first and reused left the second without them)
+        let layout3 = |extra: bool| {
+            let mut v = json!({"schema": 3, "sessions": {
+                "x": {"profile": "claude", "state": "exited", "launched": 5, "launchConversation": "c0", "planning": true},
+                "y": {"profile": "claude", "state": "idle", "turnSeq": 4, "stateChangeSeq": 9, "completionSeq": 2, "promptSeq": 3, "turnAt": 1, "turnId": "t", "turnConversation": "c", "lastTurn": {}, "threadVerified": true},
+            }, "seq": 12, "seqEpoch": "abc"});
             if !extra {
                 for f in ["turnSeq", "stateChangeSeq", "completionSeq", "promptSeq", "turnAt", "turnId", "turnConversation", "lastTurn", "threadVerified"] {
-                    layout3["sessions"]["y"].as_object_mut().unwrap().remove(f);
+                    v["sessions"]["y"].as_object_mut().unwrap().remove(f);
                 }
-                layout3.as_object_mut().unwrap().remove("seq");
-                layout3.as_object_mut().unwrap().remove("seqEpoch");
+                v.as_object_mut().unwrap().remove("seq");
+                v.as_object_mut().unwrap().remove("seqEpoch");
             }
-            let bytes = layout3.to_string();
+            v
+        };
+        for (name, extra) in [("main", false), ("fdc56c0", true)] {
+            let bytes = layout3(extra).to_string();
+            // Each shape is the one named: `fdc56c0`'s carries all its fields
+            let private = ["\"seq\":12", "\"seqEpoch\"", "\"turnSeq\"", "\"stateChangeSeq\"", "\"completionSeq\"", "\"promptSeq\"", "\"turnAt\"", "\"turnId\"", "\"turnConversation\"", "\"lastTurn\"", "\"threadVerified\""];
+            assert!(private.iter().all(|f| bytes.contains(f) == extra), "{name}: {bytes}");
             let d = dir();
             std::fs::write(d.join(STATE_FILE), &bytes).unwrap();
             std::fs::write(d.join("harness-seq.json"), b"untouched").unwrap();
