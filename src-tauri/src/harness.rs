@@ -14192,7 +14192,7 @@ mod tests {
     #[test]
     fn untracked_agents_get_notices_only_at_their_input_box() {
         // Screens of Antigravity CLI 1.5.9
-        let prompt = "> Accept-edits mode: file edits auto-approved (shift+tab to cycle)\n? for shortcuts  accept-edits · Gemini";
+        let prompt = "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n? for shortcuts  auto · Gemini";
         let trust = "Do you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit\n  ↑/↓ Navigate · enter Confirm";
         let busy = "> \nesc to cancel  plan · Gemini";
         let agy = adapter("antigravity");
@@ -14226,7 +14226,7 @@ mod tests {
     #[test]
     fn antigravity_prompt_markers_are_looked_for_anywhere_on_the_screen() {
         let agy = adapter("antigravity");
-        let status = "? for shortcuts  accept-edits · Gemini";
+        let status = "? for shortcuts  auto · Gemini";
         // Printed while a turn runs, or over a menu it knows: not taken for the input box
         assert!(!agy.at_prompt("The footer reads ? for shortcuts when idle\n> \nesc to cancel  plan · Gemini"));
         assert!(!agy.at_prompt("The footer reads ? for shortcuts when idle\n> Yes, I trust this folder\n  ↑/↓ Navigate · enter Confirm"));

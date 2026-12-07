@@ -35,6 +35,7 @@
 ### Antigravity
 
 - When `agy` is not installed, starting an Antigravity session no longer ends in "command not found". Agent MCR shows the install panel instead: `brew install --cask antigravity-cli`, which Install for me runs in a terminal you watch, Google's installer to copy, and a link to Google's install guide. An `agy` installed in `~/.local/bin` that your PATH misses gets the PATH line to add. On Windows the installer is offered to copy only.
+- Antigravity sessions start in `agy`'s `auto` mode, which is also `agy`'s own default: file edits and the commands `agy` judges safe run without asking, and other commands still ask. Before, they started in `accept-edits`, which asked before every shell command.
 
 ### Qwen Code
 
