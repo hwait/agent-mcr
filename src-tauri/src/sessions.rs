@@ -1767,9 +1767,8 @@ fn transcript_identity(_file: &File, meta: &fs::Metadata) -> String {
 /// file-name tunneling gives a file renamed over a recently replaced name the
 /// old file's creation time.
 #[cfg(windows)]
-fn transcript_identity(file: &File, _meta: &fs::Metadata) -> String {
+fn transcript_identity(file: &File, meta: &fs::Metadata) -> String {
     use std::os::windows::io::AsRawHandle;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the handle stays open for the life of `file`, and `info` is a
@@ -1778,11 +1777,11 @@ fn transcript_identity(file: &File, _meta: &fs::Metadata) -> String {
         let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
         return format!("{}:{}", info.dwVolumeSerialNumber, index);
     }
-    // The call failed: we cannot tell this file from the one read before. An
-    // identity no read has had before makes it count as replaced, so it is
-    // read again in full rather than ever taken for unchanged.
-    static UNKNOWN: AtomicU64 = AtomicU64::new(0);
-    format!("unknown:{}", UNKNOWN.fetch_add(1, Ordering::Relaxed))
+    // Not expected on an open local handle. If the file id cannot be read,
+    // the creation time is used as before, with its tunneling limit: a stable
+    // value, so a restored checkpoint and a read across slices compare as
+    // they did before MCR-392 (review 18666).
+    format!("{:?}", meta.created().ok())
 }
 pub fn events_before(path: &Path, provider: &str, before: u64) -> Result<Vec<Event>, String> {
     if fs::symlink_metadata(path)
@@ -2760,14 +2759,21 @@ mod tests {
             let meta = file.metadata().unwrap();
             (transcript_identity(&file, &meta), meta.len(), meta.modified().unwrap())
         };
+        // `serial:index`, not the creation-time fallback, so a failed lookup
+        // cannot pass the `assert_ne!` below
+        let file_id = |id: &str| {
+            let parts: Vec<&str> = id.split(':').collect();
+            parts.len() == 2 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        };
         make(&path, "alpha\n");
         let first = identity(&path);
+        assert!(file_id(&first.0), "{}", first.0);
         assert_eq!(identity(&path), first, "the same file");
-        assert!(!first.0.starts_with("unknown:"), "{}", first.0);
         let replacement = dir.join("t.new");
         make(&replacement, "bravo\n");
         fs::rename(&replacement, &path).unwrap();
         let second = identity(&path);
+        assert!(file_id(&second.0), "{}", second.0);
         assert_eq!((second.1, second.2), (first.1, first.2), "same length and time");
         assert_ne!(second.0, first.0);
         fs::remove_dir_all(dir).unwrap();
