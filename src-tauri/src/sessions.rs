@@ -1,6 +1,12 @@
 //! Local transcript index. No credential/config files, symlinks, or transcript writes.
 use crate::session_db::Database;
 use crate::transcripts::{qwen_chat_id, qwen_person, Records};
+/// OpenCode's sessions (`sessions/opencode.rs`). Included, not a file
+/// module: the examples take this file by `#[path]`, where a child module's
+/// file would be looked for elsewhere
+pub mod opencode {
+    include!("sessions/opencode.rs");
+}
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -1637,13 +1643,22 @@ impl Index {
             }
             paths.push(path);
         }
+        // OpenCode keeps its sessions in its own database, not in files
+        // (`opencode`): its sessions are read after the transcripts, in the
+        // same read budget, and kept or pruned by the same rule
+        // Its errors keep its own sessions only: the transcripts are pruned
+        // by theirs
+        let mut store_errors = Vec::new();
+        self.scan_opencode(home, began, &mut paths, &mut store_errors, &mut pending_files, &mut skipped);
         let present: std::collections::HashSet<_> = paths.iter().cloned().collect();
         // A failed directory enumeration must not purge previously indexed history.
-        if errors.is_empty() {
+        let (walked_ok, store_ok) = (errors.is_empty(), store_errors.is_empty());
+        errors.append(&mut store_errors);
+        {
             let deleted: Vec<_> = self
                 .files
                 .keys()
-                .filter(|p| !present.contains(*p))
+                .filter(|p| !present.contains(*p) && if opencode::is_key(p) { store_ok } else { walked_ok })
                 .cloned()
                 .collect();
             for path in deleted {
@@ -1675,6 +1690,58 @@ impl Index {
         let complete = errors.is_empty() && pending_files == 0 && !skipped && !self.files.values().any(|i| i.dirty);
         self.walked = complete.then(|| Walked { at: began, wall: began_wall, home: home.to_path_buf(), scanned: paths.len() });
         self.summarise(home, workspace, keep, errors, paths.len(), pending_files, bytes_read)
+    }
+
+    /// OpenCode's sessions (`opencode`): each one the store lists is added to
+    /// `paths` by its key, so it is not pruned; one whose turn the read
+    /// budget did not reach is pending, as a transcript's. A store that is
+    /// not there has no sessions; one that is there and cannot be read is an
+    /// error, which keeps every session indexed before (MCR-370)
+    fn scan_opencode(&mut self, home: &Path, began: Instant, paths: &mut Vec<PathBuf>, errors: &mut Vec<String>, pending_files: &mut usize, skipped: &mut bool) {
+        // Its lookup is a root's, which the counters leave out
+        let store = opencode::store_path(home);
+        match fs::symlink_metadata(&store) {
+            Ok(m) if m.file_type().is_symlink() => return errors.push(format!("{} is a symlink; skipped", store.display())),
+            Ok(m) if !m.is_file() => return errors.push(format!("{} is not a file; skipped", store.display())),
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return,
+            Err(e) => return errors.push(format!("{}: {e}", store.display())),
+        }
+        // Read-only: the index never writes OpenCode's store
+        let mut db = match Database::open(&store, true, false) {
+            Ok(db) => db,
+            Err(e) => return errors.push(format!("{}: {e}", store.display())),
+        };
+        self.counters.opens += 1;
+        let rows = match opencode::list(&mut db) {
+            Ok(rows) => rows,
+            Err(e) => return errors.push(format!("{}: {e}", store.display())),
+        };
+        for row in rows {
+            let key = opencode::key(&store, &row.id);
+            let item = self.files.entry(key.clone()).or_insert_with(|| Indexed::opencode(&key, &row.id));
+            if began.elapsed() < Duration::from_millis(750) {
+                match item.read_opencode(&key, &mut db, &row, self.database.as_mut(), &mut self.counters.reloads) {
+                    Ok(true) => item.dirty = true,
+                    Ok(false) => {}
+                    Err(e) => errors.push(format!("{}: {e}", key.display())),
+                }
+                if item.dirty {
+                    match self.checkpoint(&key) {
+                        Ok(()) if self.database.is_some() => self.counters.checkpoints += 1,
+                        Ok(()) => {}
+                        Err(e) => errors.push(format!("Persist {}: {e}", key.display())),
+                    }
+                }
+            } else {
+                *skipped = true;
+            }
+            let item = &self.files[&key];
+            if item.parser_version != PARSER_VERSION || !item.caught_up || item.identity != row.fingerprint {
+                *pending_files += 1;
+            }
+            paths.push(key);
+        }
     }
 
     /// The snapshot of what the index holds, `keep`'s sessions only, for a
@@ -1784,6 +1851,10 @@ fn transcript_identity(file: &File, meta: &fs::Metadata) -> String {
     format!("{:?}", meta.created().ok())
 }
 pub fn events_before(path: &Path, provider: &str, before: u64) -> Result<Vec<Event>, String> {
+    // An OpenCode session's events are in the index's own database only
+    if provider == opencode::PROVIDER || opencode::is_key(path) {
+        return Err("This session's earlier events are not in the index".into());
+    }
     if fs::symlink_metadata(path)
         .map_err(|e| e.to_string())?
         .file_type()

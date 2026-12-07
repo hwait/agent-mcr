@@ -41,11 +41,95 @@ impl Adapter for OpenCode {
     fn takes_mcp(&self) -> bool {
         true
     }
+    /// The plugin that tells the harness which conversation the session
+    /// started (`PLUGIN`), written before every launch like Claude's hooks
+    fn files(&self, exe: &str, _supervisor: bool, _memory: bool) -> Vec<(String, String)> {
+        vec![
+            (PLUGIN.into(), plugin(exe)),
+            (format!("{PLUGIN_DIR}/package.json"), PACKAGE.into()),
+        ]
+    }
+    /// The plugin's file, as `Launch::settings`: `config` names its folder
+    fn file_names(&self, _supervisor: bool, _memory: bool) -> (&'static str, &'static str) {
+        (PLUGIN, "")
+    }
+    /// OpenCode sets it for the commands its shell tool runs: an `opencode`
+    /// such a command starts inherits the config, plugin and all, and its
+    /// conversation is not the session's
+    fn nested_marker(&self) -> Option<&'static str> {
+        Some(NESTED)
+    }
+    fn conversation_hook(&self) -> Option<&'static str> {
+        Some(crate::agents::OPENCODE_HOOK)
+    }
+}
+
+/// What OpenCode (2.4.5) sets for the commands its shell tool runs
+const NESTED: &str = "OPENCODE_SESSION_ID";
+
+/// The plugin's folder under the config dir: OpenCode loads a local plugin
+/// from a folder, never from a single file
+const PLUGIN_DIR: &str = "opencode-plugin";
+const PLUGIN: &str = "opencode-plugin/index.js";
+const PACKAGE: &str = "{ \"name\": \"agent-mcr\", \"private\": true, \"type\": \"module\", \"main\": \"index.js\" }\n";
+
+/// A server plugin of OpenCode's (2.4.5, checked live on 7 Dec 2026): when
+/// the session's private server creates a conversation that is not another
+/// one's child (a subagent's), it runs `--harness-hook opencode-session`
+/// with that conversation's id. The server answers requests before its
+/// plugins are active, so a conversation made at once (a launch with
+/// `--prompt`) can come before the subscription: once subscribed, the plugin
+/// also reports the newest one this server process made before. Never an
+/// older one: the service would mark it as not the session's. The service
+/// believes the hook for which session it is by its process alone, takes the
+/// id only when it dates itself after the launch (MCR-179), and nothing else
+/// changes. A failure of the hook never reaches OpenCode
+fn plugin(exe: &str) -> String {
+    let exe = serde_json::to_string(exe).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r#"// Written by Agent MCR before each launch of an OpenCode session; changes are replaced.
+import {{ spawn }} from "node:child_process";
+const EXE = {exe};
+const HOOK = {hook};
+export default {{
+  id: "agent-mcr",
+  async setup(ctx) {{
+    if (!process.env.AGENT_MCR_SESSION) return;
+    const told = new Set();
+    const tell = (id) => {{
+      if (typeof id !== "string" || told.has(id)) return;
+      told.add(id);
+      try {{
+        spawn(EXE, ["--harness-hook", HOOK, JSON.stringify({{ session_id: id }})], {{ stdio: "ignore", windowsHide: true }}).on("error", () => {{}});
+      }} catch {{}}
+    }};
+    const stop = new AbortController();
+    const events = ctx.event.subscribe({{ types: ["session.created"], signal: stop.signal }});
+    (async () => {{
+      for await (const event of events) {{
+        const data = event && event.data;
+        if (data && !data.parentID) tell(data.sessionID);
+      }}
+    }})().catch(() => {{}});
+    (async () => {{
+      const listed = await ctx.session.list({{}});
+      const since = performance.timeOrigin;
+      const ours = ((listed && listed.data) || []).filter((s) => s && !s.parentID && s.time && s.time.created >= since);
+      ours.sort((a, b) => b.time.created - a.time.created);
+      if (ours.length) tell(ours[0].id);
+    }})().catch(() => {{}});
+    return () => stop.abort();
+  }},
+}};
+"#,
+        hook = serde_json::to_string(crate::agents::OPENCODE_HOOK).unwrap_or_default(),
+    )
 }
 
 /// The `mcr` server (and `mcr-memory` while memory is on), started by the
 /// private server below the session, so `peer.rs` finds the session in its
-/// ancestry; and the local model server when it is given to OpenCode.
+/// ancestry; the plugin's folder (`plugin`); and the local model server
+/// when it is given to OpenCode.
 ///
 /// Never the `supervisor` server: `terminal_write` is only for a Supervisor
 /// whose agent asks the operator at each call (MCR-76). An OpenCode
@@ -61,6 +145,10 @@ pub fn config(l: &super::super::Launch) -> Value {
     // OpenCode 2.x keeps its servers under `mcp.servers` (what its own
     // `opencode mcp add` writes; the flat 1.x form is migrated into it)
     let mut c = json!({ "$schema": "https://opencode.ai/config.json", "mcp": { "servers": mcp } });
+    // The plugin's folder (`files`); a plugin is loaded from a folder
+    if let Some(dir) = std::path::Path::new(l.settings).parent().filter(|_| !l.settings.is_empty()) {
+        c["plugins"] = json!([dir.display().to_string()]);
+    }
     if let Some(m) = l.local_model.filter(|m| m.agents.iter().any(|a| a == "opencode")) {
         let models: serde_json::Map<String, Value> = m.models.iter().map(|id| (id.clone(), json!({ "name": id }))).collect();
         c["provider"] = json!({ PROVIDER: { "npm": "@ai-sdk/openai-compatible", "name": m.name.trim(), "options": { "baseURL": m.base_url }, "models": models } });
@@ -116,6 +204,30 @@ mod tests {
         let off = local(false);
         let c = config(&Launch { profile: "opencode", exe: "/x", local_model: Some(&off), ..Default::default() });
         assert!(c.get("provider").is_none() && c.get("model").is_none());
+    }
+
+    #[test]
+    fn the_plugin_is_written_for_each_launch_and_named_by_its_folder() {
+        let exe = "/Apps/Agent \"MCR\".app/agent-mcr";
+        let files = OpenCode.files(exe, false, true);
+        assert_eq!(files.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), [PLUGIN, "opencode-plugin/package.json"]);
+        assert_eq!(OpenCode.file_names(false, true), (PLUGIN, ""));
+        let js = &files[0].1;
+        // The program and the event as JSON strings, never as raw text in the code
+        assert!(js.contains(&format!("const EXE = {};", serde_json::to_string(exe).unwrap())), "{js}");
+        assert!(js.contains("const HOOK = \"opencode-session\";"), "{js}");
+        assert!(js.contains("\"--harness-hook\", HOOK") && js.contains("session.created") && js.contains("data.parentID"), "{js}");
+        // What came before the subscription: only this process's own, the newest
+        assert!(js.contains("ctx.session.list") && js.contains("performance.timeOrigin") && js.contains("!s.parentID"), "{js}");
+        assert!(js.contains("process.env.AGENT_MCR_SESSION"), "{js}");
+        let package: Value = serde_json::from_str(&files[1].1).unwrap();
+        assert_eq!(package["main"], "index.js");
+        // The config names the plugin's folder: OpenCode skips a single file
+        let l = Launch { profile: "opencode", exe, settings: "/cfg dir/opencode-plugin/index.js", ..Default::default() };
+        assert_eq!(config(&l)["plugins"], json!(["/cfg dir/opencode-plugin"]));
+        assert!(config(&Launch { profile: "opencode", exe, ..Default::default() }).get("plugins").is_none());
+        assert_eq!(OpenCode.nested_marker(), Some("OPENCODE_SESSION_ID"));
+        assert_eq!(OpenCode.conversation_hook(), Some(crate::agents::OPENCODE_HOOK));
     }
 
     #[test]

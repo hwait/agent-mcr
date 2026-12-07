@@ -88,6 +88,29 @@ describe('Session usage pane', () => {
     expect(rows).toEqual(['read_file12879 KB', 'skill10 B']);
   });
 
+  it('reads an OpenCode session from its database: figures, tools, no window and no cost', async () => {
+    const opencode = {
+      provider: 'opencode', id: 'ses_dad6d8579ffegCfNJF1f66m2SO', usageKnown: true,
+      usage: { input: 31_628, cached: 20_608, cacheWrite: 0, output: 546, reasoning: 34 },
+      models: { 'big-pickle': { input: 31_628, cached: 20_608, cacheWrite: 0, output: 546, reasoning: 34 } },
+      tools: { read: 3, shell: 2 },
+      context: { now: 20_289, first: 11_339, peak: 20_289, window: 0, compactions: 1, toolBytes: { read: 4096, shell: 30 }, skills: {} },
+    } as unknown as Session;
+    vi.mocked(sessionApi.stats).mockResolvedValue(opencode);
+    await act(async () => root.render(<SessionStats session={hosted('opencode', 'ses_dad6d8579ffegCfNJF1f66m2SO')} active/>)); await flush();
+    expect(sessionApi.stats).toHaveBeenCalledWith('opencode', 'ses_dad6d8579ffegCfNJF1f66m2SO');
+    const text = host.textContent ?? '';
+    expect(text).not.toContain('Usage is not read for OpenCode');
+    // OpenCode records no context limit: the size, without a share of one
+    expect(host.querySelector('.hs-stats-big')?.textContent).toBe('20.3K tokens now');
+    expect(text).toContain('from cache20.6K · 65%');
+    expect(text).toContain('reasoning34');
+    expect(text).not.toContain('Estimated cost');
+    expect(text).toContain("From OpenCode's session database, as of the last reply.");
+    const rows = [...host.querySelectorAll('section:nth-of-type(3) li')].map(li => li.textContent);
+    expect(rows).toEqual(['read34 KB', 'shell230 B']);
+  });
+
   it('says why there is nothing to show', async () => {
     vi.mocked(sessionApi.stats).mockRejectedValue('Enable session access first');
     await act(async () => root.render(<SessionStats session={hosted('codex', 't1')} active/>)); await flush();
@@ -98,6 +121,12 @@ describe('Session usage pane', () => {
     expect(host.textContent).toContain('A shell has no usage');
     await act(async () => root.render(<SessionStats session={hosted('antigravity', null)} active/>)); await flush();
     expect(host.textContent).toContain('Usage is not read for Antigravity sessions yet.');
+    // An OpenCode session is read once its plugin named the conversation
+    await act(async () => root.render(<SessionStats session={hosted('opencode', null)} active/>)); await flush();
+    expect(host.textContent).toContain('No conversation yet');
+    vi.mocked(sessionApi.stats).mockRejectedValue('Enable session access first');
+    await act(async () => root.render(<SessionStats session={hosted('opencode', 'ses_dad6d8579ffegCfNJF1f66m2SO')} active/>)); await flush();
+    expect(host.textContent).toContain("Usage is read from OpenCode's session database.");
   });
 
   it('shows estimated cost, single model, session metadata, and expands past 14 tools', async () => {
