@@ -12,6 +12,11 @@ export interface Profile {
 export interface HarnessPreferences { profiles: Profile[]; enabledProfiles: string[]; supervisorProfile: string | null }
 export const HARNESS_PREFERENCES_CHANGED = 'harness-preferences-changed';
 /**
+ * The local OpenAI-compatible model server new OpenCode sessions get as the provider `mcr-local`
+ * (`opencode_local.rs`). Keyless: there is no key field, and a URL with credentials is refused.
+ */
+export interface OpenCodeLocalModel { enabled: boolean; name: string; baseUrl: string; models: string[]; defaultModel: string | null }
+/**
  * The runner restart resumed sessions under new ids (MCR-271): a window event whose `detail` is
  * the map old id → new id, sent by Settings (`BackgroundPanel`) for Live, which moves its panes,
  * selection and Back/Forward places to the new ids.
@@ -636,6 +641,11 @@ export const harnessApi = {
     window.dispatchEvent(new Event(HARNESS_PREFERENCES_CHANGED));
     return result;
   },
+  /** The local model server for new OpenCode sessions; null when none is set */
+  opencodeLocal: async () => (await invoke<{ localModel: OpenCodeLocalModel | null }>('harness_opencode_local', {})).localModel,
+  /** Saves it (validated by the service), or takes it away with null */
+  saveOpencodeLocal: async (localModel: OpenCodeLocalModel | null) =>
+    (await invoke<{ localModel: OpenCodeLocalModel | null }>('harness_opencode_local', localModel ? { localModel } : { clear: true })).localModel,
   /** The background processes and the person's decision about them; starts nothing */
   background: () => invoke<Background>('harness_background'),
   /** Asks in a native dialog; resolves to whether they are allowed now */
