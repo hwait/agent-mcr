@@ -608,6 +608,73 @@ mod tests {
         }
         (i, root, db)
     }
+    /// A change a query sees ends the cursors of the pages before it
+    /// (MCR-332 review 18324, 2).
+    #[test]
+    fn an_append_ends_the_cursor() {
+        let (mut i, root, _) = fixture();
+        let transcript = root.join("home/.claude/projects/demo/b.jsonl");
+        let more = |text: &str| {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new().append(true).open(&transcript).unwrap();
+            writeln!(f, "{}", json!({"type":"user","timestamp":"2026-01-01T00:03:00Z","sessionId":"b","cwd":"/work/other","message":{"content":text}})).unwrap();
+        };
+        let page = |i: &mut Index, cursor: Option<&str>| {
+            let mut args = json!({"limit":1});
+            if let Some(c) = cursor {
+                args["cursor"] = json!(c);
+            }
+            query(i, &grant(), "find_sessions", args)
+        };
+        more("first");
+        i.scan(&root.join("home"), None);
+        let first = page(&mut i, None).unwrap();
+        let cursor = first["data"]["nextCursor"].as_str().unwrap().to_string();
+        // Nothing changed: the cursor still holds
+        i.scan(&root.join("home"), None);
+        assert!(page(&mut i, Some(&cursor)).is_ok());
+        let before = i.summary_of("claude", "b").unwrap().event_count;
+        more("second");
+        i.scan(&root.join("home"), None);
+        assert_eq!(i.summary_of("claude", "b").unwrap().event_count, before + 1, "the append is shown");
+        let refused = page(&mut i, Some(&cursor)).unwrap_err();
+        assert!(refused.contains("Cursor expired"), "{refused}");
+        // Windows does not remove a database file that is still open
+        drop(i);
+        fs::remove_dir_all(root).unwrap();
+    }
+    /// A transcript replaced while SQLite refuses its save: the old history
+    /// may be paged until then, but once the save replaces it, a cursor over
+    /// the old history no longer holds (MCR-332 review 18435, 2).
+    #[test]
+    fn a_replaced_history_ends_the_cursor_after_a_failed_save() {
+        let (mut i, root, db) = fixture();
+        let home = root.join("home");
+        let transcript = home.join(".claude/projects/demo/b.jsonl");
+        let mut other = crate::session_db::Database::open(&db, false, false).unwrap();
+        other.batch("CREATE TRIGGER no_insert BEFORE INSERT ON files BEGIN SELECT RAISE(ABORT,'rejected'); END;
+            CREATE TRIGGER no_update BEFORE UPDATE ON files BEGIN SELECT RAISE(ABORT,'rejected'); END;").unwrap();
+        let rows = [
+            json!({"type":"user","timestamp":"2026-01-01T00:05:00Z","sessionId":"b","cwd":"/work/other","message":{"content":"replaced one"}}),
+            json!({"type":"user","timestamp":"2026-01-01T00:05:01Z","sessionId":"b","cwd":"/work/other","message":{"content":"replaced two"}}),
+        ];
+        let replacement = transcript.with_extension("new");
+        fs::write(&replacement, rows.iter().map(|v| format!("{v}\n")).collect::<String>()).unwrap();
+        fs::rename(&replacement, &transcript).unwrap();
+        let refused = i.scan(&home, None);
+        assert!(refused.errors.iter().any(|e| e.contains("rejected")), "{:?}", refused.errors);
+        let page = query(&mut i, &grant(), "get_session", json!({"session":"claude:b","limit":1})).unwrap();
+        let cursor = page["data"]["nextCursor"].as_str().unwrap().to_string();
+        other.batch("DROP TRIGGER no_insert; DROP TRIGGER no_update;").unwrap();
+        drop(other);
+        let saved = i.scan(&home, None);
+        assert!(saved.errors.is_empty(), "{:?}", saved.errors);
+        let refused = query(&mut i, &grant(), "get_session", json!({"session":"claude:b","limit":1,"cursor":cursor})).unwrap_err();
+        assert!(refused.contains("Cursor expired"), "{refused}");
+        // Windows does not remove a database file that is still open
+        drop(i);
+        fs::remove_dir_all(root).unwrap();
+    }
     fn call(id: &str, at: &str) -> Value {
         json!({"type":"response_item","timestamp":at,"payload":{"type":"function_call","call_id":id,"name":"exec_command","arguments":"{\"cmd\":\"cargo test\"}"}})
     }

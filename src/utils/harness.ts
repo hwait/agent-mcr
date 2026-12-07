@@ -4,7 +4,11 @@ import { Channel, invoke } from '@tauri-apps/api/core';
 import type { Platform } from './platform';
 
 /** A launch profile held by the backend; the webview can only pick one by id. */
-export interface Profile { id: string; label: string; command: string; optional: boolean; canSupervise: boolean; taskTracking: boolean }
+export interface Profile {
+  id: string; label: string; command: string; optional: boolean; canSupervise: boolean; taskTracking: boolean;
+  /** A session of it that the person starts by hand starts in plan mode unless they say otherwise (MCR-318) */
+  planFirst?: boolean;
+}
 export interface HarnessPreferences { profiles: Profile[]; enabledProfiles: string[]; supervisorProfile: string | null }
 export const HARNESS_PREFERENCES_CHANGED = 'harness-preferences-changed';
 /**
@@ -20,13 +24,17 @@ export interface Attention { kind: 'permission' | 'assessment' | 'notification';
   /** Read from the terminal by the harness, not reported by the agent */
   guess?: boolean;
   /** A notice or a task the harness typed was not taken in the wait time (MCR-292) */
-  untaken?: 'notice' | 'task' }
+  untaken?: 'notice' | 'task';
+  /** The prompt is the plan dialog (MCR-318): the session's plan report is the one to answer */
+  plan?: boolean }
 /** What the harness service knows about a session (`harness::Tracked`). */
 export interface Tracked {
   name: string; profile: string; state: 'starting' | 'working' | 'idle' | 'waiting' | 'unknown' | 'exited';
   since: number; precise: boolean; agentSession: string | null;
   /** The agent profile it was launched with (MCR-126); absent for a bare launch */
   agentProfile?: { id: string } | null;
+  /** It started in plan mode, or last reported that mode (MCR-318); absent when not */
+  planning?: boolean;
   /** The agent has reported through a hook: with `precise`, the state is the hooks' word */
   hooked?: boolean; attention: Attention | null; lastMessage: string | null;
   /** When its last turn ended with `lastMessage` */
@@ -247,7 +255,12 @@ export interface ExecutorLine { session: string; name: string; state: string; ne
 export interface Report {
   id: string; session: string; name: string; cwd: string; text: string; created: number;
   /** `status` notifies nobody and marks nothing; the board holds the latest one of each session */
-  kind: 'needs_human' | 'done' | 'status';
+  /** `plan`: the plan a session asked the person to approve, recorded by the harness from the agent's hook; the board holds each session's latest */
+  kind: 'needs_human' | 'done' | 'status' | 'plan';
+  /** A plan: when the agent said it went through, which is the person's approval in the terminal */
+  approved?: number;
+  /** A plan: its session stands at the plan dialog with this plan, as the board said with the row */
+  asked?: boolean;
   /** The session it worked for when it reported (id) */
   supervisor?: string;
   /** On a status report of a supervising session */
@@ -651,7 +664,8 @@ export const harnessApi = {
   /** The app's banner hold as it is now (MCR-180, utils/bannerHold.ts) */
   banner: () => invoke<{ at: number; held: boolean; session: string | null }>('harness_banner'),
   /** `supervisor`: the session the new one works for, as its executor */
-  spawn: (profile: string, cwd: string, cols: number, rows: number, resume?: string, supervisor?: string) => invoke<Hosted>('harness_spawn', { profile, cwd, cols, rows, resume, supervisor: supervisor ?? null }),
+  /** `plan`: start in plan mode or not, where the agent can; left out, the service decides (MCR-318) */
+  spawn: (profile: string, cwd: string, cols: number, rows: number, resume?: string, supervisor?: string, plan?: boolean) => invoke<Hosted>('harness_spawn', { profile, cwd, cols, rows, resume, supervisor: supervisor ?? null, ...(plan === undefined ? {} : { plan }) }),
   /** Connect a session to a supervising one (asked in a native dialog; null when the person said no), or detach it */
   bind: (id: string, supervisor: string | null) => invoke<Hosted | null>('harness_bind', { id, supervisor }),
   /** The hosted supervisor session: the running one, or a new one */

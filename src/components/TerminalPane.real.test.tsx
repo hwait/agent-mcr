@@ -98,7 +98,8 @@ describe('Enter in a visible terminal with no attached input stream', () => {
     });
     await act(async () => { attached(17); });
     expect(harnessApi.input).not.toHaveBeenCalled();
-    expect(host.querySelector('[role="status"]')?.textContent).toContain('Terminal input was dropped');
+    // The Enter that ended the lost keys says it was not sent (MCR-354)
+    expect(host.querySelector('[role="status"]')?.textContent).toBe('Keys were dropped, so that Enter was not sent. Check the prompt, then press Enter again.');
     await act(async () => { last().input('\r', true); });
     expect(harnessApi.input).toHaveBeenCalledExactlyOnceWith(17, '\r');
     expect(host.querySelector('[role="status"]')).toBeNull();

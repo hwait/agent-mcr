@@ -961,7 +961,7 @@ impl Runner {
     fn attach(&self, id: &str, since: Option<u64>, mut stream: Stream) -> std::io::Result<()> {
         let session = match self.get(id) {
             Ok(s) => s,
-            Err(e) => return writeln!(stream, "{}", json!({ "error": e })),
+            Err(e) => return ipc::write_line(&mut stream, &json!({ "error": e })),
         };
         let (tx, rx) = sync_channel::<Arc<[u8]>>(VIEW_QUEUE);
         let (view, from, scrollback): (u64, u64, Vec<u8>) = {
@@ -978,7 +978,7 @@ impl Runner {
         let _leave = Leave { session: &session, view };
         // `replay`: the bytes written next, before any live output (MCR-155); an
         // optional field, taken under the same lock as `from`, PROTOCOL unchanged
-        writeln!(stream, "{}", json!({"ok": true, "from": from, "replay": scrollback.len()}))?;
+        ipc::write_line(&mut stream, &json!({"ok": true, "from": from, "replay": scrollback.len()}))?;
         stream.write_all(&scrollback)?;
 
         let mut input = stream.try_clone()?;
@@ -1019,10 +1019,10 @@ impl Runner {
     fn snapshot(&self, id: &str, mut stream: Stream) -> std::io::Result<()> {
         let session = match self.get(id) {
             Ok(s) => s,
-            Err(e) => return writeln!(stream, "{}", json!({ "error": e })),
+            Err(e) => return ipc::write_line(&mut stream, &json!({ "error": e })),
         };
         let bytes: Vec<u8> = lock(&session.output).ring.iter().copied().collect();
-        writeln!(stream, "{}", json!({"ok": true, "len": bytes.len()}))?;
+        ipc::write_line(&mut stream, &json!({"ok": true, "len": bytes.len()}))?;
         stream.write_all(&bytes)?;
         stream.shutdown(std::net::Shutdown::Both)
     }
@@ -1030,9 +1030,9 @@ impl Runner {
     fn watch(&self, mut stream: Stream) -> std::io::Result<()> {
         let (tx, rx) = sync_channel::<Value>(1024);
         lock(&self.watchers).push(tx);
-        writeln!(stream, "{}", json!({"ok": true}))?;
+        ipc::write_line(&mut stream, &json!({"ok": true}))?;
         for event in rx {
-            writeln!(stream, "{event}")?;
+            ipc::write_line(&mut stream, &event)?;
         }
         Ok(())
     }
@@ -1067,12 +1067,12 @@ impl Runner {
             let req: Value = match serde_json::from_slice(&line) {
                 Ok(v) => v,
                 Err(_) => {
-                    writeln!(writer, "{}", json!({"error": "Invalid request"}))?;
+                    ipc::write_line(&mut writer, &json!({"error": "Invalid request"}))?;
                     return Ok(());
                 }
             };
             if !trusted && req["op"] != "hello" {
-                return writeln!(writer, "{}", json!({"error": "Refused: terminals take requests only from Agent MCR itself"}));
+                return ipc::write_line(&mut writer, &json!({"error": "Refused: terminals take requests only from Agent MCR itself"}));
             }
             match req["op"].as_str() {
                 // Both turn the connection into a stream; nothing was read past the line
@@ -1081,7 +1081,7 @@ impl Runner {
                 Some("snapshot") => return self.snapshot(req["id"].as_str().unwrap_or(""), writer),
                 _ => {
                     let reply = self.control(&req).unwrap_or_else(|e| json!({ "error": e }));
-                    writeln!(writer, "{reply}")?;
+                    ipc::write_line(&mut writer, &reply)?;
                 }
             }
         }
@@ -1155,7 +1155,7 @@ impl Client {
     }
 
     pub fn call(&mut self, req: Value) -> Result<Value, String> {
-        writeln!(self.writer, "{req}").map_err(|e| format!("Runner: {e}"))?;
+        ipc::write_line(&mut self.writer, &req).map_err(|e| format!("Runner: {e}"))?;
         let mut line = Vec::new();
         (&mut self.reader).take(64 * 1024 * 1024).read_until(b'\n', &mut line).map_err(|e| format!("Runner: {e}"))?;
         if line.last() != Some(&b'\n') {
@@ -1178,7 +1178,7 @@ pub fn open_stream(socket: &Path, req: Value) -> Result<(BufReader<Stream>, Stre
 /// `open_stream`, with the runner's first reply (an attach says `from` there).
 pub fn open_stream_reply(socket: &Path, req: Value) -> Result<(BufReader<Stream>, Stream, Value), String> {
     let mut stream = Stream::connect(socket).map_err(|e| format!("Runner unavailable: {e}"))?;
-    writeln!(stream, "{req}").map_err(|e| e.to_string())?;
+    ipc::write_line(&mut stream, &req).map_err(|e| e.to_string())?;
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
     let mut line = Vec::new();
     (&mut reader).take(64 * 1024).read_until(b'\n', &mut line).map_err(|e| e.to_string())?;
@@ -1212,11 +1212,26 @@ pub fn replay_from(total: u64, held: usize, since: Option<u64>) -> (u64, usize) 
     }
 }
 
-/// A session's scrollback bytes (what a new view would be replayed).
+/// A session's scrollback bytes (what a new view would be replayed). The
+/// runner's reply says how many follow (`len`, since the op came in
+/// 29c8694): fewer, more, or no length is an error and never a screen
+/// (MCR-362). A screen cut short can show an empty input box where the
+/// operator has a line, and callers decide typing and holds on it (MCR-85).
 pub fn snapshot(socket: &Path, id: &str) -> Result<Vec<u8>, String> {
-    let (mut reader, _stream) = open_stream(socket, json!({"op": "snapshot", "id": id}))?;
+    let (reader, _stream, reply) = open_stream_reply(socket, json!({"op": "snapshot", "id": id}))?;
+    snapshot_body(&reply, reader)
+}
+
+/// The bytes a snapshot's header (`reply`) announced, read from `reader`:
+/// exactly `len` of them, or an error (MCR-362).
+fn snapshot_body(reply: &Value, reader: impl Read) -> Result<Vec<u8>, String> {
+    let len = reply["len"].as_u64().ok_or("The runner's snapshot did not say its length")?;
     let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    // One byte more than announced is enough to tell an overrun
+    reader.take(len.saturating_add(1)).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 != len {
+        return Err(format!("The runner's snapshot had {} bytes where it announced {len}", bytes.len()));
+    }
     Ok(bytes)
 }
 
@@ -1673,6 +1688,28 @@ fn start(socket: &Path, unit: &Unit) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// MCR-362: a read error in the middle of a snapshot's body is an
+    /// error, never the bytes read before it.
+    #[test]
+    fn a_snapshot_body_cut_by_a_read_error_is_an_error() {
+        struct Breaks(Vec<u8>);
+        impl Read for Breaks {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.is_empty() {
+                    return Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset mid-body"));
+                }
+                let n = buf.len().min(self.0.len());
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.0.drain(..n);
+                Ok(n)
+            }
+        }
+        let reply = json!({"ok": true, "len": 20});
+        assert_eq!(snapshot_body(&reply, Breaks(b"line one\r\n".to_vec())).unwrap_err(), "reset mid-body");
+        // The control: the same header with all its bytes and then an end
+        assert_eq!(snapshot_body(&reply, &b"line one\r\nline two\r\n"[..]).unwrap(), b"line one\r\nline two\r\n");
+    }
+
     fn temp_socket(name: &str) -> std::path::PathBuf {
         // Socket paths are limited to ~100 bytes; keep them short
         let dir = crate::ipc::test_socket_dir(&format!("amcr-{}-{name}", std::process::id()));
@@ -1895,6 +1932,36 @@ mod tests {
         runner.control(&json!({"op": "signal", "id": "q1", "signal": "KILL"})).unwrap();
     }
 
+    /// MCR-337: a `list` reply, written as one buffer, is on the socket byte
+    /// for byte what `writeln!(writer, "{reply}")` sent: compact JSON and a
+    /// newline, with non-ASCII, quotes and control characters escaped as before.
+    #[cfg(unix)]
+    #[test]
+    fn a_list_reply_on_the_socket_is_the_bytes_writeln_sent() {
+        let runner = Arc::new(Runner::default());
+        let odd = ["naïve \"quoted\" \\ back", "tab\there, bell\u{7}, esc\u{1b}[31m, nul\u{0}", "日本語 ✳ 🚀 \u{2028}"];
+        for (n, label) in odd.iter().enumerate() {
+            let id = format!("l{n}");
+            runner.control(&json!({"op": "spawn", "id": id, "argv": ["/bin/sh", "-c", "read line", "é"], "cwd": "/tmp", "cols": 80, "rows": 24, "meta": {"title": label, "ключ": "ü"}})).unwrap();
+        }
+        let list = json!({"op": "list"});
+        let before = runner.control(&list).unwrap();
+        let (server, mut client) = Stream::pair().unwrap();
+        let serving = runner.clone();
+        std::thread::spawn(move || serving.handle(server, crate::peer::accept_time()));
+        client.write_all(b"{\"op\":\"list\"}\n").unwrap();
+        let mut line = Vec::new();
+        BufReader::new(client.try_clone().unwrap()).read_until(b'\n', &mut line).unwrap();
+        let after = runner.control(&list).unwrap();
+        assert_eq!(before, after, "the sessions changed while the test read them");
+        assert_eq!(before["sessions"].as_array().unwrap().len(), odd.len());
+        assert_eq!(String::from_utf8_lossy(&line), format!("{before}\n"));
+        assert_eq!(line, format!("{before}\n").into_bytes());
+        for n in 0..odd.len() {
+            runner.control(&json!({"op": "signal", "id": format!("l{n}"), "signal": "KILL"})).unwrap();
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_view_whose_handshake_fails_leaves_no_sender_behind() {
@@ -2063,6 +2130,11 @@ mod tests {
         let (mut late, _w) = open_stream(&socket, json!({"op": "attach", "id": "t1"})).unwrap();
         let replay = read_until(&mut late, "got hello runner");
         assert!(replay.contains("ready"));
+
+        // The runner's own snapshot reply (its header unchanged since the op
+        // came in 29c8694, so also an N-1 runner's) passes the length check whole (MCR-362)
+        let shot = String::from_utf8(snapshot(&socket, "t1").unwrap()).unwrap();
+        assert!(shot.contains("ready") && shot.contains("got hello runner"), "{shot:?}");
 
         let list = control.call(json!({"op": "list"})).unwrap();
         assert_eq!(list["sessions"][0]["exit"]["code"], 3);
