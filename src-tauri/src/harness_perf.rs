@@ -20,6 +20,16 @@ pub(crate) struct Site {
     changed: u64,
 }
 
+/// The last serialisation, as `Perf::saved` keeps it.
+#[derive(Default)]
+struct Saved {
+    /// Main's part: what a change is told by
+    bytes: Option<Vec<u8>>,
+    /// With state sequence numbers (MCR-293): the length of the image
+    /// serialised with them, which `lastBytes` reports in place of main's part
+    image_len: Option<usize>,
+}
+
 #[derive(Default)]
 pub struct Perf {
     /// When the service started, in ms since 1970
@@ -43,10 +53,12 @@ pub struct Perf {
     /// with its rows
     sites: Mutex<BTreeMap<u32, Site>>,
     /// The store as last serialised (by `saved` in harness.rs, so without the
-    /// text of unsaved prompts), to tell a change from none. Kept here only
-    /// to count. Not the baseline of MCR-335's skip, `Store.written`: a
-    /// failed write sets this one too
-    last_saved: Mutex<Option<Vec<u8>>>,
+    /// text of unsaved prompts), to tell a change from none, with the length
+    /// of its image with numbers. Kept here only to count. Not the baseline
+    /// of MCR-335's skip, `Store.written`: a failed write sets this one too.
+    /// One mutex for both, so no two Perf locks ever nest (MCR-293 review
+    /// 18637: `saved` runs under the store guard while `stats` may run)
+    last_saved: Mutex<Saved>,
     /// `Harness::sessions` builds and their time
     session_builds: AtomicU64,
     session_micros: AtomicU64,
@@ -99,18 +111,21 @@ impl Perf {
     /// place: whether it changed. The first one after the start counts as a
     /// change only when `baseline` was not given (a run that kept its
     /// state file aside writes it at once, and that write is the baseline).
-    pub fn saved(&self, bytes: Vec<u8>, took: Duration) -> bool {
+    /// `image_len`: the length of the image with state sequence numbers
+    /// (MCR-293), which `lastBytes` then reports; the comparison stays on
+    /// main's part. Takes one lock.
+    pub fn saved(&self, bytes: Vec<u8>, image_len: Option<usize>, took: Duration) -> bool {
         add(&self.serialise_micros, micros(took));
         let mut last = lock(&self.last_saved);
-        let changed = last.as_deref() != Some(bytes.as_slice());
-        *last = Some(bytes);
+        let changed = last.bytes.as_deref() != Some(bytes.as_slice());
+        *last = Saved { bytes: Some(bytes), image_len };
         changed
     }
 
     /// The store as `Harness::open` holds it, serialised as `saved` would
     /// write it: what the first update is compared with. Not counted.
     pub fn baseline(&self, bytes: Vec<u8>) {
-        *lock(&self.last_saved) = Some(bytes);
+        *lock(&self.last_saved) = Saved { bytes: Some(bytes), image_len: None };
     }
 
     pub fn written(&self, bytes: usize, took: Duration) {
@@ -196,9 +211,18 @@ impl Perf {
     /// the first write, also when there was no state file, and a later
     /// serialisation sets it even when the temporary file cannot be written
     /// or renamed. So it can be above zero with no write, and differ from
-    /// the file's size.
+    /// the file's size. With state sequence numbers it is the length of the
+    /// image with them (`saved`'s `image_len`), the last one serialised: a
+    /// skipped write keeps the length of the last image (MCR-293).
+    ///
+    /// Each lock is taken and released in its own statement, before the
+    /// answer is built: none is held while another is taken.
     pub fn stats(&self) -> Value {
         let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        let last_bytes = {
+            let last = lock(&self.last_saved);
+            last.image_len.unwrap_or_else(|| last.bytes.as_ref().map_or(0, Vec::len))
+        };
         let copied: Vec<(u32, Site)> = lock(&self.sites).iter().map(|(line, s)| (*line, *s)).collect();
         let updates: u64 = copied.iter().map(|(_, s)| s.calls).sum();
         let changed: u64 = copied.iter().map(|(_, s)| s.changed).sum();
@@ -213,7 +237,7 @@ impl Perf {
                 "writes": get(&self.writes),
                 "bytesWritten": get(&self.bytes_written),
                 // The retained serialisation, not the file (see above)
-                "lastBytes": lock(&self.last_saved).as_ref().map_or(0, |b| b.len()),
+                "lastBytes": last_bytes,
                 "serialiseMicros": get(&self.serialise_micros),
                 "writeMicros": get(&self.write_micros),
                 "holdMicros": get(&self.hold_micros),
@@ -270,9 +294,9 @@ mod tests {
     #[test]
     fn a_change_is_told_from_none_by_the_bytes() {
         let perf = Perf::new();
-        assert!(perf.saved(b"{\"a\":1}".to_vec(), Duration::ZERO), "the first has nothing to compare with");
-        assert!(!perf.saved(b"{\"a\":1}".to_vec(), Duration::ZERO));
-        assert!(perf.saved(b"{\"a\":2}".to_vec(), Duration::ZERO));
+        assert!(perf.saved(b"{\"a\":1}".to_vec(), None, Duration::ZERO), "the first has nothing to compare with");
+        assert!(!perf.saved(b"{\"a\":1}".to_vec(), None, Duration::ZERO));
+        assert!(perf.saved(b"{\"a\":2}".to_vec(), None, Duration::ZERO));
         perf.update(7, Some(false), Duration::from_micros(5));
         perf.update(7, Some(true), Duration::from_micros(9));
         perf.update(9, None, Duration::from_micros(1));
@@ -296,8 +320,40 @@ mod tests {
     fn a_baseline_makes_the_same_bytes_no_change() {
         let perf = Perf::new();
         perf.baseline(b"{}".to_vec());
-        assert!(!perf.saved(b"{}".to_vec(), Duration::ZERO));
+        assert!(!perf.saved(b"{}".to_vec(), None, Duration::ZERO));
         assert_eq!(perf.stats()["store"]["serialiseMicros"], 0);
+    }
+
+    /// MCR-293 review 18637 (P1): `saved` runs under the store guard and a
+    /// `stats` reader at any time; no two Perf locks nest, so neither waits
+    /// on the other. On the nested locks of 82cb89c (`saved` then `image`
+    /// for the numbers) this stops within the timeout and fails instead of
+    /// hanging the run.
+    #[test]
+    fn saved_and_stats_never_wait_on_each_other() {
+        let perf = std::sync::Arc::new(Perf::new());
+        let (done, finished) = std::sync::mpsc::channel();
+        for reader in [false, true] {
+            let (perf, done) = (perf.clone(), done.clone());
+            // Detached: a deadlocked pair is left behind, and the test fails below
+            std::thread::spawn(move || {
+                let image = vec![0u8; 1 << 14];
+                for i in 0..20_000usize {
+                    if reader {
+                        let _ = perf.stats();
+                    } else {
+                        let mut bytes = image.clone();
+                        bytes[0] = (i % 2) as u8;
+                        // Every third with numbers, the rest without: `stats` reads both forms
+                        perf.saved(bytes, (i % 3 == 0).then_some(i), Duration::ZERO);
+                    }
+                }
+                let _ = done.send(());
+            });
+        }
+        for _ in 0..2 {
+            finished.recv_timeout(Duration::from_secs(30)).expect("saved and stats waited on each other");
+        }
     }
 
     #[test]

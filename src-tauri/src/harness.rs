@@ -31,6 +31,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+#[path = "harness_seq.rs"]
+mod seq;
+#[cfg(test)]
+#[path = "harness_baseline.rs"]
+mod baseline;
+
 pub const PROTOCOL: u32 = 1;
 pub const SERVICE: Unit = Unit { label: "cc.lambdahouse.agent-mcr.harness", flag: "--harness", name: "harness service" };
 const IDLE_EXIT: Duration = Duration::from_secs(600);
@@ -1384,6 +1390,15 @@ pub struct Tracked {
     /// The operator or the supervisor named it (output only)
     #[serde(skip_deserializing)]
     pub named: bool,
+    /// Its state sequence numbers (MCR-293): storage only, in the state
+    /// file's image and nowhere else (`seq::left_out`). `read_store` takes
+    /// them out before the record is read
+    #[serde(skip_deserializing, skip_serializing_if = "seq::left_out")]
+    numbers: Option<seq::Numbers>,
+    /// What the writers of the current update did to it (MCR-293), read by
+    /// the numbering pass
+    #[serde(skip)]
+    tags: seq::Tags,
 }
 
 /// `Tracked.launched` as stored: a number, else (a later build's other
@@ -1719,20 +1734,29 @@ struct Store {
     asked: BTreeMap<String, Asked>,
     #[serde(skip)]
     version: u64,
-    /// The bytes of the last write whose temporary file was written and
-    /// renamed into place (MCR-335): `write` skips an image equal to them.
+    /// Main's part (without `numbers`, MCR-293 D5) of the last write whose
+    /// temporary file was written and renamed into place (MCR-335): `write`
+    /// skips a store whose main part equals them.
     /// Only a successful write sets it, so after a failed one the same image
     /// is written again. None until this run's first successful write
     #[serde(skip)]
     written: Option<Vec<u8>>,
-    /// Whether the image of the last `write` is on disk: true after a
-    /// successful or skipped write, false after a failed one, in a `frozen`
-    /// run, and before the first write of a run. Read under the store lock
-    /// (MCR-293, "published means written"). Assumes one service per state
-    /// folder: a second writer of the file makes it wrong (MCR-385)
+    /// Whether the image of the last `write` is on disk, numbers included:
+    /// the store is published (MCR-293 D5). True after a successful write,
+    /// and after a skipped one whose numbers equal the projection; false
+    /// after a failed one, while numbers wait for main's next write, in a
+    /// `frozen` run, and before the first write of a run that does not
+    /// continue its epoch. Read under the store lock. One service per state
+    /// folder (D1, `harness.lock`)
     #[serde(skip)]
-    #[cfg_attr(not(test), allow(dead_code))]
     on_disk: bool,
+    /// The store's state sequence numbers (MCR-293): the epoch and the
+    /// highest number given, in the state file's image only
+    #[serde(skip_deserializing, skip_serializing_if = "seq::left_out")]
+    numbers: Option<seq::StoreNumbers>,
+    /// This run's numbering: the reservation, the projection, the admitted waits
+    #[serde(skip)]
+    run: seq::Run,
 }
 
 /// A question's asker and asked peer, as `post` saw them (MCR-291).
@@ -1832,6 +1856,7 @@ impl Store {
         t.draft_generation = None;
         t.placed = None;
         t.held_told = false;
+        t.tags.state = Some((ENDED.into(), seq::Source::Exit));
         t.state = ENDED.into();
         t.since = now_ms();
         // A restart ends the process and carries the waits to the new one
@@ -1998,6 +2023,7 @@ impl Store {
             let open = self.open_report(&id).map(|r| r.id.clone());
             let Some(t) = self.sessions.get_mut(&id) else { continue };
             if t.state != "waiting" {
+                t.tags.hid = Some(t.state.clone());
                 t.child_was = Some(t.state.clone());
                 t.state = "waiting".into();
                 t.since = now;
@@ -2013,8 +2039,10 @@ impl Store {
         }
         for t in self.sessions.values_mut().filter(|t| t.child_asks.is_empty() && t.child_was.is_some()) {
             let was = t.child_was.take().unwrap_or_default();
+            t.tags.consumed = true;
             let own_prompt = t.attention.as_ref().is_some_and(|a| a.kind == "permission" && !a.child);
             if t.state == "waiting" && !own_prompt {
+                t.tags.restored = Some(was.clone());
                 t.state = was;
                 t.since = now;
             }
@@ -2040,6 +2068,15 @@ impl Store {
         }
     }
 
+    /// `set_state` by a guarded writer, which tags the session with its
+    /// source for the numbering pass (MCR-293). Decides as `set_state`.
+    fn set_state_as(&mut self, session: &str, state: &str, source: seq::Source) {
+        if let Some(t) = self.sessions.get_mut(session).filter(|t| t.state != ENDED) {
+            t.tags.state = Some((state.into(), source));
+        }
+        self.set_state(session, state);
+    }
+
     /// The turn ended: the working task of this session is done.
     fn finish(&mut self, session: &str, state: &str, result: Option<String>) {
         for task in self.tasks.values_mut().filter(|t| t.session == session && t.state == "working") {
@@ -2057,7 +2094,7 @@ impl Store {
             task.started = 0;
         }
         if self.sessions.get(session).is_some_and(|t| t.state == "working") {
-            self.set_state(session, "idle");
+            self.set_state_as(session, "idle", seq::Source::Harness);
         }
     }
 
@@ -2897,7 +2934,7 @@ impl Store {
             "openTasks": tasks, "unreadMessages": self.unread(id), "waits": waits,
             "lastOpenReport": self.open_report(id).map(|r| json!({"id": r.id, "kind": r.kind, "text": short_text(&r.text, 240), "ageSeconds": age_seconds(now, r.created)})),
             "attention": if attention.is_null() { Value::Null } else { json!({"kind": attention["kind"], "text": short_text(attention["text"].as_str().unwrap_or(""), 240), "ageSeconds": age_seconds(now, attention["since"].as_u64().unwrap_or(0))}) },
-            "needsOperator": !attention.is_null() && attention["kind"] != "notification", "held": held_info(h, now), "executors": children,
+            "needsOperator": !attention.is_null() && attention["kind"] != "notification", "held": held_info(h, now), "seq": s["seq"], "executors": children,
         });
         with_profile(out, s)
     }
@@ -3190,11 +3227,18 @@ const STATE_FILE: &str = "harness-state.json";
 /// limit, cannot read a pinned profile that has `permissions.start`, and
 /// writes the file back without `Tracked::planning`, `Attention::plan`,
 /// `Attention::ahead` and a report's `approved`. (A plan's call id is in
-/// no file: `Report::tool_use` is kept in memory only.)
-const STORE_SCHEMA: u32 = 3;
+/// no file: `Report::tool_use` is kept in memory only.) 4: state sequence
+/// numbers (MCR-293): an earlier build writes the file back without
+/// `numbers`, so a pin taken before would resume on numbers it never saw.
+/// A layout-3 file is copied aside before this build first writes over it
+const STORE_SCHEMA: u32 = 4;
 
 /// How a notice starts its reason when the file could not be opened at all.
 const CANNOT_OPEN: &str = "the file cannot be opened";
+
+/// The reason, in `Harness::open` only, of a layout-3 file that could not be
+/// copied aside before layout 4 is written (MCR-293): the run is `frozen`.
+const CANNOT_KEEP: &str = "layout 3 cannot be kept aside";
 
 /// How many left-out entries a notice names; the rest is a count.
 const NOTICE_ENTRIES: usize = 20;
@@ -3270,6 +3314,8 @@ fn read_store(bytes: &[u8]) -> Result<(Store, Vec<String>), String> {
         return Err("the file holds no object".into());
     };
     let mut lost = Vec::new();
+    // Before any session is read: a bad numbers leaf never costs its session (MCR-293)
+    let (numbers, numbered) = seq::take(all, &mut lost);
     readable_entries::<Tracked>(all, "sessions", &mut lost);
     readable_entries::<Task>(all, "tasks", &mut lost);
     readable_entries::<Message>(all, "messages", &mut lost);
@@ -3311,13 +3357,26 @@ fn read_store(bytes: &[u8]) -> Result<(Store, Vec<String>), String> {
         lost.truncate(NOTICE_ENTRIES);
         lost.push(format!("and {more} more"));
     }
-    serde_json::from_value::<Store>(value).map(|store| (store, lost)).map_err(|e| parse_problem(&e))
+    let mut store = serde_json::from_value::<Store>(value).map_err(|e| parse_problem(&e))?;
+    let Store { sessions, numbers: store_numbers, run, .. } = &mut store;
+    for (id, n) in numbered {
+        if let Some(t) = sessions.get_mut(&id) {
+            t.numbers = Some(n);
+        }
+    }
+    if let seq::Found::Enabled { epoch, seq } = &numbers {
+        *store_numbers = Some(seq::StoreNumbers { epoch: Some(epoch.clone()), seq: *seq });
+    }
+    run.read = Some(numbers);
+    Ok((store, lost))
 }
 
 /// Keep the state file as it was found, under a dated name next to it:
 /// moved when nothing of it was taken, copied when the service goes on with
 /// a part of it. `None` when neither worked; the caller then writes nothing.
 fn keep_aside(file: &Path, whole: bool) -> Option<PathBuf> {
+    #[cfg(test)]
+    assert!(!seq::held(), "a file-system call under the store guard");
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     let dir = file.parent()?;
     let aside = (1..100).map(|n| dir.join(if n == 1 { format!("harness-state.unread-{stamp}.json") } else { format!("harness-state.unread-{stamp}-{n}.json") })).find(|p| !p.exists())?;
@@ -3553,7 +3612,8 @@ fn apply_look(store: &mut Store, session: &str, seen: Seen, now: u64) -> bool {
             keep_behind_prompt(tracked, &open);
             // What the screen showed may be a command line: in memory only
             tracked.attention = Some(Attention { kind: "permission".into(), text, since: now, guess: true, was: tracked.state.clone(), unsaved: true, ..Attention::default() });
-            store.set_state(session, "waiting");
+            tracked.tags.mark = Some(seq::Source::Guess);
+            store.set_state_as(session, "waiting", seq::Source::Guess);
             true
         }
         // A prompt first seen before its text was drawn
@@ -3568,7 +3628,7 @@ fn apply_look(store: &mut Store, session: &str, seen: Seen, now: u64) -> bool {
             let was = if a.was.is_empty() || a.was == "waiting" { "working".to_string() } else { a.was.clone() };
             answered(tracked, now);
             tracked.attention = None;
-            store.set_state(session, &was);
+            store.set_state_as(session, &was, seq::Source::Screen);
             false
         }
         _ => false,
@@ -3849,7 +3909,8 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
                 tracked.precise = true;
                 keep_behind_prompt(tracked, &open);
                 tracked.attention = Some(Attention { kind: "permission".into(), text: asks, since: now_ms(), was, unsaved: true, ..Attention::default() });
-                store.set_state(session, "waiting");
+                tracked.tags.mark = Some(seq::Source::Dialog);
+                store.set_state_as(session, "waiting", seq::Source::Dialog);
                 return false;
             }
             // Another thread's prompt or tool says nothing about the session's
@@ -4002,7 +4063,7 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
             // `waiting` here is the start-up question (see `stalled`), now answered
             if ["starting", "unknown", "waiting"].contains(&tracked.state.as_str()) {
                 let busy = store.tasks.values().any(|t| t.session == session && t.state == "working");
-                store.set_state(session, if busy { "working" } else { "idle" });
+                store.set_state_as(session, if busy { "working" } else { "idle" }, seq::Source::Start);
                 return !busy;
             }
             false
@@ -4017,7 +4078,7 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
                 tracked.attention = tracked.attention.take().filter(untaken_mark);
                 tracked.pending_report = None;
             }
-            store.set_state(session, "working");
+            store.set_state_as(session, "working", seq::Source::Agent);
             // The plan's mark ended above as any prompt's does; this is the row's stamp only
             if event == "PostToolUse" && payload["tool_name"].as_str() == Some(PLAN_TOOL) {
                 store.plan_approved(session, call_id(&payload["tool_use_id"]));
@@ -4032,7 +4093,8 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
             tracked.precise = true;
             keep_behind_prompt(tracked, &open);
             tracked.attention = Some(Attention { kind: "permission".into(), text: PLAN_ASKS.into(), since: now_ms(), plan: true, ahead: true, ..Attention::default() });
-            store.set_state(session, "waiting");
+            tracked.tags.mark = Some(seq::Source::Dialog);
+            store.set_state_as(session, "waiting", seq::Source::Dialog);
             store.plan_report(session, payload["plan"].as_str(), payload["plan_withheld"] == true, payload["plan_cut"] == true, call_id(&payload["tool_use_id"]));
             false
         }
@@ -4050,7 +4112,8 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
                 let message = if plan { PLAN_ASKS.into() } else { said.unwrap_or_else(|| "The agent is waiting for your answer".into()) };
                 keep_behind_prompt(tracked, &open);
                 tracked.attention = Some(Attention { kind: "permission".into(), text: message, since: now_ms(), plan, ..Attention::default() });
-                store.set_state(session, "waiting");
+                tracked.tags.mark = Some(seq::Source::Dialog);
+                store.set_state_as(session, "waiting", seq::Source::Dialog);
             }
             false
         }
@@ -4073,7 +4136,7 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
                 tracked.last_message = message.clone();
                 tracked.last_message_at = now_ms();
             }
-            store.set_state(session, "idle");
+            store.set_state_as(session, "idle", seq::Source::TurnEnd);
             // A turn that ends while a peer still owes a reply is not the end of the task
             if store.awaiting(session).is_empty() {
                 store.finish(session, "completed", message);
@@ -4365,18 +4428,35 @@ impl Harness {
                 Err(why) => (Store::default(), Some((true, Vec::new(), why))),
             },
         };
+        // The numbers continue only from a layout-4 file read whole (MCR-293 D3)
+        let layout = store.schema;
+        let clean = layout == STORE_SCHEMA && found.is_none();
+        let read = store.run.read.take().unwrap_or(seq::Found::Missing);
+        // A layout-3 file is copied aside, byte for byte, before this build
+        // first writes over it (MCR-293 §Layout). A loss below keeps it anyway
+        let mut found = found;
+        if layout == 3 && found.is_none() {
+            match keep_aside(&file, false) {
+                Some(kept) => eprintln!("harness: {} is layout 3; it is kept as it was at {} before layout 4 is written", file.display(), kept.display()),
+                None => found = Some((false, vec!["layout 3: the file could not be kept aside before layout 4 is written over it".into()], CANNOT_KEEP.into())),
+            }
+        }
         store.schema = STORE_SCHEMA;
         let mut frozen = false;
         let noticed = found.is_some();
         if let Some((whole, lost, why)) = found {
             // Before anything is written: the next update replaces the file
-            let kept = if why.starts_with(CANNOT_OPEN) { None } else { keep_aside(&file, whole) };
+            let kept = if why.starts_with(CANNOT_OPEN) || why == CANNOT_KEEP { None } else { keep_aside(&file, whole) };
             frozen = kept.is_none();
+            let why = if why == CANNOT_KEEP { String::new() } else { why };
             let notice = StoreNotice { at: now_ms(), kind: if whole { "unread" } else { "partial" }.into(), kept: kept.map(|p| p.display().to_string()).unwrap_or_default(), lost, why, frozen };
             eprintln!("harness: {}", notice.line(&file));
             notify_user("Agent MCR could not read its state file whole", &notice.line(&file), None);
             store.notice = Some(notice);
         }
+        // The durable pair decides the numbers, before the store mutex exists
+        // (D3); the mark is the only file written here
+        seq::open(dir, &mut store, read, clean, frozen);
         // No bridge is connected to a service that just started; they come back on their own
         store.sessions.values_mut().for_each(|t| t.tools = false);
         // Who asked whom is not in the file: the questions kept there tell it again (MCR-291, review 17940)
@@ -4418,11 +4498,19 @@ impl Harness {
             return None;
         }
         let serialising = Instant::now();
+        // Main's part: what the skip compares and `Perf` counts. `numbers`
+        // never forces a write (MCR-293 D5)
         let bytes = saved(store).ok()?;
         let serialised = serialising.elapsed();
         if store.written.as_deref() == Some(bytes.as_slice()) {
-            store.on_disk = true;
+            // Published only when the whole image is the last one written:
+            // numbers that differ wait for main's next write (D5)
+            store.on_disk = store.as_projected();
         } else {
+            let image = match store.numbers {
+                Some(_) => seq::image(|| saved(store)).ok()?,
+                None => bytes.clone(),
+            };
             let writing = Instant::now();
             let tmp = self.dir.join("harness-state.json.tmp");
             let mut opts = std::fs::OpenOptions::new();
@@ -4432,14 +4520,28 @@ impl Harness {
                 use std::os::unix::fs::OpenOptionsExt;
                 opts.mode(0o600);
             }
-            let written = opts.open(&tmp).and_then(|mut f| f.write_all(&bytes)).and_then(|()| std::fs::rename(&tmp, self.dir.join(STATE_FILE)));
+            let written = opts.open(&tmp).and_then(|mut f| f.write_all(&image)).and_then(|()| std::fs::rename(&tmp, self.dir.join(STATE_FILE)));
+            if store.numbers.is_some() {
+                store.run.image_len = Some(image.len());
+            }
             if written.is_ok() {
-                self.perf.written(bytes.len(), writing.elapsed());
+                self.perf.written(image.len(), writing.elapsed());
                 store.written = Some(bytes.clone());
                 store.on_disk = true;
+                // The written numbers are the projection, still under the guard (D5)
+                let rows = store.project();
+                #[cfg(test)]
+                if rows {
+                    self.perf.step("published");
+                }
+                #[cfg(not(test))]
+                let _ = rows;
             }
         }
-        Some(self.perf.saved(bytes, serialised))
+        // `lastBytes` is the image the numbers were serialised in (MCR-293),
+        // kept with main's part under Perf's one lock (review 18637)
+        let image_len = store.numbers.as_ref().and(store.run.image_len);
+        Some(self.perf.saved(bytes, image_len, serialised))
     }
 
     /// A change of the store, written to its file unless its image is the
@@ -4449,13 +4551,24 @@ impl Harness {
     #[track_caller]
     fn update<T>(&self, f: impl FnOnce(&mut Store) -> T) -> T {
         let line = std::panic::Location::caller().line();
+        #[cfg(test)]
+        assert!(!seq::held(), "an update under a held store guard");
         let mut store = lock(&self.store);
+        #[cfg(test)]
+        let _held = seq::Held::new();
         let held = Instant::now();
+        let before = store.before();
         let out = f(&mut store);
         store.trim();
+        // The numbering pass, after `trim` and before `write` (MCR-293 §2)
+        store.number(&before);
+        #[cfg(test)]
+        store.check_numbers();
         store.version += 1;
         let changed = self.write(&mut store);
         let held = held.elapsed();
+        #[cfg(test)]
+        drop(_held);
         drop(store);
         // Waiters first: a `stats` reader may hold the site table a while
         self.wake_waiters();
@@ -4726,6 +4839,8 @@ impl Harness {
                     out["cwdGone"] = json!(true);
                 }
                 out["harness"] = json!(tracked);
+                // Its numbers, from the projection only, with the state it shows, under the same guard (MCR-293)
+                out["seq"] = store.seq_view(id, &tracked.state, store.sessions.contains_key(id));
                 if let Some(agent) = missing {
                     out["missingAgent"] = json!(agent);
                 }
@@ -5845,6 +5960,7 @@ impl Harness {
                         false => "A task is queued, but the terminal is not at the agent's prompt: it may be asking something",
                     };
                     tracked.attention = Some(Attention { kind: "permission".into(), text: text.into(), since: now_ms(), ..Attention::default() });
+                    tracked.tags.mark = Some(seq::Source::Harness);
                     Some(label(tracked))
                 });
                 if let Some(who) = raise {
@@ -5857,7 +5973,7 @@ impl Harness {
             let tracked = s.sessions.get(session);
             let known = tracked.is_some_and(|t| adapter(&t.profile).is_agent());
             if known {
-                s.set_state(session, "working");
+                s.set_state_as(session, "working", seq::Source::Harness);
                 // What it reported itself stays: a task typed in is not the owner's
                 // answer (MCR-132). Nor is it a sign that an earlier notice or
                 // task was taken: that mark stays until the session's own (MCR-292)
@@ -5923,6 +6039,7 @@ impl Harness {
                 let raise = self.update(|s| {
                     let tracked = s.sessions.get_mut(session).filter(|t| mark_free(&t.attention))?;
                     tracked.attention = Some(Attention { kind: "permission".into(), text: UNPROVEN_TASK.into(), since: now_ms(), ..Attention::default() });
+                    tracked.tags.mark = Some(seq::Source::Harness);
                     Some(label(tracked))
                 });
                 if let Some(who) = raise {
@@ -5949,7 +6066,7 @@ impl Harness {
             let tools = t.tools;
             // Nothing would set an untracked session back to idle
             if !untracked {
-                s.set_state(session, "working");
+                s.set_state_as(session, "working", seq::Source::Harness);
             }
             Some((from, tools, marked))
         });
@@ -5983,7 +6100,7 @@ impl Harness {
                     }
                 }
                 if !untracked {
-                    s.set_state(session, "idle");
+                    s.set_state_as(session, "idle", seq::Source::Harness);
                 }
             });
         }
@@ -6494,11 +6611,15 @@ impl Harness {
             }
             "whoami" => {
                 let mut out = self.with_context(Self::brief(&self.session(me)?), me);
-                let store = lock(&self.store);
-                out["supervisor"] = json!(store.sessions.get(me).and_then(|t| t.supervisor.clone()));
-                out["executors"] = json!(store.executors(me));
-                // The fields of the version it runs, from its pin; the core owner words without one
-                match store.sessions.get(me).and_then(|t| t.agent_profile.clone()) {
+                let profile = {
+                    let store = lock(&self.store);
+                    out["supervisor"] = json!(store.sessions.get(me).and_then(|t| t.supervisor.clone()));
+                    out["executors"] = json!(store.executors(me));
+                    store.sessions.get(me).and_then(|t| t.agent_profile.clone())
+                };
+                // The fields of the version it runs, from its pin, read with the
+                // store unlocked (MCR-293 I9); the core owner words without one
+                match profile {
                     Some(r) => match crate::profiles::pinned(&self.dir, &r) {
                         Ok(l) => out["profileDetails"] = crate::profiles::details(&l),
                         Err(e) => out["profileDetails"] = json!({ "error": e }),
@@ -7228,7 +7349,8 @@ impl Harness {
                     }
                     tracked.attention = Some(Attention { kind: if approval { "permission" } else { "notification" }.into(), text: body.clone(), since: now_ms(), was, unsaved: approval, ..Attention::default() });
                     if approval {
-                        s.set_state(id, "waiting");
+                        tracked.tags.mark = Some(seq::Source::Dialog);
+                        s.set_state_as(id, "waiting", seq::Source::Dialog);
                     }
                     approval.then_some(())
                 });
@@ -7293,7 +7415,8 @@ impl Harness {
                 let text = "It has not started: its terminal is asking something first (for example whether to trust this folder)";
                 let tracked = s.sessions.get_mut(id)?;
                 tracked.attention = Some(Attention { kind: "permission".into(), text: text.into(), since: now, guess: true, ..Attention::default() });
-                s.set_state(id, "waiting");
+                tracked.tags.mark = Some(seq::Source::Guess);
+                s.set_state_as(id, "waiting", seq::Source::Guess);
                 Some(())
             });
             if raised.is_some() {
@@ -7969,6 +8092,7 @@ impl Harness {
             "attention": h["attention"], "openTasks": session["openTasks"], "agentSession": h["agentSession"], "foreignConversation": h["foreign"],
             "pid": session["pid"], "exit": session["exit"], "title": session["title"], "lastOutput": session["lastOutput"],
             "status": h["status"], "role": h["role"], "unread": session["unread"], "subagents": session["subagents"],
+            "seq": session["seq"],
         });
         // An agent that ended at once because its program was not found (MCR-281): named, not only exit 127
         if let Some(agent) = session["missingAgent"].as_str() {
@@ -8667,10 +8791,24 @@ fn agent_tools() -> Value {
 
 const AGENT: Server = Server { info: agent_info, tools: agent_tools };
 
-/// Serve until idle. Refuses to start if another service answers on the socket.
-pub fn serve(dir: &Path) -> Result<(), String> {
+/// What `serve` holds once it has started: the owner lock of the state
+/// folder (MCR-293 D1), held for the life of the process, the socket it
+/// listens on and the store it opened.
+struct Started {
+    _owner: std::fs::File,
+    listener: Listener,
+    harness: Arc<Harness>,
+}
+
+/// `serve`'s first steps, up to the opened store; no thread is started and
+/// nothing is served. Its own function so that a test runs them as `serve`
+/// does (MCR-293 I8, review 18637).
+fn start(dir: &Path) -> Result<Started, String> {
     let path = socket(dir);
     ipc::private_dir(dir)?;
+    // One owner of the state folder (MCR-293 D1), before the socket is
+    // looked at or the store opened; held for the life of the process
+    let _owner = seq::own(dir)?;
     if let Ok(meta) = std::fs::symlink_metadata(&path) {
         if Stream::connect(&path).is_ok() {
             return Err("A harness service is already listening".into());
@@ -8692,6 +8830,14 @@ pub fn serve(dir: &Path) -> Result<(), String> {
         }
     }
     let harness = Arc::new(Harness::open(dir));
+    Ok(Started { _owner, listener, harness })
+}
+
+/// Serve until idle. Refuses to start if another service owns the state
+/// folder or answers on the socket.
+pub fn serve(dir: &Path) -> Result<(), String> {
+    // `_owner` is bound, not dropped: the lock is held until the process ends
+    let Started { _owner, listener, harness } = start(dir)?;
 
     let watching = harness.clone();
     std::thread::spawn(move || watching.watch_runner());
@@ -16776,8 +16922,8 @@ mod tests {
         store.schema = STORE_SCHEMA;
         let bytes = saved(&store).unwrap();
         let written: Value = serde_json::from_slice(&bytes).unwrap();
-        // 2 from this change on; 3 since plan first (MCR-318)
-        assert_eq!(written["schema"], json!(3));
+        // 2 from this change on; 3 since plan first (MCR-318); 4 since state sequence numbers (MCR-293)
+        assert_eq!(written["schema"], json!(4));
         assert_eq!((written["sessions"]["s"]["attention"]["child"].clone(), written["sessions"]["s"]["childAsks"].clone(), written["sessions"]["s"]["childWas"].clone()), (json!(true), json!(["sub-1"]), json!("working")));
         let (mut back, lost) = read_store(&bytes).unwrap();
         assert!(lost.is_empty(), "{lost:?}");
