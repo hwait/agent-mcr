@@ -966,13 +966,7 @@ impl Indexed {
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
-        #[cfg(unix)]
-        let identity = {
-            use std::os::unix::fs::MetadataExt;
-            format!("{}:{}", meta.dev(), meta.ino())
-        };
-        #[cfg(not(unix))]
-        let identity = format!("{:?}", meta.created().ok());
+        let identity = transcript_identity(&file, &meta);
         let replaced = !self.identity.is_empty() && self.identity != identity;
         if !replaced
             && modified == self.modified
@@ -1760,6 +1754,34 @@ fn open_transcript(path: &Path) -> Result<File, String> {
         return Err("Transcript is not a regular file".into());
     }
     Ok(file)
+}
+/// What tells a transcript replaced at the same path from the file read
+/// before: `dev:ino` on Unix.
+#[cfg(unix)]
+fn transcript_identity(_file: &File, meta: &fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    format!("{}:{}", meta.dev(), meta.ino())
+}
+/// On Windows the volume serial number and the 64-bit file index of the open
+/// handle (MCR-392). The creation time used before is no identity: NTFS
+/// file-name tunneling gives a file renamed over a recently replaced name the
+/// old file's creation time.
+#[cfg(windows)]
+fn transcript_identity(file: &File, meta: &fs::Metadata) -> String {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle stays open for the life of `file`, and `info` is a
+    // plain struct the call fills.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0 {
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        return format!("{}:{}", info.dwVolumeSerialNumber, index);
+    }
+    // Not expected on an open local handle. If the file id cannot be read,
+    // the creation time is used as before, with its tunneling limit: a stable
+    // value, so a restored checkpoint and a read across slices compare as
+    // they did before MCR-392 (review 18666).
+    format!("{:?}", meta.created().ok())
 }
 pub fn events_before(path: &Path, provider: &str, before: u64) -> Result<Vec<Event>, String> {
     if fs::symlink_metadata(path)
@@ -2717,6 +2739,44 @@ mod tests {
         assert_eq!(index.counters().walks, walks + 1, "reused a walk that skipped a transcript");
         assert_eq!(title(&next), "bravo title text");
         fs::remove_dir_all(home).unwrap();
+    }
+    /// Two files at one path, the second renamed over the first with the same
+    /// length and modified time, have different identities on Windows; one
+    /// file opened twice keeps its identity (MCR-392).
+    #[cfg(windows)]
+    #[test]
+    fn a_file_renamed_over_a_transcript_has_another_identity() {
+        let dir = std::env::temp_dir().join(format!("mcr-identity-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.jsonl");
+        let older = std::time::SystemTime::now() - Duration::from_secs(60);
+        let make = |p: &Path, text: &str| {
+            fs::write(p, text).unwrap();
+            fs::File::options().append(true).open(p).unwrap().set_modified(older).unwrap();
+        };
+        let identity = |p: &Path| {
+            let file = open_transcript(p).unwrap();
+            let meta = file.metadata().unwrap();
+            (transcript_identity(&file, &meta), meta.len(), meta.modified().unwrap())
+        };
+        // `serial:index`, not the creation-time fallback, so a failed lookup
+        // cannot pass the `assert_ne!` below
+        let file_id = |id: &str| {
+            let parts: Vec<&str> = id.split(':').collect();
+            parts.len() == 2 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        };
+        make(&path, "alpha\n");
+        let first = identity(&path);
+        assert!(file_id(&first.0), "{}", first.0);
+        assert_eq!(identity(&path), first, "the same file");
+        let replacement = dir.join("t.new");
+        make(&replacement, "bravo\n");
+        fs::rename(&replacement, &path).unwrap();
+        let second = identity(&path);
+        assert!(file_id(&second.0), "{}", second.0);
+        assert_eq!((second.1, second.2), (first.1, first.2), "same length and time");
+        assert_ne!(second.0, first.0);
+        fs::remove_dir_all(dir).unwrap();
     }
     /// A walk that leaves a row to save is not reused, though it had no error
     /// and nothing pending (MCR-332 review 18551, 3): a save refused once,
