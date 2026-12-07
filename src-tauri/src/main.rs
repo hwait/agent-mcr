@@ -43,7 +43,7 @@ mod agent_check;
 mod agent_install;
 mod agent_plugin;
 mod harness_preferences;
-mod opencode_local;
+mod local_model;
 mod profiles;
 mod previews;
 mod harness_commands;
@@ -1376,7 +1376,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             harness_commands::harness_status,
             harness_commands::harness_preferences,
-            harness_commands::harness_opencode_local,
+            harness_commands::harness_local_model_server,
             harness_commands::harness_background,
             harness_commands::harness_background_allow,
             harness_commands::harness_agent_check,

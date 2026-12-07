@@ -5432,9 +5432,9 @@ impl Harness {
                     None => origin == Origin::Operator && above.is_none() && task.is_none(),
                 },
             };
-        // The local model server OpenCode gets (Settings → Harnesses); read
-        // here, with no lock held
-        let opencode_local = if profile == "opencode" { crate::opencode_local::LocalModel::active(&self.dir) } else { None };
+        // The local model server (Settings → Local model server), when it is
+        // given to this agent; read here, with no lock held
+        let local_model = crate::local_model::LocalModelServer::for_agent(&self.dir, &profile);
         let launch = Launch {
             supervisor,
             plan_first,
@@ -5457,7 +5457,7 @@ impl Harness {
             network_off_checked,
             memory,
             tmpdir: tmpdir.as_deref(),
-            opencode_local: opencode_local.as_ref(),
+            local_model: local_model.as_ref(),
         };
         // What the session's plan bit begins as: the mode this start is in
         let planning = install.is_none() && launch.starts_in_plan();
@@ -7826,17 +7826,17 @@ impl Harness {
                 let prefs = crate::harness_preferences::HarnessPreferences::load(&self.dir)?;
                 Ok(json!({"profiles": profiles(), "enabledProfiles": prefs.enabled_profiles, "supervisorProfile": prefs.supervisor_profile}))
             }
-            // The local model server new OpenCode sessions get: read, set
-            // (`localModel`) or taken away (`localModel: null` with `clear`)
-            "opencode_local" => {
-                use crate::opencode_local::LocalModel;
+            // The local model server and the agents it is given to: read, set
+            // (`server`) or taken away (`clear`)
+            "local_model_server" => {
+                use crate::local_model::LocalModelServer;
                 if req["clear"] == true {
-                    LocalModel::remove(&self.dir)?;
-                } else if !req["localModel"].is_null() {
-                    let m: LocalModel = serde_json::from_value(req["localModel"].clone()).map_err(|e| e.to_string())?;
+                    LocalModelServer::remove(&self.dir)?;
+                } else if !req["server"].is_null() {
+                    let m: LocalModelServer = serde_json::from_value(req["server"].clone()).map_err(|e| e.to_string())?;
                     m.save(&self.dir)?;
                 }
-                Ok(json!({ "localModel": LocalModel::load(&self.dir)? }))
+                Ok(json!({ "server": LocalModelServer::load(&self.dir)? }))
             }
             // The operator checked the box and dismissed the hold in the cockpit.
             // The timestamp prevents a stale row from clearing a newer draft.

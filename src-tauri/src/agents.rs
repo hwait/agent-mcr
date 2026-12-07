@@ -333,9 +333,9 @@ pub struct Launch<'a> {
     /// session is as without this once the operator leaves plan. Set by the
     /// harness alone; no other adapter reads it
     pub plan_first: bool,
-    /// OpenCode only: the local inference server from Settings → Harnesses,
-    /// when it is turned on (`opencode_local`)
-    pub opencode_local: Option<&'a crate::opencode_local::LocalModel>,
+    /// The local model server (Settings → Local model server), when it is
+    /// given to this launch's agent; only OpenCode reads it today
+    pub local_model: Option<&'a crate::local_model::LocalModelServer>,
 }
 
 // The root override promotes acceptEdits and manual. Plan keeps its mode (MCR-160).

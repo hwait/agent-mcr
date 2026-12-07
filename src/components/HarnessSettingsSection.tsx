@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react';
 import { SettingRow } from '@lambda-house/ui';
 import { HARNESS_PREFERENCES_CHANGED, harnessApi, type HarnessStatus, type HarnessPreferences } from '../utils/harness';
 import { BackgroundPanel } from './Background';
-import OpenCodeLocalModelSettings from './OpenCodeLocalModel';
 import { useStore } from '../store';
 
 /** What the switch does and where the person stands with Codex's own trust step. */
@@ -93,7 +92,6 @@ export default function HarnessSettingsSection() {
           <span className="settings-toggle-slider"/>
         </label>
       }/>)}
-      {prefs.enabledProfiles.includes('opencode') && <OpenCodeLocalModelSettings/>}
       {status && <SettingRow label="Outside agents" description="Allow connected agents outside Agent MCR to use supervisor tools." control={<input type="checkbox" aria-label="Allow outside agents" checked={!!status.outsideSupervisors} onChange={e => { void harnessApi.outsideSupervisors(e.target.checked).then(on => setStatus({ ...status, outsideSupervisors: on })).catch(e => setError(String(e))); }}/>}/>}
       {status && <SettingRow label="Use Codex hooks" description={codexHooksDescription(status)} control={
         <label className="settings-toggle">

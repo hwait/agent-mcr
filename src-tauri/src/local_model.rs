@@ -1,7 +1,9 @@
-//! An external OpenAI-compatible inference server (Ollama, LM Studio,
-//! llama.cpp's `llama-server`, vLLM) that new OpenCode sessions get as the
-//! provider `mcr-local`, through `OPENCODE_CONFIG_CONTENT` (see
-//! `agents::plugins::opencode`). Set by the person in Settings → Harnesses.
+//! A local model server: an external OpenAI-compatible inference server
+//! (Ollama, LM Studio, llama.cpp's `llama-server`, vLLM), a setting of its
+//! own in Settings → Local model server. The agents it lists in `agents`
+//! get it in their sessions: today only OpenCode, as the provider
+//! `mcr-local` through `OPENCODE_CONFIG_CONTENT` (see
+//! `agents::plugins::opencode`).
 //!
 //! A file of its own, not a field of `harness-preferences.json`: that file
 //! refuses unknown fields, so an earlier build would read it as corrupt and
@@ -11,7 +13,10 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-const FILE: &str = "opencode-local-model.json";
+const FILE: &str = "local-model-server.json";
+/// The agents that can be given the server: those whose launch can carry a
+/// provider of its kind
+pub const AGENTS: [&str; 1] = ["opencode"];
 const MAX_URL: usize = 512;
 const MAX_NAME: usize = 64;
 const MAX_MODELS: usize = 32;
@@ -19,9 +24,8 @@ const MAX_MODEL_ID: usize = 128;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct LocalModel {
-    pub enabled: bool,
-    /// Shown in OpenCode's model picker
+pub struct LocalModelServer {
+    /// Shown in an agent's model picker
     pub name: String,
     /// `http(s)://host[:port][/path]`, e.g. `http://127.0.0.1:11434/v1`
     pub base_url: String,
@@ -30,11 +34,15 @@ pub struct LocalModel {
     /// One of `models`: the model a new session starts with
     #[serde(default)]
     pub default_model: Option<String>,
+    /// The agents (`AGENTS`) whose new sessions get the server; none: it is
+    /// kept and given to nobody
+    #[serde(default)]
+    pub agents: Vec<String>,
 }
 
-impl LocalModel {
-    /// Fails closed. A setting that is off is still checked, so what is
-    /// saved can be turned on later as it is
+impl LocalModelServer {
+    /// Fails closed. A server no agent uses is still checked, so it can be
+    /// given to one later as it is
     pub fn validate(&self) -> Result<(), String> {
         let name = self.name.trim();
         if name.is_empty() || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
@@ -58,12 +66,17 @@ impl LocalModel {
                 return Err(format!("Default model {d:?} is not one of the model ids"));
             }
         }
+        for (i, agent) in self.agents.iter().enumerate() {
+            if !AGENTS.contains(&agent.as_str()) || self.agents[..i].contains(agent) {
+                return Err(format!("Agent {agent:?}: one of {}, once", AGENTS.join(", ")));
+            }
+        }
         Ok(())
     }
 
-    /// The setting, when there is one and it is on
-    pub fn active(dir: &Path) -> Option<Self> {
-        Self::load(dir).ok().flatten().filter(|m| m.enabled)
+    /// The server, when there is one and it is given to `agent` (a profile id)
+    pub fn for_agent(dir: &Path, agent: &str) -> Option<Self> {
+        Self::load(dir).ok().flatten().filter(|m| m.agents.iter().any(|a| a == agent))
     }
 
     /// None when nothing is set. A file that does not parse or validate is
@@ -73,7 +86,7 @@ impl LocalModel {
         match std::fs::read(&path) {
             Ok(bytes) => {
                 let parsed = serde_json::from_slice::<Self>(&bytes)
-                    .map_err(|e| format!("Invalid OpenCode local model setting: {e}"))
+                    .map_err(|e| format!("Invalid local model server setting: {e}"))
                     .and_then(|m| m.validate().map(|()| m));
                 match parsed {
                     Ok(m) => Ok(Some(m)),
@@ -85,7 +98,7 @@ impl LocalModel {
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("Cannot read the OpenCode local model setting: {e}")),
+            Err(e) => Err(format!("Cannot read the local model server setting: {e}")),
         }
     }
 
@@ -169,8 +182,8 @@ fn check_url(url: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    fn model(url: &str) -> LocalModel {
-        LocalModel { enabled: true, name: "mermaid".into(), base_url: url.into(), models: vec!["qwen3:8b".into(), "org/model-7B.gguf".into()], default_model: Some("qwen3:8b".into()) }
+    fn model(url: &str) -> LocalModelServer {
+        LocalModelServer { name: "mermaid".into(), base_url: url.into(), models: vec!["qwen3:8b".into(), "org/model-7B.gguf".into()], default_model: Some("qwen3:8b".into()), agents: vec!["opencode".into()] }
     }
 
     #[test]
@@ -211,29 +224,43 @@ mod tests {
     }
 
     #[test]
+    fn gives_the_server_only_to_agents_that_can_take_it() {
+        let mut m = model("http://localhost:11434/v1");
+        m.agents = vec![];
+        assert_eq!(m.validate(), Ok(()));
+        for agents in [vec!["claude"], vec!["opencode", "opencode"], vec![""]] {
+            m.agents = agents.into_iter().map(str::to_owned).collect();
+            assert!(m.validate().is_err(), "{:?}", m.agents);
+        }
+    }
+
+    #[test]
     fn has_no_field_for_a_key() {
-        let json = br#"{"enabled":true,"name":"x","baseUrl":"http://h/v1","models":["m"],"apiKey":"k"}"#;
-        assert!(serde_json::from_slice::<LocalModel>(json).is_err());
+        let json = br#"{"name":"x","baseUrl":"http://h/v1","models":["m"],"apiKey":"k"}"#;
+        assert!(serde_json::from_slice::<LocalModelServer>(json).is_err());
+        let json = br#"{"name":"x","baseUrl":"http://h/v1","models":["m"]}"#;
+        assert_eq!(serde_json::from_slice::<LocalModelServer>(json).unwrap().agents, Vec::<String>::new());
     }
 
     #[test]
     fn persists_and_moves_a_broken_file_aside() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(LocalModel::load(dir.path()), Ok(None));
+        assert_eq!(LocalModelServer::load(dir.path()), Ok(None));
         let m = model("http://localhost:11434/v1");
         m.save(dir.path()).unwrap();
-        assert_eq!(LocalModel::load(dir.path()), Ok(Some(m.clone())));
-        assert_eq!(LocalModel::active(dir.path()), Some(m.clone()));
-        LocalModel { enabled: false, ..m.clone() }.save(dir.path()).unwrap();
-        assert_eq!(LocalModel::active(dir.path()), None);
-        assert!(LocalModel { base_url: "http://u@h".into(), ..m.clone() }.save(dir.path()).is_err());
+        assert_eq!(LocalModelServer::load(dir.path()), Ok(Some(m.clone())));
+        assert_eq!(LocalModelServer::for_agent(dir.path(), "opencode"), Some(m.clone()));
+        assert_eq!(LocalModelServer::for_agent(dir.path(), "claude"), None);
+        LocalModelServer { agents: vec![], ..m.clone() }.save(dir.path()).unwrap();
+        assert_eq!(LocalModelServer::for_agent(dir.path(), "opencode"), None);
+        assert!(LocalModelServer { base_url: "http://u@h".into(), ..m.clone() }.save(dir.path()).is_err());
         std::fs::write(dir.path().join(FILE), b"broken").unwrap();
-        assert_eq!(LocalModel::load(dir.path()), Ok(None));
+        assert_eq!(LocalModelServer::load(dir.path()), Ok(None));
         assert!(!dir.path().join(FILE).exists());
         assert_eq!(std::fs::read(dir.path().join(format!("{FILE}.corrupt"))).unwrap(), b"broken");
         m.save(dir.path()).unwrap();
-        LocalModel::remove(dir.path()).unwrap();
-        LocalModel::remove(dir.path()).unwrap();
-        assert_eq!(LocalModel::load(dir.path()), Ok(None));
+        LocalModelServer::remove(dir.path()).unwrap();
+        LocalModelServer::remove(dir.path()).unwrap();
+        assert_eq!(LocalModelServer::load(dir.path()), Ok(None));
     }
 }
