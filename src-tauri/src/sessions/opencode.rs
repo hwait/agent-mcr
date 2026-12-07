@@ -33,7 +33,7 @@ pub fn key(store: &Path, id: &str) -> PathBuf {
 
 /// Whether an index key is an OpenCode session's (`key`), not a transcript's
 pub fn is_key(path: &Path) -> bool {
-    path.to_string_lossy().contains(".db#ses_")
+    path.to_string_lossy().rsplit_once('#').is_some_and(|(store, id)| store.ends_with("opencode.db") && id.starts_with("ses_") && !id.contains(['/', '\\']))
 }
 
 /// One row of `session_v2`, with what tells a change in its messages
@@ -50,6 +50,17 @@ pub struct Row {
     pub fingerprint: String,
 }
 
+/// A message OpenCode is still writing: a response without `time.completed`
+/// and `finish`, a compaction whose `status` is not `completed` yet (its
+/// summary and tokens come with that update)
+fn open(kind: &str, data: &Value) -> bool {
+    match kind {
+        "assistant" => data["time"]["completed"].as_u64().is_none() && data["finish"].as_str().is_none(),
+        "compaction" => data["status"].as_str().is_some_and(|s| s != "completed"),
+        _ => false,
+    }
+}
+
 /// An integer column as text (`Database::rows` gives every value as text)
 fn int(s: &str) -> u64 {
     s.parse::<i64>().map(|n| n.max(0) as u64).unwrap_or(0)
@@ -58,6 +69,16 @@ fn int(s: &str) -> u64 {
 /// The store's sessions. Every column the query gives is text or an integer,
 /// never NULL: `Database::rows` reads no other
 pub fn list(db: &mut Database) -> Result<Vec<Row>, String> {
+    // A store without the tables this reader knows (an OpenCode before 2.x
+    // keeps `session`, `message` and `part`) has no sessions for it: not an
+    // error, which would keep every scan from pruning and from being reused
+    let known = db.rows(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('session_v2','session_message','session_part')",
+        &[],
+    )?;
+    if known.first().and_then(|r| r.first()).map(|n| int(n)) != Some(3) {
+        return Ok(Vec::new());
+    }
     let rows = db.rows(
         "SELECT s.id, COALESCE(s.parent_id,''), COALESCE(s.fork_session_id,''), s.directory, COALESCE(s.title,''),
             CASE WHEN json_valid(s.model) THEN COALESCE(json_extract(s.model,'$.id'),'') ELSE '' END,
@@ -138,8 +159,10 @@ impl Indexed {
         if self.caught_up && self.identity == row.fingerprint {
             return Ok(false);
         }
-        // Messages already read that are gone or were rewritten (a revert):
-        // the session is read again from its start
+        // Fewer messages before the next one to read than were read (a
+        // revert deleted some): the session is read again from its start.
+        // A message changed in place is not seen; none is read before it is
+        // complete (`open`)
         let before = store.rows(
             "SELECT COUNT(*) FROM session_message WHERE session_id=?1 AND seq<?2",
             &[&row.id, &self.offset.to_string()],
@@ -165,17 +188,24 @@ impl Indexed {
              WHERE p.session_id=?1 AND m.seq>=?2 ORDER BY m.seq, p.ordinal",
             &[&row.id, &self.offset.to_string()],
         )?;
-        for m in messages {
-            let [id, seq, kind, created, data] = <[String; 5]>::try_from(m).map_err(|_| "Unexpected message row")?;
-            let data: Value = serde_json::from_str(&data).unwrap_or(Value::Null);
-            // A response still being written is read once it is complete
-            if kind == "assistant" && data["time"]["completed"].as_u64().is_none() && data["finish"].as_str().is_none() {
+        let messages = messages
+            .into_iter()
+            .map(|m| <[String; 5]>::try_from(m).map_err(|_| "Unexpected message row"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let values: Vec<Value> = messages.iter().map(|m| serde_json::from_str(&m[4]).unwrap_or(Value::Null)).collect();
+        // The last complete response: a message still open before it was
+        // left so (OpenCode stopped during it) and is read as it stands
+        let answered = messages.iter().zip(&values).rposition(|(m, d)| m[2] == "assistant" && !open(&m[2], d));
+        for (i, [id, seq, kind, created, _]) in messages.iter().enumerate() {
+            let data = &values[i];
+            // A response or compaction still being written is read once it is complete
+            if open(kind, data) && answered.is_none_or(|last| last < i) {
                 break;
             }
-            let when = at(data["time"]["created"].as_u64().unwrap_or_else(|| int(&created)));
-            let own: Vec<_> = parts.iter().filter(|p| p.first() == Some(&id)).collect();
-            self.message(&id, &kind, &when, &data, &own);
-            self.offset = int(&seq) + 1;
+            let when = at(data["time"]["created"].as_u64().unwrap_or_else(|| int(created)));
+            let own: Vec<_> = parts.iter().filter(|p| p.first() == Some(id)).collect();
+            self.message(id, kind, &when, data, &own);
+            self.offset = int(seq) + 1;
             self.observed_size += 1;
             self.session.updated = when;
         }
@@ -239,8 +269,14 @@ impl Indexed {
                 }
                 self.session.status = if data["finish"] == "tool-calls" { "working" } else { "idle" }.into();
             }
-            // OpenCode summed up the conversation and goes on from the summary
+            // OpenCode summed up the conversation and goes on from the
+            // summary. Writing it was a model call of its own: its tokens
+            // count, but its input is not the conversation's context
             "compaction" => {
+                let model = data["model"]["id"].as_str().unwrap_or("").to_string();
+                if data["tokens"].is_object() {
+                    self.usage(id.into(), usage(&data["tokens"]), model);
+                }
                 let ctx = &mut self.session.context;
                 ctx.compactions += 1;
                 ctx.after_compaction = true;
@@ -433,12 +469,53 @@ mod tests {
         let mut index = Index::default();
         scan(&mut index, home.path());
         db.execute("DELETE FROM session_message WHERE id='msg_3'", &[]).unwrap();
-        message(&mut db, S, "msg_6", 3, "compaction", json!({"summary": "## Objective", "status": "completed"}));
+        // A compaction being written waits for its summary and tokens
+        message(&mut db, S, "msg_6", 3, "compaction", json!({"model": {"id": "big-pickle"}}));
+        db.execute("UPDATE session_message SET data=json_set(data,'$.status','running') WHERE id='msg_6'", &[]).unwrap();
         session(&mut db, S, None, "/work/project", 12);
         scan(&mut index, home.path());
         let s = index.summary_of(PROVIDER, S).unwrap();
         assert_eq!(s.usage.output, 128, "the reverted reply is gone");
+        assert_eq!(s.context.compactions, 0, "not done yet");
+        message(&mut db, S, "msg_6", 3, "compaction", json!({"summary": "## Objective", "status": "completed", "model": {"id": "big-pickle"},
+            "tokens": {"input": 21_418, "output": 1_006, "reasoning": 0, "cache": {"read": 0, "write": 0}}}));
+        session(&mut db, S, None, "/work/project", 13);
+        scan(&mut index, home.path());
+        let s = index.summary_of(PROVIDER, S).unwrap();
         assert_eq!(s.context.compactions, 1);
+        // Its tokens count; its input is not the conversation's context
+        assert_eq!(s.usage.output, 128 + 1_006);
+        assert_eq!(s.context.now, 11_339);
+        let detail = index.detail(PROVIDER, S).unwrap().unwrap();
+        assert_eq!(detail.events.back().map(|e| (e.kind.as_str(), e.text.as_str())), Some(("memory", "## Objective")));
+    }
+
+    #[test]
+    fn a_response_left_unfinished_does_not_stop_the_session_for_good() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".local/share/opencode")).unwrap();
+        let mut db = test_store(&store_path(home.path()));
+        conversation(&mut db);
+        // OpenCode stopped during a reply; a later reply completed
+        message(&mut db, S, "msg_4", 3, "assistant", json!({"time": {"created": 1796681661300u64}, "tokens": {"input": 5, "output": 1}}));
+        message(&mut db, S, "msg_5", 4, "user", json!({"text": "Go on"}));
+        message(&mut db, S, "msg_6", 5, "assistant", reply(100, 0, 7, 0, "stop"));
+        let mut index = Index::default();
+        scan(&mut index, home.path());
+        let s = index.summary_of(PROVIDER, S).unwrap();
+        assert_eq!(s.usage.output, 128 + 384 + 34 + 1 + 7);
+    }
+
+    #[test]
+    fn a_store_of_another_layout_has_no_sessions_and_is_no_error() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".local/share/opencode")).unwrap();
+        let mut db = Database::open(&store_path(home.path()), false, false).unwrap();
+        db.batch("CREATE TABLE session (id TEXT PRIMARY KEY); CREATE TABLE message (id TEXT PRIMARY KEY);").unwrap();
+        let mut index = Index::default();
+        let snapshot = scan(&mut index, home.path());
+        assert!(snapshot.errors.is_empty(), "{:?}", snapshot.errors);
+        assert!(snapshot.sessions.is_empty());
     }
 
     #[test]
@@ -460,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn a_store_that_cannot_be_read_keeps_what_was_indexed() {
+    fn a_store_that_cannot_be_read_keeps_its_sessions_and_no_transcript() {
         let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(home.path().join(".local/share/opencode")).unwrap();
         let path = store_path(home.path());
@@ -468,11 +545,20 @@ mod tests {
         conversation(&mut db);
         let mut index = Index::default();
         scan(&mut index, home.path());
-        db.batch("DROP TABLE session_message").unwrap();
+        // A transcript beside it, deleted while the store cannot be read
+        let transcript = home.path().join(".claude/projects/-work-project/0d9c8a52-6f0e-4d27-9c57-2a1b3c4d5e6f.jsonl");
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(&transcript, format!("{}\n", json!({"type": "user", "cwd": "/work/project", "sessionId": "0d9c8a52-6f0e-4d27-9c57-2a1b3c4d5e6f", "message": {"content": "hello there, index"}}))).unwrap();
+        scan(&mut index, home.path());
+        assert!(index.summary_of("claude", "0d9c8a52-6f0e-4d27-9c57-2a1b3c4d5e6f").is_some());
         drop(db);
+        std::fs::write(&path, vec![7u8; 8192]).unwrap();
+        std::fs::remove_file(&transcript).unwrap();
         let snapshot = scan(&mut index, home.path());
         assert!(!snapshot.errors.is_empty());
         assert!(index.summary_of(PROVIDER, S).is_some());
+        // The store's error keeps its own sessions only
+        assert!(index.summary_of("claude", "0d9c8a52-6f0e-4d27-9c57-2a1b3c4d5e6f").is_none());
     }
 
     #[test]
@@ -504,5 +590,6 @@ mod tests {
         assert_eq!(k, PathBuf::from(format!("/h/.local/share/opencode/opencode.db#{S}")));
         assert!(is_key(&k));
         assert!(!is_key(Path::new("/h/.claude/projects/p/x.jsonl")));
+        assert!(!is_key(Path::new("/h/.claude/projects/a-opencode.db#ses_1/x.jsonl")));
     }
 }

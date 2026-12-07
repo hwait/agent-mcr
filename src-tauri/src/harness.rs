@@ -3679,6 +3679,11 @@ fn opencode_ms(id: &str, now: u64) -> Option<u64> {
     Some(now.saturating_sub((now % SPAN + SPAN - low) % SPAN))
 }
 
+/// How far the service's clock may be behind the one OpenCode's id was
+/// made by (a clock set back in between) and the id still date as made now,
+/// not about 795 days before
+const OPENCODE_CLOCK_SLACK: u64 = 5 * 60 * 1000;
+
 /// A conversation id an OpenCode hook may name, or nothing
 fn opencode_word(v: &Value) -> Option<String> {
     v.as_str().filter(|id| opencode_id(id).is_some()).map(str::to_owned)
@@ -7335,7 +7340,7 @@ impl Harness {
         // An OpenCode conversation dates itself by its id, here by the
         // service's clock (the payload holds nothing else, `opencode_payload`)
         if event == crate::agents::OPENCODE_HOOK {
-            if let Some(at) = payload["session_id"].as_str().and_then(|id| opencode_ms(id, now_ms())) {
+            if let Some(at) = payload["session_id"].as_str().and_then(|id| opencode_ms(id, now_ms() + OPENCODE_CLOCK_SLACK)) {
                 payload["conversation-found"] = found_value(&Found::Began(at));
             }
         }
@@ -10004,6 +10009,8 @@ mod tests {
             assert!(at <= created && created - at < 100, "{id}: {at} for {created}");
             // Past the span its bits keep it is the latest time that has them
             assert_eq!(opencode_ms(id, created + (1 << 36) + 5_000).unwrap(), at + (1 << 36));
+            // A service clock a little behind OpenCode's still dates it as made now
+            assert_eq!(opencode_ms(id, created - 60_000 + OPENCODE_CLOCK_SLACK).unwrap(), at);
         }
         for id in ["ses_", "ses_dad6d8579ffegCfNJF1f66m2S", "ses_dad6d8579ffegCfNJF1f66m2SO-", "dad6d8579ffegCfNJF1f66m2SO1234", "ses_zad6d8579ffegCfNJF1f66m2SO", "0d9c8a52-6f0e-4d27-9c57-2a1b3c4d5e6f"] {
             assert_eq!(opencode_ms(id, 1796681661064), None, "{id}");

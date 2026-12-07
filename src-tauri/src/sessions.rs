@@ -1646,14 +1646,19 @@ impl Index {
         // OpenCode keeps its sessions in its own database, not in files
         // (`opencode`): its sessions are read after the transcripts, in the
         // same read budget, and kept or pruned by the same rule
-        self.scan_opencode(home, began, &mut paths, &mut errors, &mut pending_files, &mut skipped);
+        // Its errors keep its own sessions only: the transcripts are pruned
+        // by theirs
+        let mut store_errors = Vec::new();
+        self.scan_opencode(home, began, &mut paths, &mut store_errors, &mut pending_files, &mut skipped);
         let present: std::collections::HashSet<_> = paths.iter().cloned().collect();
         // A failed directory enumeration must not purge previously indexed history.
-        if errors.is_empty() {
+        let (walked_ok, store_ok) = (errors.is_empty(), store_errors.is_empty());
+        errors.append(&mut store_errors);
+        {
             let deleted: Vec<_> = self
                 .files
                 .keys()
-                .filter(|p| !present.contains(*p))
+                .filter(|p| !present.contains(*p) && if opencode::is_key(p) { store_ok } else { walked_ok })
                 .cloned()
                 .collect();
             for path in deleted {
