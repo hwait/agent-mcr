@@ -4642,8 +4642,13 @@ impl Harness {
         Ok(infos)
     }
 
+    /// Every row as the app's Live list shows it: the runner's row with the
+    /// service's record, the per-row figures, running shells (`ps`) and
+    /// subagents. Counted per call site (`#[track_caller]`, MCR-333): a
+    /// caller that needs only the runner's fields takes `runner_sessions`.
+    #[track_caller]
     fn sessions(&self) -> Result<Vec<Value>, String> {
-        let _timer = self.perf.session_build();
+        let _timer = self.perf.session_build(std::panic::Location::caller().line());
         let infos = self.runner_sessions()?;
         let ids: BTreeSet<&str> = infos.iter().filter_map(|i| i["id"].as_str()).collect();
         let processes = self.processes();
@@ -4723,6 +4728,7 @@ impl Harness {
             .collect())
     }
 
+    #[track_caller]
     fn session(&self, id: &str) -> Result<Value, String> {
         self.sessions()?.into_iter().find(|s| s["id"] == id).ok_or_else(|| format!("No session {id}"))
     }
@@ -6057,8 +6063,11 @@ impl Harness {
         }
         // Who the Supervisor is: its own part is its session's to correct, and
         // its entries that point at itself are never behind by a typed line.
-        // Without the runner's list nothing is said now; the next tick asks again
-        let Ok(sessions) = self.sessions() else { return };
+        // Without the runner's list nothing is said now; the next tick asks again.
+        // The runner's rows say it (`root_of` reads id, exit and role), and the
+        // store learns of ended and forgotten sessions as from the full list
+        // (MCR-333: no `ps` and no per-row figures on the tick)
+        let Ok(sessions) = self.runner_sessions() else { return };
         let root = Self::root_of(&sessions);
         let found = {
             let store = lock(&self.store);
@@ -6142,7 +6151,8 @@ impl Harness {
         if !lock(&self.store).waits.values().any(due) {
             return;
         }
-        let root = self.sessions().ok().and_then(|all| all.into_iter().find(|s| s["exit"].is_null() && s["meta"]["role"] == "supervisor")).and_then(|s| s["id"].as_str().map(str::to_owned));
+        // The runner's rows name the Supervisor (MCR-333: the full list is not built for it)
+        let root = self.runner_sessions().ok().and_then(|all| all.into_iter().find(|s| s["exit"].is_null() && s["meta"]["role"] == "supervisor")).and_then(|s| s["id"].as_str().map(str::to_owned));
         let mut told: Vec<String> = Vec::new();
         let mut banners: Vec<(String, String, String)> = Vec::new();
         self.update(|s| {
@@ -7492,7 +7502,9 @@ impl Harness {
     }
 
     fn read_terminal(&self, id: &str, lines: usize) -> Result<String, String> {
-        let info = self.session(id)?;
+        // The size is the runner's, which the full row copies unchanged: a
+        // screen read builds no session list (MCR-333)
+        let info = self.runner_sessions()?.into_iter().find(|s| s["id"] == id).ok_or_else(|| format!("No session {id}"))?;
         let bytes = self.snapshot(id)?;
         Ok(screen_text(&bytes, info["rows"].as_u64().unwrap_or(32) as u16, info["cols"].as_u64().unwrap_or(120) as u16, lines.clamp(1, 2000)))
     }
@@ -17402,6 +17414,186 @@ mod tests {
         assert!(answer.as_object().is_some_and(|o| o.len() == 1 && o.contains_key("stats")), "{answer}");
         assert!(crate::harness_perf::fixed_numbers_only(&answer["stats"]), "{answer}");
         assert_eq!(answer["stats"]["store"]["updates"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A fake runner for MCR-333: answers `list` with `rows` as they are at
+    /// each call, a snapshot with `screen`, and records every op it is asked.
+    #[cfg(unix)]
+    fn list_runner(dir: &Path, rows: Arc<Mutex<Vec<Value>>>, screen: &'static [u8]) -> (Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+        let listener = Listener::bind(dir.join("runner.sock")).unwrap();
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = asked.clone();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let op = req["op"].as_str().unwrap().to_string();
+                seen.lock().unwrap().push(op.clone());
+                match op.as_str() {
+                    "stop-test" => break,
+                    "hello" => writeln!(stream, "{}", json!({"protocol": runner::PROTOCOL})).unwrap(),
+                    "list" => writeln!(stream, "{}", json!({"sessions": *rows.lock().unwrap()})).unwrap(),
+                    // As the runner sends it: a header with the length, the bytes, the end
+                    "snapshot" => {
+                        writeln!(stream, "{}", json!({"ok": true, "len": screen.len()})).unwrap();
+                        stream.write_all(screen).unwrap();
+                    }
+                    _ => writeln!(stream, "{}", json!({})).unwrap(),
+                }
+            }
+        });
+        (asked, server)
+    }
+
+    /// `sessions.builds` and `processTables` from the `stats` op.
+    #[cfg(unix)]
+    fn builds_and_ps(h: &Harness) -> (u64, u64) {
+        let stats = h.control(&json!({"op": "stats"})).unwrap();
+        (stats["stats"]["sessions"]["builds"].as_u64().unwrap(), stats["stats"]["processTables"].as_u64().unwrap())
+    }
+
+    /// MCR-333: the 3 s tick builds no session list and runs no `ps` for
+    /// the cockpit's outdated entries or a late wait: the runner's rows name
+    /// the Supervisor. The store still learns from that list as from the
+    /// full one: a session the runner reports ended is ended (and its
+    /// publisher told), one it no longer lists is forgotten.
+    #[cfg(unix)]
+    #[test]
+    fn the_tick_builds_no_session_list_and_runs_no_ps() {
+        let dir = socket_test_dir("mcr-333-tick-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let rows = Arc::new(Mutex::new(vec![
+            json!({"id": "lead", "cwd": "/tmp", "meta": {"profile": "claude"}}),
+            json!({"id": "ex", "cwd": "/tmp", "meta": {"profile": "claude"}}),
+            json!({"id": "root", "cwd": "/tmp", "meta": {"profile": "claude", "role": "supervisor"}}),
+        ]));
+        let (_, server) = list_runner(&dir, rows.clone(), b"");
+        let h = Harness::open(&dir);
+        h.update(|s| {
+            for id in ["lead", "ex", "root", "lost"] {
+                s.sessions.insert(id.into(), Tracked { profile: "claude".into(), name: id.to_uppercase(), state: "idle".into(), ..Tracked::default() });
+            }
+            s.bind("ex", Some("lead")).unwrap();
+            let facts = s.cockpit_facts(now_ms());
+            s.cockpit.publish(&cockpit::Who { id: "lead", root: false }, &facts, &json!({
+                "tracks": [{"id": "t", "title": "T", "lead": "ex", "state": "waiting_human"}],
+                "actions": [{"id": "word", "track": "t", "title": "Say it", "kind": "typed_word", "where": {"session": "ex"}, "say": "go on", "risk": "reversible"}],
+            }), now_ms()).unwrap();
+        });
+        // A wait of `lead`, which nobody supervises: once late, the Supervisor is told
+        let wait = h.agent_tool("lead", "wait_register", &json!({"kind": "pipeline", "on": "CI", "expect_hours": 1})).unwrap()["id"].as_str().unwrap().to_string();
+        h.update(|s| {
+            let w = s.waits.get_mut(&wait).unwrap();
+            w.created -= 7_200_000;
+            w.expect_by -= 7_200_000;
+        });
+        // The runner says `ex` ended
+        rows.lock().unwrap()[1]["exit"] = json!({"code": 0, "at": now_ms()});
+        let before = builds_and_ps(&h);
+        for _ in 0..10 {
+            h.escalate_waits();
+            h.tell_outdated();
+            // The wait is due again at every tick
+            h.update(|s| s.waits.get_mut(&wait).unwrap().escalated = 0);
+        }
+        assert_eq!(builds_and_ps(&h), before, "the tick built the session list or ran ps");
+        let store = lock(&h.store);
+        let to = |id: &str| store.messages.values().filter(|m| m.to == id).map(|m| m.text.clone()).collect::<Vec<_>>();
+        // The Supervisor from the runner's rows: told of the wait, and nobody's mark was raised for the operator
+        assert!(!to("root").is_empty() && to("root").iter().all(|t| t.contains(&wait)), "{:?}", to("root"));
+        assert!(store.sessions["lead"].attention.is_none());
+        // The store learned of the end and of the session that is gone, and the publisher was told of the end once
+        assert_eq!(store.sessions["ex"].state, ENDED);
+        assert!(!store.sessions.contains_key("lost"));
+        assert_eq!(to("lead").iter().filter(|t| t.contains("has ended or is gone")).count(), 1, "{:?}", to("lead"));
+        drop(store);
+        let _ = Client::connect(&dir.join("runner.sock")).and_then(|mut c| c.call(json!({"op": "stop-test"})));
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-333: the Supervisor `root_of` finds in the runner's rows is the
+    /// one it finds in the full list, which copies those fields unchanged:
+    /// none, one that ended, one the service has no record of, one of two.
+    #[cfg(unix)]
+    #[test]
+    fn the_supervisor_of_the_runners_rows_is_that_of_the_full_list() {
+        let dir = socket_test_dir("mcr-333-root-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let rows = Arc::new(Mutex::new(Vec::new()));
+        let (_, server) = list_runner(&dir, rows.clone(), b"");
+        let h = Harness::open(&dir);
+        h.update(|s| { s.sessions.insert("a".into(), Tracked { profile: "claude".into(), state: "idle".into(), ..Tracked::default() }); });
+        let row = |id: &str, role: Option<&str>, ended: bool| {
+            let mut r = json!({"id": id, "cwd": "/tmp", "meta": {"profile": "claude"}});
+            if let Some(role) = role { r["meta"]["role"] = json!(role); }
+            if ended { r["exit"] = json!({"code": 0, "at": 1}); }
+            r
+        };
+        let cases = [
+            (vec![row("a", None, false)], None),
+            (vec![row("a", None, false), row("s", Some("supervisor"), true)], None),
+            (vec![row("a", None, false), row("untracked", Some("supervisor"), false)], Some("untracked")),
+            (vec![row("old", Some("supervisor"), true), row("a", Some("supervisor"), false)], Some("a")),
+        ];
+        for (list, root) in cases {
+            *rows.lock().unwrap() = list;
+            let light = Harness::root_of(&h.runner_sessions().unwrap());
+            assert_eq!(light, Harness::root_of(&h.sessions().unwrap()));
+            assert_eq!(light.as_deref(), root);
+        }
+        let _ = Client::connect(&dir.join("runner.sock")).and_then(|mut c| c.call(json!({"op": "stop-test"})));
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-333: a screen read takes the terminal's size from the runner's
+    /// row and builds no session list. The text is that of the same bytes at
+    /// that size; a row without a size reads at 32 by 120 as before; a
+    /// session the runner does not list is "No session <id>" and no screen
+    /// is asked for; without the runner it is an error.
+    #[cfg(unix)]
+    #[test]
+    fn a_screen_read_takes_the_runners_size_and_builds_no_list() {
+        let dir = socket_test_dir("mcr-333-read-");
+        std::fs::create_dir_all(&dir).unwrap();
+        const SCREEN: &[u8] = b"first line that is long enough to wrap\r\nsecond\r\n> ";
+        let rows = Arc::new(Mutex::new(vec![json!({"id": "q", "cwd": "/tmp", "rows": 4, "cols": 10, "meta": {"profile": "claude"}}), json!({"id": "plain", "cwd": "/tmp", "meta": {"profile": "claude"}})]));
+        let (asked, server) = list_runner(&dir, rows, SCREEN);
+        let h = Harness::open(&dir);
+        let before = builds_and_ps(&h);
+        assert_eq!(h.read_terminal("q", 60).unwrap(), screen_text(SCREEN, 4, 10, 60));
+        assert_ne!(screen_text(SCREEN, 4, 10, 60), screen_text(SCREEN, 32, 120, 60), "the size matters to this screen");
+        assert_eq!(h.read_terminal("plain", 60).unwrap(), screen_text(SCREEN, 32, 120, 60));
+        asked.lock().unwrap().clear();
+        assert_eq!(h.read_terminal("x", 60), Err("No session x".to_string()));
+        assert!(!asked.lock().unwrap().iter().any(|op| op == "snapshot"), "{:?}", asked.lock().unwrap());
+        assert_eq!(builds_and_ps(&h), before, "a screen read built the session list");
+        let _ = Client::connect(&dir.join("runner.sock")).and_then(|mut c| c.call(json!({"op": "stop-test"})));
+        server.join().unwrap();
+        // No runner: an error, not a screen
+        assert!(h.read_terminal("q", 60).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-333: list builds are counted per call site, through `session` too.
+    #[test]
+    fn session_list_builds_are_counted_per_call_site() {
+        let dir = state_dir(None);
+        let h = Harness::open(&dir);
+        let site = |line: u32| {
+            let stats = h.control(&json!({"op": "stats"})).unwrap();
+            assert!(crate::harness_perf::fixed_numbers_only(&stats["stats"]), "{stats}");
+            stats["stats"]["sessions"]["sites"].as_array().unwrap().iter().find(|s| s["line"] == line).and_then(|s| s["builds"].as_u64())
+        };
+        // No runner in this folder: each build fails at the runner's list, and is counted all the same
+        let (list, one) = (line!() + 1, line!() + 2);
+        let _ = h.sessions();
+        for _ in 0..2 { let _ = h.session("a"); }
+        assert_eq!((site(list), site(one)), (Some(1), Some(2)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
