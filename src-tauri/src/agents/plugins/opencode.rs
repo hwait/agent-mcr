@@ -45,7 +45,7 @@ impl Adapter for OpenCode {
 
 /// The `mcr` server (and `mcr-memory` while memory is on), started by the
 /// private server below the session, so `peer.rs` finds the session in its
-/// ancestry; and the local model server when the person turned it on.
+/// ancestry; and the local model server when it is given to OpenCode.
 ///
 /// Never the `supervisor` server: `terminal_write` is only for a Supervisor
 /// whose agent asks the operator at each call (MCR-76). An OpenCode
@@ -61,7 +61,7 @@ pub fn config(l: &super::super::Launch) -> Value {
     // OpenCode 2.x keeps its servers under `mcp.servers` (what its own
     // `opencode mcp add` writes; the flat 1.x form is migrated into it)
     let mut c = json!({ "$schema": "https://opencode.ai/config.json", "mcp": { "servers": mcp } });
-    if let Some(m) = l.opencode_local.filter(|m| m.enabled) {
+    if let Some(m) = l.local_model.filter(|m| m.agents.iter().any(|a| a == "opencode")) {
         let models: serde_json::Map<String, Value> = m.models.iter().map(|id| (id.clone(), json!({ "name": id }))).collect();
         c["provider"] = json!({ PROVIDER: { "npm": "@ai-sdk/openai-compatible", "name": m.name.trim(), "options": { "baseURL": m.base_url }, "models": models } });
         // A profile names no model for OpenCode (`profile_words` refuses
@@ -76,10 +76,11 @@ pub fn config(l: &super::super::Launch) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::opencode_local::LocalModel;
+    use crate::local_model::LocalModelServer;
 
-    fn local(enabled: bool) -> LocalModel {
-        LocalModel { enabled, name: "mermaid".into(), base_url: "http://100.64.148.61:8080/v1".into(), models: vec!["qwen3:8b".into(), "coder".into()], default_model: Some("coder".into()) }
+    fn local(given: bool) -> LocalModelServer {
+        let agents = if given { vec!["opencode".into()] } else { vec![] };
+        LocalModelServer { name: "mermaid".into(), base_url: "http://100.64.148.61:8080/v1".into(), models: vec!["qwen3:8b".into(), "coder".into()], default_model: Some("coder".into()), agents }
     }
 
     #[test]
@@ -98,9 +99,9 @@ mod tests {
     }
 
     #[test]
-    fn config_adds_the_local_server_only_while_it_is_on() {
+    fn config_adds_the_local_server_only_while_it_is_given_to_opencode() {
         let on = local(true);
-        let l = Launch { profile: "opencode", exe: "/x", opencode_local: Some(&on), ..Default::default() };
+        let l = Launch { profile: "opencode", exe: "/x", local_model: Some(&on), ..Default::default() };
         let c = config(&l);
         let p = &c["provider"][PROVIDER];
         assert_eq!(p["npm"], "@ai-sdk/openai-compatible");
@@ -109,18 +110,18 @@ mod tests {
         assert_eq!(p["models"], json!({ "qwen3:8b": { "name": "qwen3:8b" }, "coder": { "name": "coder" } }));
         assert_eq!(c["model"], "mcr-local/coder");
         assert!(!c.to_string().to_lowercase().contains("apikey"));
-        let none = LocalModel { default_model: None, ..local(true) };
-        let c = config(&Launch { profile: "opencode", exe: "/x", opencode_local: Some(&none), ..Default::default() });
+        let none = LocalModelServer { default_model: None, ..local(true) };
+        let c = config(&Launch { profile: "opencode", exe: "/x", local_model: Some(&none), ..Default::default() });
         assert!(c.get("model").is_none() && c["provider"][PROVIDER].is_object());
         let off = local(false);
-        let c = config(&Launch { profile: "opencode", exe: "/x", opencode_local: Some(&off), ..Default::default() });
+        let c = config(&Launch { profile: "opencode", exe: "/x", local_model: Some(&off), ..Default::default() });
         assert!(c.get("provider").is_none() && c.get("model").is_none());
     }
 
     #[test]
     fn the_config_goes_through_the_environment_never_the_line() {
         let on = local(true);
-        let l = Launch { profile: "opencode", exe: "/x", opencode_local: Some(&on), resume: Some("ses_1"), ..Default::default() };
+        let l = Launch { profile: "opencode", exe: "/x", local_model: Some(&on), resume: Some("ses_1"), ..Default::default() };
         let env = OpenCode.env(&l);
         assert_eq!(env.len(), 1);
         assert_eq!(env[0].0, CONFIG_VAR);

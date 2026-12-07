@@ -4,7 +4,7 @@
 
 ### OpenCode
 
-- Settings → Harnesses has a local model server for OpenCode, shown while OpenCode is enabled: an OpenAI-compatible address (Ollama, LM Studio, llama.cpp, vLLM, on this Mac or another), its model ids and a default model. New OpenCode sessions get it as the provider `mcr-local`. No key is used or stored, and your own OpenCode configuration is not changed.
+- Settings has a Local model server tab: an OpenAI-compatible address (Ollama, LM Studio, llama.cpp, vLLM, on this Mac or another), its model ids and a default model, and the agents it is given to. New OpenCode sessions get it as the provider `mcr-local` when OpenCode is switched on there. No key is used or stored, and your own OpenCode configuration is not changed.
 - OpenCode sessions now get the `mcr` tools (and the memory tools while memory is on) as MCP servers. The `agent-mcr --harness-tool` shell form remains the fallback.
 
 ### Security

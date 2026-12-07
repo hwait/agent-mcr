@@ -7,7 +7,7 @@ import { harnessApi, type HarnessPreferences, type Hosted } from '../utils/harne
 
 vi.mock('../utils/harness', async importOriginal => ({
   ...await importOriginal<object>(),
-  harnessApi: { status: vi.fn(), list: vi.fn(), forget: vi.fn(), preferences: vi.fn(), savePreferences: vi.fn(), outsideSupervisors: vi.fn(), codexHooks: vi.fn(), programQuery: vi.fn(), turnWait: vi.fn(), background: vi.fn(), stopBackground: vi.fn(), opencodeLocal: vi.fn(), saveOpencodeLocal: vi.fn() },
+  harnessApi: { status: vi.fn(), list: vi.fn(), forget: vi.fn(), preferences: vi.fn(), savePreferences: vi.fn(), outsideSupervisors: vi.fn(), codexHooks: vi.fn(), programQuery: vi.fn(), turnWait: vi.fn(), background: vi.fn(), stopBackground: vi.fn() },
 }));
 const prefs: HarnessPreferences = {
   profiles: ['claude', 'codex', 'antigravity', 'pi', 'opencode', 'shell'].map(id => ({ id, label: id === 'shell' ? 'Terminal' : id, command: id === 'shell' ? '' : id, optional: ['antigravity', 'pi', 'opencode'].includes(id), canSupervise: id !== 'shell', taskTracking: ['claude', 'codex'].includes(id) })),
@@ -24,7 +24,6 @@ beforeEach(() => {
   vi.mocked(harnessApi.list).mockResolvedValue([]);
   vi.mocked(harnessApi.preferences).mockResolvedValue(prefs);
   vi.mocked(harnessApi.savePreferences).mockImplementation(async next => ({ ...prefs, ...next }));
-  vi.mocked(harnessApi.opencodeLocal).mockResolvedValue(null);
 });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
 
@@ -205,15 +204,4 @@ it('shows background processes and stops all of them from Settings', async () =>
   await act(async () => stop.click()); await flush();
   expect(harnessApi.stopBackground).toHaveBeenCalledWith(false);
   expect(host.querySelector('.hs-background')).toBeNull();
-});
-
-it('shows the OpenCode local model server only while OpenCode is enabled', async () => {
-  await act(async () => root.render(<HarnessSettingsSection/>)); await flush();
-  const box = () => host.querySelector('input[aria-label="Use a local model server for OpenCode"]');
-  expect(box()).toBeNull();
-  await act(async () => toggle('opencode').click()); await flush();
-  expect(box()).not.toBeNull();
-  expect(host.textContent).toContain('No key is used');
-  await act(async () => toggle('opencode').click()); await flush();
-  expect(box()).toBeNull();
 });
