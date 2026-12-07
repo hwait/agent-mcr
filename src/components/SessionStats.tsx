@@ -1,12 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
-import { cacheState, compact, contextWindow, sessionApi, type Session } from '../utils/sessions';
+import { cacheState, compact, contextWindow, sessionApi, type Session, type Usage } from '../utils/sessions';
 import { harnessApi, runningFor, type AppCounters, type Hosted } from '../utils/harness';
 import { attachCounts, attachLine, attachTitle, type AttachCount } from '../utils/attachCount';
+import { estimatedCost } from '../utils/sessionCost';
 import { keepSame } from '@lambda-house/ui';
 
 const err = (e: unknown) => e instanceof Error ? e.message : String(e);
 const size = (bytes: number) => bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : bytes >= 1024 ? `${Math.round(bytes / 1024)} KB` : `${bytes} B`;
 const percent = (part: number, whole: number) => whole > 0 ? `${Math.round(100 * part / whole)}%` : '';
+const UNINDEXED_NAME: Record<string, string> = { antigravity: 'Antigravity', pi: 'Pi', opencode: 'OpenCode' };
+
+function modelSummary(name: string, m: Usage): string {
+  const cached = m.cacheWrite > 0 ? `${compact(m.cached)} cached, ${compact(m.cacheWrite)} written` : `${compact(m.cached)} cached`;
+  const reasoning = m.reasoning > 0 ? ` (${compact(m.reasoning)} reasoning)` : '';
+  return `${name}: ${compact(m.input)} in (${cached}) · ${compact(m.output)} out${reasoning}`;
+}
 
 /** Tools by what they returned, largest first; ties by calls. */
 export function toolRows(s: Session): { name: string; calls: number; bytes: number }[] {
@@ -77,9 +85,10 @@ export default function SessionStats({ session, active, onScreen = true }: {
   const id = session.harness?.agentSession || '';
   const [stats, setStats] = useState<Session | null>(null);
   const [note, setNote] = useState('');
+  const [allTools, setAllTools] = useState(false);
 
   useEffect(() => {
-    setStats(null); setNote('');
+    setStats(null); setNote(''); setAllTools(false);
     if (!active || !id || (provider !== 'claude' && provider !== 'codex' && provider !== 'qwen')) return;
     let live = true;
     const load = () => sessionApi.stats(provider, id)
@@ -91,7 +100,10 @@ export default function SessionStats({ session, active, onScreen = true }: {
   }, [active, provider, id]);
 
   const body = () => {
-    if (provider !== 'claude' && provider !== 'codex' && provider !== 'qwen') return <p className="hs-stats-note">A shell has no usage to show.</p>;
+    if (provider === 'shell' || !provider) return <p className="hs-stats-note">A shell has no usage to show.</p>;
+    if (provider !== 'claude' && provider !== 'codex' && provider !== 'qwen') {
+      return <p className="hs-stats-note">Usage is not read for {UNINDEXED_NAME[provider] ?? (session.meta.label || provider)} sessions yet.</p>;
+    }
     if (!id) return <p className="hs-stats-note">No conversation yet: figures appear after the first reply.</p>;
     if (!stats) {
       if (note.includes('Enable session access')) return <p className="hs-stats-note">Usage is read from the session's transcript. Turn on session access in the History view to see it.</p>;
@@ -100,13 +112,24 @@ export default function SessionStats({ session, active, onScreen = true }: {
     const c = stats.context ?? { now: 0, first: 0, peak: 0, window: 0, compactions: 0, toolBytes: {}, skills: {} };
     const u = stats.usage;
     const tools = toolRows(stats);
+    const visibleTools = allTools ? tools : tools.slice(0, 14);
     const most = Math.max(1, ...tools.map(t => t.bytes));
     const skills = Object.entries(c.skills).sort((a, b) => b[1] - a[1]);
-    const models = Object.entries(stats.models).filter(([name]) => name);
+    const models = Object.entries(stats.models)
+      .filter(([name]) => name)
+      .sort((a, b) => (b[1].input + b[1].output) - (a[1].input + a[1].output));
+    const cost = estimatedCost(stats);
     const limit = contextWindow(stats);
     const scale = limit?.size || c.peak;
     const now = Date.now();
     const cache = cacheState(stats, now);
+    const effort = stats.effort || '';
+    const events = stats.eventCount > 0 ? stats.eventCount.toLocaleString() : '';
+    const started = stats.started ? new Date(stats.started).toLocaleString() : '';
+    const updated = stats.updated ? new Date(stats.updated).toLocaleString() : '';
+    const tickets = stats.tickets?.length ? stats.tickets.join(', ') : '';
+    const memoryRefs = stats.memoryRefs?.length ? String(stats.memoryRefs.length) : '';
+    const hasDetails = Boolean(effort || events || started || updated || tickets || memoryRefs);
     return <>
       <section>
         <h4>Context</h4>
@@ -142,22 +165,41 @@ export default function SessionStats({ session, active, onScreen = true }: {
           {u.cacheWrite > 0 && <><dt>cache written</dt><dd>{compact(u.cacheWrite)}</dd></>}
           <dt>Output</dt><dd>{compact(u.output)}</dd>
           {u.reasoning > 0 && <><dt title="Part of the output">reasoning</dt><dd>{compact(u.reasoning)}</dd></>}
+          {cost !== null && <><dt title="Estimated at standard API rates across compactions; not a subscription bill">Estimated cost</dt><dd>≈ ${cost.toFixed(2)}</dd></>}
         </dl>
-        {models.length > 1 && <dl>{models.map(([name, m]) => <span key={name} className="hs-stats-row"><dt>{name}</dt><dd>{compact(m.input + m.output)}</dd></span>)}</dl>}
+        {models.length > 0 ? <dl>{models.map(([name, m]) => {
+          const tip = modelSummary(name, m);
+          return <span key={name} className="hs-stats-row"><dt title={tip}>{name}</dt><dd title={tip}>{compact(m.input + m.output)}</dd></span>;
+        })}</dl> : stats.model ? <dl><span className="hs-stats-row"><dt>Model</dt><dd title={stats.model}>{stats.model}</dd></span></dl> : null}
       </section>
       <section>
         <h4 title="Calls, and the size of what each tool returned into the context. Bytes, not tokens: transcripts record no tokens per tool.">Tools · calls · returned</h4>
         {tools.length === 0 ? <p className="hs-stats-note">No tool calls yet.</p> : <ul>
-          {tools.slice(0, 14).map(t => <li key={t.name} title={`${t.name}: ${t.calls} calls, ${size(t.bytes)} returned`}>
+          {visibleTools.map(t => <li key={t.name} title={`${t.name}: ${t.calls} calls, ${size(t.bytes)} returned`}>
             <span className="hs-stats-name">{t.name}</span><span>{t.calls}</span><span>{size(t.bytes)}</span>
             <i style={{ width: `${100 * t.bytes / most}%` }}/>
           </li>)}
-          {tools.length > 14 && <li className="hs-stats-more">{tools.length - 14} more</li>}
+          {tools.length > 14 && <li className="hs-stats-more">
+            <button type="button" className="hs-stats-toggle" onClick={() => setAllTools(v => !v)}>
+              {allTools ? 'Show fewer tools' : `Show all ${tools.length} tools (${tools.length - 14} more)`}
+            </button>
+          </li>}
         </ul>}
       </section>
       {skills.length > 0 && <section>
         <h4 title="Skills the agent invoked; whether they did their job is not recorded">Skills invoked</h4>
-        <ul>{skills.map(([name, n]) => <li key={name}><span className="hs-stats-name">{name}</span><span>{n}</span></li>)}</ul>
+        <ul>{skills.map(([name, n]) => <li key={name} title={`${name}: ${n}`}><span className="hs-stats-name">{name}</span><span>{n}</span></li>)}</ul>
+      </section>}
+      {hasDetails && <section>
+        <h4>Session</h4>
+        <dl>
+          {effort && <><dt>Effort</dt><dd>{effort}</dd></>}
+          {events && <><dt>Events</dt><dd>{events}</dd></>}
+          {started && <><dt>Started</dt><dd title={started}>{started}</dd></>}
+          {updated && <><dt>Updated</dt><dd title={updated}>{updated}</dd></>}
+          {tickets && <><dt>Tickets</dt><dd title={tickets}>{tickets}</dd></>}
+          {memoryRefs && <><dt title={stats.memoryRefs.join('\n')}>Memory refs</dt><dd title={stats.memoryRefs.join('\n')}>{memoryRefs}</dd></>}
+        </dl>
       </section>}
       <p className="hs-stats-note">From the transcript, as of the last reply.</p>
     </>;
