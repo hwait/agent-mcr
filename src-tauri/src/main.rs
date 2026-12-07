@@ -33,6 +33,7 @@ mod upgrade;
 mod banner;
 mod git;
 mod worktrees;
+mod session_tmp;
 mod auto_mode;
 #[cfg(target_os = "macos")]
 mod codex_sockets;

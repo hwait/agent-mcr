@@ -283,7 +283,21 @@ fn launch_for(l: &Launch) -> Result<(Vec<String>, BTreeMap<String, String>), Str
 /// version managers the user has in Terminal.
 #[cfg(unix)]
 pub fn argv_for(l: &Launch) -> Result<Vec<String>, String> {
-    Ok(login_argv(command_line(l)?))
+    Ok(session_argv(command_line(l)?, l.tmpdir))
+}
+
+/// A session's line as its login shell runs it (`login_argv`), with the
+/// session's own `TMPDIR` (MCR-243) set again after the shell's startup
+/// files ran, right before the line: a startup file that sets `TMPDIR` no
+/// longer decides what the agent gets (review 18258). `&&`: a `TMPDIR` that
+/// cannot be set (a startup file made it read-only) runs nothing. The same
+/// for the launch check's lines (`codex_sockets_check`)
+#[cfg(unix)]
+pub(crate) fn session_argv(cmd: String, tmpdir: Option<&str>) -> Vec<String> {
+    login_argv(match tmpdir {
+        Some(dir) if !cmd.is_empty() => format!("export TMPDIR={} && {cmd}", sh(dir)),
+        _ => cmd,
+    })
 }
 
 /// Whether a shell reads a command line quoted for a POSIX shell; fish and
@@ -310,8 +324,10 @@ pub(crate) fn login_argv(cmd: String) -> Vec<String> {
 /// with whether the plain line was then shown to have no network
 type SocketsVerdict = Result<(bool, Option<&'static str>), (&'static str, bool)>;
 
+/// Given the variables the check runs with and how its lines run
+/// (MCR-243: with the session's `TMPDIR`, `session_argv`)
 #[cfg(test)]
-type SocketsCheck = Box<dyn Fn() -> SocketsVerdict + Send>;
+type SocketsCheck = Box<dyn Fn(&[(String, String)], &dyn Fn(String) -> Vec<String>) -> SocketsVerdict + Send>;
 
 /// Claude hook command string for the current platform.
 pub fn claude_hook_command(exe: &str, event: &str, windows: bool) -> String {
@@ -4211,6 +4227,14 @@ pub struct Harness {
     /// Per session that has not reported yet: the output time at which its
     /// screen was last read for a prompt, and the question found (MCR-71)
     screens: Mutex<BTreeMap<String, Screen>>,
+    /// Per session: when `look` last tried a screen read that has not
+    /// succeeded (in flight or failed). No other read is tried for
+    /// `LOOK_AGAIN_MS` after it; a whole read removes its own. Apart from the
+    /// output time in `screens` (MCR-362). Not a full guard: `stalled`'s
+    /// cleanup with a list taken before the session started can remove it,
+    /// and a read open past `LOOK_AGAIN_MS` lets another in (review 18604,
+    /// one extra request each; MCR-383)
+    look_tried: Mutex<BTreeMap<String, u64>>,
     /// Sessions whose title was seen asking while a prompt their agent
     /// announced itself was up (see `Seen::Answered`)
     titled: Mutex<BTreeSet<String>>,
@@ -4330,7 +4354,15 @@ pub fn call(dir: &Path, req: Value) -> Result<Value, String> {
 
 /// A macOS banner under the app's own name; a click on it opens `session` (MCR-180).
 fn notify_user(title: &str, text: &str, session: Option<&str>) {
+    #[cfg(test)]
+    NOTIFIED.with(|n| n.borrow_mut().push(text.to_string()));
     crate::banner::post(title, text, session);
+}
+
+// What the banners a test's thread posted said, in place of a banner
+#[cfg(test)]
+thread_local! {
+    static NOTIFIED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// What a restart starts in place of a session, recorded before it ends.
@@ -4429,7 +4461,7 @@ impl Harness {
         store.sessions.values_mut().for_each(|t| t.tools = false);
         // Who asked whom is not in the file: the questions kept there tell it again (MCR-291, review 17940)
         store.asked = store.messages.values().filter(|m| m.expects_reply).map(|m| (m.id.clone(), Asked { asker: m.from.clone(), peer: m.to.clone(), created: m.created })).collect();
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), screens: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
+        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
         // What the first update is compared with (MCR-330): the store as read
         // and set up above, serialised as it would be written, so an update
         // that changes nothing after a start is no change. Before anything
@@ -4739,8 +4771,13 @@ impl Harness {
         Ok(infos)
     }
 
+    /// Every row as the app's Live list shows it: the runner's row with the
+    /// service's record, the per-row figures, running shells (`ps`) and
+    /// subagents. Counted per call site (`#[track_caller]`, MCR-333): a
+    /// caller that needs only the runner's fields takes `runner_sessions`.
+    #[track_caller]
     fn sessions(&self) -> Result<Vec<Value>, String> {
-        let _timer = self.perf.session_build();
+        let _timer = self.perf.session_build(std::panic::Location::caller().line());
         let infos = self.runner_sessions()?;
         let ids: BTreeSet<&str> = infos.iter().filter_map(|i| i["id"].as_str()).collect();
         let processes = self.processes();
@@ -4822,6 +4859,7 @@ impl Harness {
             .collect())
     }
 
+    #[track_caller]
     fn session(&self, id: &str) -> Result<Value, String> {
         self.sessions()?.into_iter().find(|s| s["id"] == id).ok_or_else(|| format!("No session {id}"))
     }
@@ -5066,13 +5104,22 @@ impl Harness {
     }
 
     /// Runs `codex_sockets::check` for a Codex launch in `dir`, with the
-    /// variables its terminal will have (MCR-162)
-    fn codex_sockets_check(&self, exe: &str, dir: &Path, env: &[(String, String)]) -> SocketsVerdict {
+    /// variables its terminal will have (MCR-162), each line run as the
+    /// session's is, with its own `TMPDIR` (MCR-243, `session_argv`)
+    fn codex_sockets_check(&self, exe: &str, dir: &Path, env: &[(String, String)], tmpdir: Option<&str>) -> SocketsVerdict {
+        #[cfg(unix)]
+        let login = |cmd: String| session_argv(cmd, tmpdir);
+        // No login shell and no Codex check there
+        #[cfg(not(unix))]
+        let login = |cmd: String| {
+            let _ = tmpdir;
+            vec![cmd]
+        };
         #[cfg(test)]
         {
-            let _ = (exe, dir, env);
+            let _ = (exe, dir);
             match &*lock(&self.sockets_check) {
-                Some(check) => check(),
+                Some(check) => check(env, &login),
                 None => Err(("not checked in tests", false)),
             }
         }
@@ -5081,11 +5128,11 @@ impl Harness {
             let nonce = runner::random_id()[..16].to_string();
             let mut all: Vec<(String, String)> = runner::pty_env().into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
             all.extend(env.iter().cloned());
-            crate::codex_sockets::check(login_argv, exe, dir, &all, &nonce).map(|grant| (grant.ports, grant.no_ports)).map_err(|r| (r.why, r.off_checked))
+            crate::codex_sockets::check(login, exe, dir, &all, &nonce).map(|grant| (grant.ports, grant.no_ports)).map_err(|r| (r.why, r.off_checked))
         }
         #[cfg(all(not(target_os = "macos"), not(test)))]
         {
-            let _ = (exe, dir, env);
+            let _ = (exe, dir, env, login);
             Err(("not on this system", false))
         }
     }
@@ -5097,6 +5144,24 @@ impl Harness {
             return os;
         }
         std::env::consts::OS
+    }
+
+    /// Where Codex sessions' own temporary folders go (MCR-243): below the
+    /// per-user cache folder on macOS; below the test's own folder in tests
+    #[cfg(test)]
+    fn session_tmp_root(&self) -> std::io::Result<PathBuf> {
+        Ok(self.dir.join(crate::session_tmp::ROOT))
+    }
+
+    #[cfg(all(not(test), target_os = "macos"))]
+    fn session_tmp_root(&self) -> std::io::Result<PathBuf> {
+        crate::session_tmp::root()
+    }
+
+    /// Only macOS has the per-user folders this guards
+    #[cfg(all(not(test), not(target_os = "macos")))]
+    fn session_tmp_root(&self) -> std::io::Result<PathBuf> {
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 
     fn launch_home(&self) -> Result<PathBuf, String> {
@@ -5286,17 +5351,33 @@ impl Harness {
                 (m.root, m.rejected)
             }
         };
+        // MCR-243: a Codex session on macOS gets a temporary folder of its
+        // own as TMPDIR, so its sandbox no longer writes the per-user one
+        // (xcrun's cache); made before the socket check, which runs with it.
+        // Never removed, also when the launch stops before its spawn (18323)
+        let tmp = match agent.private_tmpdir() && install.is_none() && self.launch_os() == "macos" {
+            true => Some(
+                self.session_tmp_root()
+                    .and_then(|root| crate::session_tmp::Made::create(&root, &id))
+                    .map_err(|e| format!("Codex's temporary folder could not be made: {e}"))?,
+            ),
+            false => None,
+        };
         // The socket profile only after Codex itself showed its policy for
         // this folder (review 17269 P1); decided here, before a restart hangs
         // up the session it replaces
         // The check runs with what the session's terminal will have.
-        let own_env = [
+        let mut own_env = vec![
             ("AGENT_MCR_PROFILE".to_string(), profile.clone()),
             ("AGENT_MCR_SESSION".to_string(), id.clone()),
             ("AGENT_MCR_HARNESS".to_string(), socket(&self.dir).display().to_string()),
         ];
+        let tmpdir = tmp.as_ref().map(|made| crate::session_tmp::env_value(&made.path));
+        if let Some(value) = &tmpdir {
+            own_env.push(("TMPDIR".to_string(), value.clone()));
+        }
         let (sockets_refused, codex_ports, ports_refused, network_off_checked) = match &root {
-            Some(_) if codex_could => match self.codex_sockets_check(&exe, &dir, &own_env) {
+            Some(_) if codex_could => match self.codex_sockets_check(&exe, &dir, &own_env, tmpdir.as_deref()) {
                 Ok((ports, why)) => (None, ports, why, false),
                 Err((why, off)) => (Some(why), false, None, off),
             },
@@ -5344,6 +5425,7 @@ impl Harness {
             ports_refused,
             network_off_checked,
             memory,
+            tmpdir: tmpdir.as_deref(),
         };
         // What the session's plan bit begins as: the mode this start is in
         let planning = install.is_none() && launch.starts_in_plan();
@@ -5414,6 +5496,11 @@ impl Harness {
         let effective_mode = launch.effective_mode(&rejected);
         if let Some(id) = replacing.filter(|id| live.clone().any(|s| s["id"] == *id)) {
             self.stop_for_restart(id)?;
+        }
+        // The path the sandbox takes when it starts still leads to the folder
+        // made for it (review 18225); refused, the folder stays as it is
+        if let Some(made) = &tmp {
+            made.still_named().map_err(|e| format!("Codex's temporary folder changed before its launch: {e}"))?;
         }
         // Before the process exists: any conversation it creates is younger (MCR-179)
         let launched = now_ms();
@@ -5544,18 +5631,20 @@ impl Harness {
         // (`own_conversation_shown`), the proof is read again here, just before
         // the text, and not only when the work was claimed (review 17361, 3;
         // review 17365, 1)
-        if own && !self.own_conversation_shown(session) {
+        if own && self.own_conversation_shown(session) != Some(true) {
             return Err(UNPROVEN_LINE.into());
         }
-        // Agents always turn it on, and their old output may have left the scrollback
+        // Agents always turn it on, and their old output may have left the
+        // scrollback. Any other program says so on its screen: without a
+        // whole screen nothing is typed (MCR-362), not even unbracketed
         let agent = lock(&self.store).sessions.get(session).is_some_and(|t| adapter(&t.profile).is_agent());
+        let bracketed = agent || wants_bracketed_paste(&self.snapshot(session)?);
         // The prompt that follows is the harness's own, not the operator's answer
         self.update(|s| {
             if let Some(t) = s.sessions.get_mut(session) {
                 t.injected = now_ms();
             }
         });
-        let bracketed = agent || self.snapshot(session).is_ok_and(|bytes| wants_bracketed_paste(&bytes));
         let writes = submit_writes(text, bracketed);
         let enter = writes.len() - 1;
         let mut armed = None;
@@ -5827,10 +5916,11 @@ impl Harness {
     }
 
     /// The agent's input box is on screen (when it isn't found the task stays
-    /// queued and the operator is told).
-    fn at_prompt(&self, session: &str) -> bool {
+    /// queued and the operator is told). `None`: the screen could not be
+    /// read, which says neither (MCR-362).
+    fn at_prompt(&self, session: &str) -> Option<bool> {
         let profile = lock(&self.store).sessions.get(session).map(|t| t.profile.clone()).unwrap_or_default();
-        self.screen_lines(session, 14).is_some_and(|text| adapter(&profile).at_prompt(&text))
+        self.screen_read(session, 14).ok().map(|text| adapter(&profile).at_prompt(&text))
     }
 
     /// Deliver the next queued task if the session is ready for one.
@@ -5853,8 +5943,13 @@ impl Harness {
         // screen proves new and the session's own takes a task (review 17342, 1)
         let at_prompt = match unproven {
             true => self.own_conversation_shown(session),
-            false => unsure && self.at_prompt(session),
+            false if unsure => self.at_prompt(session),
+            false => Some(false),
         };
+        // The screen could not be read: nothing is decided on this tick, no
+        // task claimed or typed, no mark, no notice; the timer comes back
+        // (MCR-362). The operator is not told (MCR-376)
+        let Some(at_prompt) = at_prompt else { return };
         let task = if unproven && !at_prompt { None } else { self.update(|s| s.next(session, at_prompt)) };
         let Some(task) = task else {
             if (unsure || unproven) && !at_prompt && now_ms().saturating_sub(queued) > 15_000 {
@@ -5930,8 +6025,13 @@ impl Harness {
         // proves new and the session's own (review 17342, 1)
         let at_prompt = match unproven {
             true => self.own_conversation_shown(session),
-            false => reads_screen(untracked, unsure, sees) && self.at_prompt(session),
+            false if reads_screen(untracked, unsure, sees) => self.at_prompt(session),
+            false => Some(false),
         };
+        // The screen could not be read: nothing is decided on this tick, no
+        // notice claimed or typed, no mark, no notice; the timer comes back
+        // (MCR-362). The operator is not told (MCR-376)
+        let Some(at_prompt) = at_prompt else { return };
         if unproven && !at_prompt {
             // A message that waits so says on the session, as a task does (review 17361, 5)
             let since = lock(&self.store).messages.values().filter(|m| m.to == session && m.read == 0 && !m.notified).map(|m| m.created).min().unwrap_or(u64::MAX);
@@ -5954,8 +6054,11 @@ impl Harness {
                 return None;
             }
             let mut from: Vec<String> = Vec::new();
-            for m in s.messages.values_mut().filter(|m| m.to == session && m.read == 0 && !m.notified) {
+            // The messages this call marks: only these go back if it fails
+            let mut marked: Vec<String> = Vec::new();
+            for (id, m) in s.messages.iter_mut().filter(|(_, m)| m.to == session && m.read == 0 && !m.notified) {
                 m.notified = true;
+                marked.push(id.clone());
                 if !from.contains(&m.from_name) {
                     from.push(m.from_name.clone());
                 }
@@ -5965,9 +6068,9 @@ impl Harness {
             if !untracked {
                 s.set_state_as(session, "working", seq::Source::Harness);
             }
-            Some((from, tools))
+            Some((from, tools, marked))
         });
-        let Some((from, tools)) = from else { return };
+        let Some((from, tools, marked)) = from else { return };
         // No sender names: a session titles itself, and this text is typed into another agent's prompt
         let count = if from.len() > 1 { format!("New messages in your inbox from {} sessions", from.len()) } else { "New message in your inbox".to_string() };
         // A session without the MCP tools (started before they existed, or an
@@ -5990,8 +6093,11 @@ impl Harness {
         let delivered = self.deliver_awaiting(session, &notice, Some("notice"));
         if delivered.is_err() {
             self.update(|s| {
-                for m in s.messages.values_mut().filter(|m| m.to == session && m.read == 0) {
-                    m.notified = false;
+                // A notice delivered by an earlier call stays delivered (MCR-362 review 18543, 5)
+                for id in &marked {
+                    if let Some(m) = s.messages.get_mut(id).filter(|m| m.read == 0) {
+                        m.notified = false;
+                    }
                 }
                 if !untracked {
                     s.set_state_as(session, "idle", seq::Source::Harness);
@@ -6139,8 +6245,11 @@ impl Harness {
         }
         // Who the Supervisor is: its own part is its session's to correct, and
         // its entries that point at itself are never behind by a typed line.
-        // Without the runner's list nothing is said now; the next tick asks again
-        let Ok(sessions) = self.sessions() else { return };
+        // Without the runner's list nothing is said now; the next tick asks again.
+        // The runner's rows say it (`root_of` reads id, exit and role), and the
+        // store learns of ended and forgotten sessions as from the full list
+        // (MCR-333: no `ps` and no per-row figures on the tick)
+        let Ok(sessions) = self.runner_sessions() else { return };
         let root = Self::root_of(&sessions);
         let found = {
             let store = lock(&self.store);
@@ -6224,7 +6333,8 @@ impl Harness {
         if !lock(&self.store).waits.values().any(due) {
             return;
         }
-        let root = self.sessions().ok().and_then(|all| all.into_iter().find(|s| s["exit"].is_null() && s["meta"]["role"] == "supervisor")).and_then(|s| s["id"].as_str().map(str::to_owned));
+        // The runner's rows name the Supervisor (MCR-333: the full list is not built for it)
+        let root = self.runner_sessions().ok().and_then(|all| all.into_iter().find(|s| s["exit"].is_null() && s["meta"]["role"] == "supervisor")).and_then(|s| s["id"].as_str().map(str::to_owned));
         let mut told: Vec<String> = Vec::new();
         let mut banners: Vec<(String, String, String)> = Vec::new();
         self.update(|s| {
@@ -7287,6 +7397,7 @@ impl Harness {
         let now = now_ms();
         let live = |id: &String| list["sessions"].as_array().is_some_and(|all| all.iter().any(|i| i["id"] == id.as_str() && i["exit"].is_null()));
         lock(&self.screens).retain(|id, _| live(id));
+        lock(&self.look_tried).retain(|id, _| live(id));
         lock(&self.titled).retain(live);
         for info in list["sessions"].as_array().into_iter().flatten().filter(|i| i["exit"].is_null()) {
             let Some(id) = info["id"].as_str() else { continue };
@@ -7320,6 +7431,12 @@ impl Harness {
     }
 
     fn screen_lines(&self, id: &str, lines: usize) -> Option<String> {
+        self.screen_read(id, lines).ok()
+    }
+
+    /// `screen_lines`, keeping a failed read apart from a screen: a caller
+    /// that would take "nothing found" as an answer asks this (MCR-362).
+    fn screen_read(&self, id: &str, lines: usize) -> Result<String, String> {
         #[cfg(test)]
         {
             let during = lock(&self.on_screen).take();
@@ -7329,17 +7446,18 @@ impl Harness {
         }
         #[cfg(test)]
         if let Some(text) = lock(&self.shown).get(id) {
-            return Some(text.clone());
+            return Ok(text.clone());
         }
-        self.read_terminal(id, lines).ok()
+        self.read_terminal(id, lines)
     }
 
     /// Positive proof on the screen that the session's terminal shows a new
     /// conversation in its own folder (`Adapter::fresh_conversation`, MCR-179).
-    fn new_conversation_on_screen(&self, session: &str) -> bool {
-        let Some((profile, cwd)) = lock(&self.store).sessions.get(session).map(|t| (t.profile.clone(), t.cwd.clone())) else { return false };
+    /// `None`: the screen could not be read (MCR-362).
+    fn new_conversation_on_screen(&self, session: &str) -> Option<bool> {
+        let Some((profile, cwd)) = lock(&self.store).sessions.get(session).map(|t| (t.profile.clone(), t.cwd.clone())) else { return Some(false) };
         // Taller than a terminal is: the banner is at the top of a new conversation
-        self.screen_lines(session, 200).is_some_and(|screen| adapter(&profile).fresh_conversation(&screen, &shown_folder(&cwd)))
+        self.screen_read(session, 200).ok().map(|screen| adapter(&profile).fresh_conversation(&screen, &shown_folder(&cwd)))
     }
 
     /// Proof that what the harness types into a session reaches a
@@ -7348,18 +7466,22 @@ impl Harness {
     /// (`new_conversation_on_screen`); after, while no hook of its own would
     /// report a switch (`conversation_unwatched`), that, or the rollouts its
     /// process holds open (`own_rollouts_only`, review 17365, 1). Other
-    /// sessions need none.
-    fn own_conversation_shown(&self, session: &str) -> bool {
-        let Some(t) = lock(&self.store).sessions.get(session).cloned() else { return false };
+    /// sessions need none. `None`: the proof needed the screen and it could
+    /// not be read (MCR-362), which proves nothing either way.
+    fn own_conversation_shown(&self, session: &str) -> Option<bool> {
+        let Some(t) = lock(&self.store).sessions.get(session).cloned() else { return Some(false) };
         if conversation_unknown(&t) {
             return self.new_conversation_on_screen(session);
         }
         if !conversation_unwatched(&t) {
-            return true;
+            return Some(true);
         }
         let own = t.agent_session.unwrap_or_default();
         let parent_of = |path: &Path| crate::agents::head_value(path, "parent_thread_id", 8192);
-        self.open_files_of(session).is_some_and(|open| own_rollouts_only(&open, &own, parent_of)) || self.new_conversation_on_screen(session)
+        if self.open_files_of(session).is_some_and(|open| own_rollouts_only(&open, &own, parent_of)) {
+            return Some(true);
+        }
+        self.new_conversation_on_screen(session)
     }
 
     /// The files the process of a running session holds open.
@@ -7410,12 +7532,45 @@ impl Harness {
         // The mark on the session is the question found on its screen
         let from_screen = prompt.as_ref().is_some_and(|a| a.guess) && last.as_ref().is_some_and(|s| s.question.is_some());
         let quiet = output.is_some_and(|at| at > 0 && now.saturating_sub(at) > LOOK_QUIET_MS);
+        // A whole read of the screen's question (MCR-362). `None`: no read,
+        // because it failed or because one was tried for `LOOK_AGAIN_MS`, by
+        // this look or another (the title watcher's and the timer's run on
+        // their own threads): the check and the stamp are one step under the
+        // lock, so overlapping looks usually make one read (not after an
+        // older list's cleanup in `stalled` or past `LOOK_AGAIN_MS`: review
+        // 18604, MCR-383). A whole read removes its own stamp; a failed one
+        // keeps it. `Some(None)`: read, no question on it
+        let screen_question = || -> Option<Option<String>> {
+            {
+                let mut tried = lock(&self.look_tried);
+                if tried.get(id).is_some_and(|at| now.saturating_sub(*at) <= LOOK_AGAIN_MS) {
+                    return None;
+                }
+                tried.insert(id.into(), now);
+            }
+            let screen = self.screen_read(id, LOOK_LINES).ok()?;
+            // Its own stamp only: a read slower than `LOOK_AGAIN_MS` leaves a
+            // newer attempt's stamp in place
+            let mut tried = lock(&self.look_tried);
+            if tried.get(id) == Some(&now) {
+                tried.remove(id);
+            }
+            drop(tried);
+            Some(agent.question(&screen).map(|q| format!("Seen in its terminal: {q}")))
+        };
         // The words are the terminal's, and the mark says where they are from
-        let question = || self.screen(id).and_then(|screen| agent.question(&screen)).map(|q| format!("Seen in its terminal: {q}"));
+        let question = || screen_question().flatten();
         let read = |at: u64| {
             let found = question();
             lock(&self.screens).insert(id.into(), Screen { output: at, read: now, question: found.clone() });
             found
+        };
+        // `read`, recording the output time only after a whole read: a read
+        // that failed or was not tried leaves it to read again (MCR-362)
+        let read_whole = |at: u64| -> Option<Option<String>> {
+            let found = screen_question()?;
+            lock(&self.screens).insert(id.into(), Screen { output: at, read: now, question: found.clone() });
+            Some(found)
         };
         let seen = if titled == Some(true) {
             match &prompt {
@@ -7427,9 +7582,9 @@ impl Harness {
                     Some(question) => Seen::Asking(question),
                     None => return,
                 },
-                Some(a) if a.guess && a.text == UNSAVED_PROMPT && last.as_ref().is_none_or(|s| now.saturating_sub(s.read) > LOOK_AGAIN_MS) => match read(output.unwrap_or(0)) {
-                    Some(question) => Seen::Asking(question),
-                    None => return,
+                Some(a) if a.guess && a.text == UNSAVED_PROMPT && last.as_ref().is_none_or(|s| now.saturating_sub(s.read) > LOOK_AGAIN_MS) => match read_whole(output.unwrap_or(0)) {
+                    Some(Some(question)) => Seen::Asking(question),
+                    _ => return,
                 },
                 Some(a) => {
                     if !a.guess {
@@ -7452,9 +7607,9 @@ impl Harness {
             if !((quiet && fresh) || (!quiet && due)) {
                 return;
             }
-            match read(at) {
-                Some(question) => Seen::Asking(question),
-                None => return,
+            match read_whole(at) {
+                Some(Some(question)) => Seen::Asking(question),
+                _ => return,
             }
         } else if titled == Some(false) && prompt.is_some() {
             Seen::Answered { announced: lock(&self.titled).remove(id) }
@@ -7524,13 +7679,20 @@ impl Harness {
 
     /// A session's scrollback from the runner, counted (MCR-330).
     fn snapshot(&self, id: &str) -> Result<Vec<u8>, String> {
+        // A test's screen stands in for the runner's here too, as in `screen_lines`
+        #[cfg(test)]
+        if let Some(text) = lock(&self.shown).get(id) {
+            return Ok(text.clone().into_bytes());
+        }
         let bytes = runner::snapshot(&runner_socket(&self.dir), id)?;
         self.perf.screen_read(bytes.len());
         Ok(bytes)
     }
 
     fn read_terminal(&self, id: &str, lines: usize) -> Result<String, String> {
-        let info = self.session(id)?;
+        // The size is the runner's, which the full row copies unchanged: a
+        // screen read builds no session list (MCR-333)
+        let info = self.runner_sessions()?.into_iter().find(|s| s["id"] == id).ok_or_else(|| format!("No session {id}"))?;
         let bytes = self.snapshot(id)?;
         Ok(screen_text(&bytes, info["rows"].as_u64().unwrap_or(32) as u16, info["cols"].as_u64().unwrap_or(120) as u16, lines.clamp(1, 2000)))
     }
@@ -10243,7 +10405,7 @@ mod tests {
                     // Notices typed into the lead about its new executor
                     "write" => json!({}),
                     // Codex's screen, read for its input box: nothing on it yet
-                    "snapshot" => json!({"data": ""}),
+                    "snapshot" => json!({"ok": true, "len": 0}),
                     "list" => {
                         let mut sessions = vec![json!({"id": "lead", "cwd": folder, "meta": {"profile": "claude"}}), json!({"id": "lost", "cwd": folder, "meta": {"profile": "claude"}})];
                         sessions.extend(seen.lock().unwrap().iter().map(|r| json!({"id": r["id"], "cwd": r["cwd"], "meta": r["meta"]})));
@@ -10650,7 +10812,7 @@ mod tests {
                         json!({})
                     }
                     "write" => json!({}),
-                    "snapshot" => json!({"data": ""}),
+                    "snapshot" => json!({"ok": true, "len": 0}),
                     other => panic!("unexpected runner call {other}"),
                 };
                 writeln!(stream, "{out}").unwrap();
@@ -10702,8 +10864,15 @@ mod tests {
         h.launch_os = os;
         let verdict: Arc<Mutex<SocketsVerdict>> = Arc::new(Mutex::new(Ok((true, None))));
         let (told, answer) = (events.clone(), verdict.clone());
-        *lock(&h.sockets_check) = Some(Box::new(move || {
+        // MCR-243: the TMPDIR each check ran with, whether its folder was
+        // there, and how the check's lines run (review 18258 (3))
+        let checked_tmp: Arc<Mutex<Vec<(String, bool, String)>>> = Arc::default();
+        let tmp_seen = checked_tmp.clone();
+        *lock(&h.sockets_check) = Some(Box::new(move |env: &[(String, String)], login: &dyn Fn(String) -> Vec<String>| {
             lock(&told).push("check".into());
+            let tmp = env.iter().find(|(k, _)| k == "TMPDIR").map(|(_, v)| v.clone()).unwrap_or_default();
+            let there = !tmp.is_empty() && Path::new(&tmp).is_dir();
+            lock(&tmp_seen).push((tmp, there, login("exec probe".into()).last().unwrap().clone()));
             *lock(&answer)
         }));
         let checks = || lock(&events).iter().filter(|e| *e == "check").count();
@@ -10768,7 +10937,8 @@ mod tests {
         }
 
         let spawned = lock(&spawned);
-        let line = |i: usize| spawned[i]["argv"].as_array().unwrap().last().unwrap().as_str().unwrap().to_string();
+        let tmp = |i: usize| spawned[i]["env"]["TMPDIR"].as_str().map(str::to_owned);
+        let line = |i: usize| session_line(&spawned[i]);
         let profile = format!("'default_permissions=\"{}\"'", crate::agents::CODEX_SOCKET_PROFILE);
         // 0 lead, 1 executor, 2 bare, 3 and 4 outside, 5 Claude, 6 restart,
         // 7 no ports, 8 refused, 9 refused restart
@@ -10788,7 +10958,228 @@ mod tests {
             assert!(line(8).starts_with("exec codex '--sandbox' 'workspace-write' '-c' 'sandbox_workspace_write.network_access=false' '--ask-for-approval' 'on-request' "), "{}", line(8));
         }
         assert!(!line(5).contains("network_proxy") && !line(5).contains("default_permissions"), "{}", line(5));
+
+        // MCR-243: on macOS every Codex launch (profile, executor, bare,
+        // outside a root, restarted, refused) has a TMPDIR of its own, a new
+        // 0700 folder below the test's root named by its session id, never
+        // the per-user one, and the check ran with it; the socket profile's
+        // `:tmpdir` and plain workspace-write's TMPDIR root are that folder.
+        // Claude, and Codex elsewhere, keep the runner's TMPDIR
+        let root = dir.join(crate::session_tmp::ROOT);
+        let mut given = BTreeSet::new();
+        for i in [0, 1, 2, 3, 4, 6, 7, 8, 9] {
+            if !macos {
+                assert_eq!(tmp(i), None, "{i}");
+                continue;
+            }
+            let id = spawned[i]["id"].as_str().unwrap();
+            let expected = format!("{}/", root.join(id).display());
+            assert_eq!(tmp(i).as_deref(), Some(expected.as_str()), "{i}");
+            assert!(given.insert(expected.clone()), "a folder of its own: {i}");
+            assert!(expected.starts_with(&format!("{}/", dir.display())), "{expected}");
+            let line = line(i);
+            assert!(!line.contains("TMPDIR") && !line.contains("/var/folders"), "{line}");
+            assert_eq!(line.contains(r#"":tmpdir"="write""#), [0, 1, 2, 6, 7].contains(&i), "{line}");
+        }
+        assert_eq!(tmp(5), None, "Claude keeps the runner's TMPDIR");
+        let checked = lock(&checked_tmp).clone();
+        assert_eq!(checked.len(), if macos { 7 } else { 0 });
+        for (folder, there, probe) in &checked {
+            assert!(given.contains(folder) && *there, "{folder}");
+            assert_eq!(*probe, format!("export TMPDIR={} && exec probe", sh(folder)));
+        }
         drop(spawned);
+        if macos {
+            let mode = |p: &Path| std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(p).unwrap().permissions()) & 0o777;
+            assert_eq!(mode(&root), 0o700);
+            // Owner's decision (18323): nothing removes a folder. The
+            // sessions the restarts replaced have ended in the runner; a
+            // list that shows their exit, the runner's exit event and an end
+            // the harness records itself leave every folder as it was
+            let before = tmp_left(&root);
+            assert_eq!(before.len(), given.len());
+            std::fs::write(root.join(&executor_id).join("file"), "x").unwrap();
+            h.tool("session_list", &json!({})).unwrap();
+            h.runner_event(&json!({"id": lead_id, "event": "exited", "exit": {"code": 0}}));
+            crate::upgrade::RunnerRestart::give_up(&h, &replacement_id);
+            h.tool("session_list", &json!({})).unwrap();
+            assert_eq!(tmp_left(&root), before);
+            assert_eq!(std::fs::read_to_string(root.join(&executor_id).join("file")).unwrap(), "x");
+            for id in &before {
+                assert_eq!(mode(&root.join(id)), 0o700, "{id}");
+            }
+        }
+        stop_test_runner(&dir, server);
+    }
+
+    /// The line a fake runner was asked to spawn. MCR-243: a session with a
+    /// TMPDIR of its own sets it again right before its line (review 18258
+    /// (3)), and nowhere else; the line is what follows
+    #[cfg(unix)]
+    fn session_line(spawn: &Value) -> String {
+        let full = spawn["argv"].as_array().unwrap().last().unwrap().as_str().unwrap().to_string();
+        match spawn["env"]["TMPDIR"].as_str() {
+            Some(tmp) => full.strip_prefix(&format!("export TMPDIR={} && ", sh(tmp))).unwrap_or_else(|| panic!("{full}")).to_string(),
+            None => full,
+        }
+    }
+
+    /// The entries below a test's root of Codex sessions' folders
+    #[cfg(unix)]
+    fn tmp_left(root: &Path) -> BTreeSet<String> {
+        std::fs::read_dir(root).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect()
+    }
+
+    /// A disposable home for MCR-243 review 18258 (3): every shell startup
+    /// file in it puts `bin` alone before the system's folders on PATH and
+    /// sets `TMPDIR` to `other`; with `readonly`, the last ones zsh, bash
+    /// and sh read also make it read-only. `bin/codex` is a stand-in for the
+    /// agent that appends the `TMPDIR` it received to `got` and exits
+    #[cfg(target_os = "macos")]
+    struct StartupFixture {
+        home: PathBuf,
+        other: String,
+        got: PathBuf,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl StartupFixture {
+        fn new(dir: &Path, name: &str, readonly: bool) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let (home, other, got) = (dir.join(name), dir.join(format!("{name}-other")), dir.join(format!("{name}-got")));
+            std::fs::create_dir_all(home.join("bin")).unwrap();
+            std::fs::create_dir_all(&other).unwrap();
+            let other = format!("{}/", other.display());
+            let stand_in = home.join("bin/codex");
+            std::fs::write(&stand_in, format!("#!/bin/sh\nprintf '%s\\n' \"$TMPDIR\" >> {}\n", sh(&got.display().to_string()))).unwrap();
+            std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let startup = format!("export PATH={}\nexport TMPDIR={}\n", sh(&format!("{}:/usr/bin:/bin", home.join("bin").display())), sh(&other));
+            for file in [".profile", ".bash_profile", ".zshenv", ".zprofile", ".zshrc", ".zlogin"] {
+                let last = [".profile", ".bash_profile", ".zlogin"].contains(&file);
+                std::fs::write(home.join(file), format!("{startup}{}", if readonly && last { "readonly TMPDIR\n" } else { "" })).unwrap();
+            }
+            Self { home, other, got }
+        }
+
+        /// Runs `argv` with `env` as the runner does (its own variables
+        /// plus the session's), in this home, under zsh, bash and sh in
+        /// turn; the TMPDIR the stand-in got in each run that reached it
+        fn run(&self, argv: &[String], env: &[(String, String)]) -> Vec<String> {
+            let _ = std::fs::remove_file(&self.got);
+            for shell in ["/bin/zsh", "/bin/bash", "/bin/sh"] {
+                std::process::Command::new(shell)
+                    .args(&argv[1..])
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .envs(runner::pty_env())
+                    .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+                    .env("HOME", &self.home)
+                    .env("ZDOTDIR", &self.home)
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .unwrap();
+            }
+            std::fs::read_to_string(&self.got).unwrap_or_default().lines().map(str::to_owned).collect()
+        }
+    }
+
+    /// MCR-243 review 18258 (3), end to end: the login shell's startup
+    /// files set another TMPDIR, yet the launch check's two lines and the
+    /// session's own line give Codex the session's folder, under zsh, bash
+    /// and sh. Without the fix (the same lines without `session_argv`'s
+    /// prefix) the stand-in gets the startup files' value. A TMPDIR a
+    /// startup file made read-only stops the line: Codex never starts
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_shell_startup_file_cannot_change_codex_tmpdir() {
+        let fixture = tempfile::Builder::new().prefix("mcr243-").tempdir_in(crate::ipc::test_socket_base()).unwrap();
+        let dir = dunce::canonicalize(fixture.path()).unwrap();
+        let home = dir.join("home");
+        let work = home.join("work/repo");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(dir.join("auto-mode.json"), br#"{"roots":["~/work"]}"#).unwrap();
+        let (startup, locked) = (StartupFixture::new(&dir, "startup", false), StartupFixture::new(&dir, "locked", true));
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (spawned, server) = codex_root_runner(&dir, events.clone());
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(home.clone());
+        h.launch_os = Some("macos");
+        // The check's lines, as `codex_sockets::check` builds and runs them
+        // Per line: what the stand-in got with startup's files, with locked's, and with startup's without the fix
+        let probed: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+        let (seen, at) = (probed.clone(), dir.clone());
+        *lock(&h.sockets_check) = Some(Box::new(move |env: &[(String, String)], login: &dyn Fn(String) -> Vec<String>| {
+            let (startup, locked) = (StartupFixture { home: at.join("startup"), other: String::new(), got: at.join("startup-got") }, StartupFixture { home: at.join("locked"), other: String::new(), got: at.join("locked-got") });
+            for line in [crate::codex_sockets::command("/x/agent-mcr", &at.join("home/work/repo"), "n", false), crate::codex_sockets::off_command("/x/agent-mcr", &at.join("home/work/repo"), "n")] {
+                let got = [startup.run(&login(line.clone()), env), locked.run(&login(line.clone()), env), startup.run(&login_argv(line), env)];
+                lock(&seen).extend(got);
+            }
+            Ok((false, None))
+        }));
+        h.tool("session_create", &json!({"profile": "codex", "cwd": work})).unwrap();
+        let session = lock(&spawned)[0].clone();
+        let given = session["env"]["TMPDIR"].as_str().unwrap().to_string();
+        assert!(given.starts_with(&format!("{}/", dir.join(crate::session_tmp::ROOT).display())), "{given}");
+        let argv: Vec<String> = serde_json::from_value(session["argv"].clone()).unwrap();
+        let env: Vec<(String, String)> = session["env"].as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string())).collect();
+        let all = |value: &str| vec![value.to_string(); 3];
+        // The launch check: both lines, each shell
+        let probed = lock(&probed).clone();
+        assert_eq!(probed.len(), 6);
+        for got in probed.chunks(3) {
+            assert_eq!(got[0], all(&given));
+            assert!(got[1].is_empty(), "{:?}", got[1]);
+            assert_eq!(got[2], all(&startup.other));
+        }
+        // The session's line
+        assert_eq!(startup.run(&argv, &env), all(&given));
+        assert!(locked.run(&argv, &env).is_empty());
+        let unfixed = argv.last().unwrap().strip_prefix(&format!("export TMPDIR={} && ", sh(&given))).unwrap().to_string();
+        assert_eq!(startup.run(&login_argv(unfixed.clone()), &env), all(&startup.other));
+        assert_eq!(locked.run(&login_argv(unfixed), &env), all(&locked.other));
+        stop_test_runner(&dir, server);
+    }
+
+    /// MCR-243 review 18225 (4): the folder a Codex session's TMPDIR names is
+    /// checked right before the spawn: swapped for a link to an outside
+    /// folder after it was made (here during the launch check), the launch
+    /// is refused, nothing is spawned, the outside folder is untouched, and
+    /// nothing is removed
+    #[test]
+    #[cfg(unix)]
+    fn a_codex_folder_swapped_before_the_spawn_refuses_the_launch() {
+        let fixture = tempfile::Builder::new().prefix("mcr243-").tempdir_in(crate::ipc::test_socket_base()).unwrap();
+        let dir = dunce::canonicalize(fixture.path()).unwrap();
+        let home = dir.join("home");
+        std::fs::create_dir_all(home.join("work/repo")).unwrap();
+        std::fs::write(dir.join("auto-mode.json"), br#"{"roots":["~/work"]}"#).unwrap();
+        let outside = dir.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("sentinel"), "keep").unwrap();
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (_, server) = codex_root_runner(&dir, events.clone());
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(home.clone());
+        h.launch_os = Some("macos");
+        let (stash, target) = (dir.join("stash"), outside.clone());
+        let link = Arc::new(Mutex::new(PathBuf::new()));
+        let swapped = link.clone();
+        *lock(&h.sockets_check) = Some(Box::new(move |env: &[(String, String)], _: &dyn Fn(String) -> Vec<String>| {
+            let tmp = env.iter().find(|(k, _)| k == "TMPDIR").map(|(_, v)| PathBuf::from(v.trim_end_matches('/'))).unwrap();
+            *lock(&swapped) = tmp.clone();
+            std::fs::rename(&tmp, &stash).unwrap();
+            std::os::unix::fs::symlink(&target, &tmp).unwrap();
+            Ok((false, None))
+        }));
+        let refused = h.tool("session_create", &json!({"profile": "codex", "cwd": home.join("work/repo")})).unwrap_err();
+        assert!(refused.contains("changed before its launch"), "{refused}");
+        assert!(!lock(&events).iter().any(|e| e.starts_with("spawn")), "{:?}", lock(&events));
+        assert_eq!(std::fs::read_to_string(outside.join("sentinel")).unwrap(), "keep");
+        // Nothing is removed (18323): the link in its place and the folder
+        // that was made stay
+        let link = lock(&link).clone();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(dir.join("stash").is_dir());
         stop_test_runner(&dir, server);
     }
 
@@ -10823,7 +11214,7 @@ mod tests {
         let mut h = Harness::open(&dir);
         h.launch_home = Some(home.clone());
         h.launch_os = os;
-        *lock(&h.sockets_check) = Some(Box::new(|| panic!("no root is known, so nothing may be checked")));
+        *lock(&h.sockets_check) = Some(Box::new(|_: &[(String, String)], _: &dyn Fn(String) -> Vec<String>| panic!("no root is known, so nothing may be checked")));
         // A read-only Codex profile of the operator's, approved
         std::fs::create_dir_all(dir.join("profiles")).unwrap();
         std::fs::write(dir.join("profiles/ro.toml"), "id = \"custom@codex-ro\"\nversion = 1\nrole = \"custom\"\nadapter = \"codex\"\n\n[permissions]\nmode = \"read-only\"\npush = \"none\"\n").unwrap();
@@ -10855,7 +11246,7 @@ mod tests {
             let claude = h.tool("session_create", &json!({"profile": "claude", "cwd": work.clone()}));
             assert_eq!(claude.unwrap_err(), kind);
             let spawned = lock(&spawned);
-            let lines: Vec<String> = spawned[first..].iter().map(|s| s["argv"].as_array().unwrap().last().unwrap().as_str().unwrap().to_string()).collect();
+            let lines: Vec<String> = spawned[first..].iter().map(session_line).collect();
             assert_eq!(lines.len(), 5);
             for line in &lines[..4] {
                 assert!(line.contains("workspace-write") && line.matches("on-request").count() == 1 && !line.contains("network_proxy") && !line.contains("default_permissions"), "{line}");
@@ -10903,7 +11294,7 @@ mod tests {
                         hung_up.lock().unwrap().insert(req["id"].as_str().unwrap().to_string());
                         json!({})
                     }
-                    "snapshot" => json!({"data": ""}),
+                    "snapshot" => json!({"ok": true, "len": 0}),
                     "list" => {
                         let mut sessions = vec![
                             json!({"id": "root", "cwd": folder, "meta": {"profile": "claude", "role": "supervisor"}}),
@@ -11415,7 +11806,7 @@ mod tests {
                         json!({})
                     }
                     "write" => json!({}),
-                    "snapshot" => json!({"data": ""}),
+                    "snapshot" => json!({"ok": true, "len": 0}),
                     "list" => json!({ "sessions": seen.lock().unwrap().iter().map(|r| json!({"id": r["id"], "cwd": r["cwd"], "meta": r["meta"]})).collect::<Vec<_>>() }),
                     other => panic!("unexpected runner call {other}"),
                 };
@@ -12010,7 +12401,7 @@ mod tests {
                         {"id": "a", "cwd": "/tmp", "meta": {"profile": "claude"}},
                         {"id": "b", "cwd": "/tmp", "meta": {"profile": "claude"}}
                     ]}),
-                    "snapshot" => json!({"data": ""}),
+                    "snapshot" => json!({"ok": true, "len": 0}),
                     "write" => json!({}),
                     other => panic!("unexpected runner call {other}"),
                 };
@@ -17466,6 +17857,186 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A fake runner for MCR-333: answers `list` with `rows` as they are at
+    /// each call, a snapshot with `screen`, and records every op it is asked.
+    #[cfg(unix)]
+    fn list_runner(dir: &Path, rows: Arc<Mutex<Vec<Value>>>, screen: &'static [u8]) -> (Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+        let listener = Listener::bind(dir.join("runner.sock")).unwrap();
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = asked.clone();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let op = req["op"].as_str().unwrap().to_string();
+                seen.lock().unwrap().push(op.clone());
+                match op.as_str() {
+                    "stop-test" => break,
+                    "hello" => writeln!(stream, "{}", json!({"protocol": runner::PROTOCOL})).unwrap(),
+                    "list" => writeln!(stream, "{}", json!({"sessions": *rows.lock().unwrap()})).unwrap(),
+                    // As the runner sends it: a header with the length, the bytes, the end
+                    "snapshot" => {
+                        writeln!(stream, "{}", json!({"ok": true, "len": screen.len()})).unwrap();
+                        stream.write_all(screen).unwrap();
+                    }
+                    _ => writeln!(stream, "{}", json!({})).unwrap(),
+                }
+            }
+        });
+        (asked, server)
+    }
+
+    /// `sessions.builds` and `processTables` from the `stats` op.
+    #[cfg(unix)]
+    fn builds_and_ps(h: &Harness) -> (u64, u64) {
+        let stats = h.control(&json!({"op": "stats"})).unwrap();
+        (stats["stats"]["sessions"]["builds"].as_u64().unwrap(), stats["stats"]["processTables"].as_u64().unwrap())
+    }
+
+    /// MCR-333: the 3 s tick builds no session list and runs no `ps` for
+    /// the cockpit's outdated entries or a late wait: the runner's rows name
+    /// the Supervisor. The store still learns from that list as from the
+    /// full one: a session the runner reports ended is ended (and its
+    /// publisher told), one it no longer lists is forgotten.
+    #[cfg(unix)]
+    #[test]
+    fn the_tick_builds_no_session_list_and_runs_no_ps() {
+        let dir = socket_test_dir("mcr-333-tick-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let rows = Arc::new(Mutex::new(vec![
+            json!({"id": "lead", "cwd": "/tmp", "meta": {"profile": "claude"}}),
+            json!({"id": "ex", "cwd": "/tmp", "meta": {"profile": "claude"}}),
+            json!({"id": "root", "cwd": "/tmp", "meta": {"profile": "claude", "role": "supervisor"}}),
+        ]));
+        let (_, server) = list_runner(&dir, rows.clone(), b"");
+        let h = Harness::open(&dir);
+        h.update(|s| {
+            for id in ["lead", "ex", "root", "lost"] {
+                s.sessions.insert(id.into(), Tracked { profile: "claude".into(), name: id.to_uppercase(), state: "idle".into(), ..Tracked::default() });
+            }
+            s.bind("ex", Some("lead")).unwrap();
+            let facts = s.cockpit_facts(now_ms());
+            s.cockpit.publish(&cockpit::Who { id: "lead", root: false }, &facts, &json!({
+                "tracks": [{"id": "t", "title": "T", "lead": "ex", "state": "waiting_human"}],
+                "actions": [{"id": "word", "track": "t", "title": "Say it", "kind": "typed_word", "where": {"session": "ex"}, "say": "go on", "risk": "reversible"}],
+            }), now_ms()).unwrap();
+        });
+        // A wait of `lead`, which nobody supervises: once late, the Supervisor is told
+        let wait = h.agent_tool("lead", "wait_register", &json!({"kind": "pipeline", "on": "CI", "expect_hours": 1})).unwrap()["id"].as_str().unwrap().to_string();
+        h.update(|s| {
+            let w = s.waits.get_mut(&wait).unwrap();
+            w.created -= 7_200_000;
+            w.expect_by -= 7_200_000;
+        });
+        // The runner says `ex` ended
+        rows.lock().unwrap()[1]["exit"] = json!({"code": 0, "at": now_ms()});
+        let before = builds_and_ps(&h);
+        for _ in 0..10 {
+            h.escalate_waits();
+            h.tell_outdated();
+            // The wait is due again at every tick
+            h.update(|s| s.waits.get_mut(&wait).unwrap().escalated = 0);
+        }
+        assert_eq!(builds_and_ps(&h), before, "the tick built the session list or ran ps");
+        let store = lock(&h.store);
+        let to = |id: &str| store.messages.values().filter(|m| m.to == id).map(|m| m.text.clone()).collect::<Vec<_>>();
+        // The Supervisor from the runner's rows: told of the wait, and nobody's mark was raised for the operator
+        assert!(!to("root").is_empty() && to("root").iter().all(|t| t.contains(&wait)), "{:?}", to("root"));
+        assert!(store.sessions["lead"].attention.is_none());
+        // The store learned of the end and of the session that is gone, and the publisher was told of the end once
+        assert_eq!(store.sessions["ex"].state, ENDED);
+        assert!(!store.sessions.contains_key("lost"));
+        assert_eq!(to("lead").iter().filter(|t| t.contains("has ended or is gone")).count(), 1, "{:?}", to("lead"));
+        drop(store);
+        let _ = Client::connect(&dir.join("runner.sock")).and_then(|mut c| c.call(json!({"op": "stop-test"})));
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-333: the Supervisor `root_of` finds in the runner's rows is the
+    /// one it finds in the full list, which copies those fields unchanged:
+    /// none, one that ended, one the service has no record of, one of two.
+    #[cfg(unix)]
+    #[test]
+    fn the_supervisor_of_the_runners_rows_is_that_of_the_full_list() {
+        let dir = socket_test_dir("mcr-333-root-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let rows = Arc::new(Mutex::new(Vec::new()));
+        let (_, server) = list_runner(&dir, rows.clone(), b"");
+        let h = Harness::open(&dir);
+        h.update(|s| { s.sessions.insert("a".into(), Tracked { profile: "claude".into(), state: "idle".into(), ..Tracked::default() }); });
+        let row = |id: &str, role: Option<&str>, ended: bool| {
+            let mut r = json!({"id": id, "cwd": "/tmp", "meta": {"profile": "claude"}});
+            if let Some(role) = role { r["meta"]["role"] = json!(role); }
+            if ended { r["exit"] = json!({"code": 0, "at": 1}); }
+            r
+        };
+        let cases = [
+            (vec![row("a", None, false)], None),
+            (vec![row("a", None, false), row("s", Some("supervisor"), true)], None),
+            (vec![row("a", None, false), row("untracked", Some("supervisor"), false)], Some("untracked")),
+            (vec![row("old", Some("supervisor"), true), row("a", Some("supervisor"), false)], Some("a")),
+        ];
+        for (list, root) in cases {
+            *rows.lock().unwrap() = list;
+            let light = Harness::root_of(&h.runner_sessions().unwrap());
+            assert_eq!(light, Harness::root_of(&h.sessions().unwrap()));
+            assert_eq!(light.as_deref(), root);
+        }
+        let _ = Client::connect(&dir.join("runner.sock")).and_then(|mut c| c.call(json!({"op": "stop-test"})));
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-333: a screen read takes the terminal's size from the runner's
+    /// row and builds no session list. The text is that of the same bytes at
+    /// that size; a row without a size reads at 32 by 120 as before; a
+    /// session the runner does not list is "No session <id>" and no screen
+    /// is asked for; without the runner it is an error.
+    #[cfg(unix)]
+    #[test]
+    fn a_screen_read_takes_the_runners_size_and_builds_no_list() {
+        let dir = socket_test_dir("mcr-333-read-");
+        std::fs::create_dir_all(&dir).unwrap();
+        const SCREEN: &[u8] = b"first line that is long enough to wrap\r\nsecond\r\n> ";
+        let rows = Arc::new(Mutex::new(vec![json!({"id": "q", "cwd": "/tmp", "rows": 4, "cols": 10, "meta": {"profile": "claude"}}), json!({"id": "plain", "cwd": "/tmp", "meta": {"profile": "claude"}})]));
+        let (asked, server) = list_runner(&dir, rows, SCREEN);
+        let h = Harness::open(&dir);
+        let before = builds_and_ps(&h);
+        assert_eq!(h.read_terminal("q", 60).unwrap(), screen_text(SCREEN, 4, 10, 60));
+        assert_ne!(screen_text(SCREEN, 4, 10, 60), screen_text(SCREEN, 32, 120, 60), "the size matters to this screen");
+        assert_eq!(h.read_terminal("plain", 60).unwrap(), screen_text(SCREEN, 32, 120, 60));
+        asked.lock().unwrap().clear();
+        assert_eq!(h.read_terminal("x", 60), Err("No session x".to_string()));
+        assert!(!asked.lock().unwrap().iter().any(|op| op == "snapshot"), "{:?}", asked.lock().unwrap());
+        assert_eq!(builds_and_ps(&h), before, "a screen read built the session list");
+        let _ = Client::connect(&dir.join("runner.sock")).and_then(|mut c| c.call(json!({"op": "stop-test"})));
+        server.join().unwrap();
+        // No runner: an error, not a screen
+        assert!(h.read_terminal("q", 60).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-333: list builds are counted per call site, through `session` too.
+    #[test]
+    fn session_list_builds_are_counted_per_call_site() {
+        let dir = state_dir(None);
+        let h = Harness::open(&dir);
+        let site = |line: u32| {
+            let stats = h.control(&json!({"op": "stats"})).unwrap();
+            assert!(crate::harness_perf::fixed_numbers_only(&stats["stats"]), "{stats}");
+            stats["stats"]["sessions"]["sites"].as_array().unwrap().iter().find(|s| s["line"] == line).and_then(|s| s["builds"].as_u64())
+        };
+        // No runner in this folder: each build fails at the runner's list, and is counted all the same
+        let (list, one) = (line!() + 1, line!() + 2);
+        let _ = h.sessions();
+        for _ in 0..2 { let _ = h.session("a"); }
+        assert_eq!((site(list), site(one)), (Some(1), Some(2)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// MCR-337: the service's replies, written as one buffer, are on the
     /// socket what `writeln!(writer, "{reply}")` sent: compact JSON and a newline.
     #[cfg(unix)]
@@ -17602,6 +18173,633 @@ mod tests {
             assert!(!finished_before, "the update had not finished before the site table was released");
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// How a fake runner answers a snapshot (MCR-362).
+    #[cfg(unix)]
+    #[derive(Clone)]
+    enum Reply {
+        /// The header announces these bytes and all of them follow
+        Whole(Vec<u8>),
+        /// The header announces the first, only the second follows, then a clean end
+        Short(Vec<u8>, Vec<u8>),
+        /// The header announces the first, the second follows (more than announced)
+        Over(Vec<u8>, Vec<u8>),
+        /// A header without a length, then the bytes
+        Unsized(Vec<u8>),
+        /// This header, then the bytes
+        Header(Value, Vec<u8>),
+        /// The first for one request, the second from then on
+        Then(Box<Reply>, Box<Reply>),
+    }
+
+    /// A fake runner for MCR-362: `list` gives the test's rows, `snapshot`
+    /// answers as the test says, `write` is never expected (tests record writes).
+    #[cfg(unix)]
+    struct SnapshotRunner {
+        list: Arc<Mutex<Vec<Value>>>,
+        replies: Arc<Mutex<BTreeMap<String, Reply>>>,
+        /// Snapshot requests served
+        asked: Arc<AtomicUsize>,
+        server: std::thread::JoinHandle<()>,
+    }
+
+    #[cfg(unix)]
+    fn snapshot_runner(dir: &Path) -> SnapshotRunner {
+        let listener = Listener::bind(dir.join("runner.sock")).unwrap();
+        let list = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let replies = Arc::new(Mutex::new(BTreeMap::<String, Reply>::new()));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (l, r, a) = (list.clone(), replies.clone(), asked.clone());
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let out = match req["op"].as_str().unwrap() {
+                    "stop-test" => break,
+                    "hello" => json!({"protocol": runner::PROTOCOL}),
+                    "list" => json!({"sessions": lock(&l).clone()}),
+                    "snapshot" => {
+                        a.fetch_add(1, Ordering::SeqCst);
+                        let reply = {
+                            let mut replies = lock(&r);
+                            let id = req["id"].as_str().unwrap();
+                            match replies.get(id).cloned().unwrap_or(Reply::Whole(Vec::new())) {
+                                Reply::Then(first, then) => {
+                                    replies.insert(id.into(), *then);
+                                    *first
+                                }
+                                reply => reply,
+                            }
+                        };
+                        let (header, sent) = match reply {
+                            Reply::Whole(b) => (json!({"ok": true, "len": b.len()}), b),
+                            Reply::Short(all, part) | Reply::Over(all, part) => (json!({"ok": true, "len": all.len()}), part),
+                            Reply::Unsized(b) => (json!({"ok": true}), b),
+                            Reply::Header(header, b) => (header, b),
+                            Reply::Then(..) => unreachable!("one level"),
+                        };
+                        writeln!(stream, "{header}").unwrap();
+                        // The client may have closed already: it can refuse a reply at its header (MCR-372)
+                        let _ = stream.write_all(&sent);
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        continue;
+                    }
+                    other => panic!("unexpected runner call {other}"),
+                };
+                writeln!(stream, "{out}").unwrap();
+            }
+        });
+        SnapshotRunner { list, replies, asked, server }
+    }
+
+    #[cfg(unix)]
+    fn runner_row(id: &str) -> Value {
+        json!({"id": id, "pid": null, "argv": [], "cwd": "/", "started": 1, "cols": 100, "rows": 30, "title": "", "lastOutput": 1, "exit": null, "meta": {}})
+    }
+
+    /// Terminal bytes of a screen: what an agent's output would be.
+    #[cfg(unix)]
+    fn screen_bytes(screen: &str) -> Vec<u8> {
+        screen.replace('\n', "\r\n").into_bytes()
+    }
+
+    /// A drawn screen (`first`), then the screen cleared and `then` drawn: a
+    /// prefix of these bytes shows `first`, the whole shows `then`.
+    #[cfg(unix)]
+    fn redrawn(first: &str, then: &str) -> (Vec<u8>, Vec<u8>) {
+        let prefix = screen_bytes(first);
+        let mut all = prefix.clone();
+        all.extend_from_slice(b"\x1b[2J\x1b[H");
+        all.extend_from_slice(&screen_bytes(then));
+        (all, prefix)
+    }
+
+    /// MCR-362: a snapshot is the bytes its header announced, all of them and
+    /// no more, or an error. A reply without a length is an error too: every
+    /// runner with a `snapshot` op sends one.
+    #[test]
+    #[cfg(unix)]
+    fn a_snapshot_is_the_announced_bytes_or_an_error() {
+        let dir = socket_test_dir("mcr362-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = snapshot_runner(&dir);
+        let socket = dir.join("runner.sock");
+        let all = b"line one\r\nline two\r\n".to_vec();
+        let set = |reply: Reply| { lock(&fake.replies).insert("s".into(), reply); };
+        set(Reply::Whole(all.clone()));
+        assert_eq!(runner::snapshot(&socket, "s").unwrap(), all);
+        set(Reply::Whole(Vec::new()));
+        assert_eq!(runner::snapshot(&socket, "s").unwrap(), Vec::<u8>::new());
+        set(Reply::Short(all.clone(), all[..9].to_vec()));
+        assert!(runner::snapshot(&socket, "s").unwrap_err().contains("9 bytes where it announced 20"));
+        set(Reply::Short(all.clone(), Vec::new()));
+        assert!(runner::snapshot(&socket, "s").is_err());
+        set(Reply::Over(all.clone(), [all.clone(), b"more".to_vec()].concat()));
+        assert!(runner::snapshot(&socket, "s").unwrap_err().contains("21 bytes where it announced 20"));
+        set(Reply::Unsized(all.clone()));
+        assert!(runner::snapshot(&socket, "s").unwrap_err().contains("did not say its length"));
+        // A length that is not a count is no length (a body I/O error: `runner::tests`)
+        for len in [json!("20"), json!(-20)] {
+            set(Reply::Header(json!({"ok": true, "len": len}), all.clone()));
+            assert!(runner::snapshot(&socket, "s").unwrap_err().contains("did not say its length"), "{len}");
+        }
+        stop_test_runner(&dir, fake.server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-362 with MCR-85: a held line whose snapshot is cut short keeps its
+    /// hold. Both ways round: a prefix that shows an empty box over a screen
+    /// with the line (main cleared the hold, and its next pump typed the task),
+    /// and a prefix with the line over an empty box (nothing is decided on the
+    /// error either). The control: a whole screen of an empty box, through the
+    /// same runner path, clears the hold, and the pump after it types the task.
+    #[test]
+    #[cfg(unix)]
+    fn a_short_snapshot_keeps_a_hold_and_types_no_task() {
+        let empty = claude_idle_screen();
+        let with_line = claude_idle_screen().replace("\u{276f}\n", "\u{276f} half a line\n");
+        for (first, then) in [(&empty, &with_line), (&with_line, &empty)] {
+            let dir = socket_test_dir("mcr362-");
+            std::fs::create_dir_all(&dir).unwrap();
+            let fake = snapshot_runner(&dir);
+            let mut h = Harness::open(&dir);
+            h.launch_home = Some(dir.join("home"));
+            *lock(&h.typed) = Some(Vec::new());
+            h.update(|s| {
+                s.sessions.insert("held".into(), Tracked { profile: "claude".into(), state: "idle".into(), hooked: true, precise: true, agent_session: Some("c1".into()), draft: true, typed: now_ms() - DRAFT_CHECK_MS, ..Tracked::default() });
+                s.add_task_for_test("held", "do it");
+            });
+            *lock(&fake.list) = vec![runner_row("held")];
+            let (all, prefix) = redrawn(first, then);
+            lock(&fake.replies).insert("held".into(), Reply::Short(all, prefix));
+            h.check_drafts();
+            assert!(lock(&h.store).sessions["held"].draft, "the hold stands on a short snapshot");
+            // With the hold standing, the tick's `pump` types nothing
+            h.pump("held");
+            assert!(typed_so_far(&h).is_empty(), "{:?}", typed_so_far(&h));
+            // The control: the whole screen of an empty box, through the same
+            // runner path, clears the hold; then the tick's pump types the task
+            lock(&fake.replies).insert("held".into(), Reply::Whole(screen_bytes(&empty)));
+            lock(&h.drafts_checked).clear();
+            h.check_drafts();
+            assert!(!lock(&h.store).sessions["held"].draft, "a whole empty box clears the hold");
+            h.update(|s| s.sessions.get_mut("held").unwrap().typed = now_ms() - DRAFT_CHECK_MS);
+            h.pump("held");
+            assert!(typed_so_far(&h).iter().any(|(_, data)| data.contains("do it")), "{:?}", typed_so_far(&h));
+            stop_test_runner(&dir, fake.server);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// MCR-362: a Codex session not yet sure of its prompt takes a task only
+    /// when its screen shows the prompt. A snapshot cut short where the prompt
+    /// was drawn before a question replaced it types nothing; neither does the
+    /// other way round. A whole snapshot of the prompt still takes the task.
+    #[test]
+    #[cfg(unix)]
+    fn a_short_snapshot_is_not_a_prompt() {
+        let prompt = "\u{203a} \n\n  ? for shortcuts\n";
+        let question = "Do you trust the contents of this directory?\n> 1. Yes, continue\n  2. No, quit\n";
+        for (reply, typed) in [
+            (Reply::Short(redrawn(prompt, question).0, redrawn(prompt, question).1), false),
+            (Reply::Short(redrawn(question, prompt).0, redrawn(question, prompt).1), false),
+            (Reply::Whole(redrawn(question, prompt).0), true),
+        ] {
+            let dir = socket_test_dir("mcr362-");
+            std::fs::create_dir_all(&dir).unwrap();
+            let fake = snapshot_runner(&dir);
+            let mut h = Harness::open(&dir);
+            h.launch_home = Some(dir.join("home"));
+            *lock(&h.typed) = Some(Vec::new());
+            h.update(|s| {
+                s.sessions.insert("cx".into(), Tracked { profile: "codex".into(), state: "unknown".into(), ..Tracked::default() });
+                s.add_task_for_test("cx", "do it");
+            });
+            *lock(&fake.list) = vec![runner_row("cx")];
+            lock(&fake.replies).insert("cx".into(), reply);
+            h.pump("cx");
+            assert_eq!(!typed_so_far(&h).is_empty(), typed, "{:?}", typed_so_far(&h));
+            stop_test_runner(&dir, fake.server);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// MCR-362: a task for a shell is typed bracketed or not as its screen
+    /// says; on a short snapshot it is not typed at all (main typed it
+    /// unbracketed), and the task fails with the runner's reason.
+    #[test]
+    #[cfg(unix)]
+    fn a_short_snapshot_types_nothing_into_a_shell() {
+        let dir = socket_test_dir("mcr362-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = snapshot_runner(&dir);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        *lock(&h.typed) = Some(Vec::new());
+        h.update(|s| {
+            s.sessions.insert("sh".into(), Tracked { profile: "shell".into(), state: "idle".into(), ..Tracked::default() });
+            s.add_task_for_test("sh", "ls");
+        });
+        *lock(&fake.list) = vec![runner_row("sh")];
+        let all = b"$ \x1b[?2004h".to_vec();
+        lock(&fake.replies).insert("sh".into(), Reply::Short(all.clone(), b"$ ".to_vec()));
+        h.pump("sh");
+        assert!(typed_so_far(&h).is_empty(), "{:?}", typed_so_far(&h));
+        assert!(lock(&h.store).tasks.values().any(|t| t.state == "failed" && t.result.as_deref().is_some_and(|r| r.contains("announced"))));
+        // A whole snapshot: typed, bracketed as the shell asked
+        h.update(|s| s.add_task_for_test("sh", "pwd"));
+        lock(&fake.replies).insert("sh".into(), Reply::Whole(all));
+        h.pump("sh");
+        assert_eq!(typed_so_far(&h).first().map(|(_, d)| d.as_str()), Some("\x1b[200~pwd\x1b[201~"));
+        stop_test_runner(&dir, fake.server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The review's fixture (MCR-362 review 18491): an unhooked Codex session
+    /// at its folder question, a runner answering `look`'s reads as given.
+    #[cfg(unix)]
+    fn looked_at_codex(dir: &Path) -> (SnapshotRunner, Harness, Vec<u8>) {
+        std::fs::create_dir_all(dir).unwrap();
+        let fake = snapshot_runner(dir);
+        let mut h = Harness::open(dir);
+        h.launch_home = Some(dir.join("home"));
+        *lock(&h.typed) = Some(Vec::new());
+        h.update(|s| { s.sessions.insert("cx".into(), Tracked { profile: "codex".into(), state: "starting".into(), ..Tracked::default() }); });
+        *lock(&fake.list) = vec![runner_row("cx")];
+        // Ends in a line break: a prefix two bytes short still shows the question
+        let question = screen_bytes("Do you trust the contents of this directory?\n> 1. Yes, continue\n  2. No, quit\n");
+        (fake, h, question)
+    }
+
+    #[cfg(unix)]
+    fn short_by_two(all: &[u8]) -> Reply {
+        Reply::Short(all.to_vec(), all[..all.len() - 2].to_vec())
+    }
+
+    /// MCR-362 review 18491, 2: a read that failed does not use up the output
+    /// time: the next look at the same time reads again and finds the question.
+    #[test]
+    #[cfg(unix)]
+    fn a_failed_read_leaves_its_output_time_to_read_again() {
+        let dir = socket_test_dir("mcr362-");
+        let (fake, h, question) = looked_at_codex(&dir);
+        let at = now_ms() - 60_000;
+        lock(&fake.replies).insert("cx".into(), short_by_two(&question));
+        h.look("cx", "", Some(at));
+        assert_eq!(lock(&h.store).sessions["cx"].state, "starting");
+        assert!(!lock(&h.screens).contains_key("cx"), "no observation kept");
+        lock(&fake.replies).insert("cx".into(), Reply::Whole(question));
+        // Inside `LOOK_AGAIN_MS` of the failed read the timer reads nothing
+        h.look("cx", "", Some(at));
+        assert_eq!((fake.asked.load(Ordering::SeqCst), lock(&h.store).sessions["cx"].state.as_str()), (1, "starting"));
+        lock(&h.look_tried).insert("cx".into(), now_ms() - LOOK_AGAIN_MS - 1);
+        h.look("cx", "", Some(at));
+        let t = lock(&h.store).sessions["cx"].clone();
+        assert_eq!(t.state, "waiting");
+        assert!(t.attention.is_some_and(|a| a.kind == "permission" && a.text.contains("Do you trust")));
+        assert!(typed_so_far(&h).is_empty());
+        stop_test_runner(&dir, fake.server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-362, round 4 (as round 2): a task or a message that waited 15 s on
+    /// a session whose screen must show the prompt raises main's mark and one
+    /// notice when a whole screen shows no prompt. A screen that could not be
+    /// read decides nothing on that tick: no mark, no notice, nothing claimed
+    /// or typed (MCR-376 is how the operator will be told). `pump` through
+    /// `at_prompt` (a Codex not yet sure), `nudge` through
+    /// `own_conversation_shown` (a Codex that has not said its conversation).
+    #[test]
+    #[cfg(unix)]
+    fn an_unread_screen_decides_nothing_in_pump_or_nudge() {
+        let question = screen_bytes("Do you trust the contents of this directory?\n> 1. Yes, continue\n  2. No, quit\n");
+        for (task, short) in [(true, true), (true, false), (false, true), (false, false)] {
+            let dir = socket_test_dir("mcr362-");
+            std::fs::create_dir_all(&dir).unwrap();
+            let fake = snapshot_runner(&dir);
+            let mut h = Harness::open(&dir);
+            h.launch_home = Some(dir.join("home"));
+            *lock(&h.typed) = Some(Vec::new());
+            let long_ago = now_ms() - 20_000;
+            h.update(|s| {
+                // `launched`: a session this build started, which must prove its conversation
+                let launched = if task { 0 } else { long_ago };
+                s.sessions.insert("cx".into(), Tracked { profile: "codex".into(), state: if task { "unknown" } else { "idle" }.into(), launched, ..Tracked::default() });
+                if task {
+                    s.add_task_for_test("cx", "do it");
+                    s.tasks.values_mut().for_each(|t| t.created = long_ago);
+                } else {
+                    s.post(Message { from: "up".into(), to: "cx".into(), text: "hello".into(), ..Message::default() });
+                    s.messages.values_mut().for_each(|m| m.created = long_ago);
+                }
+            });
+            *lock(&fake.list) = vec![runner_row("cx")];
+            lock(&fake.replies).insert("cx".into(), if short { short_by_two(&question) } else { Reply::Whole(question.clone()) });
+            NOTIFIED.with(|n| n.borrow_mut().clear());
+            for _ in 0..2 {
+                if task { h.pump("cx") } else { h.nudge("cx") }
+            }
+            let attention = lock(&h.store).sessions["cx"].attention.clone();
+            let told = NOTIFIED.with(|n| n.borrow().clone());
+            if short {
+                assert!(attention.is_none(), "task {task}: {attention:?}");
+                assert!(told.is_empty(), "task {task}: {told:?}");
+            } else {
+                assert!(attention.is_some_and(|a| a.kind == "permission"), "task {task}");
+                assert_eq!(told.len(), 1, "task {task}: {told:?}");
+            }
+            assert!(typed_so_far(&h).is_empty());
+            if task {
+                assert_eq!(lock(&h.store).tasks.values().filter(|t| t.state == "queued").count(), 1);
+            } else {
+                assert!(lock(&h.store).messages.values().all(|m| !m.notified));
+            }
+            stop_test_runner(&dir, fake.server);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// MCR-362, round 4: a task that waited on an unread screen is delivered
+    /// by the first whole screen at the prompt.
+    #[test]
+    #[cfg(unix)]
+    fn a_task_that_waited_on_an_unread_screen_goes_in_once_the_prompt_is_read() {
+        let dir = socket_test_dir("mcr362-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = snapshot_runner(&dir);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        *lock(&h.typed) = Some(Vec::new());
+        h.update(|s| {
+            s.sessions.insert("cx".into(), Tracked { profile: "codex".into(), state: "unknown".into(), ..Tracked::default() });
+            s.add_task_for_test("cx", "do it");
+            s.tasks.values_mut().for_each(|t| t.created = now_ms() - 20_000);
+        });
+        *lock(&fake.list) = vec![runner_row("cx")];
+        let prompt = screen_bytes("\u{203a} \n\n  ? for shortcuts\n");
+        lock(&fake.replies).insert("cx".into(), short_by_two(&prompt));
+        h.pump("cx");
+        assert!(lock(&h.store).sessions["cx"].attention.is_none());
+        assert!(typed_so_far(&h).is_empty());
+        lock(&fake.replies).insert("cx".into(), Reply::Whole(prompt));
+        h.pump("cx");
+        assert!(typed_so_far(&h).iter().any(|(_, data)| data.contains("do it")), "{:?}", typed_so_far(&h));
+        assert_eq!(lock(&h.store).tasks.values().filter(|t| t.state == "queued").count(), 0);
+        stop_test_runner(&dir, fake.server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-362 review 18543, 6: the read for a new mark's words is bounded
+    /// too. Four title events that ask, against a screen cut short, inside
+    /// one `LOOK_AGAIN_MS`, make one snapshot request (the first raises the
+    /// title's mark with the generic text); after the interval a whole
+    /// question is read and its words replace the generic text.
+    #[test]
+    #[cfg(unix)]
+    fn title_events_read_a_new_marks_words_once_per_interval_while_reads_fail() {
+        let dir = socket_test_dir("mcr362-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = snapshot_runner(&dir);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        *lock(&h.typed) = Some(Vec::new());
+        h.update(|s| { s.sessions.insert("cl".into(), Tracked { profile: "codex".into(), state: "working".into(), ..Tracked::default() }); });
+        *lock(&fake.list) = vec![runner_row("cl")];
+        let question = screen_bytes("Do you trust the contents of this directory?\n> 1. Yes, continue\n  2. No, quit\n");
+        lock(&fake.replies).insert("cl".into(), short_by_two(&question));
+        let title = "[ ! ] Action Required | teob-ai";
+        for _ in 0..4 {
+            h.look("cl", title, None);
+        }
+        assert_eq!(fake.asked.load(Ordering::SeqCst), 1);
+        assert_eq!(lock(&h.store).sessions["cl"].attention.as_ref().unwrap().text, UNREAD_PROMPT);
+        lock(&fake.replies).insert("cl".into(), Reply::Whole(question));
+        lock(&h.look_tried).insert("cl".into(), now_ms() - LOOK_AGAIN_MS - 1);
+        h.look("cl", title, None);
+        assert_eq!(fake.asked.load(Ordering::SeqCst), 2);
+        assert!(lock(&h.store).sessions["cl"].attention.as_ref().unwrap().text.contains("Do you trust"));
+        assert!(typed_so_far(&h).is_empty());
+        stop_test_runner(&dir, fake.server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-362 review 18557, 2: the timer's look and the title watcher's run
+    /// on their own threads. A title event that comes while the timer's read
+    /// is in flight, within `LOOK_AGAIN_MS`, makes no read of its own (one
+    /// snapshot request; the exceptions are review 18604's, MCR-383), and it
+    /// still raises the title's mark, with the generic words, as on main.
+    #[test]
+    #[cfg(unix)]
+    fn overlapping_looks_make_one_read() {
+        let dir = socket_test_dir("mcr362-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = snapshot_runner(&dir);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        *lock(&h.typed) = Some(Vec::new());
+        h.update(|s| { s.sessions.insert("cx".into(), Tracked { profile: "codex".into(), state: "working".into(), ..Tracked::default() }); });
+        *lock(&fake.list) = vec![runner_row("cx")];
+        let question = screen_bytes("Do you trust the contents of this directory?\n> 1. Yes, continue\n  2. No, quit\n");
+        lock(&fake.replies).insert("cx".into(), short_by_two(&question));
+        // The title event, in the moment the timer's look reads
+        *lock(&h.on_screen) = Some(Box::new(|h: &Harness| h.look("cx", "[ ! ] Action Required | teob-ai", None)));
+        h.look("cx", "", Some(now_ms() - 60_000));
+        assert_eq!(fake.asked.load(Ordering::SeqCst), 1);
+        let t = lock(&h.store).sessions["cx"].clone();
+        assert_eq!((t.state.as_str(), t.attention.map(|a| a.text)), ("waiting", Some(UNREAD_PROMPT.to_string())));
+        assert!(typed_so_far(&h).is_empty());
+        stop_test_runner(&dir, fake.server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-362 ruling 18558: a whole read removes its own attempt's stamp
+    /// only. A newer attempt stamped while a slow read was in flight stays.
+    #[test]
+    #[cfg(unix)]
+    fn a_whole_read_leaves_a_newer_attempts_stamp() {
+        let dir = socket_test_dir("mcr362-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = snapshot_runner(&dir);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        *lock(&h.typed) = Some(Vec::new());
+        h.update(|s| { s.sessions.insert("cx".into(), Tracked { profile: "codex".into(), state: "working".into(), ..Tracked::default() }); });
+        *lock(&fake.list) = vec![runner_row("cx")];
+        lock(&fake.replies).insert("cx".into(), Reply::Whole(screen_bytes("\u{203a} \n\n  ? for shortcuts\n")));
+        // A newer attempt's stamp, set while this look's read is in flight
+        let newer = now_ms() + LOOK_AGAIN_MS;
+        *lock(&h.on_screen) = Some(Box::new(move |h: &Harness| { lock(&h.look_tried).insert("cx".into(), newer); }));
+        h.look("cx", "", Some(now_ms() - 60_000));
+        assert_eq!(fake.asked.load(Ordering::SeqCst), 1);
+        assert_eq!(lock(&h.look_tried).get("cx"), Some(&newer));
+        stop_test_runner(&dir, fake.server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-362 ruling 18558: the bound covers the screen read only. A title
+    /// that asks while reads back off still raises its mark, with the
+    /// generic words, as main does when the read fails; no read is made.
+    #[test]
+    #[cfg(unix)]
+    fn a_title_that_asks_while_reads_back_off_raises_its_mark() {
+        let dir = socket_test_dir("mcr362-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = snapshot_runner(&dir);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        *lock(&h.typed) = Some(Vec::new());
+        h.update(|s| { s.sessions.insert("cx".into(), Tracked { profile: "codex".into(), state: "working".into(), ..Tracked::default() }); });
+        *lock(&fake.list) = vec![runner_row("cx")];
+        lock(&h.look_tried).insert("cx".into(), now_ms());
+        h.look("cx", "[ ! ] Action Required | teob-ai", None);
+        assert_eq!(fake.asked.load(Ordering::SeqCst), 0);
+        let t = lock(&h.store).sessions["cx"].clone();
+        assert_eq!((t.state.as_str(), t.attention.map(|a| a.text)), ("waiting", Some(UNREAD_PROMPT.to_string())));
+        stop_test_runner(&dir, fake.server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-362 review 18543, 5: a notice whose bracketed-paste read fails
+    /// gives back only the messages that call marked. A message whose notice
+    /// an earlier call delivered stays notified. Antigravity reads its screen
+    /// for the prompt (whole here) and again for bracketed paste (cut short).
+    #[test]
+    #[cfg(unix)]
+    fn a_failed_notice_reopens_only_its_own_messages() {
+        let dir = socket_test_dir("mcr362-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = snapshot_runner(&dir);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        *lock(&h.typed) = Some(Vec::new());
+        h.update(|s| {
+            s.sessions.insert("agy".into(), Tracked { profile: "antigravity".into(), state: "unknown".into(), ..Tracked::default() });
+            let earlier = s.post(Message { from: "up".into(), to: "agy".into(), text: "one".into(), ..Message::default() });
+            s.messages.get_mut(&earlier.id).unwrap().notified = true;
+            s.post(Message { from: "up".into(), to: "agy".into(), text: "two".into(), ..Message::default() });
+        });
+        *lock(&fake.list) = vec![runner_row("agy")];
+        let prompt = screen_bytes("\n> \n? for shortcuts\n");
+        lock(&fake.replies).insert("agy".into(), Reply::Then(Box::new(Reply::Whole(prompt.clone())), Box::new(short_by_two(&prompt))));
+        h.nudge("agy");
+        assert_eq!(fake.asked.load(Ordering::SeqCst), 2, "the prompt read, then the bracketed-paste read");
+        assert!(typed_so_far(&h).is_empty(), "{:?}", typed_so_far(&h));
+        let notified: Vec<(String, bool)> = {
+            let store = lock(&h.store);
+            let mut all: Vec<_> = store.messages.values().map(|m| (m.created, m.text.clone(), m.notified)).collect();
+            all.sort();
+            all.into_iter().map(|(_, text, notified)| (text, notified)).collect()
+        };
+        assert_eq!(notified, [("one".to_string(), true), ("two".to_string(), false)]);
+        stop_test_runner(&dir, fake.server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-362, round 3: the words of a mark kept without them across a
+    /// restart are read while the title asks, at most once per
+    /// `LOOK_AGAIN_MS` while that read fails: three title events inside the
+    /// interval make one snapshot request. The output time is not spent: a
+    /// later try at the same time reads the whole screen and finds the words.
+    #[test]
+    #[cfg(unix)]
+    fn title_events_retry_a_failed_read_once_per_interval() {
+        let dir = socket_test_dir("mcr362-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = snapshot_runner(&dir);
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        *lock(&h.typed) = Some(Vec::new());
+        let unsaved = Attention { kind: "permission".into(), text: UNSAVED_PROMPT.into(), since: 1, guess: true, unsaved: true, was: "working".into(), ..Attention::default() };
+        h.update(|s| { s.sessions.insert("cl".into(), Tracked { profile: "codex".into(), state: "waiting".into(), attention: Some(unsaved), ..Tracked::default() }); });
+        *lock(&fake.list) = vec![runner_row("cl")];
+        let question = screen_bytes("Do you trust the contents of this directory?\n> 1. Yes, continue\n  2. No, quit\n");
+        lock(&fake.replies).insert("cl".into(), short_by_two(&question));
+        // Codex's title while it asks
+        let title = "[ ! ] Action Required | teob-ai";
+        for _ in 0..3 {
+            h.look("cl", title, None);
+        }
+        assert_eq!(fake.asked.load(Ordering::SeqCst), 1);
+        assert_eq!(lock(&h.store).sessions["cl"].attention.as_ref().unwrap().text, UNSAVED_PROMPT);
+        // The interval over: the whole screen gives the mark its words
+        lock(&fake.replies).insert("cl".into(), Reply::Whole(question));
+        lock(&h.look_tried).insert("cl".into(), now_ms() - LOOK_AGAIN_MS - 1);
+        h.look("cl", title, None);
+        assert_eq!(fake.asked.load(Ordering::SeqCst), 2);
+        assert!(lock(&h.store).sessions["cl"].attention.as_ref().unwrap().text.contains("Do you trust"));
+        assert!(typed_so_far(&h).is_empty());
+        stop_test_runner(&dir, fake.server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-362, round 3: a cockpit line is placed only on positive proof of
+    /// an empty input box. A snapshot cut short where an empty box was drawn
+    /// before the operator's text is refused as "not found" (main placed the
+    /// line); the whole screen is refused for its text.
+    #[test]
+    #[cfg(unix)]
+    fn a_short_snapshot_places_no_cockpit_line() {
+        let empty = claude_idle_screen();
+        let with_line = claude_idle_screen().replace("\u{276f}\n", "\u{276f} half a line\n");
+        let (all, prefix) = redrawn(&empty, &with_line);
+        for (reply, refusal) in [(Reply::Short(all.clone(), prefix), BOX_NOT_FOUND), (Reply::Whole(all), BOX_WITH_TEXT)] {
+            let dir = socket_test_dir("mcr362-");
+            std::fs::create_dir_all(&dir).unwrap();
+            let fake = snapshot_runner(&dir);
+            let mut h = Harness::open(&dir);
+            h.launch_home = Some(dir.join("home"));
+            *lock(&h.typed) = Some(Vec::new());
+            h.update(|s| { s.sessions.insert("cp".into(), Tracked { profile: "claude".into(), state: "idle".into(), hooked: true, precise: true, agent_session: Some("c1".into()), ..Tracked::default() }); });
+            *lock(&fake.list) = vec![runner_row("cp")];
+            lock(&fake.replies).insert("cp".into(), reply);
+            let refused = h.place("cp", "yes", Placed::of(cockpit::Act::Place, now_ms())).unwrap_err();
+            assert!(refused.contains(refusal), "{refused}");
+            assert!(!lock(&h.store).sessions["cp"].draft);
+            assert!(typed_so_far(&h).is_empty());
+            stop_test_runner(&dir, fake.server);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// MCR-362 with MCR-354: a click ends a stale hold only on the screen's
+    /// proof of an empty box. A snapshot cut short where an empty box was
+    /// drawn before the operator's text proves nothing: the hold stays and
+    /// the click gets the hold's own refusal. The control: the whole screen
+    /// of an empty box ends it and places the line.
+    #[test]
+    #[cfg(unix)]
+    fn a_short_snapshot_ends_no_stale_hold() {
+        let empty = claude_idle_screen();
+        let with_line = claude_idle_screen().replace("\u{276f}\n", "\u{276f} half a line\n");
+        let (all, prefix) = redrawn(&empty, &with_line);
+        for (reply, ends) in [(Reply::Short(all, prefix), false), (Reply::Whole(screen_bytes(&empty)), true)] {
+            let dir = socket_test_dir("mcr362-");
+            std::fs::create_dir_all(&dir).unwrap();
+            let fake = snapshot_runner(&dir);
+            let mut h = Harness::open(&dir);
+            h.launch_home = Some(dir.join("home"));
+            *lock(&h.typed) = Some(Vec::new());
+            let typed = now_ms() - DRAFT_QUIET_MS - 1_000;
+            h.update(|s| { s.sessions.insert("cp".into(), Tracked { profile: "claude".into(), state: "idle".into(), hooked: true, precise: true, agent_session: Some("c1".into()), draft: true, typed, ..Tracked::default() }); });
+            *lock(&fake.list) = vec![runner_row("cp")];
+            lock(&fake.replies).insert("cp".into(), reply);
+            let placed = h.place("cp", "yes", Placed::of(cockpit::Act::Place, now_ms()));
+            let t = lock(&h.store).sessions["cp"].clone();
+            if ends {
+                assert!(placed.is_ok(), "{placed:?}");
+                assert!(t.draft && t.typed > typed && t.placed.is_some(), "the placed line holds from here");
+                assert_eq!(typed_so_far(&h).len(), 1);
+            } else {
+                assert!(placed.unwrap_err().contains("an unsent line is in its input box"));
+                assert!(t.draft && t.typed == typed && t.placed.is_none(), "the stale hold stands");
+                assert!(typed_so_far(&h).is_empty());
+            }
+            stop_test_runner(&dir, fake.server);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// MCR-335: an update that leaves the store's image as last written

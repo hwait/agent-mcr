@@ -322,6 +322,11 @@ pub struct Launch<'a> {
     /// server and its allow rule. Off, it gets neither, so a person's own
     /// server of that name is never pre-approved (MCR-80)
     pub memory: bool,
+    /// Set only by the harness, for an agent whose adapter asks for it
+    /// (`Adapter::private_tmpdir`, MCR-243): the session's own `TMPDIR`,
+    /// set again right before the line (`harness::session_argv`)
+    #[cfg_attr(windows, allow(dead_code))]
+    pub tmpdir: Option<&'a str>,
     /// Claude starts in plan mode whatever its profile's mode is (MCR-318):
     /// the session plans first and the operator answers its plan. The mode
     /// stays the ceiling for its executors, and a root still applies, so the
@@ -672,6 +677,12 @@ pub trait Adapter: Sync {
     /// Whether the peers note can be passed without displacing the operator's own instructions
     fn takes_note(&self, _home: &Path) -> bool {
         true
+    }
+    /// Whether a session gets a temporary folder of its own as `TMPDIR` on
+    /// macOS (MCR-243): an agent whose OS sandbox may write its `TMPDIR`
+    /// must not be given the per-user one, where xcrun's cache is
+    fn private_tmpdir(&self) -> bool {
+        false
     }
     /// Where its transcripts are under the home folder, and how deep
     fn transcripts(&self) -> Option<(&'static str, usize)> {
@@ -1108,6 +1119,10 @@ impl Adapter for Codex {
     fn takes_note(&self, home: &Path) -> bool {
         !std::fs::read_to_string(home.join(".codex/config.toml")).is_ok_and(|c| c.lines().any(|l| l.trim_start().starts_with("developer_instructions")))
     }
+    /// Its workspace-write sandbox writes `TMPDIR` (MCR-243, `session_tmp`)
+    fn private_tmpdir(&self) -> bool {
+        true
+    }
     fn records(&self) -> Option<Records> {
         Some(Records::Codex)
     }
@@ -1242,7 +1257,8 @@ fn one_sandbox(words: &[String]) -> Result<(), String> {
 /// A command-line `--sandbox` wins over `default_permissions`, which is then
 /// ignored without a word, so it is left out: `default_permissions` names a
 /// permission profile defined here. Its filesystem is workspace-write's as
-/// Codex renders it (read everywhere; write the folder, `/tmp` and `$TMPDIR`;
+/// Codex renders it (read everywhere; write the folder, `/tmp` and `$TMPDIR`,
+/// on macOS the session's own folder (MCR-243, `session_tmp`);
 /// the folder's `.git`, `.codex`, `.agents` and `.aws` read-only): the
 /// built-in `:workspace` leaves `.git` and `.codex` writable.
 ///
