@@ -14,7 +14,7 @@ import { DEFAULT_LIVE_LIST } from '../utils/harness';
 import { liveNav } from '../utils/liveNav';
 import { hostedDetail } from './SessionRow';
 import { useSessionsLayout } from '../sessionsLayout';
-import { leaves } from '@lambda-house/workbench';
+import { closeLeaf, leaves } from '@lambda-house/workbench';
 
 vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), spawn: vi.fn(), signal: vi.fn(), forget: vi.fn(), restart: vi.fn(), resumable: vi.fn(), storeNoticeSeen: vi.fn(), ack: vi.fn(), supervisor: vi.fn(), cockpit: vi.fn(), cockpitAct: vi.fn(), background: vi.fn(), allowBackground: vi.fn(), stopBackground: vi.fn(), agentCheck: vi.fn(), agentReady: vi.fn(), install: vi.fn(), askNotifications: vi.fn(), copyText: vi.fn() }, memoryApi: { status: vi.fn(), connect: vi.fn(), disconnect: vi.fn() } }));
 vi.mock('./SessionRow', async importOriginal => {
@@ -511,6 +511,26 @@ describe('Live workspace', () => {
       expect(harnessApi.spawn).toHaveBeenCalledWith('', '', 120, 32, 'conversation');
       expect(host.querySelector('[data-terminal="r2"]')).not.toBeNull();
     } finally { vi.useRealTimers(); }
+  });
+
+  it('an Antigravity session takes no executor and is offered as nobody\'s supervisor (MCR-320 review, 4)', async () => {
+    // The install check knows Antigravity; the sessions that take executors are the start menu's
+    const agy: Hosted = { ...running, id: 'a1', started: 3, title: 'Agy work', argv: ['/bin/zsh', '-l', '-i', '-c', 'exec agy --mode accept-edits'], meta: { label: 'Antigravity', profile: 'antigravity' } };
+    vi.mocked(harnessApi.list).mockResolvedValue([agy, running]);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    const items = () => [...host.querySelectorAll('[role="menuitem"]')].map(b => b.textContent?.trim());
+    const options = (label: string) => [...host.querySelectorAll(`form[aria-label="Connect ${label} to a supervisor"] option`)].map(o => o.textContent);
+    await act(async () => button('Actions for Agy work').click());
+    expect(items()).toEqual(['Connect to supervisor…', 'Copy reference', 'Close session']);
+    // It may work for a tracked agent
+    await act(async () => ([...host.querySelectorAll('[role="menuitem"]')].find(b => b.textContent?.includes('Connect to supervisor')) as HTMLButtonElement).click()); await flush();
+    expect(options('Agy work')).toEqual(['Works for…', 'Fixing tests']);
+    await act(async () => byText('Cancel').click()); await flush();
+    // The tracked one is not offered it
+    await act(async () => button('Actions for Fixing tests').click());
+    expect(items()).toContain('New executor (Claude Code) · Preview');
+    await act(async () => ([...host.querySelectorAll('[role="menuitem"]')].find(b => b.textContent?.includes('Connect to supervisor')) as HTMLButtonElement).click()); await flush();
+    expect(options('Fixing tests')).toEqual(['No other agent session is running']);
   });
 
   it('has one action menu per row: copy a reference, restart, or close the session for good', async () => {
@@ -1670,6 +1690,104 @@ describe('a missing agent (MCR-281)', () => {
     expect(harnessApi.agentReady).not.toHaveBeenCalled();
   });
 
+  it('shows the panel over the focused pane, as for every agent, and adds nothing to the layout (MCR-320 review r3, 3 and 4)', async () => {
+    vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: false, check: without });
+    vi.mocked(harnessApi.spawn).mockResolvedValue(running);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    const layout = () => useSessionsLayout.getState().layouts.live;
+    const types = () => leaves(layout()).map(l => l.pane?.type);
+    // The default layout, with a pane that can take a session and has the focus
+    const pane = leaves(layout())[1];
+    const first = JSON.stringify(layout());
+    await startHere();
+    expect(harnessApi.spawn).not.toHaveBeenCalled();
+    expect(host.querySelector('.hs-pane > .hs-install-over')!.contains(panel())).toBe(true);
+    expect(host.querySelectorAll('.hs-install').length).toBe(1);
+    expect(panel()!.querySelector('.hs-install-run')!.textContent).toBe(offers[0].line);
+    expect(JSON.stringify(layout())).toBe(first);
+    await act(async () => byText('Close').click()); await flush();
+    expect(panel()).toBeNull();
+    expect(JSON.stringify(layout())).toBe(first);
+    // Only the list is left: no pane is made for a panel, the layout is the person's. (Nothing
+    // shows the panel then, for any agent, as on main: MCR-344)
+    await act(async () => { useSessionsLayout.getState().setLayout('live', closeLeaf(layout(), pane.id)); }); await flush();
+    expect(types()).toEqual(['live-sessions']);
+    await startHere();
+    expect(harnessApi.spawn).not.toHaveBeenCalled();
+    expect(types()).toEqual(['live-sessions']);
+  });
+
+  it('says in the panel too why an install did not start (MCR-320 review r4, 2)', async () => {
+    vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: false, check: without });
+    vi.mocked(harnessApi.install).mockRejectedValue('Terminal sessions are turned off in Settings → Harnesses.');
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    await startHere();
+    const said = () => host.querySelector('.hs-install-over [role="alert"]')?.textContent;
+    expect(said()).toBeUndefined();
+    await act(async () => byText('Install for me').click()); await flush();
+    expect(said()).toBe('Terminal sessions are turned off in Settings → Harnesses.');
+    expect((byText('Install for me') as HTMLButtonElement).disabled).toBe(false);
+    // The next try takes the line away while it runs, and an install that starts takes the panel
+    vi.mocked(harnessApi.install).mockResolvedValue(installer);
+    vi.mocked(harnessApi.list).mockResolvedValue([installer]);
+    await act(async () => byText('Install for me').click()); await flush();
+    expect(host.querySelector('.hs-install-over')).toBeNull();
+    expect(panel()?.classList.contains('hs-install-run-strip')).toBe(true);
+    // Another stopped start's panel does not show the last one's reason
+    vi.mocked(harnessApi.install).mockRejectedValue('Terminal sessions are turned off in Settings → Harnesses.');
+    await startHere();
+    expect(said()).toBeUndefined();
+    await act(async () => byText('Install for me').click()); await flush();
+    expect(said()).toBe('Terminal sessions are turned off in Settings → Harnesses.');
+    await act(async () => byText('Close').click()); await flush();
+    await startHere();
+    expect(said()).toBeUndefined();
+  });
+
+  it('gives each stopped start its own panel, with its own answer (MCR-320 review r2, 1)', async () => {
+    const pick = async (name: string) => {
+      await act(async () => button('Start a session in /work/repo').click());
+      await act(async () => ([...host.querySelectorAll('[role="menuitem"]')].find(b => b.textContent === name) as HTMLButtonElement).click()); await flush();
+    };
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    // Codex is missing where Claude Code is found
+    vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: false, check: withClaude });
+    await pick('Codex');
+    expect(host.querySelector('[aria-label="Install Codex"] strong')!.textContent).toBe('Codex is not installed');
+    // With that panel open, a start of Claude Code is stopped by another answer: the panel shows that one, not the first
+    vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: false, check: without });
+    await pick('Claude Code');
+    expect(host.querySelector('[aria-label="Install Codex"]')).toBeNull();
+    expect(panel()!.querySelector('strong')!.textContent).toBe('Claude Code is not installed');
+    expect(panel()!.querySelector('.hs-install-run')!.textContent).toBe(offers[0].line);
+    expect(harnessApi.spawn).not.toHaveBeenCalled();
+  });
+
+  it('starts the Supervisor again as the Supervisor after it ended with "not found" (MCR-320 review r2, 4)', async () => {
+    const boss: Hosted = { ...running, id: 'sup1', started: 1, meta: { profile: 'claude', name: 'Supervisor', role: 'supervisor' } };
+    vi.mocked(harnessApi.list).mockResolvedValue([]);
+    vi.mocked(harnessApi.supervisor).mockResolvedValue(boss);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    vi.mocked(harnessApi.list).mockResolvedValue([boss]);
+    await act(async () => (host.querySelector('.hs-supervisor-open') as HTMLButtonElement).click()); await flush();
+    expect(harnessApi.supervisor).toHaveBeenCalledTimes(1);
+    // It ends at once; the agent is there now
+    vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: true, check: withClaude });
+    vi.mocked(harnessApi.list).mockResolvedValue([{ ...boss, exit: { code: 127, signal: null, at: 900 }, missingAgent: 'claude' }]);
+    await focus();
+    expect(panel()!.textContent).toContain('was found, but the session ended at once with exit 127');
+    // Clicked twice while the first request is under way: one request (r3, 2)
+    let started = (_: Hosted) => {};
+    vi.mocked(harnessApi.supervisor).mockReturnValue(new Promise<Hosted>(resolve => { started = resolve; }));
+    await act(async () => { byText('Start Claude Code here').click(); byText('Start Claude Code here').click(); }); await flush();
+    await act(async () => byText('Start Claude Code here')?.click()); await flush();
+    expect(harnessApi.supervisor).toHaveBeenCalledTimes(2);
+    expect(harnessApi.spawn).not.toHaveBeenCalled();
+    vi.mocked(harnessApi.list).mockResolvedValue([{ ...boss, id: 'sup2' }]);
+    await act(async () => started({ ...boss, id: 'sup2' })); await flush();
+    expect(host.querySelector('.hs-supervisor')?.className).toContain('running');
+  });
+
   it('Start anyway starts the session as asked, without asking again (review 17904 P2-1)', async () => {
     vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: false, check: without });
     vi.mocked(harnessApi.spawn).mockResolvedValue(running);
@@ -1763,9 +1881,9 @@ describe('a missing agent (MCR-281)', () => {
     vi.mocked(harnessApi.list).mockResolvedValue([{ ...running, exit: { code: 127, signal: null, at: 900 }, missingAgent: 'claude' }]);
     await focus();
     expect(panel()!.textContent).toContain('The session ended at once with exit 127');
-    // Asked once, in the session's folder, as a start asks
+    // Asked once, in the session's folder, as a start asks; a fresh answer, since the one the start rested on found it (MCR-320 review r2, 2)
     expect(harnessApi.agentReady).toHaveBeenCalledTimes(1);
-    expect(harnessApi.agentReady).toHaveBeenCalledWith('claude', '/work/repo');
+    expect(harnessApi.agentReady).toHaveBeenCalledWith('claude', '/work/repo', true);
     expect(harnessApi.agentCheck).not.toHaveBeenCalled();
     expect(host.querySelector('[data-terminal="r1"]')).not.toBeNull();
     vi.mocked(harnessApi.install).mockResolvedValue(installer);

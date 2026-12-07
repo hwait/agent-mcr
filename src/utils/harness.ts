@@ -653,7 +653,7 @@ export const harnessApi = {
    * Whether a Claude Code, Codex or Qwen Code session may start in `folder`: false only when the check ran there and found the
    * agent nowhere (MCR-281). The login shell runs in that folder, as the session's line will
    */
-  agentReady: (agent: string, folder: string) => invoke<{ ready: boolean; check: AgentCheck }>('harness_agent_ready', { agent, folder: folder || null }),
+  agentReady: (agent: string, folder: string, fresh = false) => invoke<{ ready: boolean; check: AgentCheck }>('harness_agent_ready', { agent, folder: folder || null, fresh }),
   /** Runs an install command of the fixed table, by its id, in a plain terminal of its own in `cwd`, the home folder (MCR-281) */
   install: (id: string, cwd: string, cols: number, rows: number) => invoke<Hosted>('harness_spawn', { profile: 'shell', cwd, cols, rows, resume: null, supervisor: null, install: id }),
   /** macOS's notification question, asked right after consent; returns at once */

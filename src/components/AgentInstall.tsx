@@ -4,15 +4,18 @@ import { PLATFORM } from '../utils/platform';
 import { harnessApi, type AgentCheck, type AgentFound, type Hosted, type InstallOffer, type Resumable } from '../utils/harness';
 import { openExternal } from '../utils/tauri';
 
-// MCR-281: a Claude Code, Codex or Qwen Code session whose program is missing. The
+// MCR-281: a Claude Code, Codex, Qwen Code or Antigravity (MCR-320) session whose program is missing. The
 // panel says so, offers the install command of the fixed table in Rust
 // (`agent_install.rs`) to run in a terminal pane on the person's click, the
 // commands to copy and the vendor's guide, Check again, and the line that
 // puts an installed agent's folder on PATH. It never edits a shell profile.
 
-export const AGENT_NAMES: Record<string, string> = { claude: 'Claude Code', codex: 'Codex', qwen: 'Qwen Code' };
+export const AGENT_NAMES: Record<string, string> = { claude: 'Claude Code', codex: 'Codex', qwen: 'Qwen Code', antigravity: 'Antigravity' };
 /** The agents the check knows, as `agent_check::AGENTS` in Rust */
-export const AGENTS: readonly string[] = ['claude', 'codex', 'qwen'];
+export const AGENTS: readonly string[] = ['claude', 'codex', 'qwen', 'antigravity'];
+/** The command an agent's session runs where it is not its id, as `agent_check::program` in Rust */
+const PROGRAMS: Record<string, string> = { antigravity: 'agy' };
+export const agentProgram = (agent: string) => PROGRAMS[agent] ?? agent;
 const NEEDS: Record<string, string> = { brew: 'Homebrew', npm: 'Node.js (npm)', curl: 'curl' };
 /** Read at each render, so a test can say which system it is */
 const windows = () => PLATFORM === 'windows';
@@ -73,7 +76,9 @@ function PathHint({ agent, found, profile, copied, onCopy }: { agent: string; fo
 /**
  * Copy and Check again, kept on screen while a new answer comes. With an
  * agent and its session's folder, Check again asks as the start does, in
- * that folder; without, as the welcome card does
+ * that folder; without, as the welcome card does. The panel's question is
+ * always a fresh one: an answer kept from before the program went would say
+ * that it is installed (MCR-320 review r2, 2)
  */
 function useCheck(initial: AgentCheck | null, agent = '', cwd = '') {
   const [check, setCheck] = useState<AgentCheck | null>(initial);
@@ -83,7 +88,7 @@ function useCheck(initial: AgentCheck | null, agent = '', cwd = '') {
   const [error, setError] = useState('');
   const run = useCallback(() => {
     setChecking(true); setError('');
-    Promise.resolve().then(() => agent && cwd ? harnessApi.agentReady(agent, cwd).then(r => r?.check) : harnessApi.agentCheck())
+    Promise.resolve().then(() => agent && cwd ? harnessApi.agentReady(agent, cwd, true).then(r => r?.check) : harnessApi.agentCheck())
       .then(c => { if (mounted.current && c) setCheck(c); })
       .catch(e => { if (mounted.current) setError(err(e)); })
       .finally(() => { if (mounted.current) setChecking(false); });
@@ -101,7 +106,7 @@ function useCheck(initial: AgentCheck | null, agent = '', cwd = '') {
  * commands to copy with the vendor's guide, the PATH line when it is
  * installed elsewhere, and Check again. Found again, it offers the start.
  */
-export function AgentInstall({ agent, why, code, folder, cwd, initial, installing, onInstall, onStart, onStartAnyway, onClose }: {
+export function AgentInstall({ agent, why, code, folder, cwd, initial, installing, problem, onInstall, onStart, onStartAnyway, onClose }: {
   agent: string;
   /** Before a start (`before`), or after a session ended at once with "not found" (`ended`) */
   why: 'before' | 'ended';
@@ -115,6 +120,8 @@ export function AgentInstall({ agent, why, code, folder, cwd, initial, installin
   initial?: AgentCheck | null;
   /** An install is being started */
   installing?: boolean;
+  /** Why the install asked here did not start */
+  problem?: string;
   onInstall: (id: string) => void;
   /** Starts the session it was asked for; shown once the agent is found */
   onStart?: () => void;
@@ -135,7 +142,7 @@ export function AgentInstall({ agent, why, code, folder, cwd, initial, installin
   const primary = primaryInstall(check, agent);
   const offers = (check?.installs ?? []).filter(o => o.agent === agent);
   const docs = offers[0]?.docs;
-  const command = <code>{agent}</code>;
+  const command = <code>{agentProgram(agent)}</code>;
   const title = ok ? `${name} is installed` : found?.elsewhere ? `${name} is not on your PATH` : `${name} is not installed`;
   const where = folder ? <> in <b title={folder}>{folder}</b></> : null;
   const exit = code ?? 127;
@@ -146,7 +153,7 @@ export function AgentInstall({ agent, why, code, folder, cwd, initial, installin
       ? why === 'ended'
         // Found, and still "not found": some other command was missing (review 17904 P3-4)
         ? <p>{name}{found?.version ? ` ${found.version}` : ''} was found, but the session ended at once with exit {exit}: a command was not found, possibly one {name} needs (for example <code>node</code> for an npm install). The terminal below shows which.</p>
-        : <p>{name}{found?.version ? ` ${found.version}` : ''} was found. {onStart ? 'Start it now; the first time it asks you to sign in, in its terminal.' : ''}</p>
+        : <p>{name}{found?.version ? ` ${found.version}` : ''} was found. {onStart ? 'Start it now; the first time it asks you to sign in.' : ''}</p>
       : why === 'before'
         ? <p>Agent MCR did not start {name}{where}: {finder} does not find the {command} command there.</p>
         : <p>The session ended at once with exit {exit}: a command was not found, most likely {command}, which {finder} does not find either. The terminal below shows which command it was.</p>}
@@ -165,7 +172,7 @@ export function AgentInstall({ agent, why, code, folder, cwd, initial, installin
       {offers.length > 0 && <ul className="hs-welcome-install">
         {offers.map(o => <li key={o.id}><Copyable text={o.line} copied={copied} onCopy={copy}/>{o.note ? ` ${o.note}` : ''}{!o.ready && o.needs ? ` Needs ${NEEDS[o.needs] ?? o.needs}.` : ''}</li>)}
       </ul>}
-      <p>Run one in {windows() ? 'PowerShell' : 'Terminal'}, then click Check again.{docs ? <> The <a href={docs} onClick={e => { e.preventDefault(); void openExternal(docs).catch(() => {}); }}>install guide</a> has more ways.</> : null}</p>
+      <p>Run one in {windows() ? 'PowerShell' : 'Terminal'}, then click Check again.{windows() ? ' Windows gives a changed PATH only to programs started after the change, and Agent MCR and its background processes started before it: if Check again still does not find it, stop the background processes in Settings → Harnesses → Background processes, quit Agent MCR and open it again.' : ''}{docs ? <> The <a href={docs} onClick={e => { e.preventDefault(); void openExternal(docs).catch(() => {}); }}>install guide</a> has more ways.</> : null}</p>
     </>}
     {!ok && onStartAnyway && <p className="hs-install-anyway">Installed in a way this check does not see, such as a version manager? Start anyway starts {name} as asked. If it is missing, the session ends at once and says so.</p>}
     <div className="hs-welcome-go">
@@ -175,6 +182,7 @@ export function AgentInstall({ agent, why, code, folder, cwd, initial, installin
       {onClose && <Button variant="ghost" size="sm" onClick={onClose}>Close</Button>}
     </div>
     {error && <div className="hs-error" role="alert">{error}</div>}
+    {problem && <div className="hs-error" role="alert">{problem}</div>}
   </div>;
 }
 
@@ -206,7 +214,7 @@ export function InstallRun({ session, onStart, onInstalled }: {
   else if (!succeeded) line = <>The install ended {exit.signal ? `with ${exit.signal}` : `with code ${exit.code}`}. The terminal below shows why.</>;
   else if (!check || (checking && !ok)) line = <>The install finished. Looking for {name}…</>;
   else if (ok) line = <>{name}{found?.version ? ` ${found.version}` : ''} is installed.{onStart ? ' The first time it starts it asks you to sign in.' : ''}</>;
-  else line = <>The install finished, but {windows() ? 'Windows' : 'your login shell'} does not find the <code>{agent}</code> command yet.</>;
+  else line = <>The install finished, but {windows() ? 'Windows' : 'your login shell'} does not find the <code>{agentProgram(agent)}</code> command yet.</>;
   return <div className="hs-install hs-install-run-strip" role="status" aria-label={`Install ${name}`}>
     <p>{line}</p>
     {succeeded && !ok && found && <PathHint agent={agent} found={found} profile={check?.profile ?? ''} copied={copied} onCopy={copy}/>}
