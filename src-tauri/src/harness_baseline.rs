@@ -54,8 +54,9 @@ impl Trace {
         let writes = self.h.control(&json!({"op": "stats"})).unwrap()["stats"]["store"]["writes"].clone();
         let mut ret = ret;
         image.as_object_mut().unwrap().remove("schema");
-        let exe = std::env::current_exe().unwrap().display().to_string();
-        typed = serde_json::from_str(&typed.to_string().replace(&exe, "<exe>")).unwrap();
+        // As it stands in the JSON text: a Windows path's `\` is escaped there (MCR-397)
+        let exe = serde_json::to_string(&std::env::current_exe().unwrap().display().to_string()).unwrap();
+        typed = serde_json::from_str(&typed.to_string().replace(&exe[1..exe.len() - 1], "<exe>")).unwrap();
         for v in [&mut image, &mut typed, &mut ret] {
             normalise(v, &mut self.ids);
         }
