@@ -546,6 +546,10 @@ fn plan(t: &Tracked, before: Option<&Before>) -> Option<Plan> {
         }
     } else if let Some((_, src)) = tags.state.as_ref().filter(|(s, _)| s == state) {
         (*src, None)
+    } else if state != b.evidence.state {
+        // A changed state that no writer decided: it never qualifies, so it
+        // can only under-report (review 18645, 4)
+        (neutral(state), None)
     } else {
         (n.source, n.via)
     };
@@ -1936,9 +1940,22 @@ mod tests {
         drop(h);
         let (_, lost) = read_store(good.to_string().as_bytes()).unwrap();
         assert!(lost.is_empty(), "{lost:?}");
+        // 18330-5: `a` is born 1, entered 8 (`idle`/`start`, idle latch 8);
+        // `t` is born 3. A waiting latch of 3 on `a` passes every check of
+        // its own row (above its birth, below its entry, not current), so
+        // only the cross-row witness check can catch it (review 18645, 1)
+        let mut claimed = good.clone();
+        claimed["sessions"]["a"]["numbers"]["waiting"] = json!(3);
+        let row_a = &claimed["sessions"]["a"]["numbers"];
+        assert_eq!((row_a["born"].as_u64(), row_a["entered"].as_u64(), row_a["idle"].as_u64(), claimed["sessions"]["t"]["numbers"]["born"].as_u64()), (Some(1), Some(8), Some(8), Some(3)));
+        let checked = Row { numbers: serde_json::from_value(row_a.clone()).unwrap(), state: "idle".into(), own_mark: false, guess: false, child_was: false };
+        assert_eq!(checked.problem(8), None, "the row's own checks pass");
+        let (_, lost) = read_store(claimed.to_string().as_bytes()).unwrap();
+        assert_eq!(lost, ["numbers: a number claimed by two sessions"]);
         type Damage = Box<dyn Fn(&mut Value)>;
         let cases: Vec<(&str, Damage)> = vec![
-            ("a latch another row claims", Box::new(|v| v["sessions"]["a"]["numbers"]["idle"] = json!(3))),
+            ("18330-5: a latch another row claims", Box::new(|v| v["sessions"]["a"]["numbers"]["waiting"] = json!(3))),
+            ("a latch that disagrees with the current entry", Box::new(|v| v["sessions"]["a"]["numbers"]["idle"] = json!(3))),
             ("a latch at birth", Box::new(|v| v["sessions"]["t"]["numbers"]["waiting"] = json!(3))),
             ("two equal latches", Box::new(|v| v["sessions"]["t"]["numbers"]["waiting"] = json!(7))),
             ("entered past seq", Box::new(|v| v["numbers"]["seq"] = json!(2))),
@@ -1988,21 +2005,23 @@ mod tests {
         let layout3 = |extra: bool| {
             let mut v = json!({"schema": 3, "sessions": {
                 "x": {"profile": "claude", "state": "exited", "launched": 5, "launchConversation": "c0", "planning": true},
-                "y": {"profile": "claude", "state": "idle", "turnSeq": 4, "stateChangeSeq": 9, "completionSeq": 2, "promptSeq": 3, "turnAt": 1, "turnId": "t", "turnConversation": "c", "lastTurn": {}, "threadVerified": true},
-            }, "seq": 12, "seqEpoch": "abc"});
+                "y": {"profile": "claude", "state": "idle", "turnSeq": 4, "stateChangeSeq": 9, "completionSeq": 2, "promptSeq": 3, "turnAt": 1, "turnId": "t", "turnConversation": "c", "lastTurn": "019ae5b0-0000-7000-8000-000000000000", "threadVerified": true},
+            }, "seq": 12});
             if !extra {
                 for f in ["turnSeq", "stateChangeSeq", "completionSeq", "promptSeq", "turnAt", "turnId", "turnConversation", "lastTurn", "threadVerified"] {
                     v["sessions"]["y"].as_object_mut().unwrap().remove(f);
                 }
                 v.as_object_mut().unwrap().remove("seq");
-                v.as_object_mut().unwrap().remove("seqEpoch");
             }
             v
         };
         for (name, extra) in [("main", false), ("fdc56c0", true)] {
             let bytes = layout3(extra).to_string();
-            // Each shape is the one named: `fdc56c0`'s carries all its fields
-            let private = ["\"seq\":12", "\"seqEpoch\"", "\"turnSeq\"", "\"stateChangeSeq\"", "\"completionSeq\"", "\"promptSeq\"", "\"turnAt\"", "\"turnId\"", "\"turnConversation\"", "\"lastTurn\"", "\"threadVerified\""];
+            // Each shape is the one named: `fdc56c0`'s carries all the fields
+            // it writes. Its `seqEpoch` is `#[serde(skip)]`, never in its file,
+            // and its `lastTurn` is a string (review 18645, 8)
+            assert!(!bytes.contains("seqEpoch"), "{name}");
+            let private = ["\"seq\":12", "\"turnSeq\"", "\"stateChangeSeq\"", "\"completionSeq\"", "\"promptSeq\"", "\"turnAt\"", "\"turnId\"", "\"turnConversation\"", "\"lastTurn\"", "\"threadVerified\""];
             assert!(private.iter().all(|f| bytes.contains(f) == extra), "{name}: {bytes}");
             let d = dir();
             std::fs::write(d.join(STATE_FILE), &bytes).unwrap();
@@ -2188,6 +2207,155 @@ mod tests {
         });
         h.update(|s| s.sessions.get_mut("a").unwrap().state = ENDED.into());
         assert_eq!(nums(&h, "a").source, Source::Exit, "an untagged exit resolves to `exit` (Q2)");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// §2, review 18645 (4): a changed state that no tagged writer decided
+    /// resolves to `carried` and never qualifies; it can only under-report.
+    #[test]
+    fn a_changed_state_that_no_writer_decided_never_qualifies() {
+        let d = dir();
+        let h = Harness::open(&d);
+        let mut at = 0;
+        h.update(|s| {
+            s.sessions.insert("a".into(), row("claude", "starting"));
+        });
+        h.update(|s| s.set_state_as("a", "working", Source::Start));
+        assert_eq!(given(&h, &mut at), [e("a", "starting", "created", 1), e("a", "working", "start", 2)]);
+        // The repro of 18645: `idle` with no tag kept `start` and qualified
+        h.update(|s| s.sessions.get_mut("a").unwrap().state = "idle".into());
+        assert_eq!(given(&h, &mut at), [e("a", "idle", "carried", 3)]);
+        let n = nums(&h, "a");
+        assert_eq!((n.entered, n.source, n.idle), (3, Source::Carried, 0));
+        assert_eq!(view(&h, "a")["qualifies"], false);
+        // A writer's decision afterwards upgrades as usual
+        hook(&h, "a", "Stop", json!({}));
+        assert_eq!(given(&h, &mut at), [e("a", "idle", "turn_end", 4)]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// D3, review 18645 (2a): a layout-4 file read with any loss, its
+    /// numbers whole, is a new epoch.
+    #[test]
+    fn any_loss_is_a_new_epoch() {
+        let d = dir();
+        let h = Harness::open(&d);
+        published_row(&h);
+        let e = epoch(&h);
+        drop(h);
+        let mut v = file(&d);
+        v["tasks"] = json!({"broken": "not a task"});
+        let (_, lost) = read_store(v.to_string().as_bytes()).unwrap();
+        assert_eq!(lost, ["tasks: broken"], "the numbers themselves are whole");
+        std::fs::write(d.join(STATE_FILE), v.to_string()).unwrap();
+        let h = Harness::open(&d);
+        let noticed = lock(&h.store).notice.as_ref().map(|n| n.lost.clone());
+        assert_eq!(noticed, Some(vec!["tasks: broken".to_string()]));
+        assert!(lock(&h.store).run.enabled);
+        assert_ne!(epoch(&h), e);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// §Layout, review 18645 (2b): a layout-3 file that cannot be copied
+    /// aside freezes the run, and the file stays as it was, also once the
+    /// folder is writable again (MCR-99).
+    #[cfg(unix)]
+    #[test]
+    fn a_layout_3_file_that_cannot_be_kept_aside_freezes_the_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dir();
+        let bytes = json!({"schema": 3, "sessions": {"y": {"profile": "claude", "state": "idle"}}}).to_string();
+        std::fs::write(d.join(STATE_FILE), &bytes).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o500)).unwrap();
+        if std::fs::write(d.join("probe"), b"").is_ok() {
+            // Run with rights that ignore the folder's mode: nothing to show
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let _ = std::fs::remove_dir_all(&d);
+            return;
+        }
+        let h = Harness::open(&d);
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        {
+            let s = lock(&h.store);
+            let notice = s.notice.as_ref().unwrap();
+            assert!(h.frozen && notice.frozen && !s.run.enabled, "frozen");
+            assert_eq!((notice.kind.as_str(), notice.lost.clone()), ("partial", vec!["layout 3: the file could not be kept aside before layout 4 is written over it".to_string()]));
+        }
+        h.update(|s| s.sessions.get_mut("y").unwrap().status = "on".into());
+        assert_eq!(std::fs::read_to_string(d.join(STATE_FILE)).unwrap(), bytes, "the only copy stays");
+        assert!(kept(&d, "harness-state.unread-").is_empty() && !d.join(MARK_FILE).exists());
+        drop(h);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// D3, review 18645 (2c): a mark whose reservation is below the file's
+    /// `seq` is a new epoch; at equality the epoch continues.
+    #[test]
+    fn a_reservation_below_the_file_is_a_new_epoch() {
+        for (seq, continues) in [(BLOCK, true), (BLOCK + 1, false)] {
+            let d = dir();
+            let h = Harness::open(&d);
+            published_row(&h);
+            let e = epoch(&h);
+            drop(h);
+            assert_eq!(mark(&d)["reserved"].as_u64(), Some(BLOCK));
+            let mut v = file(&d);
+            v["numbers"]["seq"] = json!(seq);
+            std::fs::write(d.join(STATE_FILE), v.to_string()).unwrap();
+            let h = Harness::open(&d);
+            assert!(lock(&h.store).notice.is_none(), "seq {seq}: read whole");
+            assert_eq!(epoch(&h) == e, continues, "seq {seq}");
+            drop(h);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// D4, review 18645 (3): an update whose entries need more numbers than
+    /// the reservation holds gives none; the run has no numbers from then on.
+    #[test]
+    fn an_update_past_the_reservation_gives_no_number() {
+        let d = dir();
+        let h = Harness::open(&d);
+        let mut at = 0;
+        h.update(|s| {
+            for id in ["a", "b"] {
+                s.sessions.insert(id.into(), row("claude", "starting"));
+            }
+        });
+        assert_eq!(given(&h, &mut at).len(), 2);
+        // One number left in the reservation: an update that needs one takes it
+        h.update(|s| s.run.reserved = 3);
+        hook(&h, "a", "SessionStart", json!({"source": "startup"}));
+        assert_eq!(given(&h, &mut at), [e("a", "idle", "start", 3)]);
+        // Two entries, none left: neither gets one
+        h.update(|s| {
+            s.set_state_as("a", "working", Source::Agent);
+            s.set_state_as("b", "working", Source::Agent);
+        });
+        assert_eq!(given(&h, &mut at), []);
+        {
+            let s = lock(&h.store);
+            assert!(!s.run.enabled && s.sessions.values().all(|t| t.numbers.is_none() && t.state == "working"));
+        }
+        assert_eq!(file(&d)["numbers"], json!({"epoch": null, "seq": 0}));
+        assert_eq!(view(&h, "a")["why"], "no numbers");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// §2, review 18645 (3): a row whose exit the runner reconciles for
+    /// display only (`sessions` passes the state it shows) gives its last
+    /// published values, not available.
+    #[test]
+    fn an_exit_shown_for_display_only_is_last_published() {
+        let d = dir();
+        let h = Harness::open(&d);
+        published_row(&h);
+        {
+            let s = lock(&h.store);
+            assert_eq!(s.seq_view("t", "idle", true)["available"], true);
+            let shown = s.seq_view("t", "exited", true);
+            assert_eq!((shown["available"].clone(), shown["why"].clone(), shown["state"].clone(), shown["idleSeq"].clone()), (json!(false), json!("last published"), json!("idle"), json!(7)));
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }
