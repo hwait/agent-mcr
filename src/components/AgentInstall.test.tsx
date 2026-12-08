@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AgentInstall, InstallRun, agentToCheck, installAgent, primaryInstall } from './AgentInstall';
+import { AgentInstall, InstallRun, agentProgram, agentToCheck, installAgent, primaryInstall } from './AgentInstall';
 import { harnessApi, type AgentCheck, type Hosted, type InstallOffer, type Resumable } from '../utils/harness';
 import { openExternal } from '../utils/tauri';
 
@@ -40,16 +40,25 @@ beforeEach(() => {
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
 
 describe('what is checked and offered', () => {
-  it('checks the agent a start would run, and only Claude Code and Codex', () => {
+  it('checks the agent a start would run, and only Claude Code, Codex, Qwen Code and Antigravity', () => {
     const resumable = [{ agent: 'codex', id: 'r-1', cwd: '/w', modified: 0 } as Resumable];
     const profiles = [{ id: 'implementer@claude-opus', adapter: 'claude' }, { id: 'x@pi', adapter: 'pi' }];
     expect(agentToCheck('claude', '', profiles, resumable)).toBe('claude');
     expect(agentToCheck('codex', '', profiles, resumable)).toBe('codex');
+    expect(agentToCheck('qwen', '', profiles, resumable)).toBe('qwen');
+    expect(agentToCheck('', 'r-2', profiles, [...resumable, { agent: 'qwen', id: 'r-2', cwd: '/w', modified: 0 } as Resumable])).toBe('qwen');
     expect(agentToCheck('implementer@claude-opus', '', profiles, resumable)).toBe('claude');
     expect(agentToCheck('', 'r-1', profiles, resumable)).toBe('codex');
     for (const p of ['shell', 'pi', 'x@pi', 'unknown@nothing']) expect(agentToCheck(p, '', profiles, resumable)).toBeNull();
     expect(agentToCheck('', 'r-unknown', profiles, resumable)).toBeNull();
     expect(installAgent('codex-npm-windows')).toBe('codex');
+    expect(installAgent('qwen-brew')).toBe('qwen');
+    // MCR-320: Antigravity is checked too, by its id; its command is `agy`
+    expect(agentToCheck('antigravity', '', profiles, resumable)).toBe('antigravity');
+    expect(agentToCheck('x@agy', '', [...profiles, { id: 'x@agy', adapter: 'antigravity' }], resumable)).toBe('antigravity');
+    expect(installAgent('antigravity-brew')).toBe('antigravity');
+    expect(installAgent('antigravity-windows-script')).toBe('antigravity');
+    expect(['claude', 'codex', 'qwen', 'antigravity'].map(agentProgram)).toEqual(['claude', 'codex', 'qwen', 'agy']);
   });
 
   it('Install for me offers the first command that runs and whose needs are there', () => {
@@ -87,6 +96,60 @@ describe('the panel', () => {
     expect(onStart).toHaveBeenCalled();
     await act(async () => byText('Close')!.click());
     expect(onClose).toHaveBeenCalled();
+  });
+
+  // MCR-320: the owner's requirement of 6 Dec 2026. A missing `agy` gives the person enough to act on
+  it('a missing agy: the brew command to run, the script to copy, and the link to Google\'s guide', async () => {
+    const agy: InstallOffer[] = [
+      { ...offer('antigravity-brew', 'antigravity', 'brew install --cask antigravity-cli', 'brew', true, true, 'Its first start asks you to sign in with your Google account in the browser.'), docs: 'https://antigravity.google/docs/getting-started/' },
+      { ...offer('antigravity-script', 'antigravity', 'curl -fsSL https://antigravity.google/cli/install.sh | bash', 'curl', true, false, 'It adds a PATH line to your shell profile.'), docs: 'https://antigravity.google/docs/getting-started/' },
+    ];
+    const missing = (more: Partial<AgentCheck> = {}) => check(null, { installs: [...installs, ...agy], agents: [...check(null).agents, { id: 'antigravity', path: null, function: false, version: null }], ...more });
+    const onInstall = vi.fn(); const onStart = vi.fn();
+    await act(async () => root.render(<AgentInstall agent="antigravity" why="before" folder="~/work/app" initial={missing()} onInstall={onInstall} onStart={onStart} onStartAnyway={vi.fn()}/>)); await flush();
+    const panel = host.querySelector('[aria-label="Install Antigravity"]')!;
+    expect(panel.querySelector('strong')!.textContent).toBe('Antigravity is not installed');
+    expect(panel.textContent).toContain('Agent MCR did not start Antigravity in ~/work/app: your login shell does not find the agy command there.');
+    expect(panel.querySelector('.hs-install-run')!.textContent).toBe('brew install --cask antigravity-cli');
+    await act(async () => byText('Install for me')!.click());
+    expect(onInstall).toHaveBeenCalledWith('antigravity-brew');
+    expect(panel.textContent).toContain('brew install --cask antigravity-cli Copy Its first start asks you to sign in with your Google account in the browser.');
+    expect(panel.textContent).toContain('curl -fsSL https://antigravity.google/cli/install.sh | bash Copy It adds a PATH line to your shell profile.');
+    await act(async () => (panel.querySelector('a') as HTMLAnchorElement).click());
+    expect(openExternal).toHaveBeenCalledWith('https://antigravity.google/docs/getting-started/');
+    // Installed: found as `agy`, and the start it was for is offered. No number: a check never runs an optional harness's program
+    vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: true, check: missing({ agents: [...check(null).agents, { id: 'antigravity', path: '/opt/homebrew/bin/agy', function: false, version: null }] }) });
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(missing({ agents: [...check(null).agents, { id: 'antigravity', path: '/opt/homebrew/bin/agy', function: false, version: null }] }));
+    await act(async () => byText('Check again')!.click()); await flush();
+    expect(panel.querySelector('strong')!.textContent).toBe('Antigravity is installed');
+    expect(panel.textContent).toContain('Antigravity was found. Start it now');
+    await act(async () => byText('Start Antigravity here')!.click());
+    expect(onStart).toHaveBeenCalled();
+  });
+
+  it('a missing agy without Homebrew, and on Windows: nothing to run, the command to copy and the guide stay', async () => {
+    const copyOnly = (id: string, line: string, needs: InstallOffer['needs'], ready: boolean, runs: boolean, note: string): InstallOffer => ({ ...offer(id, 'antigravity', line, needs, ready, runs, note), docs: 'https://antigravity.google/docs/getting-started/' });
+    const agents = [...check(null).agents, { id: 'antigravity', path: null, function: false, version: null }];
+    const noBrew = check(null, { agents, installs: [copyOnly('antigravity-brew', 'brew install --cask antigravity-cli', 'brew', false, true, ''), copyOnly('antigravity-script', 'curl -fsSL https://antigravity.google/cli/install.sh | bash', 'curl', true, false, 'It adds a PATH line to your shell profile.')] });
+    await act(async () => root.render(<AgentInstall agent="antigravity" why="ended" initial={noBrew} onInstall={vi.fn()}/>)); await flush();
+    let panel = host.querySelector('[aria-label="Install Antigravity"]')!;
+    expect(panel.textContent).toContain('a command was not found, most likely agy, which your login shell does not find either.');
+    expect(panel.textContent).toContain('Install for me needs Homebrew first. You can still install it yourself.');
+    expect(byText('Install for me')).toBeUndefined();
+    expect(panel.textContent).toContain('brew install --cask antigravity-cli Copy Needs Homebrew.');
+    expect(panel.querySelector('a')!.getAttribute('href')).toBe('https://antigravity.google/docs/getting-started/');
+    await act(async () => root.unmount()); root = createRoot(host);
+    platform.value = 'windows';
+    const onWindows = check(null, { shell: 'cmd', profile: '', agents, installs: [copyOnly('antigravity-windows-script', 'powershell -Command "irm https://antigravity.google/cli/install.ps1 | iex"', null, true, false, 'It changes your user PATH.')] });
+    await act(async () => root.render(<AgentInstall agent="antigravity" why="before" initial={onWindows} onInstall={vi.fn()}/>)); await flush();
+    panel = host.querySelector('[aria-label="Install Antigravity"]')!;
+    expect(panel.textContent).toContain('Windows does not find the agy command there.');
+    expect(panel.textContent).toContain('There is no install command Agent MCR can run here. You can still install it yourself.');
+    expect(byText('Install for me')).toBeUndefined();
+    expect(panel.textContent).toContain('irm https://antigravity.google/cli/install.ps1 | iex" Copy It changes your user PATH.');
+    // The running app keeps its PATH: what to restart is said where the command is copied (MCR-320 review r2, 5)
+    expect(panel.textContent).toContain('Run one in PowerShell, then click Check again. Windows gives a changed PATH only to programs started after the change, and Agent MCR and its background processes started before it: if Check again still does not find it, stop the background processes in Settings → Harnesses → Background processes, quit Agent MCR and open it again.');
+    expect(panel.querySelector('a')!.getAttribute('href')).toBe('https://antigravity.google/docs/getting-started/');
   });
 
   it('says what Install for me needs when nothing can run, and offers the script to copy only', async () => {
@@ -130,7 +193,8 @@ describe('the panel', () => {
     expect(onStart).not.toHaveBeenCalled();
     vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: true, check: check('/Users/me/work/app/node_modules/.bin/claude') });
     await act(async () => byText('Check again')!.click()); await flush();
-    expect(harnessApi.agentReady).toHaveBeenCalledWith('claude', '/Users/me/work/app');
+    // A fresh answer, never one kept from before (MCR-320 review r2, 2)
+    expect(harnessApi.agentReady).toHaveBeenCalledWith('claude', '/Users/me/work/app', true);
     expect(harnessApi.agentCheck).not.toHaveBeenCalled();
     // Found: the start, and no Start anyway
     expect(byText('Start anyway')).toBeUndefined();

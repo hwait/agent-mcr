@@ -4,7 +4,7 @@
 //! and how it reports. The harness service asks the adapter and never names
 //! an agent itself, so another agent is another adapter.
 
-use crate::harness::{claude_file_names, claude_mcp, claude_plugin, claude_settings, Resumable, Subagent, AGENT_SERVER, PEER_NOTE};
+use crate::harness::{claude_file_names, claude_mcp, claude_plugin, claude_settings, hooks_for, Resumable, Subagent, AGENT_SERVER, PEER_NOTE};
 use serde::Serialize;
 #[cfg(any(unix, test))]
 use serde_json::json;
@@ -22,15 +22,17 @@ pub struct Profile {
     pub optional: bool,
     pub can_supervise: bool,
     pub task_tracking: bool,
+    /// A bare session of it the operator starts by hand starts in plan mode
+    /// unless they say otherwise (MCR-318): `Expresses::plan_first`, for the app
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub plan_first: bool,
 }
 
 pub fn sh(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-pub fn is_uuid(s: &str) -> bool {
-    s.len() == 36 && s.bytes().enumerate().all(|(i, b)| if [8, 13, 18, 23].contains(&i) { b == b'-' } else { b.is_ascii_hexdigit() })
-}
+pub use crate::transcripts::{is_uuid, Records};
 
 pub fn modified_ms(path: &Path) -> u64 {
     std::fs::metadata(path)
@@ -85,6 +87,20 @@ fn extract_text(v: &serde_json::Value) -> Option<String> {
     None
 }
 
+/// The words a person's Qwen Code record holds: its text parts, joined. A
+/// part marked `thought` is the model's reasoning, never the person's words
+/// (Qwen Code 0.29, MCR-287: Gemini-style `message.parts`, no `type` field)
+fn qwen_text(v: &serde_json::Value) -> Option<String> {
+    let parts = v.get("message")?.get("parts")?.as_array()?;
+    let text = parts
+        .iter()
+        .filter(|p| p.get("thought").and_then(|t| t.as_bool()) != Some(true))
+        .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    clean_title(&text)
+}
+
 #[derive(Clone, Default)]
 struct TranscriptSummary {
     title: Option<String>,
@@ -92,7 +108,7 @@ struct TranscriptSummary {
     tags: Vec<String>,
 }
 
-fn transcript_summary(path: &Path, is_claude: bool) -> TranscriptSummary {
+fn transcript_summary(path: &Path, records: Records) -> TranscriptSummary {
     use std::collections::HashMap;
     use std::io::BufRead;
     use std::path::PathBuf;
@@ -133,7 +149,16 @@ fn transcript_summary(path: &Path, is_claude: bool) -> TranscriptSummary {
             break;
         }
         if line.len() <= 32 * 1024 {
-            if is_claude {
+            if records == Records::Qwen {
+                // No custom-title record: the title is the person's first prompt
+                if first_user.is_none() && line.contains("\"type\":\"user\"") {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                        if crate::transcripts::qwen_person(&v) {
+                            first_user = qwen_text(&v);
+                        }
+                    }
+                }
+            } else if records == Records::Claude {
                 if line.contains("\"custom-title\"") || line.contains("\"customTitle\"") || line.contains("\"summary\"") {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
                         for k in ["customTitle", "summary", "title"] {
@@ -160,17 +185,18 @@ fn transcript_summary(path: &Path, is_claude: bool) -> TranscriptSummary {
             }
         }
 
-        // Activity & scope fingerprinting from tool calls (0 LLM tokens)
-        if line.contains("\"tool_use\"") || line.contains("\"function_call\"") || line.contains("\"apply_patch\"") {
-            if ["\"Read\"", "\"Grep\"", "\"Glob\"", "\"WebSearch\"", "\"WebFetch\"", "\"read_file\"", "\"grep_search\""]
+        // Activity & scope fingerprinting from tool calls (0 LLM tokens).
+        // Qwen Code names its calls `functionCall` (MCR-287)
+        if line.contains("\"tool_use\"") || line.contains("\"function_call\"") || line.contains("\"functionCall\"") || line.contains("\"apply_patch\"") {
+            if ["\"Read\"", "\"Grep\"", "\"Glob\"", "\"WebSearch\"", "\"WebFetch\"", "\"read_file\"", "\"grep_search\"", "\"glob\""]
                 .iter().any(|k| line.contains(k))
             {
                 reads += 1;
             }
-            if ["\"Edit\"", "\"Write\"", "\"MultiEdit\"", "\"apply_patch\""].iter().any(|k| line.contains(k)) {
+            if ["\"Edit\"", "\"Write\"", "\"MultiEdit\"", "\"apply_patch\"", "\"edit\"", "\"write_file\""].iter().any(|k| line.contains(k)) {
                 edits += 1;
             }
-            if line.contains("\"Bash\"") || line.contains("\"exec_command\"") {
+            if line.contains("\"Bash\"") || line.contains("\"exec_command\"") || line.contains("\"run_shell_command\"") {
                 shell += 1;
                 if ["cargo test", "vitest", "jest", "pytest", "npm test", "playwright"].iter().any(|k| line.contains(k)) {
                     tests += 1;
@@ -296,6 +322,20 @@ pub struct Launch<'a> {
     /// server and its allow rule. Off, it gets neither, so a person's own
     /// server of that name is never pre-approved (MCR-80)
     pub memory: bool,
+    /// Set only by the harness, for an agent whose adapter asks for it
+    /// (`Adapter::private_tmpdir`, MCR-243): the session's own `TMPDIR`,
+    /// set again right before the line (`harness::session_argv`)
+    #[cfg_attr(windows, allow(dead_code))]
+    pub tmpdir: Option<&'a str>,
+    /// Claude starts in plan mode whatever its profile's mode is (MCR-318):
+    /// the session plans first and the operator answers its plan. The mode
+    /// stays the ceiling for its executors, and a root still applies, so the
+    /// session is as without this once the operator leaves plan. Set by the
+    /// harness alone; no other adapter reads it
+    pub plan_first: bool,
+    /// The local model server (Settings → Local model server), when it is
+    /// given to this launch's agent; only OpenCode reads it today
+    pub local_model: Option<&'a crate::local_model::LocalModelServer>,
 }
 
 // The root override promotes acceptEdits and manual. Plan keeps its mode (MCR-160).
@@ -356,9 +396,26 @@ pub const CODEX_CACHES_CLOSED: &[&str] = &["~", "~/.cargo", "~/.cargo/bin", "~/.
 
 impl Launch<'_> {
     fn claude_mode(&self) -> &str {
-        if self.claude_uses_auto() { "auto" } else { self.profile_mode().unwrap_or("acceptEdits") }
+        if self.plan_first {
+            "plan"
+        } else if self.claude_uses_auto() {
+            "auto"
+        } else {
+            self.profile_mode().unwrap_or("acceptEdits")
+        }
     }
 
+    /// The agent starts in plan mode: by `plan_first`, or by a profile
+    /// whose own mode is plan. What `Tracked.planning` begins as, so a
+    /// restart before the first hook that names a mode goes by the start
+    /// that was (review of 4e6c87d, 2)
+    pub fn starts_in_plan(&self) -> bool {
+        adapter(self.profile).expresses().plan_first && self.claude_mode() == "plan"
+    }
+
+    /// A root applies to this Claude session: it starts in auto, or with
+    /// `plan_first` in plan with the root's allow rules and folder trust
+    /// already in place for the mode the operator chooses after the plan
     pub fn claude_uses_auto(&self) -> bool {
         self.profile == "claude"
             && self.auto_root.is_some()
@@ -402,7 +459,8 @@ impl Launch<'_> {
             "codex" if self.codex_sockets_on(os) && self.codex_ports => "workspace-write + unix sockets + ports",
             "codex" if self.codex_sockets_on(os) => "workspace-write + unix sockets",
             "codex" => self.profile_mode().unwrap_or("workspace-write"),
-            "antigravity" => "accept-edits",
+            "qwen" => self.profile_mode().unwrap_or(QWEN_MODE),
+            "antigravity" => "auto",
             _ => return None,
         };
         let mut reason = match self.auto_root {
@@ -418,6 +476,10 @@ impl Launch<'_> {
             None if self.profile_mode().is_some() => "profile".into(),
             None => "adapter default".into(),
         };
+        // The mode it starts in, not the one it is in later: the operator chooses that at the plan
+        if adapter(self.profile).expresses().plan_first && self.plan_first {
+            reason = format!("at start, {reason}");
+        }
         for note in notes {
             reason.push_str(", ");
             reason.push_str(note);
@@ -440,6 +502,9 @@ pub struct Expresses {
     pub modes: &'static [&'static str],
     /// Tool deny and only lists
     pub tools: bool,
+    /// It can start in plan mode while its profile names the mode it works
+    /// in afterwards, and its hook gives the harness the plan (MCR-318)
+    pub plan_first: bool,
 }
 
 /// How the current turn of an agent is stopped.
@@ -461,6 +526,36 @@ pub trait Adapter: Sync {
     /// `memory`: whether memory is turned on (MCR-246).
     fn files(&self, _exe: &str, _supervisor: bool, _memory: bool) -> Vec<(String, String)> {
         Vec::new()
+    }
+    /// The two of its files a launch names on its command line, as `files`
+    /// names them: the one with the hooks (`Launch::settings`) and the one
+    /// with the MCP servers (`Launch::mcp`). Empty for an agent with neither
+    fn file_names(&self, _supervisor: bool, _memory: bool) -> (&'static str, &'static str) {
+        ("", "")
+    }
+    /// What the launch adds to the session's environment. For what the
+    /// command line cannot carry: on Windows there is no shell line to set
+    /// a variable in
+    fn env(&self, _l: &Launch) -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
+    /// A variable the agent sets for the commands it runs itself, when its
+    /// hooks reach it through the environment (Qwen Code): a second copy of
+    /// the agent started by such a command inherits the hooks, and what it
+    /// reports is not the session's (MCR-285). `--harness-hook` says nothing
+    /// while that variable is set
+    fn nested_marker(&self) -> Option<&'static str> {
+        None
+    }
+    /// What it puts before the folder's name in a terminal title that names
+    /// nothing else (`Qwen - folder`): `title_name` takes it away
+    fn title_prefix(&self) -> Option<&'static str> {
+        None
+    }
+    /// How the service's numbers-only parser reads its transcripts for the
+    /// context figures (MCR-149). None: no figures, the file is not read
+    fn records(&self) -> Option<Records> {
+        None
     }
     /// Takes prompts and ends turns (a shell does neither)
     fn is_agent(&self) -> bool {
@@ -526,6 +621,16 @@ pub trait Adapter: Sync {
     fn sees_prompt(&self) -> bool {
         false
     }
+    /// Whether a subagent's permission dialog can stay open while the
+    /// session's own next turn runs (MCR-285 review 18040). Where not, as on
+    /// main, that turn start ends every subagent's dialog and its mark, and
+    /// a subagent that ended with no further hook (a denied dialog, MCR-310)
+    /// holds nothing past it. Where it can, only that subagent's own later
+    /// hook or a new process ends it (fails closed: D6 and the hold stay).
+    /// Default: no, main's rule for every agent whose hooks carry `agent_id`
+    fn child_dialogs_outlive_turn(&self) -> bool {
+        false
+    }
     /// Positive proof from the screen that the input box belongs to a new,
     /// empty conversation in `folder` (as the agent shows it), for an agent
     /// that does not name its conversation, before it has reported one
@@ -567,9 +672,20 @@ pub trait Adapter: Sync {
     fn interrupt(&self) -> Interrupt {
         Interrupt::Signal("INT")
     }
+    /// The same for a session in `state`, where the way to stop depends on
+    /// whether a turn runs
+    fn interrupt_in(&self, _state: &str) -> Interrupt {
+        self.interrupt()
+    }
     /// Whether the peers note can be passed without displacing the operator's own instructions
     fn takes_note(&self, _home: &Path) -> bool {
         true
+    }
+    /// Whether a session gets a temporary folder of its own as `TMPDIR` on
+    /// macOS (MCR-243): an agent whose OS sandbox may write its `TMPDIR`
+    /// must not be given the per-user one, where xcrun's cache is
+    fn private_tmpdir(&self) -> bool {
+        false
     }
     /// Where its transcripts are under the home folder, and how deep
     fn transcripts(&self) -> Option<(&'static str, usize)> {
@@ -606,6 +722,12 @@ pub trait Adapter: Sync {
     fn takes_mcp(&self) -> bool {
         false
     }
+    /// The one hook event by which an agent without turn hooks tells which
+    /// conversation it started (OpenCode's plugin, `OPENCODE_HOOK`):
+    /// it binds the session's conversation and changes nothing else
+    fn conversation_hook(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// The last question on a screen that is followed by numbered answers: the
@@ -624,6 +746,10 @@ fn asked(screen: &str, is_question: impl Fn(&str) -> bool) -> Option<String> {
 /// hook it was is in the payload's `hook_event_name`.
 pub const CODEX_HOOK: &str = "codex-hook";
 
+/// The event name OpenCode's plugin reports under (`--harness-hook`): a
+/// conversation it started, `{"session_id": "ses_…"}`, and nothing more
+pub const OPENCODE_HOOK: &str = "opencode-session";
+
 /// The Codex hooks the harness asks for (Unix launches only, like `own_hooks`).
 #[cfg_attr(windows, allow(dead_code))]
 pub const CODEX_HOOKS: [&str; 4] = ["SessionStart", "UserPromptSubmit", "PermissionRequest", "PostToolUse"];
@@ -634,6 +760,7 @@ pub const COMMAND_CENTER_NOTE: &str = "Codex asks to trust this folder: 1 starts
 
 pub struct Claude;
 pub struct Codex;
+pub struct Qwen;
 pub struct Shell;
 
 /// Claude Code's empty input box at the bottom of the screen, as recorded on
@@ -676,7 +803,7 @@ fn claude_input_box_with_text(screen: &str) -> bool {
 
 impl Adapter for Claude {
     fn profile(&self) -> Profile {
-        Profile { id: "claude", label: "Claude Code", command: "claude --permission-mode acceptEdits", optional: false, can_supervise: true, task_tracking: true }
+        Profile { id: "claude", label: "Claude Code", command: "claude --permission-mode acceptEdits", optional: false, can_supervise: true, task_tracking: true, plan_first: true }
     }
     fn input_box(&self, screen: &str) -> bool {
         claude_input_box(screen)
@@ -693,8 +820,8 @@ impl Adapter for Claude {
     }
     #[cfg(any(unix, test))]
     fn command_line(&self, base: &str, l: &Launch) -> Result<String, String> {
-        let mut cmd = if l.agent.is_some() || l.auto_root.is_some() {
-            format!("exec {} {}", base.split(' ').next().unwrap_or(base), self.launch_words(l).iter().map(|w| sh(w)).collect::<Vec<_>>().join(" "))
+        let mut cmd = if l.agent.is_some() || l.auto_root.is_some() || l.plan_first {
+            format!("exec {} {}", base.split(' ').next().unwrap_or(base), self.launch_words(l, false).iter().map(|w| sh(w)).collect::<Vec<_>>().join(" "))
         } else {
             format!("exec {base}")
         };
@@ -747,6 +874,12 @@ impl Adapter for Claude {
     fn interrupt(&self) -> Interrupt {
         Interrupt::Key("\x1b")
     }
+    fn file_names(&self, supervisor: bool, memory: bool) -> (&'static str, &'static str) {
+        claude_file_names(supervisor, memory)
+    }
+    fn records(&self) -> Option<Records> {
+        Some(Records::Claude)
+    }
     fn transcripts(&self) -> Option<(&'static str, usize)> {
         Some((".claude/projects", 1))
     }
@@ -756,7 +889,7 @@ impl Adapter for Claude {
             return None;
         }
         let cwd = head_value(path, "cwd", 1024 * 1024)?;
-        let summary = transcript_summary(path, true);
+        let summary = transcript_summary(path, Records::Claude);
         Some(Resumable {
             agent: self.id(),
             id,
@@ -782,10 +915,11 @@ impl Adapter for Claude {
             efforts: &["low", "medium", "high", "xhigh", "max"],
             modes: &["plan", "manual", "acceptEdits", "auto"],
             tools: true,
+            plan_first: true,
         }
     }
     fn profile_words(&self, p: &crate::profiles::AgentProfile) -> Result<Vec<String>, String> {
-        Ok(self.profile_launch_words(p, p.permissions.mode.as_deref().unwrap_or("acceptEdits")))
+        Ok(self.profile_launch_words(p, p.permissions.mode.as_deref().unwrap_or("acceptEdits"), false))
     }
     fn takes_mcp(&self) -> bool {
         true
@@ -796,8 +930,9 @@ impl Claude {
     /// The mode first, in place of the bare `--permission-mode acceptEdits`.
     /// The tool lists are variadic flags: each rule is a word of its own, and
     /// the harness's own flags (`--settings` always) follow them, so nothing
-    /// after a list is taken as a rule. A rule never starts with `-`
-    fn profile_launch_words(&self, p: &crate::profiles::AgentProfile, mode: &str) -> Vec<String> {
+    /// after a list is taken as a rule. A rule never starts with `-`.
+    /// `cmd_exe`: the words go through `cmd_line`, which refuses `"`
+    fn profile_launch_words(&self, p: &crate::profiles::AgentProfile, mode: &str, cmd_exe: bool) -> Vec<String> {
         let mut w = vec!["--permission-mode".into(), mode.into()];
         let i = &p.inference;
         for (flag, value) in [("--model", &i.model), ("--fallback-model", &i.fallback_model), ("--effort", &i.effort)] {
@@ -847,9 +982,14 @@ impl Claude {
                     "Bash(git push * --repo=ext::**)",
                     "Bash(git push --rep=ext::**)",
                     "Bash(git push * --rep=ext::**)",
-                ] {
-                    if !p.tools.deny.iter().any(|deny| deny == rule) {
-                        w.push(rule.into());
+                ]
+                .map(String::from)
+                .into_iter()
+                // A version tag is the owner's, like a release (MCR-254)
+                .chain(crate::profiles::tag_push_denies(cmd_exe))
+                {
+                    if !p.tools.deny.contains(&rule) {
+                        w.push(rule);
                     }
                 }
             }
@@ -862,10 +1002,10 @@ impl Claude {
         w
     }
 
-    fn launch_words(&self, l: &Launch) -> Vec<String> {
+    fn launch_words(&self, l: &Launch, cmd_exe: bool) -> Vec<String> {
         let mode = l.claude_mode();
         let mut words = match l.agent {
-            Some(p) => self.profile_launch_words(p, mode),
+            Some(p) => self.profile_launch_words(p, mode, cmd_exe),
             None => vec!["--permission-mode".into(), mode.into()],
         };
         if l.claude_uses_auto() {
@@ -885,7 +1025,7 @@ impl Claude {
 
 impl Adapter for Codex {
     fn profile(&self) -> Profile {
-        Profile { id: "codex", label: "Codex", command: "codex --sandbox workspace-write --ask-for-approval on-request", optional: false, can_supervise: true, task_tracking: true }
+        Profile { id: "codex", label: "Codex", command: "codex --sandbox workspace-write --ask-for-approval on-request", optional: false, can_supervise: true, task_tracking: true, plan_first: false }
     }
     #[cfg(any(unix, test))]
     fn command_line(&self, base: &str, l: &Launch) -> Result<String, String> {
@@ -992,6 +1132,13 @@ impl Adapter for Codex {
     fn takes_note(&self, home: &Path) -> bool {
         !std::fs::read_to_string(home.join(".codex/config.toml")).is_ok_and(|c| c.lines().any(|l| l.trim_start().starts_with("developer_instructions")))
     }
+    /// Its workspace-write sandbox writes `TMPDIR` (MCR-243, `session_tmp`)
+    fn private_tmpdir(&self) -> bool {
+        true
+    }
+    fn records(&self) -> Option<Records> {
+        Some(Records::Codex)
+    }
     fn transcripts(&self) -> Option<(&'static str, usize)> {
         Some((".codex/sessions", 3))
     }
@@ -1006,7 +1153,7 @@ impl Adapter for Codex {
             return None;
         }
         let cwd = head_value(path, "cwd", 8192)?;
-        let summary = transcript_summary(path, false);
+        let summary = transcript_summary(path, Records::Codex);
         Some(Resumable {
             agent: self.id(),
             id,
@@ -1025,7 +1172,7 @@ impl Adapter for Codex {
     /// is in codex-cli 0.173). No fallback model and no tool lists: Codex
     /// has no flag for them
     fn expresses(&self) -> Expresses {
-        Expresses { model: true, fallback_model: false, efforts: &["low", "medium", "high", "xhigh"], modes: &["read-only", "workspace-write"], tools: false }
+        Expresses { model: true, fallback_model: false, efforts: &["low", "medium", "high", "xhigh"], modes: &["read-only", "workspace-write"], tools: false, plan_first: false }
     }
     /// The sandbox with `on-request` in place of the bare pair, then `-m` and
     /// the effort as a TOML literal (`model_reasoning_effort` is a config key
@@ -1124,7 +1271,8 @@ fn one_sandbox(words: &[String]) -> Result<(), String> {
 /// A command-line `--sandbox` wins over `default_permissions`, which is then
 /// ignored without a word, so it is left out: `default_permissions` names a
 /// permission profile defined here. Its filesystem is workspace-write's as
-/// Codex renders it (read everywhere; write the folder, `/tmp` and `$TMPDIR`;
+/// Codex renders it (read everywhere; write the folder, `/tmp` and `$TMPDIR`,
+/// on macOS the session's own folder (MCR-243, `session_tmp`);
 /// the folder's `.git`, `.codex`, `.agents` and `.aws` read-only): the
 /// built-in `:workspace` leaves `.git` and `.codex` writable.
 ///
@@ -1173,9 +1321,404 @@ pub fn codex_socket_words(ports: bool) -> Vec<String> {
     .to_vec()
 }
 
+/// The mode a bare Qwen Code session starts in: file edits pass, a shell
+/// command asks the operator (owner's decision of 3 Dec 2026, MCR-285). Qwen
+/// Code's own default, `auto`, lets its classifier approve commands
+pub const QWEN_MODE: &str = "auto-edit";
+
+/// Qwen Code reads this file as its lowest settings layer (0.29.2:
+/// `system-defaults.json`). It has no flag for a settings file, so the
+/// launch's hooks reach it through this variable: below the person's own
+/// settings, added to their hooks, and not asked about as a project's are
+pub const QWEN_DEFAULTS: &str = "QWEN_CODE_SYSTEM_DEFAULTS_PATH";
+
+/// Qwen Code sets this for every command its shell tool runs, and not for
+/// its hooks (0.29.2). A `qwen` started by such a command inherits
+/// `QWEN_DEFAULTS` with it, so the hooks of that second process carry it
+pub const QWEN_NESTED: &str = "QWEN_CODE";
+
+/// The events Qwen Code's hooks report: Claude Code's (`REPORT_HOOKS`), and
+/// a subagent's failed tool and end (`CHILD_HOOKS`, MCR-310). A subagent
+/// whose dialog the operator refused may end with no other hook, and its
+/// end is what releases the session's mark and hold
+pub const QWEN_HOOKS: [&str; 7] = ["SessionStart", "UserPromptSubmit", "PostToolUse", "Notification", "Stop", "PostToolUseFailure", "SubagentStop"];
+
+/// Qwen Code's launch files: the hooks are the same with and without
+/// memory, the MCP servers are not (MCR-246)
+fn qwen_file_names(memory: bool) -> (&'static str, &'static str) {
+    ("qwen-hooks.json", if memory { "qwen-mcp.json" } else { "qwen-mcp-no-memory.json" })
+}
+
+impl Qwen {
+    /// The mode, model and fallback model: a profile's, or the bare line's
+    fn mode_words(&self, l: &Launch) -> Result<Vec<String>, String> {
+        match l.agent {
+            Some(p) => self.profile_words(p),
+            None => Ok(vec!["--approval-mode".into(), QWEN_MODE.into()]),
+        }
+    }
+
+    /// Everything after the program but the first task, the same on both
+    /// launch paths. `--allowed-tools` takes a list, so each rule is one word
+    /// with its flag and nothing after it is taken for a rule. The harness
+    /// tools need no approval: they only reach other sessions' inboxes, and
+    /// the memory tools run nothing here (as for Claude Code, MCR-49)
+    fn words(&self, l: &Launch) -> Result<Vec<String>, String> {
+        let mut w = self.mode_words(l)?;
+        w.extend(["--mcp-config".into(), l.mcp.to_owned()]);
+        w.push(format!("--allowed-tools=mcp__{AGENT_SERVER}"));
+        if l.memory {
+            w.push(format!("--allowed-tools=mcp__{}", crate::memory::SERVER));
+        }
+        if l.note {
+            w.extend(["--append-system-prompt".into(), PEER_NOTE.to_owned()]);
+        }
+        match (l.resume, l.agent_session) {
+            (Some(id), _) => w.extend(["--resume".into(), id.to_owned()]),
+            (None, Some(id)) if is_uuid(id) => w.extend(["--session-id".into(), id.to_owned()]),
+            _ => {}
+        }
+        Ok(w)
+    }
+}
+
+/// The two texts Qwen Code 0.29.2 draws in an empty box (its bundle:
+/// `subscriptionActive ? "Type your request, or /usage" : "Type your message
+/// or @path/to/file"`). Exactly these, or the prompt alone, mean empty;
+/// any other text is the operator's line — or a follow-up suggestion, which
+/// the bundle draws as ghost text on the prompt line (`midInputGhostTextRef`,
+/// secondary colour), so the text alone cannot tell it from typed text and
+/// it counts as typed (MCR-288)
+const QWEN_PLACEHOLDERS: [&str; 2] = ["Type your message or @path/to/file", "Type your request, or /usage"];
+
+/// The text after the `>` of a proved Qwen Code input box (the empty string
+/// for the prompt alone); None when the screen is not exactly the box shape.
+/// Recorded from real 0.29.2 screens on 2026-12-04 (MCR-288): a rule of
+/// U+2500 across the whole width, the ASCII `>` prompt line, the same rule,
+/// then the status line (`➜ …`) and the mode line (`… (shift + tab to
+/// cycle)`, or `Enter to steer …` while a turn runs). What stands above the
+/// upper rule (output, a turn's spinner) neither makes nor breaks the match,
+/// as for Claude Code — but the session survey does: while it is up the next
+/// keypress goes to it (`FEEDBACK_DIALOG_KEYS` 1/2/3/0 answer it), so a
+/// screen showing its option keys is no input box. The labels are
+/// translated, the digit keys are not. A rule shorter than the width, a cut
+/// or narrow screen, a prompt without the rules: no proof
+fn qwen_box_text(screen: &str) -> Option<String> {
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    let last = lines.iter().rposition(|l| !l.is_empty())?;
+    let lines = &lines[..=last];
+    let n = lines.len();
+    if n < 5 {
+        return None;
+    }
+    // Below the box: the status line, then the mode line; nothing else
+    let mode = lines[n - 1].trim_start();
+    if !(mode.ends_with("(shift + tab to cycle)") || mode.starts_with("Enter to steer")) {
+        return None;
+    }
+    if !lines[n - 2].trim_start().starts_with('\u{279c}') {
+        return None;
+    }
+    // The rules span the whole width: the widest line of the screen
+    let width = lines.iter().map(|l| l.chars().count()).max()?;
+    if width < 20 {
+        return None;
+    }
+    let rule = |l: &str| l.chars().count() == width && l.chars().all(|c| c == '\u{2500}');
+    if !rule(lines[n - 3]) || !rule(lines[n - 5]) {
+        return None;
+    }
+    let prompt = lines[n - 4];
+    if !prompt.starts_with('>') {
+        return None;
+    }
+    if lines[..n - 5].iter().any(|l| ["1:", "2:", "3:", "0:"].iter().all(|k| l.contains(k))) {
+        return None;
+    }
+    Some(prompt[1..].trim().to_string())
+}
+
+/// Qwen Code's empty input box: the frame of `qwen_box_text`, the prompt
+/// alone or with exactly a placeholder. For a click (MCR-97) and for ending
+/// a hold whose line is gone (MCR-122), as Claude Code's mark alone
+fn qwen_input_box(screen: &str) -> bool {
+    qwen_box_text(screen).is_some_and(|t| t.is_empty() || QWEN_PLACEHOLDERS.contains(&t.as_str()))
+}
+
+/// Qwen Code's input box with text in it (MCR-154): the frame, and anything
+/// after the prompt that is not a placeholder — an unsent line or a
+/// suggestion drawn there. For the wording of a refusal only, never to allow
+/// a write
+fn qwen_input_box_with_text(screen: &str) -> bool {
+    qwen_box_text(screen).is_some_and(|t| !t.is_empty() && !QWEN_PLACEHOLDERS.contains(&t.as_str()))
+}
+
+/// The tail of a Qwen Code chat a subagent lookup reads (MCR-287 slice 4):
+/// the lookup keeps no state between calls, so it reads at most this many
+/// bytes from the file's end, starting at the first whole line. A subagent
+/// whose lines all lie before the tail is not listed
+const QWEN_SUBAGENT_TAIL: u64 = 1024 * 1024;
+/// Mirrors `harness::MAX_SUBAGENTS` (private there; harness.rs is not this
+/// slice's to change)
+const MAX_QWEN_SUBAGENTS: usize = 20;
+
+/// The last whole lines of an opened chat, at most `QWEN_SUBAGENT_TAIL` bytes
+fn qwen_chat_tail(file: &mut std::fs::File) -> std::io::Result<String> {
+    use std::io::{Seek, SeekFrom};
+    let len = file.metadata()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(QWEN_SUBAGENT_TAIL)))?;
+    let mut buf = Vec::new();
+    file.take(QWEN_SUBAGENT_TAIL).read_to_end(&mut buf)?;
+    let text = String::from_utf8_lossy(&buf);
+    if len <= QWEN_SUBAGENT_TAIL {
+        return Ok(text.into_owned());
+    }
+    // The read began mid-line: start at the first whole line, or nothing
+    Ok(text.find('\n').map(|i| text[i + 1..].to_string()).unwrap_or_default())
+}
+
+/// A record's own timestamp in milliseconds; 0 when missing or malformed
+fn qwen_record_ms(at: &str) -> u64 {
+    chrono::DateTime::parse_from_rfc3339(at).map(|d| d.timestamp_millis().max(0) as u64).unwrap_or(0)
+}
+
+/// The subagent runs a Qwen Code chat's tail shows (MCR-287 slice 4), newest
+/// first, active since `since`. A run is identified by the `subagent_id` of
+/// its `qwen-code.api_response` telemetry: 0.29.2 writes no other subagent
+/// record to the chat file (`subagent_execution` goes to RUM/OTel only, and
+/// carries no id), so a run lists as running until its lines are older than
+/// `since` — finished is never claimed on a guess. An end record
+/// (`subagent_execution`, status completed or failed) marks a run finished
+/// only when it carries the run's own id; a name alone never pairs, two runs
+/// can share it. Only identifiers, names, the model and times are read: no
+/// result, summary or reason text
+fn qwen_subagents_in(tail: &str, since: u64) -> Vec<Subagent> {
+    use std::collections::BTreeMap;
+    let clean = |s: &str| s.chars().filter(|c| !c.is_control()).take(120).collect::<String>();
+    let mut runs: BTreeMap<String, Subagent> = BTreeMap::new();
+    for line in tail.lines() {
+        // Only lines that can matter are parsed
+        if !line.contains("api_response") && !line.contains("subagent_execution") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        if v["type"] != "system" || v["subtype"] != "ui_telemetry" {
+            continue;
+        }
+        let e = &v["systemPayload"]["uiEvent"];
+        let at = qwen_record_ms(v["timestamp"].as_str().unwrap_or(""));
+        match e["event.name"].as_str().unwrap_or("") {
+            "qwen-code.api_response" => {
+                let Some(id) = e["subagent_id"].as_str().filter(|s| !s.is_empty()) else { continue };
+                let id = clean(id);
+                let run = runs.entry(id.clone()).or_insert_with(|| Subagent { id, description: String::new(), agent_type: String::new(), model: String::new(), started: at, last_activity: at, finished: false });
+                run.started = run.started.min(at);
+                run.last_activity = run.last_activity.max(at);
+                for (field, key) in [("description", "subagent_name"), ("agent_type", "subagent_type"), ("model", "model")] {
+                    let value = clean(e[key].as_str().unwrap_or(""));
+                    if !value.is_empty() {
+                        match field {
+                            "description" => run.description = value,
+                            "agent_type" => run.agent_type = value,
+                            _ => run.model = value,
+                        }
+                    }
+                }
+            }
+            "qwen-code.subagent_execution" => {
+                if !["completed", "failed"].contains(&e["status"].as_str().unwrap_or("")) {
+                    continue;
+                }
+                // Only an end record carrying the run's own id pairs; a name
+                // alone is a guess when two runs share it, and is never one
+                let Some(id) = e["subagent_id"].as_str().filter(|s| !s.is_empty()) else { continue };
+                if let Some(run) = runs.get_mut(&clean(id)) {
+                    run.finished = true;
+                    run.last_activity = run.last_activity.max(at);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out: Vec<Subagent> = runs.into_values().filter(|r| r.last_activity >= since).collect();
+    out.sort_by_key(|a| std::cmp::Reverse(a.last_activity));
+    out.truncate(MAX_QWEN_SUBAGENTS);
+    out
+}
+
+/// Qwen Code 0.29.2 (MCR-285), read from its bundle and `--help`. It takes
+/// Claude Code's hooks under the same event and field names, an MCP config
+/// file and a conversation id, so it reports from its first moment and is
+/// started with the `mcr` server like Claude Code. What differs is here:
+/// the hooks come by environment (`QWEN_DEFAULTS`), and its transcripts lie
+/// one folder deeper.
+impl Adapter for Qwen {
+    fn profile(&self) -> Profile {
+        Profile { id: "qwen", label: "Qwen Code", command: "qwen --approval-mode auto-edit", optional: false, can_supervise: false, task_tracking: true, plan_first: false }
+    }
+    /// The two variables are set in the line, after the login shell read its
+    /// startup files: an `export` there cannot take the hooks file away, and
+    /// a `QWEN_CODE` the app itself inherited cannot make every hook of the
+    /// session look like a nested process's. The first task is one word
+    /// with its flag, so one that starts with `-` is not read as an option;
+    /// a positional prompt would run it and exit
+    #[cfg(any(unix, test))]
+    fn command_line(&self, base: &str, l: &Launch) -> Result<String, String> {
+        let program = base.split(' ').next().unwrap_or(base);
+        let mut cmd = format!("unset {QWEN_NESTED}; export {QWEN_DEFAULTS}={}; exec {program}", sh(l.settings));
+        for word in self.words(l)? {
+            cmd += &format!(" {}", sh(&word));
+        }
+        if let Some(t) = l.task {
+            cmd += &format!(" {}", sh(&format!("--prompt-interactive={t}")));
+        }
+        Ok(cmd)
+    }
+    fn files(&self, exe: &str, _supervisor: bool, memory: bool) -> Vec<(String, String)> {
+        let pretty = |v: serde_json::Value| serde_json::to_string_pretty(&v).unwrap_or_default();
+        let (hooks, mcp) = qwen_file_names(memory);
+        vec![(hooks.to_string(), pretty(serde_json::json!({ "hooks": hooks_for(exe, &QWEN_HOOKS) }))), (mcp.to_string(), pretty(claude_mcp(exe, false, memory)))]
+    }
+    fn file_names(&self, _supervisor: bool, memory: bool) -> (&'static str, &'static str) {
+        qwen_file_names(memory)
+    }
+    /// Where no shell line sets them (Windows): the hooks file, and the
+    /// nested mark emptied, which the hook reads as not set
+    fn env(&self, l: &Launch) -> Vec<(&'static str, String)> {
+        vec![(QWEN_DEFAULTS, l.settings.to_owned()), (QWEN_NESTED, String::new())]
+    }
+    fn nested_marker(&self) -> Option<&'static str> {
+        Some(QWEN_NESTED)
+    }
+    fn title_prefix(&self) -> Option<&'static str> {
+        Some("Qwen - ")
+    }
+    fn names_conversation(&self) -> bool {
+        true
+    }
+    fn reports_from_start(&self) -> bool {
+        true
+    }
+    /// A background agent's approval waits in its own view, resolved by its
+    /// owner and call id, while the operator submits in the main view
+    /// (0.29.2's scheduler and approval UI; review 18040)
+    fn child_dialogs_outlive_turn(&self) -> bool {
+        true
+    }
+    /// The box is on screen (MCR-288). Its hooks report from the start, as
+    /// Claude Code's, so the harness reads no screen for tasks or notices
+    /// (`sees_prompt` stays false); this answers for any caller that asks
+    fn at_prompt(&self, screen: &str) -> bool {
+        qwen_box_text(screen).is_some()
+    }
+    /// An empty box only, as Claude Code's mark alone: a box with text refuses
+    /// a click with the wording of `input_box_with_text`
+    fn input_box(&self, screen: &str) -> bool {
+        qwen_input_box(screen)
+    }
+    fn empty_input_box(&self, screen: &str) -> bool {
+        qwen_input_box(screen)
+    }
+    // shows_empty_input_box stays false (the trait's default, MCR-288 review):
+    // `answered` returns at once for an adapter that says true and leaves the
+    // draft a digit key made answering a prompt to `check_drafts`, which ends
+    // it only when `empty_input_box` proves an empty box — a proof the survey
+    // line (up for hours) or a suggestion drawn in the box often defeats. With
+    // false, `answered` clears that draft; a hold ends at Enter or Ctrl+C only
+    fn input_box_with_text(&self, screen: &str) -> bool {
+        qwen_input_box_with_text(screen)
+    }
+    /// Escape stops a turn only while the input box is empty, and with a
+    /// line in it does nothing. Ctrl+C stops a running turn; at an idle
+    /// prompt it would empty the operator's line, so there it is Escape
+    fn interrupt(&self) -> Interrupt {
+        Interrupt::Key("\x1b")
+    }
+    fn interrupt_in(&self, state: &str) -> Interrupt {
+        if state == "working" { Interrupt::Key("\x03") } else { self.interrupt() }
+    }
+    /// `~/.qwen/projects/<folder>/chats/<id>.jsonl`; a session's subagents lie below that
+    fn transcripts(&self) -> Option<(&'static str, usize)> {
+        Some((".qwen/projects", 2))
+    }
+    fn records(&self) -> Option<Records> {
+        Some(Records::Qwen)
+    }
+    /// The subagents its chat's telemetry names (MCR-287 slice 4): a bounded
+    /// tail of the session's own chat, no state between lookups. Only a path
+    /// that resolves under the real `~/.qwen/projects` to exactly
+    /// `<project>/chats/<id>.jsonl`, where `<id>` is the session's known
+    /// conversation, is read (MCR-285 review 18019, 7); anything else lists
+    /// nothing, and so does a session whose conversation is not known
+    fn subagents(&self, home: &Path, transcript: Option<&str>, conversation: Option<&str>, since: u64) -> Vec<Subagent> {
+        let (Some(t), Some(conversation)) = (transcript, conversation) else { return Vec::new() };
+        let path = Path::new(t);
+        if path.extension().is_none_or(|e| e != "jsonl") || path.components().any(|c| c == std::path::Component::ParentDir) || !crate::transcripts::qwen_conversation(path) {
+            return Vec::new();
+        }
+        // An old chat is passed over without opening it, as Codex's look does
+        if modified_ms(path) < since {
+            return Vec::new();
+        }
+        let Some(root) = crate::transcript_stats::real_root(home, ".qwen/projects") else { return Vec::new() };
+        let Ok(canon) = dunce::canonicalize(path) else { return Vec::new() };
+        if !crate::transcripts::qwen_conversation(&canon) {
+            return Vec::new();
+        }
+        let Ok(rel) = canon.strip_prefix(&root) else { return Vec::new() };
+        if crate::transcripts::qwen_chat_id(rel) != Some(conversation) {
+            return Vec::new();
+        }
+        let Ok(mut file) = crate::transcript_stats::open_confined(&root, rel) else { return Vec::new() };
+        let Ok(tail) = qwen_chat_tail(&mut file) else { return Vec::new() };
+        qwen_subagents_in(&tail, since)
+    }
+    /// Id, folder, time and the title of the person's first prompt, as the
+    /// other agents' resumables give it (MCR-287). Only a chat at exactly
+    /// `.qwen/projects/<project>/chats/<uuid>.jsonl`
+    /// (`transcripts::qwen_chat_file`), the rule the app's index and the
+    /// context locator read by too (MCR-285 review 18022, 6); both the list
+    /// and `find_resumable` come here
+    fn resumable(&self, path: &Path) -> Option<Resumable> {
+        if !crate::transcripts::qwen_chat_file(path) {
+            return None;
+        }
+        let id = path.file_stem()?.to_str()?.to_string();
+        let cwd = head_value(path, "cwd", 64 * 1024)?;
+        let summary = transcript_summary(path, Records::Qwen);
+        Some(Resumable { agent: self.id(), id, cwd, modified: modified_ms(path), title: summary.title, role: summary.role, tags: summary.tags })
+    }
+    /// `--model`, `--fallback-model` and `--approval-mode` (Qwen Code
+    /// 0.29.2). `auto`, where its classifier approves commands, and `yolo`
+    /// are in no profile. No tool lists: its tool names are not Claude
+    /// Code's, and a deny rule copied over would deny nothing
+    fn expresses(&self) -> Expresses {
+        Expresses { model: true, fallback_model: true, efforts: &[], modes: &["plan", "default", QWEN_MODE], tools: false, plan_first: false }
+    }
+    /// The model and the fallback are one word with their flag: the flags
+    /// take lists, and a value is never read as an option
+    fn profile_words(&self, p: &crate::profiles::AgentProfile) -> Result<Vec<String>, String> {
+        if p.inference.effort.is_some() || !p.tools.deny.is_empty() || p.tools.only.is_some() {
+            return Err("qwen takes no effort and no tool lists".into());
+        }
+        let mode = p.permissions.mode.clone().unwrap_or_else(|| QWEN_MODE.into());
+        let mut w: Vec<String> = vec!["--approval-mode".into(), mode];
+        if let Some(m) = &p.inference.model {
+            w.push(format!("--model={m}"));
+        }
+        if let Some(m) = &p.inference.fallback_model {
+            w.push(format!("--fallback-model={m}"));
+        }
+        Ok(w)
+    }
+    fn takes_mcp(&self) -> bool {
+        true
+    }
+}
+
 impl Adapter for Shell {
     fn profile(&self) -> Profile {
-        Profile { id: "shell", label: "Terminal", command: "", optional: false, can_supervise: false, task_tracking: false }
+        Profile { id: "shell", label: "Terminal", command: "", optional: false, can_supervise: false, task_tracking: false, plan_first: false }
     }
     fn is_plain_terminal(&self) -> bool {
         true
@@ -1189,7 +1732,7 @@ impl Adapter for Shell {
     }
 }
 
-const BUILT_INS: &[&dyn Adapter] = &[&Claude, &Codex, &Shell];
+const BUILT_INS: &[&dyn Adapter] = &[&Claude, &Codex, &Qwen, &Shell];
 
 pub fn adapters() -> impl Iterator<Item = &'static dyn Adapter> {
     BUILT_INS.iter().chain(plugins::PLUGINS.iter()).copied()
@@ -1309,7 +1852,7 @@ pub fn windows_args(l: &Launch) -> Result<Vec<String>, String> {
         }
         "claude" => {
             args.push("claude".into());
-            args.extend(Claude.launch_words(l));
+            args.extend(Claude.launch_words(l, true));
             if !l.mcp.is_empty() {
                 args.extend(["--mcp-config".into(), l.mcp.to_owned()]);
             }
@@ -1356,8 +1899,13 @@ pub fn windows_args(l: &Launch) -> Result<Vec<String>, String> {
                 args.push(id.to_owned());
             }
         }
+        "qwen" => {
+            // The hooks file comes through `Adapter::env`: there is no shell line here
+            args.push("qwen".into());
+            args.extend(Qwen.words(l)?);
+        }
         "antigravity" => {
-            args.extend(["agy", "--mode", "accept-edits"].into_iter().map(str::to_owned));
+            args.extend(["agy", "--mode", "auto"].into_iter().map(str::to_owned));
             if let Some(id) = l.resume {
                 args.extend(["--conversation".into(), id.to_owned()]);
             }
@@ -1443,6 +1991,223 @@ mod tests {
         assert!(!Codex.input_box_with_text("\u{203a} some text\n\n  ? for shortcuts\n") && !Shell.input_box_with_text(&boxed(&rule, "\u{276f} x")));
     }
 
+    /// MCR-288: Qwen Code 0.29.2's box, from real screens read through the
+    /// harness on 2026-12-04 (the words here are synthetic). Every rule fails
+    /// closed: a screen that is not exactly a proved shape says no
+    #[test]
+    fn qwens_input_box_is_proved_by_its_frame_at_the_bottom_and_by_nothing_else() {
+        let rule = "\u{2500}".repeat(80);
+        let status = "  \u{279c} my-app \u{b7} git:(main) \u{b7} qwen4-max high \u{b7} 1.0m Context 36.6% used";
+        let mode = "  auto-accept edits (shift + tab to cycle)";
+        let placeholder = ">   Type your message or @path/to/file";
+        let idle = |above: &str, prompt: &str| format!("{above}{rule}\n{prompt}\n{rule}\n{status}\n{mode}\n");
+        // (a) idle, empty box: the prompt alone or with exactly a placeholder
+        for prompt in [">", placeholder, ">   Type your request, or /usage"] {
+            let screen = idle("(text)\n", prompt);
+            assert!(Qwen.input_box(&screen) && Qwen.empty_input_box(&screen) && Qwen.at_prompt(&screen), "{prompt}");
+            assert!(!Qwen.input_box_with_text(&screen));
+        }
+        assert!(Qwen.input_box(&idle("", placeholder)));
+        // The mode line varies; "Auto mode" was seen too
+        assert!(Qwen.input_box(&idle("", placeholder).replace(mode, "  Auto mode (shift + tab to cycle)")));
+        // (b) text in the box: the operator's line, or a suggestion drawn
+        // there as ghost text — the text alone cannot tell them apart
+        for inside in ["> review slice 2", "> run the gates again"] {
+            let screen = idle("", inside);
+            assert!(!Qwen.input_box(&screen) && !Qwen.empty_input_box(&screen));
+            assert!(Qwen.input_box_with_text(&screen) && Qwen.at_prompt(&screen));
+        }
+        // (c) a turn running: the spinner above changes nothing; the frame at
+        // the bottom proves the box, and the steering line is the mode line
+        let turning = format!("  \u{2826} (11s \u{b7} esc to cancel)\n{rule}\n{placeholder}\n{rule}\n{status}\n  Enter to steer \u{b7} Ctrl+Q to queue \u{b7} type to add context\n");
+        assert!(Qwen.input_box(&turning) && Qwen.empty_input_box(&turning));
+        // The survey takes the next keypress while it is up (digits answer
+        // it): no input box, in any wording. Its labels are translated, its
+        // digit keys are not
+        let survey = "  \u{25cf}\u{fe0e} How is Qwen doing this session? (optional)\n\n  1: Good 2: Bad 3: Fine 0: Dismiss\n\n";
+        for prompt in [placeholder, "> review slice 2"] {
+            let screen = idle(survey, prompt);
+            assert!(!Qwen.input_box(&screen) && !Qwen.empty_input_box(&screen) && !Qwen.input_box_with_text(&screen) && !Qwen.at_prompt(&screen));
+        }
+        // (d) a permission dialog: no box and no rules; an unsent line below
+        // it is plain text, not a box
+        let dialog = "   Allow execution of: 'grep'?\n\n   \u{203a} 1. Yes, allow once\n     2. Yes, allow always\n     3. No, suggest changes\n\n  \u{280f} Waiting for user confirmation...\n";
+        assert!(!Qwen.input_box(dialog) && !Qwen.empty_input_box(dialog) && !Qwen.input_box_with_text(dialog) && !Qwen.at_prompt(dialog));
+        let dialog_line = format!("{dialog}review slice 2\n");
+        assert!(!Qwen.input_box(&dialog_line) && !Qwen.input_box_with_text(&dialog_line));
+        // Anything below the box other than the status and mode lines: no
+        assert!(!Qwen.input_box(&format!("{rule}\n{placeholder}\n{rule}\n{status}\n{mode}\n extra\n")));
+        assert!(!Qwen.input_box(&format!("{rule}\n{placeholder}\n{rule}\n{mode}\n")));
+        assert!(!Qwen.input_box(&format!("{rule}\n{placeholder}\n{rule}\n{status}\n anything else\n")));
+        // A rule shorter than the width, a narrow screen, a cut screen
+        assert!(!Qwen.input_box(&idle("", placeholder).replace(&rule, &"\u{2500}".repeat(60))));
+        let narrow = format!("{}\n>\n{}\n  \u{279c} x\n  y (shift + tab to cycle)\n", "\u{2500}".repeat(15), "\u{2500}".repeat(15));
+        assert!(!Qwen.input_box(&narrow));
+        let cut: String = idle("", placeholder).lines().map(|l| l.chars().take(40).collect::<String>() + "\n").collect();
+        assert!(!Qwen.input_box(&cut));
+        // A prompt without rules, another agent's mark, an empty screen
+        assert!(!Qwen.input_box(">\n") && !Qwen.input_box(placeholder));
+        assert!(!Qwen.input_box(&idle("", placeholder).replace('>', "\u{276f}")));
+        assert!(!Qwen.input_box("") && !Qwen.input_box_with_text(""));
+        // Other adapters are unchanged: Claude by its own mark, Codex by its
+        // own, a shell and the optional terminals never
+        let claude_box = format!("{rule}\n\u{276f}\n{rule}\n{mode}\n");
+        assert!(Claude.input_box(&claude_box) && !Qwen.input_box(&claude_box));
+        assert!(!Claude.input_box(&idle("", placeholder)) && !Codex.input_box(&idle("", placeholder)));
+        assert!(!Shell.input_box(&idle("", placeholder)) && !Shell.empty_input_box(&idle("", placeholder)) && !Shell.shows_empty_input_box());
+        for p in ["agy", "opencode", "pi"] {
+            let a = adapter(p);
+            assert!(!a.input_box(&idle("", placeholder)) && !a.empty_input_box(&idle("", placeholder)) && !a.shows_empty_input_box() && !a.at_prompt(&idle("", placeholder)), "{p}");
+        }
+        // Qwen's hooks report from the start, as Claude Code's: no screen is
+        // read for tasks or notices. shows_empty_input_box stays false: the
+        // empty-box proof is often defeated (the survey line up for hours, a
+        // suggestion in the box), so `answered` must clear the draft a digit
+        // key made answering a prompt, not leave it to check_drafts
+        assert!(!Qwen.sees_prompt() && !Qwen.shows_empty_input_box());
+    }
+
+    /// MCR-287 slice 4: synthetic telemetry lines with the keys 0.29.2 writes
+    fn qsub_resp(id: &str, name: &str, at: &str) -> String {
+        format!("{{\"type\":\"system\",\"subtype\":\"ui_telemetry\",\"timestamp\":\"{at}\",\"systemPayload\":{{\"uiEvent\":{{\"event.name\":\"qwen-code.api_response\",\"subagent_id\":\"{id}\",\"subagent_name\":\"{name}\",\"subagent_type\":\"{name}\",\"model\":\"qwen4-max\",\"response_text\":\"words never kept\"}}}}}}\n")
+    }
+    fn qsub_end(id: Option<&str>, name: &str, status: &str, at: &str) -> String {
+        let idfield = id.map(|i| format!(",\"subagent_id\":\"{i}\"")).unwrap_or_default();
+        format!("{{\"type\":\"system\",\"subtype\":\"ui_telemetry\",\"timestamp\":\"{at}\",\"systemPayload\":{{\"uiEvent\":{{\"event.name\":\"qwen-code.subagent_execution\",\"subagent_name\":\"{name}\",\"status\":\"{status}\"{idfield},\"result\":\"words never kept\",\"execution_summary\":\"words never kept\",\"terminate_reason\":\"words never kept\"}}}}}}\n")
+    }
+
+    #[test]
+    fn qwen_subagents_come_from_the_chat_telemetry_by_id() {
+        // A running run, a finished one and a failed one (end records carrying
+        // the run's id); two runs share the name and stay apart by id
+        let tail = format!("{}{}{}{}{}{}",
+            qsub_resp("run-1", "worker", "2026-12-04T12:00:00Z"),
+            qsub_resp("run-1", "worker", "2026-12-04T12:01:00Z"),
+            qsub_end(Some("run-1"), "worker", "completed", "2026-12-04T12:02:00Z"),
+            qsub_resp("run-2", "worker", "2026-12-04T12:03:00Z"),
+            qsub_end(Some("run-2"), "worker", "failed", "2026-12-04T12:04:00Z"),
+            qsub_resp("run-3", "other", "2026-12-04T12:05:00Z"));
+        let list = qwen_subagents_in(&tail, 0);
+        assert_eq!(list.len(), 3);
+        // Newest first
+        assert_eq!(list.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["run-3", "run-2", "run-1"]);
+        assert!(!list[0].finished && list[1].finished && list[2].finished);
+        assert_eq!((list[2].description.as_str(), list[2].agent_type.as_str(), list[2].model.as_str()), ("worker", "worker", "qwen4-max"));
+        assert_eq!(list[2].started, qwen_record_ms("2026-12-04T12:00:00Z"));
+        assert_eq!(list[2].last_activity, qwen_record_ms("2026-12-04T12:02:00Z"));
+        // No text field reaches the result
+        let kept = serde_json::to_string(&list).unwrap();
+        assert!(!kept.contains("words never kept"), "{kept}");
+        // At most MAX_SUBAGENTS, the newest kept
+        let many: String = (0..25).map(|i| qsub_resp(&format!("r{i:02}"), "worker", &format!("2026-12-04T12:{i:02}:00Z"))).collect();
+        let capped = qwen_subagents_in(&many, 0);
+        assert_eq!(capped.len(), 20);
+        assert_eq!(capped[0].id, "r24");
+    }
+
+    #[test]
+    fn qwen_subagent_ends_without_an_id_never_guess() {
+        // 0.29.2's execution events carry no id (and reach no chat file): a
+        // name alone never marks a run finished, even the only run of that
+        // name; two runs sharing a name both stay running
+        let one = format!("{}{}", qsub_resp("run-1", "worker", "2026-12-04T12:00:00Z"), qsub_end(None, "worker", "completed", "2026-12-04T12:01:00Z"));
+        let list = qwen_subagents_in(&one, 0);
+        assert_eq!(list.len(), 1);
+        assert!(!list[0].finished, "a name-only end is a guess");
+        let two = format!("{}{}{}{}", qsub_resp("run-1", "worker", "2026-12-04T12:00:00Z"), qsub_resp("run-2", "worker", "2026-12-04T12:01:00Z"), qsub_end(None, "worker", "completed", "2026-12-04T12:02:00Z"), qsub_end(None, "worker", "failed", "2026-12-04T12:03:00Z"));
+        assert!(qwen_subagents_in(&two, 0).iter().all(|s| !s.finished));
+        // An end for an id the tail never saw names nothing
+        let unknown = format!("{}{}", qsub_resp("run-1", "worker", "2026-12-04T12:00:00Z"), qsub_end(Some("run-gone"), "worker", "completed", "2026-12-04T12:01:00Z"));
+        let list = qwen_subagents_in(&unknown, 0);
+        assert_eq!(list.len(), 1);
+        assert!(!list[0].finished);
+    }
+
+    #[test]
+    fn qwen_subagents_older_than_since_are_not_listed() {
+        let since = qwen_record_ms("2026-12-04T12:00:00Z");
+        let tail = format!("{}{}", qsub_resp("old", "worker", "2026-12-04T11:00:00Z"), qsub_resp("new", "worker", "2026-12-04T12:00:00Z"));
+        let list = qwen_subagents_in(&tail, since);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "new");
+        // A main-chain response (no subagent_id), other events, an empty tail: nothing
+        let main = "{\"type\":\"system\",\"subtype\":\"ui_telemetry\",\"timestamp\":\"2026-12-04T12:00:00Z\",\"systemPayload\":{\"uiEvent\":{\"event.name\":\"qwen-code.api_response\",\"model\":\"m\"}}}\n";
+        assert!(qwen_subagents_in(main, 0).is_empty());
+        assert!(qwen_subagents_in("{\"type\":\"assistant\",\"message\":{\"parts\":[{\"text\":\"api_response subagent_execution\"}]}}\n", 0).is_empty());
+        assert!(qwen_subagents_in("", 0).is_empty());
+    }
+
+    /// MCR-287 slice 4: the lookup reads only the session's own chat, confined
+    /// to the real `~/.qwen/projects`, and at most a bounded tail of it
+    #[cfg(unix)]
+    #[test]
+    fn qwen_subagents_read_only_the_session_own_chat_tail() {
+        let home = std::env::temp_dir().join(format!("amcr-qwen-subs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let chats = home.join(".qwen/projects/-w-app/chats");
+        std::fs::create_dir_all(&chats).unwrap();
+        let path = chats.join("3b8c9630-d8ae-4b6f-a765-44266a0929e0.jsonl");
+        std::fs::write(&path, qsub_resp("run-1", "worker", "2026-12-04T12:00:00Z")).unwrap();
+        let own = Some("3b8c9630-d8ae-4b6f-a765-44266a0929e0");
+        assert_eq!(Qwen.subagents(&home, Some(path.to_str().unwrap()), own, 0).len(), 1);
+        assert!(Qwen.subagents(&home, None, own, 0).is_empty());
+        // MCR-285 review 18019, 7: only the session's own conversation, at
+        // exactly <project>/chats/<id>.jsonl. Not without a known
+        // conversation, not a sibling chat of the same folder, not a chat
+        // nested deeper under the project (a memory archive)
+        assert!(Qwen.subagents(&home, Some(path.to_str().unwrap()), None, 0).is_empty());
+        let sibling = chats.join("8b8c9630-d8ae-4b6f-a765-44266a0929e0.jsonl");
+        std::fs::write(&sibling, qsub_resp("run-b", "worker", "2026-12-04T12:00:00Z")).unwrap();
+        assert!(Qwen.subagents(&home, Some(sibling.to_str().unwrap()), own, 0).is_empty());
+        assert_eq!(Qwen.subagents(&home, Some(sibling.to_str().unwrap()), Some("8b8c9630-d8ae-4b6f-a765-44266a0929e0"), 0)[0].id, "run-b");
+        let archive = home.join(".qwen/projects/-w-app/memory/archive/chats");
+        std::fs::create_dir_all(&archive).unwrap();
+        let archived = archive.join("3b8c9630-d8ae-4b6f-a765-44266a0929e0.jsonl");
+        std::fs::write(&archived, qsub_resp("run-x", "worker", "2026-12-04T12:00:00Z")).unwrap();
+        assert!(Qwen.subagents(&home, Some(archived.to_str().unwrap()), own, 0).is_empty());
+        // Outside the agent's folder, a name qwen_conversation refuses, a deeper file
+        assert!(Qwen.subagents(&home, Some("/elsewhere/3b8c9630-d8ae-4b6f-a765-44266a0929e0.jsonl"), None, 0).is_empty());
+        std::fs::write(chats.join("notes.jsonl"), qsub_resp("run-x", "worker", "2026-12-04T12:00:00Z")).unwrap();
+        assert!(Qwen.subagents(&home, Some(chats.join("notes.jsonl").to_str().unwrap()), None, 0).is_empty());
+        let deep = chats.join("subagents/3b8c9630-d8ae-4b6f-a765-44266a0929e0");
+        std::fs::create_dir_all(&deep).unwrap();
+        let deep_file = deep.join("4b8c9630-d8ae-4b6f-a765-44266a0929e0.jsonl");
+        std::fs::write(&deep_file, qsub_resp("run-x", "worker", "2026-12-04T12:00:00Z")).unwrap();
+        assert!(Qwen.subagents(&home, Some(deep_file.to_str().unwrap()), None, 0).is_empty());
+        // A link out of the folder leads nowhere
+        let target = home.join("elsewhere.jsonl");
+        std::fs::write(&target, qsub_resp("run-x", "worker", "2026-12-04T12:00:00Z")).unwrap();
+        let link = chats.join("5b8c9630-d8ae-4b6f-a765-44266a0929e0.jsonl");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(Qwen.subagents(&home, Some(link.to_str().unwrap()), None, 0).is_empty());
+        // A file larger than the tail: the read stays bounded — a run whose
+        // lines all lie before the tail is not seen, the late one is
+        let filler = format!("{{\"type\":\"system\",\"subtype\":\"ui_telemetry\",\"padding\":\"{}\"}}\n", "x".repeat(999));
+        let big = chats.join("6b8c9630-d8ae-4b6f-a765-44266a0929e0.jsonl");
+        let mut content = qsub_resp("run-early", "worker", "2026-12-04T11:00:00Z");
+        while content.len() < 2 * 1024 * 1024 {
+            content.push_str(&filler);
+        }
+        content.push_str(&qsub_resp("run-late", "worker", "2026-12-04T12:00:00Z"));
+        std::fs::write(&big, content).unwrap();
+        let list = Qwen.subagents(&home, Some(big.to_str().unwrap()), Some("6b8c9630-d8ae-4b6f-a765-44266a0929e0"), 0);
+        assert_eq!(list.len(), 1, "the early run lies before the tail");
+        assert_eq!(list[0].id, "run-late");
+        // A start before the tail with later lines: listed, started is the
+        // first line the tail holds, not the true start
+        let big2 = chats.join("7b8c9630-d8ae-4b6f-a765-44266a0929e0.jsonl");
+        let mut content2 = qsub_resp("run-long", "worker", "2026-12-04T10:00:00Z");
+        while content2.len() < 2 * 1024 * 1024 {
+            content2.push_str(&filler);
+        }
+        content2.push_str(&qsub_resp("run-long", "worker", "2026-12-04T12:00:00Z"));
+        std::fs::write(&big2, content2).unwrap();
+        let list2 = Qwen.subagents(&home, Some(big2.to_str().unwrap()), Some("7b8c9630-d8ae-4b6f-a765-44266a0929e0"), 0);
+        assert_eq!(list2.len(), 1);
+        assert_eq!(list2[0].started, qwen_record_ms("2026-12-04T12:00:00Z"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn transcript_summary_takes_title_role_and_tags_from_the_head() {
         let dir = std::env::temp_dir().join(format!("mcr-summary-{}", std::process::id()));
@@ -1453,15 +2218,35 @@ mod tests {
             "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Fix   the login bug\"}]}}\n",
             "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Edit\",\"input\":{\"file_path\":\"src/a.rs\"}}]}}\n",
         )).unwrap();
-        let s = transcript_summary(&claude, true);
+        let s = transcript_summary(&claude, Records::Claude);
         assert_eq!(s.title.as_deref(), Some("Fix the login bug"), "markup is skipped, spaces collapse");
         assert_eq!(s.role.as_deref(), Some("Backend"));
         assert_eq!(s.tags, vec!["Rust".to_string()]);
         let codex = dir.join("x.jsonl");
         std::fs::write(&codex, "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Write the docs\"}}\n").unwrap();
-        let s = transcript_summary(&codex, false);
+        let s = transcript_summary(&codex, Records::Codex);
         assert_eq!((s.title.as_deref(), s.role, s.tags.len()), (Some("Write the docs"), None, 0));
-        assert!(transcript_summary(&dir.join("missing.jsonl"), true).title.is_none());
+        assert!(transcript_summary(&dir.join("missing.jsonl"), Records::Claude).title.is_none());
+        // Qwen Code (MCR-287): the title is the person's first text part; a
+        // thought part is the model's reasoning, never the title. Words are synthetic
+        let qwen = dir.join("q.jsonl");
+        std::fs::write(&qwen, concat!(
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"parts\":[{\"text\":\"reasoning only\",\"thought\":true}]}}\n",
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"parts\":[{\"text\":\"Fix   the login bug\"}]}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"edit\",\"args\":{\"file_path\":\"src/a.rs\"},\"id\":\"c1\"}}]}}\n",
+        )).unwrap();
+        let s = transcript_summary(&qwen, Records::Qwen);
+        assert_eq!(s.title.as_deref(), Some("Fix the login bug"));
+        assert_eq!(s.role.as_deref(), Some("Backend"));
+        assert_eq!(s.tags, vec!["Rust".to_string()]);
+        // MCR-285 review 18019, 8: a notification Qwen records as a `user`
+        // record with `provenance: system` is never the title
+        let noticed = dir.join("n.jsonl");
+        std::fs::write(&noticed, concat!(
+            "{\"type\":\"user\",\"provenance\":\"system\",\"message\":{\"role\":\"user\",\"parts\":[{\"text\":\"Background work completed\"}]}}\n",
+            "{\"type\":\"user\",\"provenance\":\"real_user\",\"message\":{\"role\":\"user\",\"parts\":[{\"text\":\"Fix the login bug\"}]}}\n",
+        )).unwrap();
+        assert_eq!(transcript_summary(&noticed, Records::Qwen).title.as_deref(), Some("Fix the login bug"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1578,7 +2363,7 @@ mod tests {
         let all = profiles();
         let ids: std::collections::BTreeSet<_> = all.iter().map(|p| p.id).collect();
         assert_eq!(ids.len(), all.len(), "each adapter is registered once");
-        assert_eq!(all.iter().filter(|p| !p.optional).map(|p| p.id).collect::<Vec<_>>(), ["claude", "codex", "shell"]);
+        assert_eq!(all.iter().filter(|p| !p.optional).map(|p| p.id).collect::<Vec<_>>(), ["claude", "codex", "qwen", "shell"]);
         assert_eq!(all.iter().filter(|p| p.optional).map(|p| p.id).collect::<Vec<_>>(), ["antigravity", "pi", "opencode"]);
         for p in all {
             assert_eq!(p.task_tracking, adapter(p.id).is_agent());
@@ -1606,6 +2391,195 @@ mod tests {
         assert!(off.iter().all(|(_, content)| !content.contains("mcr-memory")));
         let off = Claude.files("/x/agent-mcr", true, false);
         assert_eq!((off[0].0.as_str(), off[1].0.as_str()), ("claude-supervisor-hooks-no-memory.json", "claude-supervisor-mcp-no-memory.json"));
+    }
+
+    /// MCR-285: Qwen Code 0.29.2, as its bundle and `--help` say. The words
+    /// here are the ones a live run must confirm
+    const QWEN_ID: &str = "11111111-2222-4333-8444-555555555555";
+
+    fn qwen_launch<'a>() -> Launch<'a> {
+        Launch { profile: "qwen", exe: "/Apps/Agent MCR.app/agent-mcr", settings: "/cfg dir/qwen-hooks.json", mcp: "/cfg dir/qwen-mcp.json", note: true, memory: true, agent_session: Some(QWEN_ID), ..Default::default() }
+    }
+
+    #[test]
+    fn qwen_is_started_with_its_hooks_the_harness_tools_and_its_conversation() {
+        let line = command_line(&qwen_launch()).unwrap();
+        assert_eq!(
+            line,
+            format!(
+                "unset QWEN_CODE; export QWEN_CODE_SYSTEM_DEFAULTS_PATH='/cfg dir/qwen-hooks.json'; exec qwen '--approval-mode' 'auto-edit' '--mcp-config' '/cfg dir/qwen-mcp.json' '--allowed-tools=mcp__mcr' '--allowed-tools=mcp__mcr-memory' '--append-system-prompt' {} '--session-id' '{QWEN_ID}'",
+                sh(PEER_NOTE)
+            )
+        );
+        // The bare line is what the profile shows as its command
+        assert!(line.contains(&format!("exec {}", Qwen.profile().command.replace("--approval-mode auto-edit", "'--approval-mode' 'auto-edit'"))));
+        // Without memory its server is neither passed nor allowed (MCR-246)
+        let off = command_line(&Launch { memory: false, ..qwen_launch() }).unwrap();
+        assert!(off.contains("'--allowed-tools=mcp__mcr' '--append-system-prompt'") && !off.contains("mcr-memory"), "{off}");
+        // A resumed conversation is named by its id, never given a new one
+        let resumed = shell_words(&command_line(&Launch { resume: Some(QWEN_ID), agent_session: None, ..qwen_launch() }).unwrap());
+        assert_eq!(resumed[resumed.len() - 2..], ["--resume", QWEN_ID]);
+        assert!(!resumed.iter().any(|w| w == "--session-id"));
+        assert!(command_line(&Launch { resume: Some("not-an-id; rm -rf ~"), ..qwen_launch() }).is_err());
+        // The first task is one word with its flag: never an option, never a
+        // positional prompt (which would run it and exit)
+        for task in ["fix it's bug", "--yolo", "-y now"] {
+            let words = shell_words(&command_line(&Launch { task: Some(task), ..qwen_launch() }).unwrap());
+            assert_eq!(words.last().unwrap(), &format!("--prompt-interactive={task}"));
+            assert!(words.iter().all(|w| !matches!(w.as_str(), "--yolo" | "-y" | "auto" | "yolo")), "{words:?}");
+        }
+        // No Supervisor seat
+        assert!(command_line(&Launch { supervisor: true, ..qwen_launch() }).is_err());
+        assert!(windows_args(&Launch { supervisor: true, ..qwen_launch() }).is_err());
+    }
+
+    #[test]
+    fn qwen_on_windows_gets_the_same_words_and_its_hooks_file_by_environment() {
+        let l = qwen_launch();
+        let unix = shell_words(&command_line(&l).unwrap());
+        let at = unix.iter().position(|w| w == "qwen").unwrap();
+        let win = windows_args(&l).unwrap();
+        assert_eq!(win, unix[at..]);
+        assert!(cmd_line(&win).is_ok(), "the peers note fits cmd.exe");
+        // No shell line there: the variables come with the spawn
+        assert_eq!(Qwen.env(&l), vec![("QWEN_CODE_SYSTEM_DEFAULTS_PATH", "/cfg dir/qwen-hooks.json".to_string()), ("QWEN_CODE", String::new())]);
+        // A free-text task is never in Windows argv (it is queued and typed)
+        assert_eq!(windows_args(&Launch { task: Some("go"), ..qwen_launch() }).unwrap(), win);
+        for other in adapters().filter(|a| a.id() != "qwen") {
+            // OpenCode's config comes by environment on every system (`plugins::opencode`)
+            assert_eq!(other.env(&l).is_empty(), other.id() != "opencode", "{}", other.id());
+            // OpenCode's plugin reaches it through its config, as Qwen's hooks do (`plugins::opencode`)
+            assert_eq!(other.nested_marker().is_none(), other.id() != "opencode", "{}", other.id());
+            assert!(other.title_prefix().is_none(), "{}", other.id());
+            assert_eq!(other.conversation_hook(), (other.id() == "opencode").then_some(OPENCODE_HOOK), "{}", other.id());
+        }
+    }
+
+    #[test]
+    fn qwen_files_carry_the_report_hooks_and_the_harness_servers_only() {
+        for memory in [true, false] {
+            let files = Qwen.files("/Apps/Agent MCR.app/agent-mcr", false, memory);
+            let (hooks_name, mcp_name) = Qwen.file_names(false, memory);
+            assert_eq!(files.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), [hooks_name, mcp_name]);
+            let hooks: serde_json::Value = serde_json::from_str(&files[0].1).unwrap();
+            // Only hooks: a settings layer that sets nothing else of the person's
+            assert_eq!(hooks.as_object().unwrap().keys().collect::<Vec<_>>(), ["hooks"]);
+            for event in QWEN_HOOKS {
+                let hook = &hooks["hooks"][event][0]["hooks"][0];
+                assert_eq!(hook["type"], "command");
+                assert!(hook["command"].as_str().unwrap().ends_with(&format!("--harness-hook {event}")), "{hook}");
+                assert_eq!(hook["timeout"], 5);
+            }
+            assert_eq!(hooks["hooks"].as_object().unwrap().len(), QWEN_HOOKS.len());
+            // Claude Code's events, and a subagent's failed tool and end (MCR-310)
+            assert_eq!(QWEN_HOOKS.to_vec(), [crate::harness::REPORT_HOOKS.as_slice(), crate::harness::CHILD_HOOKS.as_slice()].concat());
+            // Claude Code's hooks stay its five and the plan tool's start (MCR-318): it is not asked for the subagents' events
+            let claude = crate::harness::claude_settings("/Apps/Agent MCR.app/agent-mcr", false, memory);
+            let mut events: Vec<&str> = claude["hooks"].as_object().unwrap().keys().map(String::as_str).collect();
+            events.sort_unstable();
+            let mut own = crate::harness::REPORT_HOOKS.to_vec();
+            own.push("PreToolUse");
+            own.sort_unstable();
+            assert_eq!(events, own);
+            // Qwen Code is not asked for a plan: its adapter does not plan first
+            assert!(hooks["hooks"]["PreToolUse"].is_null() && !Qwen.expresses().plan_first);
+            let mcp: serde_json::Value = serde_json::from_str(&files[1].1).unwrap();
+            let servers: Vec<&String> = mcp["mcpServers"].as_object().unwrap().keys().collect();
+            assert_eq!(servers, if memory { vec!["mcr", "mcr-memory"] } else { vec!["mcr"] });
+            assert_eq!(mcp["mcpServers"]["mcr"]["args"], serde_json::json!(["--harness-mcp"]));
+        }
+        // With and without memory the MCP files differ, so two launches around the switch never read each other's
+        assert_ne!(Qwen.file_names(false, true).1, Qwen.file_names(false, false).1);
+        // The files a launch names are its adapter's own
+        assert_eq!(Claude.file_names(true, false), claude_file_names(true, false));
+        // OpenCode's file is its plugin (`plugins::opencode`)
+        for a in adapters().filter(|a| !["claude", "qwen", "opencode"].contains(&a.id())) {
+            assert_eq!(a.file_names(false, true), ("", ""), "{}", a.id());
+        }
+    }
+
+    #[test]
+    fn qwen_conversations_are_found_one_folder_deeper() {
+        let home = std::env::temp_dir().join(format!("amcr-qwen-{}", crate::runner::random_id()));
+        let chats = home.join(".qwen/projects/-w-app/chats");
+        std::fs::create_dir_all(chats.join(format!("subagents/{QWEN_ID}"))).unwrap();
+        // The keys of a record as 0.29.2 writes them; the words are synthetic
+        let record = format!("{{\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"{QWEN_ID}\",\"timestamp\":\"2026-12-03T16:33:16.386Z\",\"type\":\"system\",\"subtype\":\"slash_command\",\"cwd\":\"/w/app\",\"version\":\"0.29.2\",\"gitBranch\":\"main\"}}\n");
+        let user = format!("{{\"uuid\":\"u2\",\"parentUuid\":\"u1\",\"sessionId\":\"{QWEN_ID}\",\"timestamp\":\"2026-12-03T16:34:00.000Z\",\"type\":\"user\",\"provenance\":\"real_user\",\"cwd\":\"/w/app\",\"version\":\"0.29.2\",\"message\":{{\"role\":\"user\",\"parts\":[{{\"text\":\"Fix the parser tests\"}}]}}}}\n");
+        let path = chats.join(format!("{QWEN_ID}.jsonl"));
+        std::fs::write(&path, format!("{record}{user}")).unwrap();
+        std::fs::write(chats.join(format!("{QWEN_ID}.runtime.json")), "{\"work_dir\":\"/elsewhere\"}").unwrap();
+        std::fs::write(chats.join("notes.jsonl"), &record).unwrap();
+        let sub = chats.join(format!("subagents/{QWEN_ID}/22222222-2222-4333-8444-555555555555.jsonl"));
+        std::fs::write(&sub, &record).unwrap();
+
+        let found = Qwen.resumable(&path).unwrap();
+        assert_eq!((found.agent, found.id.as_str(), found.cwd.as_str(), found.title.as_deref()), ("qwen", QWEN_ID, "/w/app", Some("Fix the parser tests")));
+        assert!(Qwen.resumable(&chats.join("notes.jsonl")).is_none(), "a name that is no id");
+        assert!(Qwen.resumable(&sub).is_none(), "a subagent's file is not the person's to resume");
+        // The index reads the same rule: a conversation under chats, nothing deeper or named otherwise
+        assert!(crate::transcripts::qwen_conversation(&path));
+        assert!(!crate::transcripts::qwen_conversation(&sub));
+        assert!(!crate::transcripts::qwen_conversation(&chats.join("notes.jsonl")));
+        assert_eq!(crate::harness::find_resumable(&home, QWEN_ID).map(|r| r.agent), Some("qwen"));
+        assert_eq!(crate::harness::resumable(&home, 0, 10).iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [QWEN_ID]);
+        // MCR-285 review 18022, 6: a chat with no project folder above its
+        // `chats` is no conversation to resume, by the list or by its id
+        let shallow_id = "33333333-2222-4333-8444-555555555555";
+        let shallow = home.join(format!(".qwen/projects/chats/{shallow_id}.jsonl"));
+        std::fs::create_dir_all(shallow.parent().unwrap()).unwrap();
+        std::fs::write(&shallow, record.replace(QWEN_ID, shallow_id)).unwrap();
+        assert!(Qwen.resumable(&shallow).is_none());
+        assert!(crate::harness::find_resumable(&home, shallow_id).is_none());
+        assert_eq!(crate::harness::resumable(&home, 0, 10).iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), [QWEN_ID]);
+        // Nor one whose projects folder is not Qwen's
+        let elsewhere = home.join(format!("other/projects/-w-app/chats/{QWEN_ID}.jsonl"));
+        std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+        std::fs::write(&elsewhere, format!("{record}{user}")).unwrap();
+        assert!(Qwen.resumable(&elsewhere).is_none());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_qwen_profile_sets_mode_and_models_and_nothing_else() {
+        let parse = |rest: &str| crate::profiles::parse(&format!("id = \"implementer@qwen\"\nversion = 1\nrole = \"implementer\"\nadapter = \"qwen\"\nsummary = \"x\"\n{rest}"), crate::profiles::Origin::Operator);
+        let p = parse("[inference]\nmodel = \"qwen3-coder-plus\"\nfallback_model = \"qwen3-coder-flash\"\n[permissions]\nmode = \"default\"\n").unwrap();
+        let l = Launch { agent: Some(&p), ..qwen_launch() };
+        let unix = shell_words(&command_line(&l).unwrap());
+        let at = unix.iter().position(|w| w == "qwen").unwrap();
+        assert_eq!(unix[at + 1..at + 5], ["--approval-mode", "default", "--model=qwen3-coder-plus", "--fallback-model=qwen3-coder-flash"]);
+        assert_eq!(windows_args(&l).unwrap()[1..5], unix[at + 1..at + 5]);
+        assert_eq!(l.effective_mode(&[]).as_deref(), Some("default (profile)"));
+        assert_eq!(qwen_launch().effective_mode(&[]).as_deref(), Some("auto-edit (adapter default)"));
+        // Auto-mode roots are Claude Code's and Codex's: a root changes nothing here
+        assert!(!command_line(&Launch { auto_root: Some("~/work"), ..qwen_launch() }).unwrap().contains("'auto'"));
+        // The modes where nobody answers are in no profile, nor are a mode it must have, effort and tool lists
+        for refused in ["[permissions]\nmode = \"auto\"\n", "[permissions]\nmode = \"yolo\"\n", "[permissions]\nmode = \"acceptEdits\"\n", "", "[permissions]\nmode = \"default\"\n[inference]\neffort = \"high\"\n", "[permissions]\nmode = \"default\"\n[tools]\ndeny = [\"Bash(git push:*)\"]\n"] {
+            assert!(parse(refused).is_err(), "{refused:?}");
+        }
+        assert!(Qwen.expresses().modes.iter().all(|m| !["auto", "yolo"].contains(m)));
+    }
+
+    #[test]
+    fn qwen_reports_from_its_start_and_is_stopped_by_what_its_state_allows() {
+        let qwen = adapter("qwen");
+        assert!(qwen.is_agent() && qwen.takes_mcp() && qwen.names_conversation() && qwen.reports_from_start());
+        assert!(!qwen.asks_before_terminal_write() && !qwen.profile().can_supervise && !qwen.profile().optional);
+        // Ctrl+C at an idle prompt would empty the operator's line; Escape with a line in the box stops nothing
+        assert!(matches!(qwen.interrupt_in("working"), Interrupt::Key("\x03")));
+        for state in ["idle", "waiting", "starting", ""] {
+            assert!(matches!(qwen.interrupt_in(state), Interrupt::Key("\x1b")), "{state}");
+        }
+        assert!(matches!(adapter("claude").interrupt_in("working"), Interrupt::Key("\x1b")));
+        assert!(matches!(adapter("codex").interrupt_in("working"), Interrupt::Signal("INT")));
+        // Context figures only from records the parser knows (MCR-149): each
+        // agent's format is read as its own, never as another's (MCR-287)
+        assert_eq!(adapter("claude").records(), Some(Records::Claude));
+        assert_eq!(adapter("codex").records(), Some(Records::Codex));
+        assert_eq!(qwen.records(), Some(Records::Qwen));
+        for a in adapters().filter(|a| a.records().is_some()) {
+            assert!(a.transcripts().is_some(), "{}", a.id());
+        }
     }
 
     #[test]
@@ -1706,7 +2680,7 @@ mod tests {
             resume: Some(id),
             ..Default::default()
         }).unwrap();
-        assert_eq!(agy, vec!["agy", "--mode", "accept-edits", "--conversation", id]);
+        assert_eq!(agy, vec!["agy", "--mode", "auto", "--conversation", id]);
         assert!(cmd_line(&agy).is_ok());
     }
 
@@ -1791,7 +2765,7 @@ mod tests {
                 let unix = shell_words(&command_line(&l).unwrap());
                 let win = windows_args(&l).unwrap();
                 assert!(cmd_line(&win).is_ok(), "{}", p.id);
-                for words in [&unix[1..], &win[..]] {
+                for (words, cmd_exe) in [(&unix[1..], false), (&win[..], true)] {
                     let refused = refused_words(words);
                     if p.adapter == "claude" && p.delivers() {
                         assert_eq!(refused, ["--allowedTools"], "{}", p.id);
@@ -1831,6 +2805,12 @@ mod tests {
                                     }
                                 }
                             }
+                            // MCR-254: every tag-push deny, also for a pinned profile that lists none;
+                            // the double-quoted ones only where the line does not go through cmd.exe
+                            for rule in crate::profiles::tag_push_denies(cmd_exe) {
+                                assert!(added_denies.contains(&rule), "{} missing {rule}", p.id);
+                            }
+                            assert_eq!(added_denies.iter().any(|r| r.contains('"')), !cmd_exe, "{}", p.id);
                         } else {
                             assert!(words[end].starts_with("--"));
                         }
@@ -2035,5 +3015,20 @@ mod tests {
         let p = crate::profiles::parse(text, crate::profiles::Origin::Operator).expect("codex takes xhigh");
         let words = adapter("codex").profile_words(&p).unwrap();
         assert!(words.iter().any(|w| w == "model_reasoning_effort='xhigh'"), "{words:?}");
+    }
+
+    /// MCR-318: the app learns which agent plans first from the adapter, and
+    /// only an adapter with a plan mode says so
+    #[test]
+    fn the_launch_profile_says_what_the_adapter_expresses_of_plan_first() {
+        for a in adapters() {
+            assert_eq!(a.profile().plan_first, a.expresses().plan_first, "{}", a.id());
+            assert!(!a.expresses().plan_first || a.expresses().modes.contains(&"plan"), "{}", a.id());
+        }
+        assert!(Claude.expresses().plan_first);
+        // Only another adapter's launch is as before, whatever the harness asks
+        let codex = Launch { profile: "codex", plan_first: true, ..Default::default() };
+        assert_eq!(codex.effective_mode_on(&[], "linux").unwrap(), "workspace-write (adapter default)");
+        assert!(command_line(&codex).unwrap().starts_with("exec codex --sandbox workspace-write --ask-for-approval on-request"));
     }
 }

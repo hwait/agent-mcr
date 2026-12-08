@@ -85,7 +85,7 @@ mod tests {
     #[test]
     fn validates_enabled_harnesses_and_supervisor() {
         let defaults = HarnessPreferences::default();
-        assert_eq!(defaults.enabled_profiles, ["claude", "codex", "shell"]);
+        assert_eq!(defaults.enabled_profiles, ["claude", "codex", "qwen", "shell"]);
         assert!(profiles().iter().filter(|p| p.optional).all(|p| defaults.require_enabled(p.id).is_err()));
         for p in profiles().iter().filter(|p| p.can_supervise) {
             let prefs = HarnessPreferences { enabled_profiles: vec![p.id.into()], supervisor_profile: Some(p.id.into()) };

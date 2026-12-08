@@ -8,8 +8,9 @@
 //! fish), from `/`, and prints its PATH after a fresh nonce. Its startup
 //! files are where installers add to PATH, so that is the PATH a session
 //! sees. Everything after that happens here, without a shell: the first
-//! `claude` and `codex` that are executable files on that PATH, then each one's
-//! `--version`, from which only a version number is kept. A session's line is
+//! `claude`, `codex`, `qwen` and `agy` that are executable files on that PATH, then
+//! `--version` of those that are on by default (`versioned`: an optional
+//! harness's program is found and never run), from which only a version number is kept. A session's line is
 //! `exec <agent> …`: no shell's `exec` runs an alias, and only zsh's runs a
 //! shell function (tried on 30 Nov 2026 in scratch shells: zsh 5.9, bash
 //! 3.2, sh), so a function counts as found only when the shell is zsh.
@@ -18,7 +19,7 @@
 //! PATH entries that are empty or relative (the working folder) are skipped,
 //! and nothing but the programs' file metadata is looked at.
 //!
-//! MCR-281 asks it before a Claude Code or Codex session starts too
+//! MCR-281 asks it before a session of one of these agents starts too
 //! (`ready`, from the app, cached briefly). That check runs in the folder the
 //! session is for, as the session's own line will a moment later, and reads
 //! PATH's empty and relative entries against that folder as `exec` does
@@ -39,11 +40,28 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// The agents the card names, by their launch profile ids and commands
-pub const AGENTS: [&str; 2] = ["claude", "codex"];
+/// The agents the check knows, by their launch profile ids. The welcome
+/// card names the first three; Antigravity is an optional harness and is
+/// asked about before one of its sessions starts (MCR-320)
+pub const AGENTS: [&str; 4] = ["claude", "codex", "qwen", "antigravity"];
+
+/// The program an agent's line runs: the first word of its adapter's
+/// command. Antigravity's is `agy`, the others' is their id
+pub fn program(agent: &str) -> &'static str {
+    crate::agents::adapter(agent).profile().command.split(' ').next().unwrap_or_default()
+}
+
+/// Whether the check runs an agent's `--version`: only for an agent that is
+/// on by default, which the welcome card names. An optional harness's
+/// program is found and never run by a check: the card would wait up to
+/// `VERSION_DEADLINE` for a program it does not show (MCR-320 review, 2)
+fn versioned(agent: &str) -> bool {
+    !crate::agents::adapter(agent).profile().optional
+}
+
 /// The shell's time to print its PATH: startup files can be slow (nvm, conda)
 pub const SHELL_DEADLINE: Duration = Duration::from_secs(4);
-/// Each `--version`'s time; both run at once
+/// Each `--version`'s time; they run at once
 pub const VERSION_DEADLINE: Duration = Duration::from_secs(3);
 /// PATH entries looked at, at most
 const MAX_ENTRIES: usize = 256;
@@ -154,7 +172,8 @@ pub fn offers(system: System, found: impl Fn(Needs) -> bool) -> Vec<Offer> {
 
 /// The known places an agent's installers put it (sources in `agent_install`):
 /// Claude Code's native installer `~/.local/bin`, Homebrew's `bin` folders,
-/// and Codex's standalone installer `~/.local/bin`. Unix only, like the
+/// and Codex's and Antigravity's standalone installers `~/.local/bin`. The
+/// file there is the agent's program (`program`). Unix only, like the
 /// two below: they build a POSIX shell profile line, which Windows never
 /// shows (its line is PowerShell's, from `windows_check_in`), and their
 /// paths are Unix paths (a `\` join or a drive-less HOME would spoil them)
@@ -165,7 +184,7 @@ pub fn known_places(agent: &str, home: Option<&Path>) -> Vec<PathBuf> {
         places.push(home.join(".local/bin"));
     }
     places.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
-    places.into_iter().map(|dir| dir.join(agent)).collect()
+    places.into_iter().map(|dir| dir.join(program(agent))).collect()
 }
 
 /// The shell profile a session's line reads, by that line's shell: zsh
@@ -199,15 +218,15 @@ fn find_elsewhere(agents: &mut [Found], place: impl Fn(&str) -> Option<(PathBuf,
 }
 
 /// The line the shell runs: its PATH after the nonce, then which agent
-/// names are shell functions. The leading newline keeps the line apart from
+/// programs are shell functions. The leading newline keeps the line apart from
 /// a startup file's output that did not end its line.
 pub fn script(nonce: &str) -> String {
-    let names = AGENTS.join(" ");
+    let names = AGENTS.map(program).join(" ");
     format!("printf '\\n{PATH_TAG} %s %s\\n' {nonce} \"$PATH\"; for a in {names}; do typeset -f \"$a\" >/dev/null 2>&1 && printf '{FUNCTION_TAG} %s %s\\n' {nonce} \"$a\"; done; :")
 }
 
 /// What the shell said with this nonce: its PATH (the first such line) and
-/// the agent names that are shell functions. Lines with another nonce, and
+/// the agents whose programs are shell functions. Lines with another nonce, and
 /// everything else a startup file printed, are ignored, and so is a last
 /// line without its newline: output cut at a deadline or a size limit may
 /// end in the middle of the PATH.
@@ -218,7 +237,7 @@ pub fn parse(out: &str, nonce: &str) -> Option<(String, Vec<&'static str>)> {
         line.strip_prefix(tag)?.strip_prefix(' ')?.strip_prefix(nonce)?.strip_prefix(' ').map(str::to_owned)
     };
     let path = out.lines().find_map(|line| tagged(line, PATH_TAG))?;
-    let functions = AGENTS.iter().copied().filter(|name| out.lines().any(|line| tagged(line, FUNCTION_TAG).as_deref() == Some(name))).collect();
+    let functions = AGENTS.iter().copied().filter(|agent| out.lines().any(|line| tagged(line, FUNCTION_TAG).as_deref() == Some(program(agent)))).collect();
     Some((path, functions))
 }
 
@@ -365,14 +384,14 @@ pub fn check_in(argv: &[String], nonce: &str, shell: &str, home: Option<&Path>, 
             .agents
             .iter_mut()
             .map(|found| {
-                let program = search_in(&path, found.id, home, folder);
+                let program = search_in(&path, program(found.id), home, folder);
                 let path = &path;
                 scope.spawn(move || {
                     found.function = zsh && functions.contains(&found.id);
                     if let Some(program) = program {
                         let argv = [program.display().to_string(), "--version".to_owned()];
                         let env = [("PATH".to_owned(), path.clone()), ("NO_COLOR".to_owned(), "1".to_owned())];
-                        if let Some(until) = until {
+                        if let Some(until) = until.filter(|_| versioned(found.id)) {
                             found.version = run(&argv, Some(Path::new("/")), &env, until, MAX_VERSION_OUTPUT).ok().and_then(|ran| version_of(&ran.out));
                         }
                         found.path = Some(argv[0].clone());
@@ -432,7 +451,7 @@ pub fn windows_check(path: &str, pathext: &str, places: impl Fn(&str) -> Vec<Pat
 pub fn windows_check_in(path: &str, pathext: &str, folder: Option<&Path>, places: impl Fn(&str) -> Vec<PathBuf>, is_file: impl Fn(&Path) -> bool + Copy) -> Check {
     let mut answer = Check::unchecked(Checked::Done, "cmd".to_owned(), true);
     for found in &mut answer.agents {
-        found.path = windows_search_in(path, pathext, found.id, folder, is_file).map(|p| p.display().to_string());
+        found.path = windows_search_in(path, pathext, program(found.id), folder, is_file).map(|p| p.display().to_string());
     }
     answer.installs = offers(System::Windows, |needs| windows_search(path, pathext, needs.program(), is_file).is_some());
     find_elsewhere(&mut answer.agents, |agent| {
@@ -446,7 +465,9 @@ pub fn windows_check_in(path: &str, pathext: &str, folder: Option<&Path>, places
 /// The known places on Windows: Claude Code's native installer
 /// `%USERPROFILE%\.local\bin\claude.exe`; Codex's npm shim in
 /// `%APPDATA%\npm` and its standalone installer's
-/// `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe`
+/// `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe`; Qwen Code's
+/// npm shim in `%APPDATA%\npm`; Antigravity's installers
+/// `%LOCALAPPDATA%\agy\bin\agy.exe`
 #[cfg(any(windows, test))]
 pub fn windows_places(agent: &str, profile: Option<&Path>, appdata: Option<&Path>, local: Option<&Path>) -> Vec<PathBuf> {
     let mut places = Vec::new();
@@ -456,6 +477,8 @@ pub fn windows_places(agent: &str, profile: Option<&Path>, appdata: Option<&Path
             places.extend(appdata.map(|p| p.join("npm").join("codex.cmd")));
             places.extend(local.map(|p| p.join("Programs").join("OpenAI").join("Codex").join("bin").join("codex.exe")));
         }
+        "qwen" => places.extend(appdata.map(|p| p.join("npm").join("qwen.cmd"))),
+        "antigravity" => places.extend(local.map(|p| p.join("agy").join("bin").join("agy.exe"))),
         _ => {}
     }
     places
@@ -517,15 +540,25 @@ fn reusable(kept: &Kept, agent: &str, folder: Option<&Path>) -> bool {
     at.elapsed() < READY_FOR && (asked.is_none() || asked.as_deref() == folder) && check.checked == Checked::Done && check.agents.iter().any(|f| f.id == agent && f.here())
 }
 
+/// The kept answer a start may rest on, if any. Never for a `fresh`
+/// question: the install panel's own, after a session ended with "not
+/// found" or on Check again. The program may have gone since the answer that
+/// found it, and the panel would say that it is installed and hide the
+/// install help (MCR-320 review r2, 2)
+fn kept_for(kept: Option<Kept>, agent: &str, folder: Option<&Path>, fresh: bool) -> Option<Check> {
+    kept.filter(|k| !fresh && reusable(k, agent, folder)).map(|k| k.2)
+}
+
 /// Whether a session of `agent` may start in `folder`, and the answer it
 /// rests on. An answer that found it, younger than `READY_FOR`, is used
-/// again; any other case asks again in that folder (without versions), so an
-/// install the person just made is seen at once
-pub fn ready(agent: &str, folder: Option<&Path>) -> (bool, Check) {
+/// again unless a `fresh` one is asked for; any other case asks again in
+/// that folder (without versions), so an install the person just made is
+/// seen at once
+pub fn ready(agent: &str, folder: Option<&Path>, fresh_one: bool) -> (bool, Check) {
     let folder = folder.filter(|f| f.is_absolute());
     let kept = LAST.lock().ok().and_then(|last| last.clone());
-    if let Some(kept) = kept.filter(|k| reusable(k, agent, folder)) {
-        return (true, kept.2);
+    if let Some(check) = kept_for(kept, agent, folder, fresh_one) {
+        return (true, check);
     }
     let check = remember(folder, fresh(false, folder));
     (check.ready(agent), check)
@@ -550,10 +583,13 @@ pub fn missing_text(agent: &str, exit: &serde_json::Value) -> String {
     let name = match agent {
         "claude" => "Claude Code",
         "codex" => "Codex",
+        "qwen" => "Qwen Code",
+        "antigravity" => "Antigravity",
         other => other,
     };
+    let program = program(agent);
     let code = exit["code"].as_i64().unwrap_or_default();
-    format!("The session ended at once with exit {code}: a command was not found, most likely `{agent}` itself, so {name} is probably not installed or not on the login shell's PATH. The operator can install it from the session's pane in Agent MCR; its terminal shows which command was missing.")
+    format!("The session ended at once with exit {code}: a command was not found, most likely `{program}` itself, so {name} is probably not installed or not on the login shell's PATH. The operator can install it from the session's pane in Agent MCR; its terminal shows which command was missing.")
 }
 
 #[cfg(test)]
@@ -574,13 +610,25 @@ mod tests {
         // A last line without its newline may be a PATH cut short: it does not count
         assert_eq!(parse("AMCR-PATH abc /usr/bi", "abc"), None);
         assert_eq!(parse("AMCR-PATH abc /bin\nAMCR-FN abc claude", "abc"), Some(("/bin".to_owned(), vec![])));
+        // A function is named by the program, and found for its agent (MCR-320)
+        assert_eq!(parse("AMCR-PATH abc /bin\nAMCR-FN abc agy\n", "abc").unwrap().1, ["antigravity"]);
+        // One named as the agent's id is not its program's
+        assert_eq!(parse("AMCR-PATH abc /bin\nAMCR-FN abc antigravity\n", "abc").unwrap().1, Vec::<&str>::new());
+    }
+
+    /// MCR-320: Antigravity's program is not its id; the others' is
+    #[test]
+    fn an_agents_program_is_the_first_word_of_its_adapters_command() {
+        assert_eq!(AGENTS.map(program), ["claude", "codex", "qwen", "agy"]);
+        // Each is a bare name, so the shell line and the PATH search take it as one word
+        assert!(AGENTS.iter().all(|a| !program(a).is_empty() && program(a).chars().all(|c| c.is_ascii_alphanumeric())));
     }
 
     #[test]
     fn the_script_is_one_posix_line_naming_both_agents() {
         let s = script("0123abcd");
         assert!(s.starts_with("printf '\\nAMCR-PATH %s %s\\n' 0123abcd \"$PATH\";"), "{s}");
-        assert!(s.contains("for a in claude codex;"), "{s}");
+        assert!(s.contains("for a in claude codex qwen agy;"), "{s}");
         assert!(!s.contains('\n') && !s.contains('\r'));
     }
 
@@ -653,6 +701,21 @@ mod tests {
         let none = windows_check("", "", |_| Vec::new(), |_: &Path| false);
         assert_eq!(none.installs.iter().find(|o| o.install.id == "codex-npm-windows").map(|o| o.ready), Some(false));
         assert_eq!(windows_places("codex", None, Some(Path::new("C:\\A")), Some(Path::new("C:\\L"))), [Path::new("C:\\A").join("npm").join("codex.cmd"), Path::new("C:\\L").join("Programs").join("OpenAI").join("Codex").join("bin").join("codex.exe")]);
+        // MCR-320: Antigravity is looked up as `agy`, on PATH and in its installer's folder
+        let agy = Path::new("C:\\L").join("agy").join("bin").join("agy.exe");
+        assert_eq!(windows_places("antigravity", None, Some(Path::new("C:\\A")), Some(Path::new("C:\\L"))), std::slice::from_ref(&agy));
+        let local = |agent: &str| windows_places(agent, None, None, Some(Path::new("C:\\L")));
+        let off_path = windows_check("C:\\Tools", ".EXE", local, |p: &Path| p == agy);
+        assert!(!off_path.ready("antigravity"));
+        assert_eq!(off_path.agents[3].elsewhere.clone().unwrap().path, agy.display().to_string());
+        let on_path = windows_check("C:\\Tools", ".EXE", |_| Vec::new(), |p: &Path| p == Path::new("C:\\Tools").join("agy.exe"));
+        assert!(on_path.ready("antigravity") && !on_path.ready("claude"));
+        // A file named as the id is not the program
+        let by_id = windows_check("C:\\Tools", ".EXE", |_| Vec::new(), |p: &Path| p == Path::new("C:\\Tools").join("antigravity.exe"));
+        assert!(!by_id.ready("antigravity"));
+        // Nothing runs for it on Windows: the script is offered to copy only (MCR-321)
+        assert_eq!(offer("antigravity-windows-script"), Some((true, false)));
+        assert_eq!(offer("antigravity-brew"), None);
     }
 
     #[test]
@@ -661,6 +724,11 @@ mod tests {
         let none = serde_json::Value::Null;
         assert_eq!(missing_agent("claude", 1_000, &exit(127, 1_400, none.clone())), Some("claude"));
         assert_eq!(missing_agent("codex", 1_000, &exit(9009, 1_000 + MISSING_WITHIN_MS, none.clone())), Some("codex"));
+        // MCR-320: the text names the program that was missing, `agy`
+        assert_eq!(missing_agent("antigravity", 1_000, &exit(127, 1_400, none.clone())), Some("antigravity"));
+        let text = missing_text("antigravity", &exit(127, 1_400, none.clone()));
+        assert!(text.contains("most likely `agy` itself, so Antigravity is probably not installed"), "{text}");
+        assert!(missing_text("claude", &exit(127, 1_400, none.clone())).contains("most likely `claude` itself, so Claude Code is"));
         // Later, another code, a signal, another profile, or no exit: not this
         assert_eq!(missing_agent("claude", 1_000, &exit(127, 1_001 + MISSING_WITHIN_MS, none.clone())), None);
         assert_eq!(missing_agent("claude", 1_000, &exit(1, 1_400, none.clone())), None);
@@ -707,6 +775,11 @@ mod tests {
         assert!(!reusable(&kept(Some("/work/other")), "claude", Some(folder)));
         assert!(reusable(&kept(None), "claude", Some(folder)));
         assert!(!reusable(&kept(None), "codex", Some(folder)));
+        // The panel's own question never rests on a kept answer (MCR-320 review r2, 2)
+        assert!(kept_for(Some(kept(None)), "claude", Some(folder), false).is_some_and(|c| c.ready("claude")));
+        assert!(kept_for(Some(kept(None)), "claude", Some(folder), true).is_none());
+        assert!(kept_for(Some(kept(Some("/work/app"))), "claude", Some(folder), true).is_none());
+        assert!(kept_for(None, "claude", Some(folder), false).is_none());
         // An Instant that far back may not exist on a machine booted minutes ago (a fresh CI runner)
         if let Some(then) = Instant::now().checked_sub(READY_FOR + Duration::from_secs(1)) {
             assert!(!reusable(&(then, None, found.clone()), "claude", None));
@@ -724,6 +797,8 @@ mod tests {
         assert_eq!((profile_file("zsh"), profile_file("bash"), profile_file("sh")), ("~/.zshrc", "~/.bash_profile", "~/.profile"));
         assert_eq!(known_places("claude", Some(home))[0], home.join(".local/bin/claude"));
         assert_eq!(known_places("codex", None), [PathBuf::from("/opt/homebrew/bin/codex"), PathBuf::from("/usr/local/bin/codex")]);
+        // MCR-320: Antigravity's file in those folders is `agy`
+        assert_eq!(known_places("antigravity", Some(home)), [home.join(".local/bin/agy"), PathBuf::from("/opt/homebrew/bin/agy"), PathBuf::from("/usr/local/bin/agy")]);
     }
 
     #[cfg(unix)]
@@ -766,9 +841,32 @@ mod tests {
             let argv = fake_shell(dir.path(), &format!("relative:{}:/usr/bin:/bin", bin.display()), "");
             let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_secs(4), Some(Duration::from_secs(3)));
             assert_eq!(check.checked, Checked::Done);
-            assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", false, None)]);
+            assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", false, None), ("qwen", false, None), ("antigravity", false, None)]);
             assert_eq!(check.agents[0].path.as_deref(), Some(bin.join("claude").display().to_string().as_str()));
             assert_eq!((check.shell.as_str(), check.posix), ("zsh", true));
+        }
+
+        /// MCR-320: Antigravity is found by its program `agy`, never by a
+        /// file named as its id. An optional harness's program is found and
+        /// not run: no version, also where the others' are asked (review, 2)
+        #[test]
+        fn antigravity_is_found_as_agy() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            script_file(&bin, "antigravity", "echo 9.9.9");
+            let argv = fake_shell(dir.path(), &format!("{}:/usr/bin:/bin", bin.display()), "");
+            let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_secs(4), Some(Duration::from_secs(3)));
+            assert_eq!(check.checked, Checked::Done);
+            assert!(!check.ready("antigravity"));
+            let ran = dir.path().join("agy-ran");
+            script_file(&bin, "agy", &format!("touch '{}'\necho 'agy 1.5.25'", ran.display()));
+            script_file(&bin, "claude", "echo '2.1.326 (Claude Code)'");
+            let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_secs(4), Some(Duration::from_secs(3)));
+            assert!(check.ready("antigravity"));
+            assert_eq!((ids(&check)[0], ids(&check)[3]), (("claude", true, Some("2.1.326")), ("antigravity", true, None)));
+            assert!(!ran.exists(), "agy was run by the check");
+            assert_eq!(check.agents[3].path.as_deref(), Some(bin.join("agy").display().to_string().as_str()));
         }
 
         #[test]
@@ -794,7 +892,7 @@ mod tests {
             let argv = fake_shell(dir.path(), "/usr/bin", "exit 0");
             let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_secs(4), Some(Duration::from_secs(3)));
             assert_eq!(check.checked, Checked::NoAnswer);
-            assert_eq!(ids(&check), [("claude", false, None), ("codex", false, None)]);
+            assert_eq!(ids(&check), [("claude", false, None), ("codex", false, None), ("qwen", false, None), ("antigravity", false, None)]);
             let gone = check_with(&["/nonexistent/shell".to_owned()], "n0nce", "/bin/zsh", None, Duration::from_secs(1), Some(Duration::from_secs(1)));
             assert_eq!(gone.checked, Checked::NoAnswer);
         }
@@ -837,7 +935,7 @@ mod tests {
             let argv = fake_shell_named(dir.path(), "zsh", &bin.display().to_string(), "", "/bin/sleep 30");
             let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_millis(600), Some(Duration::from_secs(3)));
             assert_eq!(check.checked, Checked::Done);
-            assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", false, None)]);
+            assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", false, None), ("qwen", false, None), ("antigravity", false, None)]);
         }
 
         #[test]
@@ -855,11 +953,11 @@ mod tests {
             let path = "~/.local/bin:~:/usr/bin";
             let bash = fake_shell_named(dir.path(), "bash", path, "", "");
             let check = check_with(&bash, "n0nce", "/bin/bash", Some(&home), Duration::from_secs(4), Some(Duration::from_secs(3)));
-            assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", true, Some("0.172.0"))]);
+            assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", true, Some("0.172.0")), ("qwen", false, None), ("antigravity", false, None)]);
             // zsh's exec reads "~" in PATH as a folder named "~": nothing is found there
             let zsh = fake_shell_named(dir.path(), "zsh", path, "", "");
             let check = check_with(&zsh, "n0nce", "/bin/zsh", Some(&home), Duration::from_secs(4), Some(Duration::from_secs(3)));
-            assert_eq!(ids(&check), [("claude", false, None), ("codex", false, None)]);
+            assert_eq!(ids(&check), [("claude", false, None), ("codex", false, None), ("qwen", false, None), ("antigravity", false, None)]);
         }
 
         #[test]
@@ -873,7 +971,7 @@ mod tests {
             let started = Instant::now();
             let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_secs(4), Some(Duration::from_millis(500)));
             assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
-            assert_eq!(ids(&check), [("claude", true, None), ("codex", true, None)]);
+            assert_eq!(ids(&check), [("claude", true, None), ("codex", true, None), ("qwen", false, None), ("antigravity", false, None)]);
         }
 
         #[test]

@@ -162,7 +162,9 @@
 .cmd-item--session.idle { opacity: .62; }
 .cmd-item--session.cmd-item--active { opacity: 1; }
 .cmd-item--session .cmd-item__enter { margin-left: auto; }
-.cmd-preview .hs-metrics { margin: 0; font-size: var(--fs-11); flex-wrap: wrap; }
+.cmd-preview .hs-metrics { flex-direction: row; align-items: center; gap: 10px; font-size: var(--fs-11); }
+.cmd-preview .hs-ctx { flex: 0 0 110px; }
+.cmd-preview .hs-figures { justify-content: flex-start; gap: 10px; }
 .cmd-preview__status { margin: 0; font-size: var(--fs-12); color: var(--text-muted); line-height: 1.4; overflow-wrap: anywhere; }
 .cmd-preview__status--needs { color: var(--warn); }
 .cmd-pill .hs-dot { margin-top: 0; width: 6px; height: 6px; }

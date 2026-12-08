@@ -5,8 +5,8 @@ import { pathBelow } from './harness';
 // instructions, rules, memory, plans, skills, agents and commands of the
 // folder the session works in and the folders below it, then the agents' own
 // (the instructions, rules, plans, skills, agents and commands kept in
-// ~/.claude, ~/.codex and ~/.gemini). Other folders' are left out, and so is
-// every memory not about this folder. All of them come from the
+// ~/.claude, ~/.codex, ~/.gemini and ~/.qwen). Other folders' are left out,
+// and so is every memory not about this folder. All of them come from the
 // backend's one scan, which its allowlist decides (agent.rs).
 
 const norm = (x: string) => x.replace(/\\/g, '/').replace(/(?<=[^/:])\/+$/, '');
@@ -27,7 +27,7 @@ const fromAgentsFolders = (e: AgentEntry) => e.scope !== 'project';
 export const agentsOwn = (e: AgentEntry) => fromAgentsFolders(e) && e.folder == null && e.kind !== 'memory';
 
 /** An agent's own folder, as a part of a path below a folder. */
-const AGENT_HOME = /(^|\/)\.(claude|codex|gemini)\//;
+const AGENT_HOME = /(^|\/)\.(claude|codex|gemini|qwen)\//;
 
 /**
  * Whether `folder` holds the agents' own folders: it is the home folder or

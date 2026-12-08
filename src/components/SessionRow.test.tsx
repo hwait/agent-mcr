@@ -53,3 +53,23 @@ it('labels a program that names itself as one of ours as a program, in plain wei
   // Only the session's own name is in the row's bold title
   expect(host.querySelector('strong')!.textContent).not.toContain('Supervisor');
 });
+
+it('draws the meters in their own column: working filled, done with a check, the board only when it holds anything', async () => {
+  await act(async () => root.render(<HostedRow hosted={hosted({ harness: { ...hosted().harness!, status: 'running tests' } })} label="build" board={{ entries: 3, needs: 1 }}/>));
+  const meters = host.querySelector('.hs-meters')!;
+  // The state and since when stand in the mark, once: the status line is the agent's words alone
+  expect(meters.querySelector('.hs-state.working')?.textContent).toMatch(/^Working /);
+  expect(host.querySelector('.hs-status')?.textContent).toBe('running tests');
+  expect(meters.querySelector('.hs-board-mark.needs')?.textContent).toBe('Board 31');
+  expect(meters.querySelector('.hs-board-needs')?.getAttribute('aria-label')).toBe('1 for you');
+  // Nothing in the row is a control of its own: the row is one button
+  expect(host.querySelector('button, a, input')).toBeNull();
+  const done = hosted({ harness: { ...hosted().harness!, state: 'idle', lastMessage: 'Fixed', lastMessageAt: now - 120_000 } });
+  await act(async () => root.render(<HostedRow hosted={done} label="build" board={{ entries: 0, needs: 0 }}/>));
+  const mark = host.querySelector('.hs-state.done')!;
+  expect(mark.textContent).toBe('Stopped 2m ago');
+  // A check in place of the dot, with the same word for a reader that cannot see it
+  expect(mark.querySelector('svg')?.getAttribute('aria-label')).toBe('idle');
+  expect(host.querySelector('.hs-dot')).toBeNull();
+  expect(host.querySelector('.hs-board-mark')).toBeNull();
+});

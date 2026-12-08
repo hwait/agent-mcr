@@ -411,3 +411,36 @@ describe('journalPlugin', () => {
     expect(container.textContent).toContain('Fix CORE-123');
   });
 });
+
+describe('usage tab', () => {
+  it('shows per-model cache write and reasoning, context figures, tool bytes, and skills', async () => {
+    const detailed: Session = {
+      ...session,
+      models: {
+        'claude-opus-4-6': { input: 200_000, cached: 120_000, cacheWrite: 20_000, output: 10_000, reasoning: 4_000 },
+      },
+      context: {
+        now: 90_000, first: 25_000, peak: 110_000, window: 200_000, compactions: 1,
+        toolBytes: { shell: 4_096 }, skills: { 'close-out': 2 }, coldWakeups: 1, coldTokens: 15_000,
+      },
+    };
+    const host = fakeHost({
+      snapshot: vi.fn(async () => ({ sessions: [{ ...detailed, events: [] }], scannedFiles: 1, pendingFiles: 0, indexedAt: Date.now(), errors: [] })),
+      detail: vi.fn(async () => detailed),
+    });
+    await render(host);
+    await act(async () => button('usage').click());
+    const text = container.textContent ?? '';
+    expect(text).toContain('Cache write');
+    expect(text).toContain('Reasoning');
+    expect(text).toContain('20K');
+    expect(text).toContain('4K');
+    expect(text).toContain('Context');
+    expect(text).toContain('90K');
+    expect(text).toContain('of 200K');
+    expect(text).toContain('cold wakeups');
+    expect(text).toContain('Skills invoked');
+    expect(text).toContain('close-out2');
+    expect(text).toContain('shell2 · 4 KB');
+  });
+});

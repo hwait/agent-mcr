@@ -5,9 +5,19 @@ import type { Platform } from './platform';
 import type { TileColour } from './tileColours';
 
 /** A launch profile held by the backend; the webview can only pick one by id. */
-export interface Profile { id: string; label: string; command: string; optional: boolean; canSupervise: boolean; taskTracking: boolean }
+export interface Profile {
+  id: string; label: string; command: string; optional: boolean; canSupervise: boolean; taskTracking: boolean;
+  /** A session of it that the person starts by hand starts in plan mode unless they say otherwise (MCR-318) */
+  planFirst?: boolean;
+}
 export interface HarnessPreferences { profiles: Profile[]; enabledProfiles: string[]; supervisorProfile: string | null }
 export const HARNESS_PREFERENCES_CHANGED = 'harness-preferences-changed';
+/**
+ * The local OpenAI-compatible model server (`local_model.rs`), and the agents (`agents`: today only
+ * `opencode`, as the provider `mcr-local`) whose new sessions get it. Keyless: there is no key field,
+ * and a URL with credentials is refused.
+ */
+export interface LocalModelServer { name: string; baseUrl: string; models: string[]; defaultModel: string | null; agents: string[] }
 /**
  * The runner restart resumed sessions under new ids (MCR-271): a window event whose `detail` is
  * the map old id → new id, sent by Settings (`BackgroundPanel`) for Live, which moves its panes,
@@ -19,13 +29,19 @@ export interface HostedExit { code: number; signal: string | null; at: number }
 /** `assessment` and `report` come from the agent's own `report` tool: it needs the person, or finished a piece of work. */
 export interface Attention { kind: 'permission' | 'assessment' | 'notification'; text: string; since: number; report?: 'needs_human' | 'done';
   /** Read from the terminal by the harness, not reported by the agent */
-  guess?: boolean }
+  guess?: boolean;
+  /** A notice or a task the harness typed was not taken in the wait time (MCR-292) */
+  untaken?: 'notice' | 'task';
+  /** The prompt is the plan dialog (MCR-318): the session's plan report is the one to answer */
+  plan?: boolean }
 /** What the harness service knows about a session (`harness::Tracked`). */
 export interface Tracked {
   name: string; profile: string; state: 'starting' | 'working' | 'idle' | 'waiting' | 'unknown' | 'exited';
   since: number; precise: boolean; agentSession: string | null;
   /** The agent profile it was launched with (MCR-126); absent for a bare launch */
   agentProfile?: { id: string } | null;
+  /** It started in plan mode, or last reported that mode (MCR-318); absent when not */
+  planning?: boolean;
   /** The agent has reported through a hook: with `precise`, the state is the hooks' word */
   hooked?: boolean; attention: Attention | null; lastMessage: string | null;
   /** When its last turn ended with `lastMessage` */
@@ -107,9 +123,9 @@ export interface SessionWait {
   /** Who was told that it runs late */
   escalated: 'supervisor' | 'operator' | null;
 }
-/** An earlier Claude or Codex session that can continue in the harness. */
+/** An earlier Claude Code, Codex or Qwen Code session that can continue in the harness. */
 export interface Resumable {
-  agent: 'claude' | 'codex';
+  agent: 'claude' | 'codex' | 'qwen';
   id: string;
   cwd: string;
   modified: number;
@@ -163,6 +179,8 @@ export interface HarnessStatus {
   codexHooksReporting?: boolean;
   /** The service answers a program's OSC 7501 feature query (MCR-115; off by default) */
   programQuery?: boolean;
+  /** Seconds a typed notice or task waits for the session's own sign that it took it (MCR-292); absent or null from an older service */
+  turnWaitSeconds?: number | null;
   /** What the service could not read of its state file at its last start, until the person has seen it */
   storeNotice?: StoreNotice | null;
 }
@@ -256,7 +274,12 @@ export interface ExecutorLine { session: string; name: string; state: string; ne
 export interface Report {
   id: string; session: string; name: string; cwd: string; text: string; created: number;
   /** `status` notifies nobody and marks nothing; the board holds the latest one of each session */
-  kind: 'needs_human' | 'done' | 'status';
+  /** `plan`: the plan a session asked the person to approve, recorded by the harness from the agent's hook; the board holds each session's latest */
+  kind: 'needs_human' | 'done' | 'status' | 'plan';
+  /** A plan: when the agent said it went through, which is the person's approval in the terminal */
+  approved?: number;
+  /** A plan: its session stands at the plan dialog with this plan, as the board said with the row */
+  asked?: boolean;
   /** The session it worked for when it reported (id) */
   supervisor?: string;
   /** On a status report of a supervising session */
@@ -632,6 +655,11 @@ export const harnessApi = {
     window.dispatchEvent(new Event(HARNESS_PREFERENCES_CHANGED));
     return result;
   },
+  /** The local model server and the agents it is given to; null when none is set */
+  localModelServer: async () => (await invoke<{ server: LocalModelServer | null }>('harness_local_model_server', {})).server,
+  /** Saves it (validated by the service), or takes it away with null */
+  saveLocalModelServer: async (server: LocalModelServer | null) =>
+    (await invoke<{ server: LocalModelServer | null }>('harness_local_model_server', server ? { server } : { clear: true })).server,
   /** The background processes and the person's decision about them; starts nothing */
   background: () => invoke<Background>('harness_background'),
   /** Asks in a native dialog; resolves to whether they are allowed now */
@@ -646,10 +674,10 @@ export const harnessApi = {
   /** The welcome card's "On this Mac" line: the login shell's PATH searched for the agents, at most about 7 s */
   agentCheck: () => invoke<AgentCheck>('harness_agent_check'),
   /**
-   * Whether a Claude Code or Codex session may start in `folder`: false only when the check ran there and found the
+   * Whether a Claude Code, Codex or Qwen Code session may start in `folder`: false only when the check ran there and found the
    * agent nowhere (MCR-281). The login shell runs in that folder, as the session's line will
    */
-  agentReady: (agent: string, folder: string) => invoke<{ ready: boolean; check: AgentCheck }>('harness_agent_ready', { agent, folder: folder || null }),
+  agentReady: (agent: string, folder: string, fresh = false) => invoke<{ ready: boolean; check: AgentCheck }>('harness_agent_ready', { agent, folder: folder || null, fresh }),
   /** Runs an install command of the fixed table, by its id, in a plain terminal of its own in `cwd`, the home folder (MCR-281) */
   install: (id: string, cwd: string, cols: number, rows: number) => invoke<Hosted>('harness_spawn', { profile: 'shell', cwd, cols, rows, resume: null, supervisor: null, install: id }),
   /** macOS's notification question, asked right after consent; returns at once */
@@ -660,7 +688,8 @@ export const harnessApi = {
   /** The app's banner hold as it is now (MCR-180, utils/bannerHold.ts) */
   banner: () => invoke<{ at: number; held: boolean; session: string | null }>('harness_banner'),
   /** `supervisor`: the session the new one works for, as its executor */
-  spawn: (profile: string, cwd: string, cols: number, rows: number, resume?: string, supervisor?: string) => invoke<Hosted>('harness_spawn', { profile, cwd, cols, rows, resume, supervisor: supervisor ?? null }),
+  /** `plan`: start in plan mode or not, where the agent can; left out, the service decides (MCR-318) */
+  spawn: (profile: string, cwd: string, cols: number, rows: number, resume?: string, supervisor?: string, plan?: boolean) => invoke<Hosted>('harness_spawn', { profile, cwd, cols, rows, resume, supervisor: supervisor ?? null, ...(plan === undefined ? {} : { plan }) }),
   /** Connect a session to a supervising one (asked in a native dialog; null when the person said no), or detach it */
   bind: (id: string, supervisor: string | null) => invoke<Hosted | null>('harness_bind', { id, supervisor }),
   /** The hosted supervisor session: the running one, or a new one */
@@ -672,14 +701,19 @@ export const harnessApi = {
   codexHooks: (on: boolean) => invoke<boolean>('harness_codex_hooks', { on }),
   /** Asks in a native dialog before turning it on; resolves to the setting as it is afterwards */
   programQuery: (on: boolean) => invoke<boolean>('harness_program_query', { on }),
+  /** How long a typed notice or task waits to be taken before the operator is told (MCR-292); 0 for the default. Resolves to the time in force */
+  turnWait: (seconds: number) => invoke<number>('harness_turn_wait', { seconds }),
   supervisor: (cols: number, rows: number) => invoke<Hosted>('harness_supervisor', { cols, rows }),
   /** End the agent and continue its conversation in a new process; the session id changes */
   restart: (id: string) => invoke<Hosted & { replaced: string; resumed: boolean }>('harness_restart', { id }),
   resumable: () => invoke<{ sessions: Resumable[] }>('harness_resumable').then(r => r.sessions),
   /** What sessions reported to the person, and the live notes of the bulletin board */
   board: () => invoke<Board>('harness_board'),
-  /** The cockpit: published tracks and actions with the service's own facts; `CockpitPanel` shows it over the Supervisor's terminal */
-  cockpit: () => invoke<Cockpit>('harness_cockpit'),
+  /**
+   * The cockpit: published tracks and actions with the service's own facts; `CockpitPanel` shows it over the Supervisor's terminal.
+   * `session`: its board, that session's part and those of the sessions below it, as the session itself reads it
+   */
+  cockpit: (session?: string) => invoke<Cockpit>('harness_cockpit', { session: session ?? null }),
   /**
    * A click in the cockpit (MCR-97). Ids only: the part, the action, the stamp
    * the panel showed, and for `choose` the option's place in the list. No text,
@@ -701,18 +735,28 @@ export const harnessApi = {
   /**
    * A view of a session's output. `start` comes first, with the offset of the
    * first byte in all the session's output (null: the runner does not say);
-   * with `since` the runner starts there when it still holds it. Then raw
-   * bytes; an empty buffer means the stream ended.
+   * with `since` the runner starts there when it still holds it, and `replay`,
+   * how many of the bytes are replay before live output (null: the runner
+   * does not say, MCR-155). Then raw bytes; an empty buffer means the stream ended.
    */
-  attach: (id: string, since: number | null, on: { start: (from: number | null) => void; data: (bytes: Uint8Array) => void }) => {
+  attach: (id: string, since: number | null, on: { start: (from: number | null, replay?: number | null) => void; data: (bytes: Uint8Array) => void }) => {
     const output = new Channel<ArrayBuffer>();
-    output.onmessage = data => { const from = frameStart(data); if (from !== undefined) on.start(from); else on.data(unframe(data)); };
+    output.onmessage = data => { const from = frameStart(data); if (from !== undefined) on.start(from, frameReplay(data)); else on.data(unframe(data)); };
     return invoke<number>('terminal_attach', { id, since, output });
   },
   input: (view: number, data: string) => invoke<void>('terminal_input', { view, data }),
   clearDraft: (id: string, since: number) => invoke<void>('harness_clear_draft', { id, since }),
   detach: (view: number) => invoke<void>('terminal_detach', { view }),
   saveImage: (id: string, bytes: ArrayBuffer) => invoke<string>('terminal_save_image', bytes, { headers: { session: id } }),
+  /** The app process's own counts (MCR-155, `app_counters.rs`); numbers only, read from atomics */
+  appCounters: () => invoke<AppCounters>('app_counters'),
+};
+
+/** The app process's counters (`app_counters.rs`). `index` is null until the sessions index counts its scans (MCR-332). */
+export type AppCounters = {
+  liveList: { full: number; unchanged: number; fullBytes: number };
+  attach: { fresh: number; since: number; fellBack: number; replayBytes: number; replayUnknown: number };
+  index: Record<string, number> | null;
 };
 
 /**
@@ -721,7 +765,8 @@ export const harnessApi = {
  * shorter, so Tauri fetches them as bytes instead of sending them as source
  * text the web view compiles (MCR-139). Length 0 is the end of the stream.
  * The first frame of a view says where its bytes start: the length u32::MAX,
- * then that offset (u64; u64::MAX when the runner does not say).
+ * then that offset (u64; u64::MAX when the runner does not say), then how
+ * many bytes are replay (u64; u64::MAX when the runner does not say, MCR-155).
  */
 export function frameStart(data: ArrayBuffer): number | null | undefined {
   if (data.byteLength < 12) return undefined;
@@ -729,6 +774,13 @@ export function frameStart(data: ArrayBuffer): number | null | undefined {
   if (view.getUint32(0, true) !== 0xffffffff) return undefined;
   const from = view.getBigUint64(4, true);
   return from > BigInt(Number.MAX_SAFE_INTEGER) ? null : Number(from);
+}
+
+/** The replay bytes a start frame announces (see `frameStart`); null when the runner does not say. */
+export function frameReplay(data: ArrayBuffer): number | null {
+  if (data.byteLength < 20) return null;
+  const replay = new DataView(data).getBigUint64(12, true);
+  return replay > BigInt(Number.MAX_SAFE_INTEGER) ? null : Number(replay);
 }
 
 /** The bytes of a data frame (see `frameStart` for the first frame of a view). */
@@ -743,11 +795,11 @@ export function shellQuote(path: string): string {
   return path.replace(/([^A-Za-z0-9_\-.,:/@+=%^~])/g, '\\$1');
 }
 
-const HARNESS_NAME = /^(claude code|claude|codex|antigravity|antigravity cli|agy|pi|opencode|shell|terminal|root)$/i;
+const HARNESS_NAME = /^(claude code|claude|codex|qwen code|qwen|antigravity|antigravity cli|agy|pi|opencode|shell|terminal|root)$/i;
 
-/** The name in a terminal title: without the agent's status glyph and Codex's folder suffix. */
+/** The name in a terminal title: without the agent's status glyph, Codex's folder suffix and what Qwen Code puts before the folder (`title_name` in Rust). */
 function titleName(h: Hosted): string {
-  const text = h.title.replace(/^[^\p{L}\p{N}]+/u, '').split(' | ')[0].trim();
+  const text = h.title.replace(/^[^\p{L}\p{N}]+/u, '').split(' | ')[0].trim().replace(/^Qwen - /, '').trim();
   const folder = basename(h.cwd);
   return !text || text === folder || HARNESS_NAME.test(text) ? '' : text;
 }
@@ -922,7 +974,7 @@ export function sessionReference(h: Hosted, titles: Record<string, string> = {})
 }
 
 /** A session whose agent can be ended and started again on the same conversation. */
-export const canRestart = (h: Hosted) => !h.exit && ['claude', 'codex'].includes(h.harness?.profile || h.meta.profile || '');
+export const canRestart = (h: Hosted) => !h.exit && ['claude', 'codex', 'qwen'].includes(h.harness?.profile || h.meta.profile || '');
 
 /** How long something has been running, short: 40s, 12m, 3h 5m. */
 export function runningFor(started: number, now: number): string {
@@ -962,6 +1014,27 @@ export function sessionSummary(h: Hosted, now: number): { lead: string; text: st
     return { lead: last ? `Stopped ${runningFor(ended, now)} ago` : `Idle ${runningFor(ended, now)}`, text, full };
   }
   return status ? { lead: '', text: status, full } : null;
+}
+
+/** What a row's state mark says: `done` is an idle session that left a message (shown "Stopped": its task may go on), `idle` one that left none. */
+export type StateMarkKind = 'working' | 'done' | 'idle' | 'waiting' | 'starting' | 'running' | 'exited' | 'failed';
+
+/**
+ * The state of a session as the one mark of its row: the kind, which draws
+ * working and done apart, and the words with since when. The same times as
+ * `sessionSummary`'s lead, which the row no longer repeats.
+ */
+export function stateMark(h: Hosted, now: number): { kind: StateMarkKind; label: string } {
+  const state = hostedState(h);
+  const t = h.harness;
+  if (state === 'working' && t) return { kind: 'working', label: `Working ${runningFor(t.since, now)}` };
+  if (state === 'idle' && t) {
+    return t.lastMessage?.trim()
+      ? { kind: 'done', label: `Stopped ${runningFor(t.lastMessageAt || t.since, now)} ago` }
+      : { kind: 'idle', label: `Idle ${runningFor(t.since, now)}` };
+  }
+  if (state === 'waiting') return { kind: 'waiting', label: 'Waiting for you' };
+  return { kind: state, label: state[0].toUpperCase() + state.slice(1) };
 }
 
 /** A shell whose processor time has not moved for this long is shown as quiet. */

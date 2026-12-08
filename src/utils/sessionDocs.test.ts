@@ -93,4 +93,34 @@ describe('a session’s agent documents', () => {
     expect(placeOf('/work/repo/wt/x/AGENTS.md', folder)).toBe('wt/x/AGENTS.md');
     expect(placeOf('/home/me/.claude/projects/-work-repo/memory/MEMORY.md', folder)).toBe('/home/me/.claude/projects/-work-repo/memory/MEMORY.md');
   });
+
+  // Qwen Code (MCR-287): the same rules, its own places
+  it('a Qwen memory is about the project the backend names, and one it could not tell is shown nowhere', () => {
+    const qwenMemory = entry('/home/me/.qwen/projects/-work-repo/memory/MEMORY.md', { kind: 'memory', scope: 'user', group: '~/work/repo', folder: '/work/repo' });
+    const otherProject = entry('/home/me/.qwen/projects/-work-other/memory/project/note.md', { kind: 'memory', scope: 'user', group: '~/work/other', folder: '/work/other' });
+    const unknown = entry('/home/me/.qwen/projects/-home-me-Documents-gone/memory/MEMORY.md', { kind: 'memory', scope: 'user', folder: null });
+    const docs = documentsOf([...others, ...mine, qwenMemory, otherProject, unknown], folder, '/home/me');
+    expect(docs.folder).toContain(qwenMemory);
+    expect(docs.folder).not.toContain(otherProject);
+    expect(docs.folder).not.toContain(unknown);
+    expect(docs.own).not.toContain(unknown);
+    // Another project's session never sees this project's memory
+    const elsewhere = documentsOf([qwenMemory, otherProject], '/work/other', '/home/me');
+    expect(elsewhere.folder).toEqual([otherProject]);
+  });
+
+  it('Qwen Code’s own instructions and skills are the agents’ own, and a session inside ~/.qwen lists no project’s memory', () => {
+    const qwenOwn = entry('/home/me/.qwen/QWEN.md', { scope: 'user', group: 'Qwen Code' });
+    const qwenSkill = entry('/home/me/.qwen/skills/ship/SKILL.md', { kind: 'skill', scope: 'user', group: 'Qwen Code' });
+    const projectMemory = entry('/home/me/.qwen/projects/-work-repo/memory/MEMORY.md', { kind: 'memory', scope: 'user', folder: '/work/repo' });
+    const docs = documentsOf([...others, ...mine, qwenOwn, qwenSkill, projectMemory], folder, '/home/me');
+    expect(docs.own).toEqual([others[0], qwenOwn, qwenSkill]);
+    for (const at of ['/home/me/.qwen', '/home/me/.qwen/projects']) {
+      const inside = documentsOf([qwenOwn, qwenSkill, projectMemory], at, '/home/me');
+      expect(inside.folder).toEqual([]);
+      expect(inside.own).toEqual([qwenOwn, qwenSkill]);
+    }
+    // With no home folder known, a Qwen file tells the home folder apart too
+    expect(documentsOf([qwenOwn], '/home/me').home).toBe(true);
+  });
 });

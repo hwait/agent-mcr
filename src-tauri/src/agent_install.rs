@@ -18,6 +18,23 @@
 //!   installers add a PATH line to the shell profile (install.sh, a marked
 //!   block in `~/.zprofile` and the like) or to the user PATH (install.ps1),
 //!   so they are copy-only here.
+//! - Qwen Code (MCR-285, read on 3 Dec 2026): <https://github.com/QwenLM/qwen-code>
+//!   README, "Installation" (Homebrew formula `qwen-code`, npm
+//!   `@qwen-code/qwen-code`, which needs Node.js 22 or newer, and standalone
+//!   installers). The README says to restart the terminal after a standalone
+//!   installer "to ensure environment variables take effect": it changes
+//!   the shell's environment, so those are copy-only here too.
+//! - Antigravity (MCR-320, read on 6 Dec 2026):
+//!   <https://antigravity.google/docs/getting-started/> gives the standalone
+//!   installers `install.sh`, `install.ps1` and `install.cmd`. Each one copies
+//!   `agy` (to `~/.local/bin`, or `%LOCALAPPDATA%\agy\bin`) and ends in
+//!   `agy install`, which appends to the shell profile's PATH and purges old
+//!   aliases (<https://antigravity.google/docs/install/>: its `--skip-path`
+//!   and `--skip-aliases` flags; `install.sh` refuses any flag but `--dir`),
+//!   so they are copy-only here. Homebrew has the cask `antigravity-cli`
+//!   (`brew info --cask antigravity-cli`: 1.5.25), which edits nothing of the
+//!   shell. No Windows entry runs: what `--skip-path` leaves undone there has
+//!   not been tried on a Windows machine (MCR-321).
 
 use serde::Serialize;
 
@@ -77,6 +94,10 @@ pub struct Install {
 
 const CLAUDE_DOCS: &str = "https://code.claude.com/docs/en/setup";
 const CODEX_DOCS: &str = "https://github.com/openai/codex#quickstart";
+const QWEN_DOCS: &str = "https://github.com/QwenLM/qwen-code#installation";
+const QWEN_NODE: &str = "It needs Node.js 22 or newer.";
+const AGY_DOCS: &str = "https://antigravity.google/docs/getting-started/";
+const AGY_SIGN_IN: &str = "Its first start asks you to sign in with your Google account in the browser.";
 
 /// The table. For each agent and system the first entry that runs and
 /// whose needs are met is the one Install for me offers.
@@ -86,6 +107,31 @@ pub const TABLE: &[Install] = &[
     Install { id: "codex-brew", agent: "codex", system: System::Unix, line: "brew install --cask codex", windows: &[], needs: Some(Needs::Brew), runs: true, note: "", docs: CODEX_DOCS },
     Install { id: "codex-npm", agent: "codex", system: System::Unix, line: "npm install -g @openai/codex", windows: &[], needs: Some(Needs::Npm), runs: true, note: "", docs: CODEX_DOCS },
     Install { id: "codex-script", agent: "codex", system: System::Unix, line: "curl -fsSL https://chatgpt.com/codex/install.sh | sh", windows: &[], needs: Some(Needs::Curl), runs: false, note: "It adds a PATH line to your shell profile.", docs: CODEX_DOCS },
+    Install { id: "qwen-brew", agent: "qwen", system: System::Unix, line: "brew install qwen-code", windows: &[], needs: Some(Needs::Brew), runs: true, note: "", docs: QWEN_DOCS },
+    Install { id: "qwen-npm", agent: "qwen", system: System::Unix, line: "npm install -g @qwen-code/qwen-code@latest", windows: &[], needs: Some(Needs::Npm), runs: true, note: QWEN_NODE, docs: QWEN_DOCS },
+    Install {
+        id: "qwen-script",
+        agent: "qwen",
+        system: System::Unix,
+        line: "curl -fsSL https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/installation/install-qwen-standalone.sh | bash",
+        windows: &[],
+        needs: Some(Needs::Curl),
+        runs: false,
+        note: "It changes your shell's environment: restart your terminal after it.",
+        docs: QWEN_DOCS,
+    },
+    Install { id: "antigravity-brew", agent: "antigravity", system: System::Unix, line: "brew install --cask antigravity-cli", windows: &[], needs: Some(Needs::Brew), runs: true, note: AGY_SIGN_IN, docs: AGY_DOCS },
+    Install {
+        id: "antigravity-script",
+        agent: "antigravity",
+        system: System::Unix,
+        line: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+        windows: &[],
+        needs: Some(Needs::Curl),
+        runs: false,
+        note: "It adds a PATH line to your shell profile.",
+        docs: AGY_DOCS,
+    },
     Install {
         id: "claude-windows",
         agent: "claude",
@@ -99,6 +145,28 @@ pub const TABLE: &[Install] = &[
     },
     Install { id: "codex-npm-windows", agent: "codex", system: System::Windows, line: "npm install -g @openai/codex", windows: &["npm", "install", "-g", "@openai/codex"], needs: Some(Needs::Npm), runs: true, note: "", docs: CODEX_DOCS },
     Install {
+        id: "qwen-npm-windows",
+        agent: "qwen",
+        system: System::Windows,
+        line: "npm install -g @qwen-code/qwen-code@latest",
+        windows: &["npm", "install", "-g", "@qwen-code/qwen-code@latest"],
+        needs: Some(Needs::Npm),
+        runs: true,
+        note: QWEN_NODE,
+        docs: QWEN_DOCS,
+    },
+    Install {
+        id: "qwen-windows-script",
+        agent: "qwen",
+        system: System::Windows,
+        line: "powershell -Command \"irm https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/installation/install-qwen-standalone.ps1 | iex\"",
+        windows: &[],
+        needs: None,
+        runs: false,
+        note: "It changes your environment variables: restart your terminal after it.",
+        docs: QWEN_DOCS,
+    },
+    Install {
         id: "codex-windows-script",
         agent: "codex",
         system: System::Windows,
@@ -108,6 +176,17 @@ pub const TABLE: &[Install] = &[
         runs: false,
         note: "It adds its folder to your user PATH.",
         docs: CODEX_DOCS,
+    },
+    Install {
+        id: "antigravity-windows-script",
+        agent: "antigravity",
+        system: System::Windows,
+        line: "powershell -Command \"irm https://antigravity.google/cli/install.ps1 | iex\"",
+        windows: &[],
+        needs: None,
+        runs: false,
+        note: "It changes your user PATH.",
+        docs: AGY_DOCS,
     },
 ];
 
@@ -153,6 +232,12 @@ pub fn windows_launch(install: &Install) -> Result<(Vec<String>, std::collection
 mod tests {
     use super::*;
 
+    /// The agents Install for me can run nothing for on a system: Antigravity
+    /// on Windows, where both installers change the person's environment and
+    /// the flag that would stop that is untried there (MCR-321). The panel
+    /// offers the command to copy and the vendor's guide
+    const COPY_ONLY: &[(&str, System)] = &[("antigravity", System::Windows)];
+
     #[test]
     fn every_entry_is_fixed_and_never_uses_sudo() {
         let mut ids = std::collections::BTreeSet::new();
@@ -163,6 +248,10 @@ mod tests {
             assert!(i.id.starts_with(&format!("{}-", i.agent)), "{}", i.id);
             assert!(!i.line.contains("sudo"), "{}", i.id);
             assert!(i.docs.starts_with("https://"), "{}", i.id);
+            // The guide the panel links to for a missing `agy` (MCR-320: the owner's requirement)
+            if i.agent == "antigravity" {
+                assert_eq!(i.docs, "https://antigravity.google/docs/getting-started/", "{}", i.id);
+            }
             // What runs on Windows is the shown line's own words
             if i.system == System::Windows && i.runs {
                 assert!(!i.windows.is_empty(), "{}", i.id);
@@ -172,16 +261,20 @@ mod tests {
                 assert!(i.windows.is_empty(), "{}", i.id);
             }
             // The standalone installers that edit a profile or PATH are never run
-            if i.line.contains("chatgpt.com/codex/install") {
+            if i.line.contains("chatgpt.com/codex/install") || i.line.contains("install-qwen-standalone") || i.line.contains("antigravity.google/cli/install") {
                 assert!(!i.runs && !i.note.is_empty(), "{}", i.id);
             }
         }
-        // Each agent has something that runs on each system
+        // Each agent has something that runs on each system, but the ones
+        // named as copy-only there, which still have a line to copy
         for system in [System::Unix, System::Windows] {
             for agent in crate::agent_check::AGENTS {
-                assert!(for_system(system).any(|i| i.agent == agent && i.runs), "{agent} {system:?}");
+                let runs = for_system(system).any(|i| i.agent == agent && i.runs);
+                assert_eq!(runs, !COPY_ONLY.contains(&(agent, system)), "{agent} {system:?}");
+                assert!(for_system(system).any(|i| i.agent == agent), "{agent} {system:?}");
             }
         }
+        assert_eq!(COPY_ONLY, [("antigravity", System::Windows)]);
     }
 
     #[test]
@@ -192,19 +285,30 @@ mod tests {
         assert_eq!(line("codex-brew"), "brew install --cask codex");
         assert_eq!(line("codex-npm"), "npm install -g @openai/codex");
         assert_eq!(line("codex-npm-windows"), "npm install -g @openai/codex");
+        assert_eq!(line("qwen-brew"), "brew install qwen-code");
+        assert_eq!(line("qwen-npm"), "npm install -g @qwen-code/qwen-code@latest");
+        assert_eq!(line("qwen-npm-windows"), "npm install -g @qwen-code/qwen-code@latest");
+        assert_eq!(line("antigravity-brew"), "brew install --cask antigravity-cli");
+        assert_eq!(line("antigravity-script"), "curl -fsSL https://antigravity.google/cli/install.sh | bash");
+        assert!(line("antigravity-windows-script").contains("irm https://antigravity.google/cli/install.ps1 | iex"));
         assert_eq!(TABLE.iter().find(|i| i.id == "claude-windows").unwrap().windows.last(), Some(&"irm https://claude.ai/install.ps1 | iex"));
     }
 
     #[test]
     fn only_a_known_id_that_runs_on_this_system_resolves() {
         assert_eq!(runnable("claude-native", System::Unix).unwrap().line, "curl -fsSL https://claude.ai/install.sh | bash");
-        for id in ["", "claude", "codex-script", "claude-native; rm -rf ~", "curl -fsSL https://claude.ai/install.sh | bash", "CLAUDE-NATIVE"] {
+        for id in ["", "claude", "codex-script", "qwen-script", "antigravity-script", "antigravity", "claude-native; rm -rf ~", "curl -fsSL https://claude.ai/install.sh | bash", "CLAUDE-NATIVE"] {
             assert!(runnable(id, System::Unix).is_err(), "{id:?}");
         }
         // A Windows entry is not run on Unix, nor the other way round
         assert!(runnable("claude-windows", System::Unix).is_err());
         assert!(runnable("claude-native", System::Windows).is_err());
         assert!(runnable("codex-windows-script", System::Windows).is_err());
+        assert!(runnable("qwen-windows-script", System::Windows).is_err());
+        assert!(runnable("antigravity-windows-script", System::Windows).is_err());
+        assert!(runnable("antigravity-brew", System::Windows).is_err());
+        assert_eq!(runnable("antigravity-brew", System::Unix).unwrap().line, "brew install --cask antigravity-cli");
+        assert_eq!(runnable("qwen-brew", System::Unix).unwrap().line, "brew install qwen-code");
         assert!(launch("no-such-install").is_err());
     }
 

@@ -285,7 +285,7 @@ pub async fn harness_status() -> Result<Value, String> {
         // Agent profiles for the start menu (MCR-126 P2): ids only reach the service, which loads and checks them itself.
         // Supervision is on unless previews.json turns it off (MCR-251, owner's decision of 30 Nov in MCR-246 17750)
         let agent_profiles = if supervision { crate::profiles::picker(&config_dir()?, &preferences) } else { Vec::new() };
-        Ok(json!({ "runner": hello, "service": service_info, "profiles": preferences.profiles(), "agentProfiles": agent_profiles, "supervisorProfile": preferences.supervisor_profile, "home": home, "supervisorCommand": supervisor, "outsideSupervisors": settings["outsideSupervisors"], "codexHooks": settings["codexHooks"], "codexHooksReporting": settings["codexHooksReporting"], "programQuery": settings["programQuery"], "storeNotice": settings["storeNotice"] }))
+        Ok(json!({ "runner": hello, "service": service_info, "profiles": preferences.profiles(), "agentProfiles": agent_profiles, "supervisorProfile": preferences.supervisor_profile, "home": home, "supervisorCommand": supervisor, "outsideSupervisors": settings["outsideSupervisors"], "codexHooks": settings["codexHooks"], "codexHooksReporting": settings["codexHooksReporting"], "programQuery": settings["programQuery"], "turnWaitSeconds": settings["turnWaitSeconds"], "storeNotice": settings["storeNotice"] }))
     })
     .await
 }
@@ -316,6 +316,13 @@ pub async fn harness_preferences(app: tauri::AppHandle, preferences: Option<crat
     .await
 }
 
+/// The local model server and the agents it is given to: read it, set it
+/// (`server`), or take it away (`clear`). Validated by the service
+#[tauri::command]
+pub async fn harness_local_model_server(server: Option<crate::local_model::LocalModelServer>, clear: Option<bool>) -> Result<Value, String> {
+    blocking(move || service(json!({"op": "local_model_server", "server": server, "clear": clear == Some(true)}))).await
+}
+
 /// The background processes and whether the person allowed them. Starts nothing.
 #[tauri::command]
 pub async fn harness_background() -> Result<Value, String> {
@@ -330,21 +337,22 @@ pub async fn harness_agent_check() -> Result<crate::agent_check::Check, String> 
     blocking(|| Ok(crate::agent_check::check())).await
 }
 
-/// Whether a Claude Code or Codex session may start (MCR-281): asked by the
+/// Whether an agent of `agent_check::AGENTS` may start (MCR-281): asked by the
 /// app before it starts one, in `folder`, the folder the session is for: the
 /// login shell runs there as the session's line will, so a PATH that depends
 /// on the folder is seen. A folder that is not absolute is not used. An
-/// answer that found the agent is kept a few minutes; otherwise the login
-/// shell is asked again. `ready` is false only when the check ran and found
-/// the agent nowhere; the check comes along for the install panel.
+/// answer that found the agent is kept a few minutes; otherwise, and always
+/// with `fresh` (the install panel's own question), the login shell is asked
+/// again. `ready` is false only when the check ran and found the agent
+/// nowhere; the check comes along for the install panel.
 #[tauri::command]
-pub async fn harness_agent_ready(agent: String, folder: Option<String>) -> Result<Value, String> {
+pub async fn harness_agent_ready(agent: String, folder: Option<String>, fresh: Option<bool>) -> Result<Value, String> {
     if !crate::agent_check::AGENTS.contains(&agent.as_str()) {
         return Err(format!("Unknown agent {agent:?}"));
     }
     blocking(move || {
         let folder = folder.map(PathBuf::from).filter(|f| f.is_absolute());
-        let (ready, check) = crate::agent_check::ready(&agent, folder.as_deref());
+        let (ready, check) = crate::agent_check::ready(&agent, folder.as_deref(), fresh == Some(true));
         Ok(json!({ "ready": ready, "check": check }))
     })
     .await
@@ -564,6 +572,14 @@ pub async fn harness_program_query(app: tauri::AppHandle, on: bool) -> Result<bo
     .await
 }
 
+/// How long a typed inbox notice or task waits for the session's own sign
+/// that it took it before the operator is told (MCR-292); 0 for the
+/// default. Resolves to the time in force. Nothing is typed by this.
+#[tauri::command]
+pub async fn harness_turn_wait(seconds: u64) -> Result<u64, String> {
+    blocking(move || service(json!({"op": "settings", "turnWaitSeconds": seconds})).map(|s| s["turnWaitSeconds"].as_u64().unwrap_or(0))).await
+}
+
 /// Let agents outside the harness use the supervisor tools, or stop that.
 /// Turning it on is confirmed in a native dialog, never by the page alone.
 /// The person has read what the service left out of its state file (MCR-99).
@@ -623,7 +639,9 @@ pub async fn harness_list_since(stamp: Option<String>, state: State<'_, HarnessS
 /// decided on older rows.
 fn stamped_list(read: impl FnOnce() -> Result<Value, String>, stamp: Option<&str>, hold: impl Fn() -> crate::banner::Snapshot) -> Result<Value, String> {
     let before = hold();
-    let answer = list_since(read()?, stamp)?;
+    let (answer, full) = list_since_sized(read()?, stamp)?;
+    // Full list or "unchanged", for the bench (MCR-155)
+    crate::app_counters::LIVE_LIST.record(full);
     Ok(with_banner(answer, before.at, &hold()))
 }
 
@@ -642,7 +660,14 @@ pub fn harness_banner() -> crate::banner::Snapshot {
     crate::banner::current()
 }
 
-fn list_since(mut list: Value, held: Option<&str>) -> Result<Value, String> {
+/// The list answer alone, as the tests read it.
+#[cfg(test)]
+fn list_since(list: Value, held: Option<&str>) -> Result<Value, String> {
+    list_since_sized(list, held).map(|(answer, _)| answer)
+}
+
+/// `list_since`, and the bytes of the list when it is sent in full.
+fn list_since_sized(mut list: Value, held: Option<&str>) -> Result<(Value, Option<usize>), String> {
     use sha2::{Digest, Sha256};
     let mut sessions = list["sessions"].take();
     for row in sessions.as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
@@ -650,8 +675,9 @@ fn list_since(mut list: Value, held: Option<&str>) -> Result<Value, String> {
         row.remove("lastOutput");
     }
     let bytes = serde_json::to_vec(&sessions).map_err(|e| e.to_string())?;
-    let stamp: String = Sha256::digest(bytes).iter().take(16).map(|b| format!("{b:02x}")).collect();
-    Ok(json!({ "sessions": (held != Some(stamp.as_str())).then_some(sessions), "stamp": stamp }))
+    let stamp: String = Sha256::digest(&bytes).iter().take(16).map(|b| format!("{b:02x}")).collect();
+    let full = (held != Some(stamp.as_str())).then_some(bytes.len());
+    Ok((json!({ "sessions": full.is_some().then_some(sessions), "stamp": stamp }), full))
 }
 
 /// The app's count of a line the service has since ended by itself
@@ -687,7 +713,7 @@ pub async fn harness_clear_draft(id: String, since: u64, state: State<'_, Harnes
     }).await
 }
 
-/// Earlier Claude and Codex sessions that can continue here (ids, folders, times).
+/// Earlier Claude Code, Codex and Qwen Code sessions that can continue here (ids, folders, times).
 #[tauri::command]
 pub async fn harness_resumable(access: State<'_, AccessState>) -> Result<Value, String> {
     if !access.access.lock().map(|a| a.session_workspace).unwrap_or(false) {
@@ -704,9 +730,11 @@ pub async fn harness_board() -> Result<Value, String> {
 
 /// The cockpit (MCR-95): what sessions published for the person,
 /// joined with what the service knows. Text only: the page shows it.
+/// `session`: a session board, that session's part and those of the
+/// sessions below it; none reads it all.
 #[tauri::command]
-pub async fn harness_cockpit() -> Result<Value, String> {
-    blocking(|| service(json!({"op": "cockpit"}))).await
+pub async fn harness_cockpit(session: Option<String>) -> Result<Value, String> {
+    blocking(move || service(json!({"op": "cockpit", "session": session}))).await
 }
 
 /// A click in the cockpit (MCR-97). The page names the action (`by`, `id`,
@@ -871,6 +899,7 @@ pub async fn harness_spawn(
     resume: Option<String>,
     supervisor: Option<String>,
     install: Option<String>,
+    plan: Option<bool>,
     access: State<'_, AccessState>,
     sessions: State<'_, SessionState>,
 ) -> Result<Value, String> {
@@ -906,7 +935,12 @@ pub async fn harness_spawn(
     if !known {
         return Err("Start sessions in a folder you opened, your home folder, or a folder an agent worked in".into());
     }
-    blocking(move || service(json!({"op": "create", "profile": profile, "cwd": dir.display().to_string(), "cols": cols, "rows": rows, "supervisor": supervisor, "role": if supervisor.is_some() { "executor" } else { "" }, "install": install}))).await
+    let mut create = json!({"op": "create", "profile": profile, "cwd": dir.display().to_string(), "cols": cols, "rows": rows, "supervisor": supervisor, "role": if supervisor.is_some() { "executor" } else { "" }, "install": install});
+    // The operator's choice in the New agent dialog (MCR-318); left out, the service decides
+    if let Some(plan) = plan {
+        create["plan"] = json!(plan);
+    }
+    blocking(move || service(create)).await
 }
 
 /// Connect a running session to a supervising one, or detach it (`supervisor` empty).
@@ -1293,8 +1327,8 @@ pub async fn terminal_attach(id: String, since: Option<u64>, output: Channel<Inv
         runner::open_stream_reply(&socket, req)
     })
     .await?;
-    // Where the bytes start in all the session's output; a runner before MCR-139 does not say
-    let from = reply["from"].as_u64();
+    let (from, replay) = attach_reply(&reply);
+    crate::app_counters::ATTACH.record(since, from, replay);
     let handle = state.next_view.fetch_add(1, Ordering::SeqCst) + 1;
     state.views.add_view(handle, writer, view_id)?;
     // One thread reads the runner, the other gathers what it read into frames for the web view
@@ -1314,7 +1348,7 @@ pub async fn terminal_attach(id: String, since: Option<u64>, output: Channel<Inv
     });
     std::thread::spawn(move || {
         // The first frame says where the bytes start, before any of them
-        if output.send(InvokeResponseBody::Raw(start_frame(from))).is_err() {
+        if output.send(InvokeResponseBody::Raw(start_frame(from, replay))).is_err() {
             return;
         }
         gather(&gathered, GATHER, |data| output.send(InvokeResponseBody::Raw(frame(data))).is_ok());
@@ -1322,6 +1356,14 @@ pub async fn terminal_attach(id: String, since: Option<u64>, output: Channel<Inv
         let _ = output.send(InvokeResponseBody::Raw(frame(&[])));
     });
     Ok(handle)
+}
+
+/// What the runner's attach reply says: where the bytes start in all the
+/// session's output (`from`; a runner before MCR-139 does not say), and how
+/// many of them are replay before live output begins (`replay`; a runner
+/// before MCR-155 does not say). Any other field is ignored.
+fn attach_reply(reply: &Value) -> (Option<u64>, Option<u64>) {
+    (reply["from"].as_u64(), reply["replay"].as_u64())
 }
 
 /// Output that arrives this soon after the first part of it goes to the web view with it.
@@ -1350,14 +1392,16 @@ pub fn frame(data: &[u8]) -> Vec<u8> {
 }
 
 /// The length that marks a start frame: it is followed by the offset (u64,
-/// little-endian) of the first byte the view gets, `u64::MAX` when unknown.
+/// little-endian) of the first byte the view gets, then the number of replay
+/// bytes before live output (u64, MCR-155); each `u64::MAX` when unknown.
 pub const START: u32 = u32::MAX;
 
-/// The first frame of a view: where its bytes start in all the output.
-pub fn start_frame(from: Option<u64>) -> Vec<u8> {
+/// The first frame of a view: where its bytes start in all the output, and how many are replay.
+pub fn start_frame(from: Option<u64>, replay: Option<u64>) -> Vec<u8> {
     let mut out = Vec::with_capacity(FRAME_MIN);
     out.extend_from_slice(&START.to_le_bytes());
     out.extend_from_slice(&from.unwrap_or(u64::MAX).to_le_bytes());
+    out.extend_from_slice(&replay.unwrap_or(u64::MAX).to_le_bytes());
     out.resize(FRAME_MIN, 0);
     out
 }
@@ -1822,13 +1866,41 @@ mod tests {
         assert_eq!(frame(&[7u8; 5000]).len(), 5004);
     }
 
+    /// Both mixed cases of MCR-155: this app against a runner before it (no
+    /// `replay`, or neither field), and the parsing ignores what it does not
+    /// know, as the reply parsing of 0.2.3 does (`reply["from"]` on a `Value`),
+    /// so an older app keeps working against a runner that adds a field.
+    #[test]
+    fn the_attach_reply_is_read_for_from_and_replay_and_nothing_else() {
+        assert_eq!(attach_reply(&json!({"ok": true, "from": 10, "replay": 0})), (Some(10), Some(0)));
+        assert_eq!(attach_reply(&json!({"ok": true, "from": 0, "replay": 4096, "later": {"x": 1}})), (Some(0), Some(4096)));
+        // A runner before MCR-155, and one before MCR-139
+        assert_eq!(attach_reply(&json!({"ok": true, "from": 10})), (Some(10), None));
+        assert_eq!(attach_reply(&json!({"ok": true})), (None, None));
+        // The 0.2.3 app read `from` exactly so, and only after `open_stream_reply` parsed the line as any JSON object
+        let newer: Value = serde_json::from_str(r#"{"ok":true,"from":7,"replay":3}"#).unwrap();
+        assert_eq!((newer["error"].as_str(), newer["from"].as_u64()), (None, Some(7)));
+    }
+
+    #[test]
+    fn a_full_list_answer_says_its_bytes_and_an_unchanged_one_none() {
+        let list = || json!({"sessions": [{"id": "r2", "lastOutput": 5}]});
+        let (first, full) = list_since_sized(list(), None).unwrap();
+        assert_eq!(full, Some(serde_json::to_vec(&json!([{"id": "r2"}])).unwrap().len()));
+        let (again, none) = list_since_sized(list(), first["stamp"].as_str()).unwrap();
+        assert!(again["sessions"].is_null() && none.is_none());
+    }
+
     #[test]
     fn a_start_frame_says_where_the_bytes_start_or_that_it_is_not_known() {
-        let f = start_frame(Some(4_294_967_301));
+        let f = start_frame(Some(4_294_967_301), Some(5_000));
         assert_eq!(f.len(), FRAME_MIN);
         assert_eq!(u32::from_le_bytes(f[..4].try_into().unwrap()), START);
         assert_eq!(u64::from_le_bytes(f[4..12].try_into().unwrap()), 4_294_967_301);
-        assert_eq!(u64::from_le_bytes(start_frame(None)[4..12].try_into().unwrap()), u64::MAX);
+        assert_eq!(u64::from_le_bytes(f[12..20].try_into().unwrap()), 5_000);
+        let unknown = start_frame(None, None);
+        assert_eq!(u64::from_le_bytes(unknown[4..12].try_into().unwrap()), u64::MAX);
+        assert_eq!(u64::from_le_bytes(unknown[12..20].try_into().unwrap()), u64::MAX);
         // No data frame can say START: a frame never holds 4 GiB
         assert!(GATHER_BYTES < START as usize);
     }

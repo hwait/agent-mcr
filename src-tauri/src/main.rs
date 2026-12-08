@@ -28,10 +28,12 @@ mod secret_shape;
 mod changes;
 mod task_copy;
 mod harness;
+mod harness_perf;
 mod upgrade;
 mod banner;
 mod git;
 mod worktrees;
+mod session_tmp;
 mod auto_mode;
 #[cfg(target_os = "macos")]
 mod codex_sockets;
@@ -39,10 +41,13 @@ mod codex_sockets;
 mod bounded;
 mod agent_check;
 mod agent_install;
+mod agent_plugin;
 mod harness_preferences;
+mod local_model;
 mod profiles;
 mod previews;
 mod harness_commands;
+mod app_counters;
 mod session_analysis;
 mod session_analysis_commands;
 mod session_mcp;
@@ -54,6 +59,7 @@ mod session_db;
 mod session_memory;
 mod sessions;
 mod transcript_stats;
+mod transcripts;
 
 // ============================================================
 // Types
@@ -1257,6 +1263,18 @@ fn main() {
     }
     // The harness service, the supervisor's MCP bridge and the agents' hook reporter
     match std::env::args().nth(1).as_deref() {
+        // The Antigravity plugin's server line (MCR-319), in every `agy` on the
+        // machine: quiet where no session hosts it. The config folder is
+        // only named here, not made or secured, so a folder that cannot be
+        // written does not fail the server of an `agy` nobody hosts
+        Some("--harness-mcp") if std::env::args().nth(2).as_deref() == Some(agent_plugin::MCP_ARG) => {
+            let dir = config_dir_from(dirs::config_dir(), dirs::data_local_dir(), cfg!(windows));
+            if let Err(e) = harness::plugin_bridge(dir.as_deref()) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            return;
+        }
         Some(flag @ ("--harness" | "--supervise" | "--harness-mcp" | "--memory-mcp")) => {
             if flag == "--harness" {
                 runner::note_open_files("harness service");
@@ -1345,6 +1363,11 @@ fn main() {
             install_app_menu(app)?;
             harness_commands::window_opened();
             session_analysis_commands::start_scanner(app.handle().clone());
+            // The bench's profiling build only (MCR-155): never in the default or release build
+            #[cfg(feature = "profiling")]
+            if let Some(window) = app.get_webview_window("main") {
+                window.open_devtools();
+            }
             Ok(())
         })
         .register_uri_scheme_protocol("localfile", |ctx, request| {
@@ -1353,6 +1376,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             harness_commands::harness_status,
             harness_commands::harness_preferences,
+            harness_commands::harness_local_model_server,
             harness_commands::harness_background,
             harness_commands::harness_background_allow,
             harness_commands::harness_agent_check,
@@ -1363,6 +1387,7 @@ fn main() {
             harness_commands::harness_list,
             harness_commands::harness_clear_draft,
             harness_commands::harness_list_since,
+            app_counters::app_counters,
             harness_commands::harness_banner,
             harness_commands::harness_spawn,
             harness_commands::harness_bind,
@@ -1384,6 +1409,7 @@ fn main() {
             harness_commands::harness_store_notice_seen,
             harness_commands::harness_codex_hooks,
             harness_commands::harness_program_query,
+            harness_commands::harness_turn_wait,
             harness_commands::memory_status,
             harness_commands::memory_connect,
             harness_commands::memory_disconnect,
@@ -1646,11 +1672,11 @@ mod tests {
     #[test]
     fn agent_files_of_session_folders_open_only_while_the_workspace_is_on() {
         let mut access = Access { agent_workspace: true, session_folders: vec![PathBuf::from("/work/app")], ..Access::default() };
-        for path in ["/work/app/CLAUDE.md", "/work/app/AGENTS.md", "/work/app/.claude/plans/next.md", "/work/app/crates/core/CLAUDE.md", "/work/app/.cursor/rules/api.mdc"] {
+        for path in ["/work/app/CLAUDE.md", "/work/app/AGENTS.md", "/work/app/.claude/plans/next.md", "/work/app/crates/core/CLAUDE.md", "/work/app/.cursor/rules/api.mdc", "/work/app/QWEN.md", "/work/app/.qwen/QWEN.local.md", "/work/app/.qwen/skills/ship/SKILL.md"] {
             assert!(access.can_open(Path::new(path)) && access.can_stat(Path::new(path)), "{path}");
         }
         // Nothing else in the folder, and nothing in a folder no session works in
-        for path in ["/work/app/README.md", "/work/app/src/main.rs", "/work/app/.claude/settings.json", "/work/app/.env", "/work/app/node_modules/x/CLAUDE.md", "/work/other/CLAUDE.md", "/work/application/CLAUDE.md"] {
+        for path in ["/work/app/README.md", "/work/app/src/main.rs", "/work/app/.claude/settings.json", "/work/app/.env", "/work/app/node_modules/x/CLAUDE.md", "/work/other/CLAUDE.md", "/work/application/CLAUDE.md", "/work/app/.qwen/settings.json", "/work/app/.qwen/commands/ship.toml", "/work/app/.qwen/workflows/flow.js", "/work/app/.qwen/memory/MEMORY.md", "/work/app/QWEN.local.md", "/work/app/sub/QWEN.local.md", "/work/app/.qwen/notes.md"] {
             assert!(!access.can_open(Path::new(path)), "{path}");
         }
         assert!(!access.can_list(Path::new("/work/app")) && !access.can_read_image(Path::new("/work/app/logo.png")));

@@ -18,6 +18,9 @@ mod session_mcp;
 #[allow(dead_code)]
 #[path = "../src/sessions.rs"]
 mod sessions;
+#[allow(dead_code)]
+#[path = "../src/transcripts.rs"]
+mod transcripts;
 #[cfg(unix)]
 fn main() {
     use std::{

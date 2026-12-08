@@ -56,23 +56,29 @@ fn open_error(code: u32) -> Unreadable {
 
 /// Pure ancestry walk: `step(pid)` returns `Ok(Some(ppid))`, `Ok(None)` at a
 /// clean OS root, or `Err` when a link cannot be opened or fails checks.
-fn walk_ancestry(
-    mut pid: i32,
-    roots: &[i32],
-    mut step: impl FnMut(i32) -> Result<Option<i32>, Unreadable>,
-) -> Ancestry {
-    for _ in 0..32 {
+#[cfg(test)]
+fn walk_ancestry(pid: i32, roots: &[i32], step: impl FnMut(i32) -> Result<Option<i32>, Unreadable>) -> Ancestry {
+    walk_depth(pid, roots, step).0
+}
+
+/// `walk_ancestry` with the number of steps it took: for `Found`, how many
+/// processes down from the root the caller is (0: the root itself, 1: its
+/// child). The service tells by it a hook of a session's own agent from one
+/// of a copy that a command of the agent started further down (MCR-319);
+/// like the ancestry, it is what the kernel says of the caller, not a wall.
+fn walk_depth(mut pid: i32, roots: &[i32], mut step: impl FnMut(i32) -> Result<Option<i32>, Unreadable>) -> (Ancestry, u32) {
+    for depth in 0..32 {
         if roots.contains(&pid) {
-            return Ancestry::Found(pid);
+            return (Ancestry::Found(pid), depth);
         }
         match step(pid) {
             Ok(Some(up)) if up > 1 => pid = up,
-            Ok(_) => return Ancestry::Outside,
-            Err(Unreadable::Foreign) => return Ancestry::Outside,
-            Err(Unreadable::Failed) => return Ancestry::Unknown,
+            Ok(_) => return (Ancestry::Outside, depth),
+            Err(Unreadable::Foreign) => return (Ancestry::Outside, depth),
+            Err(Unreadable::Failed) => return (Ancestry::Unknown, depth),
         }
     }
-    Ancestry::Unknown
+    (Ancestry::Unknown, 32)
 }
 
 /// Who owns a process, for telling an unreadable foreign process (`login` is
@@ -368,16 +374,16 @@ mod win {
             }
         }
 
-        pub fn ancestor_among(&self, roots: &[i32]) -> super::Ancestry {
+        pub fn ancestry(&self, roots: &[i32]) -> (super::Ancestry, u32) {
             walk_from(self.pid, self.created, roots)
         }
     }
 
     /// Walk up from `pid`, created at `created`, checking each parent's
     /// creation time against its child's.
-    fn walk_from(pid: i32, created: u64, roots: &[i32]) -> super::Ancestry {
+    fn walk_from(pid: i32, created: u64, roots: &[i32]) -> (super::Ancestry, u32) {
         let mut cur_created = created;
-        super::walk_ancestry(pid, roots, |cur_pid| {
+        super::walk_depth(pid, roots, |cur_pid| {
             if cur_pid <= 4 {
                 return Ok(None);
             }
@@ -396,7 +402,7 @@ mod win {
         let Some(created) = creation_time(handle.0) else {
             return super::Ancestry::Unknown;
         };
-        walk_from(pid, created, roots)
+        walk_from(pid, created, roots).0
     }
 
     pub(super) fn same_user_handle(peer_proc: &Handle) -> bool {
@@ -538,7 +544,13 @@ impl Peer {
     }
 
     pub fn ancestor_among(&self, roots: &[i32]) -> Ancestry {
-        walk_ancestry(self.pid, roots, |p| unix_step(p, parent, owner))
+        self.ancestry(roots).0
+    }
+
+    /// The first of `roots` the caller is or descends from, and how many
+    /// processes down from it the caller is (`walk_depth`)
+    pub fn ancestry(&self, roots: &[i32]) -> (Ancestry, u32) {
+        walk_depth(self.pid, roots, |p| unix_step(p, parent, owner))
     }
 }
 
@@ -560,7 +572,13 @@ impl Peer {
     }
 
     pub fn ancestor_among(&self, roots: &[i32]) -> Ancestry {
-        self.0.ancestor_among(roots)
+        self.ancestry(roots).0
+    }
+
+    /// The first of `roots` the caller is or descends from, and how many
+    /// processes down from it the caller is (`walk_depth`)
+    pub fn ancestry(&self, roots: &[i32]) -> (Ancestry, u32) {
+        self.0.ancestry(roots)
     }
 }
 
@@ -630,12 +648,15 @@ mod tests {
 
     #[cfg(windows)]
     fn stream_pair() -> (Stream, Stream) {
-        let path = std::env::temp_dir().join(format!("mcr-peer-test-{}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        // Below the tests' socket folder, one folder for each pair (MCR-171)
+        let dir = crate::ipc::test_socket_dir(&format!("mcr-peer-test-{}", crate::runner::random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("peer.sock");
         let listener = crate::ipc::Listener::bind(&path).unwrap();
         let client = Stream::connect(&path).unwrap();
         let (server, _) = listener.accept().unwrap();
-        let _ = std::fs::remove_file(&path);
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
         // Return the accepted server stream first: on Windows AF_UNIX,
         // SIO_AF_UNIX_GETPEERPID is populated on the accepted socket.
         (server, client)
@@ -662,6 +683,24 @@ mod tests {
         assert_eq!(walk_ancestry(10, &[99], |_| Err(Unreadable::Foreign)), Ancestry::Outside);
         // Exceeds 32-step depth limit -> Unknown
         assert_eq!(walk_ancestry(100, &[999], |p| Ok(Some(p + 1))), Ancestry::Unknown);
+    }
+
+    /// MCR-319: the depth is the number of steps from the caller up to the root
+    #[test]
+    fn the_walk_counts_the_steps_down_from_the_root() {
+        let up = |p: i32| Ok(Some(p - 1));
+        // The root itself, its child, and a process four below it
+        assert_eq!(walk_depth(10, &[10], up), (Ancestry::Found(10), 0));
+        assert_eq!(walk_depth(11, &[10], up), (Ancestry::Found(10), 1));
+        assert_eq!(walk_depth(14, &[10], up), (Ancestry::Found(10), 4));
+        // The nearest root counts: a session started inside another's tree is its own
+        assert_eq!(walk_depth(14, &[10, 12], up), (Ancestry::Found(12), 2));
+        // The longest chain the walk follows, and one past it
+        assert_eq!(walk_depth(41, &[10], up), (Ancestry::Found(10), 31));
+        assert_eq!(walk_depth(42, &[10], up), (Ancestry::Unknown, 32));
+        // No root found: the depth says nothing, and nobody reads it
+        assert_eq!(walk_depth(10, &[99], |_| Ok(None)).0, Ancestry::Outside);
+        assert_eq!(walk_depth(10, &[99], |_| Err(Unreadable::Failed)).0, Ancestry::Unknown);
     }
 
     #[test]
@@ -706,6 +745,9 @@ mod tests {
         let up = parent(me).unwrap();
         assert_eq!(ancestor_among(me, &[up]), Ancestry::Found(up));
         assert_eq!(peer.ancestor_among(&[up]), Ancestry::Found(up));
+        // This process is its parent's child: one step down
+        assert_eq!(peer.ancestry(&[up]), (Ancestry::Found(up), 1));
+        assert_eq!(peer.ancestry(&[me]), (Ancestry::Found(me), 0));
         assert_eq!(ancestor_among(me, &[]), Ancestry::Outside);
         assert_eq!(peer.ancestor_among(&[]), Ancestry::Outside);
     }

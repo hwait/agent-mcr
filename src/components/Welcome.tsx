@@ -20,10 +20,11 @@ export const INSTALL = {
   claude: 'curl -fsSL https://claude.ai/install.sh | bash',
   claudeBrew: 'brew install --cask claude-code',
   codex: 'brew install --cask codex',
+  qwen: 'brew install qwen-code',
 } as const;
 
-const AGENT_NAMES: Record<string, string> = { claude: 'Claude Code', codex: 'Codex' };
-const CHECKED: readonly string[] = ['claude', 'codex'];
+const AGENT_NAMES: Record<string, string> = { claude: 'Claude Code', codex: 'Codex', qwen: 'Qwen Code' };
+const CHECKED: readonly string[] = ['claude', 'codex', 'qwen'];
 /** What an answer the page cannot read counts as: not checked */
 const UNCHECKED: AgentCheck = { checked: 'no_answer', shell: '', posix: true, agents: [] };
 
@@ -57,15 +58,19 @@ export function welcomeStep(consent: Consent, progress: Progress, sessions: bool
   return null;
 }
 
-/** The agents found, by id: a program on PATH, or a zsh function */
-const foundIds = (check: AgentCheck) => check.agents.filter(a => a.path || a.function).map(a => a.id);
+/**
+ * The card's agents found, by id: a program on PATH, or a zsh function. The
+ * check also knows Antigravity, an optional harness the card does not name
+ * (MCR-320): an `agy` alone leaves the card saying that none was found
+ */
+const foundIds = (check: AgentCheck) => check.agents.filter(a => CHECKED.includes(a.id) && (a.path || a.function)).map(a => a.id);
 
 /** "On this Mac": what the check found, and only its version numbers */
 function OnThisMac({ check }: { check: AgentCheck | null }) {
   if (check?.checked === 'not_here') return null;
   const label = PLATFORM === 'macos' ? 'On this Mac:' : 'On this computer:';
   let line: ReactNode;
-  if (!check) line = 'looking for Claude Code and Codex…';
+  if (!check) line = 'looking for Claude Code, Codex and Qwen Code…';
   else if (check.checked === 'timeout') line = 'could not check. Your shell did not answer within 4 seconds.';
   else if (check.checked === 'no_answer') line = 'could not check. Your shell ended without an answer.';
   else line = CHECKED.map((id, i) => {
@@ -163,7 +168,7 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
   if (step === 'consent') {
     return <div className="hs-gate hs-welcome" role="region" aria-label="Welcome">
       <strong>Run your coding agents here</strong>
-      <p>Agent MCR runs Claude Code and Codex in terminals of its own. They keep working when you close this window, and the list shows which one waits for you.</p>
+      <p>Agent MCR runs Claude Code, Codex and Qwen Code in terminals of its own. They keep working when you close this window, and the list shows which one waits for you.</p>
       <OnThisMac check={check}/>
       <p>To keep them running, Agent MCR starts two helper processes of its own. They start only when you allow it and stop by themselves ten minutes after your last session ends.{PLATFORM === 'macos' ? ' macOS will show a "Background Items Added" notice for them.' : ''}</p>
       <div className="hs-welcome-go">
@@ -189,7 +194,7 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
     const terminalInstead = async () => { const dir = await pick(); if (dir && terminal) onStart(terminal.id, dir); };
     return <div className="hs-gate hs-welcome" role="region" aria-label="Welcome" aria-busy={checking}>
       {notifications}
-      <strong>No Claude Code or Codex found</strong>
+      <strong>No Claude Code, Codex or Qwen Code found</strong>
       {result.installs?.length
         ? <>
           <p>Agent MCR runs the coding agents you install. Install for me runs the command shown in a terminal here; or copy one into {PLATFORM === 'windows' ? 'PowerShell' : 'Terminal'}, then click Check again.</p>
@@ -210,6 +215,7 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
           <ul className="hs-welcome-install">
             <li>Claude Code: <code>{INSTALL.claude}</code> <Button variant="ghost" size="xs" onClick={() => copy(INSTALL.claude)}>{copied === INSTALL.claude ? 'Copied' : 'Copy'}</Button> (or <code>{INSTALL.claudeBrew}</code>)</li>
             <li>Codex: <code>{INSTALL.codex}</code> <Button variant="ghost" size="xs" onClick={() => copy(INSTALL.codex)}>{copied === INSTALL.codex ? 'Copied' : 'Copy'}</Button></li>
+            <li>Qwen Code: <code>{INSTALL.qwen}</code> <Button variant="ghost" size="xs" onClick={() => copy(INSTALL.qwen)}>{copied === INSTALL.qwen ? 'Copied' : 'Copy'}</Button></li>
           </ul>
         </>}
       <p>Using Claude Desktop? It does not add the <code>claude</code> command. Install Claude Code and sign in with the same Claude account.</p>
@@ -232,7 +238,7 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
       </>
       : <>
         <p className="hs-welcome-folder"><b title={folder}>{tildePath(folder, status?.home ?? '')}</b> <Button variant="ghost" size="xs" onClick={() => void pick()}>Change…</Button></p>
-        {!check && <p>Looking for Claude Code and Codex…</p>}
+        {!check && <p>Looking for Claude Code, Codex and Qwen Code…</p>}
         <div className="hs-welcome-go">
           {check && startable.map((p, i) => <Button key={p.id} variant={i === 0 ? 'primary' : 'secondary'} size="sm" disabled={starting} onClick={() => onStart(p.id, folder)}>Start {p.label}</Button>)}
           {terminal && <Button variant="secondary" size="sm" disabled={starting} onClick={() => onStart(terminal.id, folder)}>Open a terminal</Button>}
@@ -290,7 +296,7 @@ export function EarlierOffer({ refused, granted, error }: {
   };
   return <>
     {earlierOfferShown(welcome, offer, refused, granted) && <div className="hs-earlier-offer" role="region" aria-label="Earlier sessions">
-      <p>See your earlier Claude and Codex sessions and continue them here.</p>
+      <p>See your earlier Claude Code, Codex and Qwen Code sessions and continue them here.</p>
       <div className="hs-welcome-go">
         <Button variant="secondary" size="xs" disabled={busy} onClick={() => void grant()}>Show earlier sessions…</Button>
         <Button variant="ghost" size="xs" disabled={busy} onClick={() => setLiveList(prefs => ({ ...prefs, earlierOffer: 'dismissed' }))}>Not now</Button>

@@ -1,6 +1,6 @@
 [package]
 name = "agent-mcr"
-version = "0.2.2"
+version = "0.2.3"
 description = "Agent Mission Control Room"
 authors = ["Lambda House"]
 license = "MIT"
@@ -82,12 +82,15 @@ windows-sys = { version = "0.60", features = [
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+# The bench's profiling build (MCR-155, MCR-331): Tauri's Web Inspector in a
+# release build, opened with the window. Never a default; no release job or
+# script names it. The bench builds with `--features profiling`
+# (docs/ARCHITECTURE.md, "Profiling build").
+profiling = ["tauri/devtools"]
 
-# Command Line Tools 27 (ld-27037): `strip` on a dylib built for macOS 15 or
-# later (tauri build targets 26.0) leaves a "mis-aligned LINKEDIT string pool"
-# that dyld refuses, so every proc-macro fails to load. Keep symbols instead.
-[profile.release]
-strip = false
-
+# MCR-289: tauri build sets the deployment target to bundle.macOS.minimumSystemVersion (26.0), and
+# dyld refuses a stripped proc-macro library built for it ("mis-aligned LINKEDIT string pool"), so
+# a release build with nothing cached fails. Build scripts and proc macros stay unstripped; the
+# app's own binary is stripped as before.
 [profile.release.build-override]
 strip = false

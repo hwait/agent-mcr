@@ -68,7 +68,7 @@ fn time(s: &str) -> Result<i64, String> {
 fn select(all: &[Session], c: &Cohort) -> Result<Vec<Session>, String> {
     if c.provider
         .as_ref()
-        .is_some_and(|p| !["codex", "claude"].contains(&p.as_str()))
+        .is_some_and(|p| !["codex", "claude", "qwen"].contains(&p.as_str()))
     {
         return Err("Unknown provider".into());
     }
@@ -522,7 +522,7 @@ pub fn query(index: &mut Index, grant: &Grant, name: &str, args: Value) -> Resul
 }
 
 pub fn tools() -> Value {
-    let cohort = json!({"type":"object","additionalProperties":false,"properties":{"provider":{"type":"string","enum":["codex","claude"]},"model":{"type":"string"},"role":{"type":"string","enum":["human","subagent","automation","unknown"]},"directory":{"type":"string"},"ticket":{"type":"string"},"skill":{"type":"string"},"skillObservation":{"type":"string","enum":["explicit_invocation","definition_requested","reference"]},"session":{"type":"string"},"descendants":{"type":"boolean"},"activeSince":{"type":"string","format":"date-time"},"inactiveSince":{"type":"string","format":"date-time"}}});
+    let cohort = json!({"type":"object","additionalProperties":false,"properties":{"provider":{"type":"string","enum":["codex","claude","qwen"]},"model":{"type":"string"},"role":{"type":"string","enum":["human","subagent","automation","unknown"]},"directory":{"type":"string"},"ticket":{"type":"string"},"skill":{"type":"string"},"skillObservation":{"type":"string","enum":["explicit_invocation","definition_requested","reference"]},"session":{"type":"string"},"descendants":{"type":"boolean"},"activeSince":{"type":"string","format":"date-time"},"inactiveSince":{"type":"string","format":"date-time"}}});
     let specs=[("analysis_status","Index freshness, coverage, shared scope and limits."),("find_sessions","Find session metadata and hierarchy. Dates select last activity; tokens are lifetime."),("get_session","Session detail and paginated evidence references; session is provider:id."),("analyze_tools","Observed calls, matched results, explicit errors, repeated inputs and elapsed distributions. Max 200 sessions / 20000 events; inspect truncation."),("analyze_skills","Explicit skill invocations and direct definition-read observations. Wrapper references are not proof of execution. Versions may be unknown."),("compare_cohorts","Descriptive cohort comparison; exposes model composition, overlap and missing task outcomes. No causal inference."),("get_evidence","Retrieve 1–20 bounded untrusted transcript excerpts. Requires detailed evidence permission.")];
     json!({"tools":specs.into_iter().map(|(name,description)| {
         let mut props=serde_json::Map::new();let mut required=vec![];
@@ -581,6 +581,23 @@ mod tests {
             rows.iter().map(|v| format!("{v}\n")).collect::<String>(),
         )
         .unwrap();
+        // Qwen Code (MCR-287): a conversation under chats, its words synthetic
+        let qwen = root.join("home/.qwen/projects/-work-demo/chats");
+        fs::create_dir_all(&qwen).unwrap();
+        let qid = "3b8c9630-d8ae-4b6f-a765-44266a0929e0";
+        let rows = [
+            json!({"type":"user","uuid":"u1","timestamp":"2026-01-01T00:02:00Z","sessionId":qid,"cwd":"/work/demo","message":{"role":"user","parts":[{"text":"Run the delivery checks"}]}}),
+            json!({"type":"assistant","uuid":"r1","timestamp":"2026-01-01T00:02:01Z","sessionId":qid,"cwd":"/work/demo","model":"qwen3-coder-plus","contextWindowSize":1_000_000,
+                "usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":40,"candidatesTokenCount":20,"thoughtsTokenCount":5,"totalTokenCount":120},
+                "message":{"role":"model","parts":[{"functionCall":{"name":"skill","args":{"skill":"deploy"},"id":"q1"}}]}}),
+            json!({"type":"tool_result","uuid":"t1","timestamp":"2026-01-01T00:02:02Z","sessionId":qid,"cwd":"/work/demo","toolCallResult":{"callId":"q1","status":"success"},
+                "message":{"role":"user","parts":[{"functionResponse":{"id":"q1","name":"skill","response":{"output":"ok"}}}]}}),
+        ];
+        fs::write(
+            qwen.join(format!("{qid}.jsonl")),
+            rows.iter().map(|v| format!("{v}\n")).collect::<String>(),
+        )
+        .unwrap();
         let db = root.join("cache/index.sqlite");
         let mut i = Index::default();
         i.open_cache(&db).unwrap();
@@ -590,6 +607,73 @@ mod tests {
             }
         }
         (i, root, db)
+    }
+    /// A change a query sees ends the cursors of the pages before it
+    /// (MCR-332 review 18324, 2).
+    #[test]
+    fn an_append_ends_the_cursor() {
+        let (mut i, root, _) = fixture();
+        let transcript = root.join("home/.claude/projects/demo/b.jsonl");
+        let more = |text: &str| {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new().append(true).open(&transcript).unwrap();
+            writeln!(f, "{}", json!({"type":"user","timestamp":"2026-01-01T00:03:00Z","sessionId":"b","cwd":"/work/other","message":{"content":text}})).unwrap();
+        };
+        let page = |i: &mut Index, cursor: Option<&str>| {
+            let mut args = json!({"limit":1});
+            if let Some(c) = cursor {
+                args["cursor"] = json!(c);
+            }
+            query(i, &grant(), "find_sessions", args)
+        };
+        more("first");
+        i.scan(&root.join("home"), None);
+        let first = page(&mut i, None).unwrap();
+        let cursor = first["data"]["nextCursor"].as_str().unwrap().to_string();
+        // Nothing changed: the cursor still holds
+        i.scan(&root.join("home"), None);
+        assert!(page(&mut i, Some(&cursor)).is_ok());
+        let before = i.summary_of("claude", "b").unwrap().event_count;
+        more("second");
+        i.scan(&root.join("home"), None);
+        assert_eq!(i.summary_of("claude", "b").unwrap().event_count, before + 1, "the append is shown");
+        let refused = page(&mut i, Some(&cursor)).unwrap_err();
+        assert!(refused.contains("Cursor expired"), "{refused}");
+        // Windows does not remove a database file that is still open
+        drop(i);
+        fs::remove_dir_all(root).unwrap();
+    }
+    /// A transcript replaced while SQLite refuses its save: the old history
+    /// may be paged until then, but once the save replaces it, a cursor over
+    /// the old history no longer holds (MCR-332 review 18435, 2).
+    #[test]
+    fn a_replaced_history_ends_the_cursor_after_a_failed_save() {
+        let (mut i, root, db) = fixture();
+        let home = root.join("home");
+        let transcript = home.join(".claude/projects/demo/b.jsonl");
+        let mut other = crate::session_db::Database::open(&db, false, false).unwrap();
+        other.batch("CREATE TRIGGER no_insert BEFORE INSERT ON files BEGIN SELECT RAISE(ABORT,'rejected'); END;
+            CREATE TRIGGER no_update BEFORE UPDATE ON files BEGIN SELECT RAISE(ABORT,'rejected'); END;").unwrap();
+        let rows = [
+            json!({"type":"user","timestamp":"2026-01-01T00:05:00Z","sessionId":"b","cwd":"/work/other","message":{"content":"replaced one"}}),
+            json!({"type":"user","timestamp":"2026-01-01T00:05:01Z","sessionId":"b","cwd":"/work/other","message":{"content":"replaced two"}}),
+        ];
+        let replacement = transcript.with_extension("new");
+        fs::write(&replacement, rows.iter().map(|v| format!("{v}\n")).collect::<String>()).unwrap();
+        fs::rename(&replacement, &transcript).unwrap();
+        let refused = i.scan(&home, None);
+        assert!(refused.errors.iter().any(|e| e.contains("rejected")), "{:?}", refused.errors);
+        let page = query(&mut i, &grant(), "get_session", json!({"session":"claude:b","limit":1})).unwrap();
+        let cursor = page["data"]["nextCursor"].as_str().unwrap().to_string();
+        other.batch("DROP TRIGGER no_insert; DROP TRIGGER no_update;").unwrap();
+        drop(other);
+        let saved = i.scan(&home, None);
+        assert!(saved.errors.is_empty(), "{:?}", saved.errors);
+        let refused = query(&mut i, &grant(), "get_session", json!({"session":"claude:b","limit":1,"cursor":cursor})).unwrap_err();
+        assert!(refused.contains("Cursor expired"), "{refused}");
+        // Windows does not remove a database file that is still open
+        drop(i);
+        fs::remove_dir_all(root).unwrap();
     }
     fn call(id: &str, at: &str) -> Value {
         json!({"type":"response_item","timestamp":at,"payload":{"type":"function_call","call_id":id,"name":"exec_command","arguments":"{\"cmd\":\"cargo test\"}"}})
@@ -625,6 +709,25 @@ mod tests {
             json!(["exec_command"])
         );
         assert_eq!(v["data"]["sample"]["recordedLifetimeTokens"], 120);
+        drop(i);
+        fs::remove_dir_all(root).unwrap();
+    }
+    /// MCR-287: a Qwen Code conversation is found and analyzed as its own
+    /// provider, with the same figures as the other agents'
+    #[test]
+    fn qwen_sessions_are_found_and_analyzed_as_their_own_provider() {
+        let (mut i, root, _) = fixture();
+        let v = query(&mut i, &grant(), "find_sessions", json!({"cohort":{"provider":"qwen"}})).unwrap();
+        let sessions = v["data"]["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert!(sessions[0]["session"].as_str().unwrap().starts_with("qwen:"));
+        assert_eq!(sessions[0]["role"], "human");
+        assert_eq!(sessions[0]["lifetimeUsage"]["input"], 100);
+        assert_eq!(sessions[0]["lifetimeUsage"]["cached"], 40);
+        let t = query(&mut i, &grant(), "analyze_tools", json!({"cohort":{"provider":"qwen"}})).unwrap();
+        assert_eq!(t["data"]["tools"]["skill"]["calls"], 1);
+        assert_eq!(t["data"]["tools"]["skill"]["matchedResults"], 1);
+        assert_eq!(t["data"]["sample"]["recordedLifetimeTokens"], 120);
         drop(i);
         fs::remove_dir_all(root).unwrap();
     }
@@ -761,7 +864,7 @@ mod tests {
         drop(database);
         let mut i = Index::default();
         i.open_cache(&db).unwrap();
-        assert_eq!(i.analysis_coverage()["legacyParserFiles"], 2);
+        assert_eq!(i.analysis_coverage()["legacyParserFiles"], 3);
         assert!(i.scan(&root.join("home"), None).bytes_read > 0);
         assert_eq!(i.analysis_coverage()["legacyParserFiles"], 0);
         assert!(query(

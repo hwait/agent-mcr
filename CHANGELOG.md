@@ -1,5 +1,101 @@
 # Changelog
 
+## Unreleased
+
+### OpenCode
+
+- Settings has a Local model server tab: an OpenAI-compatible address (Ollama, LM Studio, llama.cpp, vLLM, on this Mac or another), its model ids and a default model, and the agents it is given to. New OpenCode sessions get it as the provider `mcr-local` when OpenCode is switched on there. No key is used or stored, and your own OpenCode configuration is not changed.
+- OpenCode sessions now get the `mcr` tools (and the memory tools while memory is on) as MCP servers. The `agent-mcr --harness-tool` shell form remains the fallback.
+- The Usage pane works for OpenCode sessions, and History lists them. OpenCode keeps no transcript; Agent MCR reads its session database (`~/.local/share/opencode/opencode.db`) read-only, with the same session access as the transcripts. It shows token counts (input, from cache, output, reasoning), context size, compactions and tools. It shows no cost, because OpenCode records none, and no context limit or cache state, because OpenCode records neither.
+- If you turned on session access before this version, your grant now also covers OpenCode's session database. You are not asked again. To turn it off, use Settings → Session access, which also deletes the index.
+- A new OpenCode session tells Agent MCR which conversation it started through a small plugin. Agent MCR writes the plugin to its own config folder and passes it in the config the session starts with; your own OpenCode configuration is not changed. The plugin reports only the conversation's id, and only for a conversation that began after the session was launched. A session started before this version shows its usage once it is restarted.
+
+### Security
+
+- On macOS and Linux, hooks registered in Git configuration (`hook.<name>.command` with `hook.<name>.event`, new in Git 2.54) no longer run when the harness creates or removes a session's worktree (MCR-204). On Windows the harness turns off the ones it finds, but one registered at the very moment of a step can still run (MCR-191). Before, such a hook in a repository's shared `.git/config`, a file it includes, `config.worktree`, or your global or system Git config ran as you, outside any agent sandbox, each time the harness added a worktree or checked it out. Any agent that could write the repository's config could place one there. The harness now turns off every such hook it finds, and on macOS and Linux every step that changes a branch or the index runs a Git that can start no other program. A hook registered in the moment between the two cannot start either: a step that changes a branch then fails, and the worktree is not created. The harness now creates a new session branch itself before it adds the worktree. If the worktree then cannot be made, the branch is kept, because another checkout may already use it, and the error names it: a retry with the same name checks it out, and `git branch -d <name>` deletes it. A branch name that is a symbolic ref is refused; if it becomes one during the creation, the worktree Git made is kept and the error says where it is, that a retry with that name is refused, and that you can use another branch or settle the name first. A worktree the harness cannot take back is named in the error; the error says how to remove it only when the checkout is still the one the harness made and holds nothing, and otherwise leaves it to you to look at what it holds. Creating a new session branch now needs Git 2.52 or later; with an older Git, create the branch yourself and ask for it as an existing branch.
+
+### Security: xcrun's cache (MCR-243)
+
+- On macOS each Codex session gets a temporary folder of its own as `TMPDIR` (`/var/folders/…/C/amcr/<session id>/`, in your per-user cache folder, private to you). Your per-user temporary folder holds xcrun's cache, which decides what `/usr/bin/git`, `clang`, `make` and the other developer-tool commands run for you and every session. With the default Codex profiles a session whose `TMPDIR` is its own folder can no longer write that shared folder, or another session's folder. Agent MCR sets `TMPDIR` again right before Codex starts, so a `TMPDIR` set in your shell's startup files does not replace it; if a startup file makes `TMPDIR` read-only, the session does not start. Limits: a writable folder you add to a Codex profile that covers the cache folder or a folder above it lets that session write there; a Codex session started before this version keeps the shared folder until you restart it; a tool that asks macOS for its own temporary folder, not `TMPDIR`, can be refused its writes inside the sandbox.
+- These folders are never removed automatically, also when a session ends or does not start: they stay until you remove them. They are in `$(getconf DARWIN_USER_CACHE_DIR)amcr/`, one per session id. Before removing one, check that no running Agent MCR (including a separate demo run) still has that session and that no process uses the folder (`lsof +D <folder>`). macOS does not clean this folder routinely; a safe boot clears it. Automatic cleanup is a separate issue (MCR-343).
+- Agent MCR's own Git runner no longer goes through xcrun: it takes `usr/bin/git` of the developer folder `xcode-select -p` names, and runs it only when, as it checks, root alone can change it and every folder above it (no group or other write, no ACL; `/Applications` may be writable by the `admin` group, as macOS makes it). It trusts your installed developer tools: root, and an admin outside a sandbox, can still change them afterwards. Otherwise the Git operation fails with the reason. An Xcode you unpacked yourself is owned by you and is refused: select the Command Line Tools or reinstall Xcode from the App Store.
+- Not changed: anything unsandboxed can still rewrite xcrun's cache. Your own Terminal and every session's commands still trust it; only Agent MCR's own Git runner no longer does.
+
+### Plan first
+
+- A Claude Code session you start by hand now starts in plan mode: it looks around and shows you its plan before it changes anything. The New agent dialog has **Start in plan mode**, on by default; turn it off to start as before. A folder's **+** menu follows the default.
+- The built-in `lead@claude-opus` profile (version 3) starts in plan mode too: a lead plans its track, and starts its executors once you approved the plan. Its implementers start as before, in auto under an auto-mode root.
+- The plan reaches the Board: when a session presents its plan, Reports shows it under **Plan** (a long one with **Show whole plan**), the session is marked as waiting for you, and you get a notification when it starts to wait (a second plan presented while it already waits sends none). You answer the plan in the session's terminal, as before. The session's next plan replaces it; an approved one says so, with the text as the session first presented it.
+- A plan's text is kept in memory only, never in the state file, and is shown to you alone: after a restart of the harness service the Plan row sends you to the terminal, and `reports_list` gives other sessions the row without the text.
+- The state file's layout number is 3. A downgrade to an earlier build keeps a copy of the file aside before it writes its own.
+- While a plan waits for your answer, no task or notice is typed into the session, and a supervisor cannot assign, type or interrupt there.
+- Under an auto-mode root, a session that plans first and would otherwise have started in auto there is trusted and allowed as any other session there. Which mode it works in after the plan is your choice in Claude Code's plan dialog.
+- A lead started below a session whose tool list leaves out `ExitPlanMode` does not start in plan mode, since it could not present a plan there; the result of `executor_create` says so. A profile of your own with `start = "plan"` needs that tool.
+- A restart puts a session back into plan mode if the mode it last reported was plan, or if it started in plan mode and has reported no mode since. The Supervisor never starts in plan mode, at a restart either. A profile of your own whose mode is plan starts in plan at every start, as before.
+- Codex, Qwen Code and the other agents start as before: plan first is Claude Code's only.
+- A plan that looks as if it held a credential is not shown under Reports and never leaves the session; read it in the terminal.
+
+### Antigravity
+
+- When `agy` is not installed, starting an Antigravity session no longer ends in "command not found". Agent MCR shows the install panel instead: `brew install --cask antigravity-cli`, which Install for me runs in a terminal you watch, Google's installer to copy, and a link to Google's install guide. An `agy` installed in `~/.local/bin` that your PATH misses gets the PATH line to add. On Windows the installer is offered to copy only.
+- Antigravity sessions start in `agy`'s `auto` mode, which is also `agy`'s own default: file edits and the commands `agy` judges safe run without asking, and other commands still ask. Before, they started in `accept-edits`, which asked before every shell command.
+
+### Qwen Code
+
+- Qwen Code is a third agent in Live, beside Claude Code and Codex, and it is on by default. A folder's **+** menu starts it, an earlier Qwen Code conversation of the folder can be resumed there, and a session can be restarted.
+- A Qwen Code session reports its state through Qwen Code's own hooks (working, idle, waiting for you), takes tasks, and reaches the other sessions through the `mcr` tools. Agent MCR passes the hooks and the tools for each launch and writes nothing into your Qwen Code settings.
+- It starts with `--approval-mode auto-edit`: file edits pass, shell commands ask you. Auto-mode roots do not apply to it.
+- The welcome card looks for `qwen` too. When it is missing, the card offers `brew install qwen-code` or `npm install -g @qwen-code/qwen-code@latest` (Node.js 22 or newer).
+- The Usage pane of a Qwen Code session shows what it spends and what fills its context, read from its transcript like the other agents': tokens (cached input and reasoning counted as parts of input and output, never added again), the context window Qwen Code records, tool calls and the bytes each tool returned, and skills invoked.
+- When Qwen Code compresses a conversation (by `/compress` or by itself near the window's end), the compaction is counted and the context figures show the size it left, estimated when Qwen Code's own count is an estimate. The index version stays 8: Qwen Code chats are indexed for the first time by this change, and Claude Code's and Codex's parsing is unchanged, so no stored history is read again.
+- A Qwen Code session's subagents are listed in `session_status`, `overview` and `whoami`, read from a bounded tail of the session's own chat: each run by its id, with its name and kind. Qwen Code writes no end record to the chat, so a subagent is listed as active while its last line is less than 90 seconds old, then quiet with its last activity, never as finished; it leaves the list when its last line is older than the lookup's window (an hour). One whose lines all lie before the read tail is not listed. No subagent text is read.
+- A Qwen Code session's token totals include its subagents' work, read from the telemetry records Qwen Code writes for them (cached input and reasoning are parts of the totals there too, never added again). The context figures stay the main conversation's own.
+- Session access that is already on now covers Qwen Code conversations too: the same grant, no new question. Turn it off in Settings → Session access, which also deletes the index.
+- `whoami`, `session_status` and `overview` carry context figures for a Qwen Code session: tokens, window, turns and rounds, with the cache lifetime assumed (one hour, as Codex's) because Qwen Code records none. `inputEquivalent` is null for it: no list-price study of its models has been made.
+- Qwen Code conversations appear in Past (the Journal) with their titles, token figures and tool activity, and earlier Qwen Code conversations in the Live list show the title of the first prompt. The Session access dialog names Qwen Code beside Claude Code and Codex.
+- A Qwen Code session's Documents tab shows what Qwen Code reads and writes: `QWEN.md` (in your home folder and in the project), the project's `.qwen/QWEN.local.md`, its skills, and its project memory under `~/.qwen/projects/<folder>/memory`, attributed to the project its chats name. A memory whose project cannot be told is shown nowhere. Settings, sign-in and history files are never read.
+- A cockpit click places a line in a Qwen Code session's input box only when the box is proved empty from the screen (the frame at the bottom, the prompt alone or its placeholder). The session survey line on screen, or a suggestion Qwen Code draws in the box, prevents it; so do dialogs, menus and anything the harness cannot prove. A hold for your unsent line still ends at Enter or Ctrl+C.
+- Known limit: a task or a message notice typed at the very start of a restarted Qwen Code session can be lost, because Qwen Code reports its start before it reads keys (MCR-303, to be fixed later). The session then gets the same "not taken" mark as for Claude Code once the wait time in Settings → Harnesses has passed: look at its terminal and send it again.
+- A Qwen Code subagent's hooks no longer change the session's own state: a background subagent that finishes while Qwen Code asks you something no longer clears the "waiting for you" mark.
+- Qwen Code usage and history: subagent tokens are counted when the provider gives no response id; a tool call is counted once when a record is read again; notifications are no longer shown as your prompt or used as a title; only `~/.qwen/projects/<folder>/chats/<id>.jsonl` files are read as conversations; and `.qwen/QWEN.local.md` is shown in Documents only as that file.
+- Qwen Code: a subagent's permission dialog now marks the session as waiting for you, so a supervisor cannot assign a task, type into the terminal or interrupt it, and no queued task or message notice is typed into it, until the subagent goes on. The session then returns to what it was doing, and what waited goes in. Agent MCR also passes Qwen Code's `SubagentStop` and `PostToolUseFailure` hooks, so a subagent that ends after you denied its dialog, or whose tool fails, ends the wait (MCR-310). In Claude Code, the session's next turn ends the wait, as before this version. Known limit: Qwen Code sends no `SubagentStop` for a subagent that is cancelled, so after a denied dialog such a subagent holds tasks and notices until Qwen Code is restarted.
+- Qwen Code: only `~/.qwen/projects/<folder>/chats/<id>.jsonl` files are offered to resume.
+- Qwen Code: a subagent's permission dialog no longer discards or clears a line you began in the session's input box.
+- Qwen Code: a subagent's open permission dialog still marks the session after the harness service restarts. The state file's layout number is now 2. If you go back to 0.2.3, it keeps the file aside once, as for any later layout, and when it writes the file again it leaves out the "not taken" marks, their wait time setting and the subagent dialogs; your sessions and their history are kept.
+- Qwen Code: a task or a notice that goes unanswered gets the same "not taken" mark as for Claude Code (MCR-301).
+- Not yet: Qwen Code as Supervisor. In the shared journal package (changed in its own repository first): a Qwen option in Past's provider filter and the assumed-cache display.
+- If you chose your harnesses in Settings → Harnesses before this version, your choice is kept: turn Qwen Code on there.
+
+## Agent MCR 0.2.3 (2026-12-04)
+
+### Signed and notarized (macOS)
+
+- The macOS app and its disk image are signed with an Apple Developer ID and notarized by Apple, and both carry their notarization ticket. macOS opens Agent MCR after its usual question about an app downloaded from the internet, also on a Mac that is offline; the **Open Anyway** step of the earlier previews is gone, and the cask no longer prints its Gatekeeper note.
+- After the upgrade from an earlier preview to 0.2.3, macOS may ask once more whether Agent MCR may use each stored sign-in it reads (memory and Slack, if you connected them). The earlier previews asked this after every upgrade.
+- The release workflow signs in the job that publishes, after the owner's approval; the job that builds the app has no certificate. The disk image is now made from the signed app, so it has no volume icon. `SHA256SUMS` is attested beside the two files.
+- The Windows installer is still not code-signed.
+
+### Starting a session without its agent
+
+- When Claude Code or Codex is not installed, starting a session no longer ends in a pane that dies with `command not found`. The app checks for the agent before a start; a session that exits at once because its agent is missing shows the same install panel in its pane.
+- The install panel shows the agent's official install line. **Install for me** runs it in a visible terminal pane, only after a click; when it succeeds, the panel checks again and offers **Start here**. **Copy commands**, the install guide and **Check again** are there too. Installers that edit your shell profile are offered for copying only.
+- When the agent is installed in a known place that your PATH misses, the panel shows the line to add to your shell profile. It never writes it.
+- On Windows, the check for an agent now works, through PATH and PATHEXT.
+
+### Live
+
+- After **Restart now**, every pane, the selection and the Back/Forward history follow the sessions that were resumed; before, they stayed on the sessions that had ended.
+- A resumed conversation no longer appears a second time as an "Earlier" row under its folder.
+
+### Agents working together
+
+- An agent that asks a peer can wait for the answer in the same call: `ask` takes `wait` and `timeout_seconds`, and `listen` takes `reply_to`. Only a reply from the peer that was asked, to that question, ends the wait; a timeout leaves the question open.
+- A delivering lead on Claude Code is no longer pre-approved for the explicit ways of pushing a tag (MCR-254). Its pre-approved `git push origin <branch>` also matched `git push origin v0.2.4`, and a pushed `v*` tag starts the release workflow. Each launch now denies these forms in the command text: a name that starts with `v` and a digit (as `v0.2.4`, `'v0.2.4'`, `"v0.2.4"`, `some-tag:v0.2.5`), `tags/v...`, `refs/tags/...`, `tag <name>`, `--tags` and `--follow-tags`. Sessions started from an earlier pinned profile get them too. Ordinary branch pushes stay pre-approved, `validator-fix` included. A branch named like `v2-redesign` or `tags/v2-notes` is pushed as `HEAD:refs/heads/<branch>`. The lead's role guide says a version tag is the owner's, like a release, on Claude Code and Codex alike. What this does not cover: git can still push tags through its own config (`push.followTags`, a `remote.<name>.push` refspec) when the command names only a branch. `git -C`, `git -c`, aliases and scripts are not pre-approved, so they prompt, or go to the auto-mode classifier under an auto-mode root. On Windows the launch leaves out the rules for double-quoted names, because cmd.exe cannot pass a `"`. Claude Code was seen to match deny rules against the parsed arguments as well, so the plain rule probably still catches a quoted name there, but native Windows enforcement is not verified. GitHub cannot tell an agent's push from the owner's, since agents use the owner's credentials (MCR-254 comment 18061), and the `release` environment gates publishing only after the run has started. A ruleset on `v*` tags is the owner's step (MCR-195).
+
+### Fixes
+
+- The in-app Keychain text says that macOS may ask again after an update, once for each Keychain item Agent MCR reads.
+
 ## Agent MCR 0.2.2 (2026-12-01)
 
 ### Windows installer (preview)

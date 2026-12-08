@@ -1,18 +1,18 @@
 import { useEffect, useRef, useState } from 'react';
 import { Flame } from 'lucide-react';
-import { cacheState, compact, contextWindow, sessionApi, sessionKey, type Session } from '../utils/sessions';
+import { cacheState, compact, contextWindow, isIndexedAgent, sessionApi, sessionKey, type Session } from '../utils/sessions';
 import { runningFor, type Hosted } from '../utils/harness';
 import { estimatedCost } from '../utils/sessionCost';
 import { keepSame } from '@lambda-house/ui';
 
-/** The index keys of the listed Claude and Codex conversations, running or ended, in one order */
+/** The index keys of the listed conversations of indexed agents (`INDEXED_AGENTS`), running or ended, in one order */
 export function hostedKeys(hosted: Hosted[]): string[] {
   const keys = new Set<string>();
   for (const h of hosted) {
     const provider = h.harness?.profile || h.meta.profile;
     const id = h.harness?.agentSession;
     // Ended rows too: they stay in the list with their figures until they are removed
-    if (id && (provider === 'claude' || provider === 'codex')) keys.add(`${provider}:${id}`);
+    if (id && isIndexedAgent(provider)) keys.add(`${provider}:${id}`);
   }
   return [...keys].sort();
 }
@@ -70,7 +70,7 @@ const STALE_MS = 5 * 60_000;
 /** The indexed conversation of a hosted session, when the Sessions index has it. */
 export function indexedSession(hosted: Hosted, data: Record<string, Session>): Session | undefined {
   const provider = hosted.harness?.profile || hosted.meta.profile;
-  if (provider !== 'claude' && provider !== 'codex') return undefined;
+  if (!isIndexedAgent(provider)) return undefined;
   return data[`${provider}:${hosted.harness?.agentSession || ''}`];
 }
 
@@ -123,7 +123,12 @@ export default function SessionMetrics({ hosted, data }: { hosted: Hosted; data:
   return s ? <SessionFigures session={s} cache={!hosted.exit}/> : null;
 }
 
-/** The figures of one indexed conversation; `cache` is false for one that has ended. */
+/**
+ * The figures of one indexed conversation; `cache` is false for one that has ended.
+ * The context is one bar, filled to its share of the limit, with the token count
+ * in its middle and no other number: the share and the limit are in the tooltip.
+ * Cache, compactions and cost stand in a line under it.
+ */
 export function SessionFigures({ session: s, cache: withCache = true }: { session: Session; cache?: boolean }) {
   const c = s.context;
   const known = !!c && c.now > 0;
@@ -132,17 +137,16 @@ export function SessionFigures({ session: s, cache: withCache = true }: { sessio
   const cost = estimatedCost(s);
   const now = Date.now();
   const cache = withCache ? cacheState(s, now) : null;
+  const shownCache = !!cache && (cache.warm || !cache.assumed);
   if (!known && cost === null && !c?.compactions && !cache) return null;
   return <span className="hs-metrics" aria-label="Session metrics" title={metricsTooltip(s, cost, now)}>
-    {known && <span className={`hs-metric-context${pct !== null && pct >= 80 ? ' high' : ''}`}>
-      {pct !== null && <span className="hs-metric-bar" aria-hidden="true"><i style={{ width: `${Math.min(100, pct)}%` }}/></span>}
-      {pct !== null && <b>{limit?.assumed ? '~' : ''}{pct}%</b>}
-      {compact(c.now)}
+    {known && <span className={`hs-ctx${pct !== null && pct >= 80 ? ' high' : ''}`} style={{ ['--used' as string]: `${Math.min(100, pct ?? 0)}%` }}>{compact(c.now)}</span>}
+    {(shownCache || !!c?.compactions || cost !== null) && <span className="hs-figures">
+      {cache && (cache.warm
+        ? <span className="hs-metric-cache"><Flame size={10} aria-label={cache.assumed ? 'cache probably warm for' : 'cache warm for'}/>{cache.assumed ? '~' : ''}{runningFor(now, cache.until)}</span>
+        : !cache.assumed && <span className="hs-metric-cache cold">cold</span>)}
+      {!!c?.compactions && <span>↻ {c.compactions}</span>}
+      {cost !== null && <span>${cost.toFixed(2)}</span>}
     </span>}
-    {!!c?.compactions && <span>↻ {c.compactions}</span>}
-    {cache && (cache.warm
-      ? <span className="hs-metric-cache"><Flame size={10} aria-label={cache.assumed ? 'cache probably warm for' : 'cache warm for'}/>{cache.assumed ? '~' : ''}{runningFor(now, cache.until)}</span>
-      : !cache.assumed && <span className="hs-metric-cache cold">cold</span>)}
-    {cost !== null && <span>${cost.toFixed(2)}</span>}
   </span>;
 }

@@ -8,16 +8,29 @@
 //! `info/attributes` after the guards below looked at the configuration
 //! cannot run there (MCR-194).
 //!
-//! `worktree` and `checkout-index` (`UNCONFINED`) need Git's own children and
-//! parallel-checkout workers, and run with the `-c` and `GIT_CONFIG_*` guards
-//! only, which disable the filter drivers the configuration names when the
-//! guard reads it. A driver configured between that read and Git's own can
-//! still run for those operations, which the harness runs only at a
-//! session's start and end (tracked on MCR-191).
+//! So do the steps of a managed worktree that write refs or the index:
+//! `update-ref`, `worktree add` (without `-b` and without a checkout),
+//! `read-tree` and `checkout-index` (one checkout worker). Git 2.54 runs
+//! hooks registered in configuration (`hook.<name>.*`) at ref updates
+//! (`reference-transaction`) and index writes (`post-index-change`), and
+//! `core.hooksPath` does not reach them (MCR-204): alone, Git cannot start
+//! one, and a reference transaction whose hook cannot start is refused.
+//!
+//! `worktree remove` runs `git status` for Git's own dirty and submodule
+//! check, and `worktree add` on a Git older than 2.44 writes the new HEAD
+//! through a child (`runs_alone`). They run with the `-c` and `GIT_CONFIG_*`
+//! guards only, which disable the filter drivers and hooks the
+//! configuration names when the guard reads it. A driver configured between
+//! that read and Git's own can still run for them, at a session's end
+//! (tracked on MCR-191). Git 2.54's `worktree remove` has no hook event of
+//! its own, but its `git status` refreshes the index and, with optional
+//! locks on, writes a stat-changed one and fires `post-index-change`: the
+//! runner sets `GIT_OPTIONAL_LOCKS=0` and starts no Git without it, its
+//! scans included (`capture_git`, reviews 18097 and 18100). Git before 2.54 has no hook in configuration.
 //!
 //! Windows confines nothing: every operation runs as with the guards only,
 //! through Git for Windows' launcher (`git.exe` on PATH), as before. Its
-//! confinement and the race above are MCR-191.
+//! confinement and the race above, for filters and hooks, are MCR-191.
 //!
 //! The system configuration is read as Git reads it (MCR-194: Git for Windows
 //! keeps `core.autocrlf=true` there). Whoever can write it can replace Git
@@ -61,20 +74,105 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Operations that start Git's own children (`worktree add` runs `git branch`
-/// and `update-ref`, `worktree remove` runs `git status`) or checkout workers.
-/// They run without the process limit, with the name-scan guard only.
-const UNCONFINED: [&str; 2] = ["worktree", "checkout-index"];
+/// No optional lock, so no Git of the runner writes the index unasked.
+/// `capture_git` checks the literal setting, not this constant.
+const OPTIONAL_LOCKS: (&str, &str) = ("GIT_OPTIONAL_LOCKS", "0");
 
-/// Linux counts threads against the process limit, and Git treats a failed
-/// worker thread as fatal: preloading starts threads from 1,000 index
-/// entries, index reading by the core count.
-const ONE_THREAD: [&str; 4] = ["-c", "core.preloadIndex=false", "-c", "index.threads=1"];
+/// Settings for a Git that runs alone. Linux counts threads against the
+/// process limit, and Git treats a failed worker thread as fatal: preloading
+/// starts threads from 1,000 index entries, index reading by the core count.
+/// Parallel checkout (`checkout.workers`) starts worker processes.
+const ALONE: [&str; 6] = [
+    "-c",
+    "core.preloadIndex=false",
+    "-c",
+    "index.threads=1",
+    "-c",
+    "checkout.workers=1",
+];
 
-/// Whether the Git of `operation` runs alone: on Unix every operation but
-/// `UNCONFINED`, on Windows none.
-fn runs_alone(operation: &OsStr) -> bool {
-    cfg!(unix) && !UNCONFINED.iter().any(|name| operation == OsStr::new(name))
+/// Whether the Git of `args` runs alone (MCR-204): on Unix every operation
+/// but `worktree remove`, which runs `git status` for Git's own dirty check,
+/// and `worktree add` on a Git older than 2.44, which writes the new HEAD
+/// through a `git update-ref` or `git symbolic-ref` child. From 2.44 an add
+/// without `-b` or a checkout starts no process of its own. Hooks
+/// registered in configuration came with 2.54, and the hooks folder is off
+/// (`core.hooksPath`), so an older Git runs no hook there. On Windows none.
+fn runs_alone(
+    args: &[impl AsRef<OsStr>],
+    git: &Path,
+    deadline: Instant,
+) -> Result<bool, Error> {
+    #[cfg(unix)]
+    {
+        let word = |index: usize| args.get(index).map(|word| word.as_ref());
+        if word(0) != Some(OsStr::new("worktree")) {
+            return Ok(true);
+        }
+        if word(1) == Some(OsStr::new("remove")) {
+            return Ok(false);
+        }
+        if word(1) == Some(OsStr::new("add")) {
+            return Ok(!writes_head_in_a_child(git, deadline)?);
+        }
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (args, git, deadline);
+        Ok(false)
+    }
+}
+
+/// Whether `git` is older than 2.44, asked of `git version` run alone. A
+/// version it cannot read counts as newer: the add then runs alone and fails
+/// if it needs a child, rather than run one.
+#[cfg(unix)]
+fn writes_head_in_a_child(git: &Path, deadline: Instant) -> Result<bool, Error> {
+    Ok(version_of(git, Path::new("/"), deadline)?.is_some_and(|v| v < (2, 44)))
+}
+
+/// Major and minor version of `git`, from `git version` run alone on Unix;
+/// `None` when it fails or cannot be read.
+fn version_of(git: &Path, cwd: &Path, deadline: Instant) -> Result<Option<(u32, u32)>, Error> {
+    let mut version = local_command(git, cwd);
+    version.arg("version");
+    #[cfg(unix)]
+    confine(&mut version);
+    let found = capture_git(version, deadline, 4096)?;
+    Ok(found
+        .status
+        .success()
+        .then(|| parse_version(&String::from_utf8_lossy(&found.stdout)))
+        .flatten())
+}
+
+/// The major and minor version of the Git the runner uses, read from `git
+/// version` in `cwd` (an absolute directory); `None` when it cannot be read.
+/// The number is the upstream release a build names: Apple's and Git for
+/// Windows' builds say which upstream release they are made from
+/// (`2.54.0 (Apple Git-157)`, `2.54.0.windows.1`), and a fix backported to
+/// an older release counts for nothing here.
+pub fn version(cwd: &Path, timeout: Duration) -> Result<Option<(u32, u32)>, Error> {
+    #[cfg(test)]
+    if let Some(text) = tests::VERSION.with(|version| version.borrow().clone()) {
+        return Ok(parse_version(&text));
+    }
+    if !cwd.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "requires an absolute working directory",
+        )
+        .into());
+    }
+    #[cfg(unix)]
+    may_run_alone()?;
+    // One deadline for the call, taken once, as in `run_from` (MCR-243).
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| io::Error::other("the time limit is out of range"))?;
+    let git = git_program(deadline)?;
+    version_of(&git, cwd, deadline)
 }
 
 /// Callers supply a fixed Git subcommand followed by its arguments. Place user
@@ -82,15 +180,18 @@ fn runs_alone(operation: &OsStr) -> bool {
 ///
 /// The guards cover the subcommands used so far: plumbing (`rev-parse`,
 /// `ls-files`, `show-ref`, `merge-base`, `config`, `read-tree`,
-/// `checkout-index`, `symbolic-ref`, `check-ref-format`), `worktree`,
+/// `checkout-index`, `symbolic-ref`, `check-ref-format`, `update-ref`),
+/// `worktree` (`add` without `-b` or a checkout, `remove`, `list`),
 /// `status`, and `diff`, `show` and `log`, which also get `--no-ext-diff` and
 /// `--no-textconv`. Formats must not use the `%G` signature placeholders, which
 /// run the configured gpg program. `blame`, `grep --textconv` and
 /// `cat-file --textconv` are not guarded: they would still run a configured
 /// textconv program. Add a guard here before calling them.
 ///
-/// On Unix every operation but `UNCONFINED` may start no child process: one
-/// that needs a program, or a Git subcommand, fails.
+/// On Unix every operation but those `runs_alone` names may start no child
+/// process: one that needs a program, or a Git subcommand, fails. So does a
+/// `worktree add -b` or one with a checkout: create the branch with
+/// `update-ref` and check out with `read-tree` and `checkout-index`.
 pub fn run(
     cwd: &Path,
     args: &[impl AsRef<OsStr>],
@@ -125,23 +226,37 @@ pub fn run_from(
         )
         .into());
     }
-    let alone = runs_alone(args.first().map_or(OsStr::new(""), |op| op.as_ref()));
     // Even the guard's own config reads run alone.
     #[cfg(unix)]
     may_run_alone()?;
-    let start = Instant::now();
+    // One deadline for the whole call, taken once: the lookup of Git, its
+    // check and every Git start get this instant, never a duration, and
+    // `capture` checks it right before each spawn.
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| io::Error::other("the time limit is out of range"))?;
+    #[cfg(test)]
+    if let Some(hook) = tests::BEFORE_RESOLVE.with(|hook| hook.borrow_mut().take()) {
+        hook()
+    }
     // One Git program for every process of this call: the guard's scans and
     // the operation read the configuration with the same Git.
-    let git = git_program(timeout)?;
+    let git = git_program(deadline)?;
+    let alone = runs_alone(args, &git, deadline)?;
     let mut command = local_command(&git, cwd);
     #[cfg(unix)]
     if alone {
         confine(&mut command);
     }
     if let Some((operation, operands)) = args.split_first() {
-        // Worktree checkout and even status/diff can invoke configured filters.
-        // Inspect only their names, and disable them before running the operation.
+        // Worktree checkout and even status/diff can invoke configured filters,
+        // and ref and index updates hooks registered in configuration
+        // (`hook.<name>.*`, Git 2.54; MCR-204), which `core.hooksPath` does
+        // not reach. Inspect only their names, and disable them before
+        // running the operation. One registered later still cannot start
+        // where Git runs alone.
         let mut filters = BTreeSet::new();
+        let mut hooks = BTreeSet::new();
         for dir in config_from {
             let mut config = local_command(&git, dir);
             config.args([
@@ -149,47 +264,60 @@ pub fn run_from(
                 "--name-only",
                 "--null",
                 "--get-regexp",
-                "^filter\\.",
+                "^(filter|hook)\\.",
             ]);
             #[cfg(unix)]
             confine(&mut config);
-            let found = capture(config, timeout.saturating_sub(start.elapsed()), 64 * 1024)?;
+            #[cfg(test)]
+            if let Some(hook) = tests::BEFORE_SCAN.with(|hook| hook.borrow_mut().take()) {
+                hook(deadline)
+            }
+            let found = capture_git(config, deadline, 64 * 1024)?;
             match found.status.code() {
                 Some(0) => {
                     let names = String::from_utf8(found.stdout).map_err(io::Error::other)?;
-                    filters.extend(
-                        names
-                            .split_terminator('\0')
-                            .filter_map(|key| key.rsplit_once('.').map(|(name, _)| name.to_owned())),
-                    );
+                    // Git names a hook by what lies between `hook.` and the
+                    // last dot, empty for `hook.command`: `hook.enabled`
+                    // then disables it.
+                    for key in names.split_terminator('\0') {
+                        if let Some((name, _)) = key.rsplit_once('.') {
+                            if key.starts_with("hook.") {
+                                hooks.insert(name.to_owned());
+                            } else {
+                                filters.insert(name.to_owned());
+                            }
+                        }
+                    }
                 }
                 Some(1) if found.stderr.is_empty() => {}
                 _ => return Err(io::Error::other("cannot inspect Git filter configuration").into()),
             }
         }
-        if !filters.is_empty() {
-            // Keep keys and values separate. Git's -c syntax splits on
-            // the first '=' even when it belongs to a filter driver name.
-            let mut index = 0;
-            for filter in filters {
-                for (setting, value) in [
-                    ("clean", ""),
-                    ("smudge", ""),
-                    ("process", ""),
-                    ("required", "false"),
-                ] {
-                    command.env(
-                        format!("GIT_CONFIG_KEY_{index}"),
-                        format!("{filter}.{setting}"),
-                    );
-                    command.env(format!("GIT_CONFIG_VALUE_{index}"), value);
-                    index += 1;
-                }
+        // Keep keys and values separate. Git's -c syntax splits on the first
+        // '=' even when it belongs to a filter driver or hook name.
+        let mut settings = Vec::new();
+        for filter in &filters {
+            for (setting, value) in [
+                ("clean", ""),
+                ("smudge", ""),
+                ("process", ""),
+                ("required", "false"),
+            ] {
+                settings.push((format!("{filter}.{setting}"), value));
             }
-            command.env("GIT_CONFIG_COUNT", index.to_string());
+        }
+        for hook in &hooks {
+            settings.push((format!("{hook}.enabled"), "false"));
+        }
+        if !settings.is_empty() {
+            for (index, (key, value)) in settings.iter().enumerate() {
+                command.env(format!("GIT_CONFIG_KEY_{index}"), key);
+                command.env(format!("GIT_CONFIG_VALUE_{index}"), value);
+            }
+            command.env("GIT_CONFIG_COUNT", settings.len().to_string());
         }
         if alone {
-            command.args(ONE_THREAD);
+            command.args(ALONE);
         }
         command.arg(operation);
         let operation = operation.as_ref();
@@ -206,15 +334,30 @@ pub fn run_from(
         }
         command.args(operands);
     }
-    let remaining = timeout.saturating_sub(start.elapsed());
-    if remaining.is_zero() {
-        return Err(timed_out().into());
-    }
     #[cfg(test)]
     if let Some(mut hook) = tests::BEFORE_RUN.with(|hook| hook.borrow_mut().take()) {
         hook()
     }
-    capture(command, remaining, max_output)
+    capture_git(command, deadline, max_output)
+}
+
+/// Starts a Git of the runner (`local_command`): the one place every Git
+/// process starts, its scans and version reads included. It refuses one
+/// whose optional locks are not off (review 18100): an unconfined Git
+/// (`worktree remove`, every Git on Windows) must not write the index
+/// unasked, as an unforced remove's `git status` would and so fire
+/// `post-index-change` for a hook registered after the scan (MCR-204).
+/// Checked against the literal setting, not the one `local_command` uses.
+/// It takes the caller's deadline, the one its call took once (MCR-243),
+/// and `capture` checks it right before the spawn.
+fn capture_git(command: Command, deadline: Instant, max_output: usize) -> Result<Output, Error> {
+    if !command
+        .get_envs()
+        .any(|(key, value)| key == "GIT_OPTIONAL_LOCKS" && value == Some(OsStr::new("0")))
+    {
+        return Err(io::Error::other("refuses to run Git with optional locks on").into());
+    }
+    capture(command, deadline, max_output)
 }
 
 /// Refuses credentials the process limit may not bind. Unix exempts user id
@@ -298,7 +441,7 @@ fn confine(command: &mut Command) {
 
 /// The Git program the runner starts.
 #[cfg(not(target_os = "macos"))]
-fn git_program(_timeout: Duration) -> io::Result<PathBuf> {
+fn git_program(_deadline: Instant) -> io::Result<PathBuf> {
     Ok(if cfg!(unix) && Path::new("/usr/bin/git").is_file() {
         "/usr/bin/git"
     } else if cfg!(windows) {
@@ -309,61 +452,389 @@ fn git_program(_timeout: Duration) -> io::Result<PathBuf> {
     .into())
 }
 
-/// Apple's `/usr/bin/git`, the stub of the developer tools.
+/// Apple's `xcode-select`, which prints the selected developer folder.
 #[cfg(target_os = "macos")]
-const STUB: &str = "/usr/bin/git";
+const XCODE_SELECT: &str = "/usr/bin/xcode-select";
 
-/// The Git program the runner starts. On macOS `/usr/bin/git` is a stub that
-/// finds the real Git through xcrun, and with Xcode selected and git missing
-/// from xcrun's per-user cache it starts `xcodebuild` to look it up: a start
-/// the process limit refuses, so a confined stub exits 71 (MCR-194 c17662).
-/// The cache can go cold at any time (first use, an Xcode update,
-/// `xcode-select`, a cleared temporary folder, `xcrun_nocache`), so every
-/// call looks the real Git up again, unconfined, through `/usr/bin/xcrun
-/// --find git`, and starts it directly for every process of the call. That
-/// costs about 6 ms with a warm cache and, when cold, the stub's own lookup
-/// (about 1.6 s), which the stub would otherwise repeat for the scan and the
-/// operation. The lookup is a fixed system program run in `/`, with the
-/// runner's cleaned environment and the call's deadline; it reads no
-/// repository and no Git configuration. A Git that cannot be found refuses
-/// the call with a fixed message: nothing runs, alone or not.
+/// The Git program the runner starts on macOS: `usr/bin/git` of the
+/// developer folder `xcode-select -p` prints (Xcode's or the Command Line
+/// Tools'), after `trusted_git` checked it. Never `/usr/bin/git` or xcrun.
+///
+/// `/usr/bin/git` is a stub that finds the real Git through xcrun, and with
+/// Xcode selected and git missing from xcrun's per-user cache it starts
+/// `xcodebuild`, a start the process limit refuses (MCR-194 c17662). xcrun
+/// also takes that cache, `$(getconf DARWIN_USER_TEMP_DIR)xcrun_db`, at face
+/// value: an entry written there chooses the program the stub and `xcrun
+/// --find git` run (MCR-243, where a sandboxed Codex session could write
+/// it). `xcrun --no-cache` reads no cache, but then runs `xcodebuild -find`
+/// on every call, 3.5 to 4.9 s with Xcode selected (measured 5 Dec 2026), so
+/// the runner asks `xcode-select -p` instead (about 20 ms): it reads the
+/// root-owned `/var/db/xcode_select_link`, `DEVELOPER_DIR` or the default
+/// locations, and no per-user cache. Git lives in the developer folder's
+/// `usr/bin` with Xcode and with the Command Line Tools alike.
+///
+/// The lookup is a fixed system program run in `/`, with the runner's
+/// cleaned environment; it reads no repository and no Git configuration.
+/// The lookup and the check use the call's deadline, which the caller took
+/// once; with none left nothing starts, the lookup included. No developer
+/// folder, or a Git that fails the check, refuses the call with the
+/// reason: nothing runs, alone or not, and no
+/// other Git is tried (a Git from PATH, such as Homebrew's, is the user's to
+/// replace). On a Mac without developer tools the runner has no Git, as
+/// before: `xcode-select --install` gives it one.
 #[cfg(target_os = "macos")]
-fn git_program(timeout: Duration) -> io::Result<PathBuf> {
-    use std::os::unix::process::CommandExt;
-    if !Path::new(STUB).is_file() {
-        return Ok("git".into());
+fn git_program(deadline: Instant) -> io::Result<PathBuf> {
+    if Instant::now() >= deadline {
+        return Err(timed_out());
     }
-    let cannot = || {
-        io::Error::other("cannot find the Git of the developer tools (xcrun --find git failed)")
+    #[cfg(test)]
+    let selected = tests::SELECTED.with(|selected| selected.borrow_mut().take());
+    #[cfg(not(test))]
+    let selected = None;
+    let developer = match selected {
+        Some(developer) => developer,
+        None => selected_developer(deadline)?,
     };
-    let mut find = Command::new("/usr/bin/xcrun");
-    strip_git_env(&mut find);
+    #[cfg(test)]
+    let stall = tests::STALL.with(|stall| stall.borrow_mut().take());
+    // The check reads the developer tools' volume, which can stall: the
+    // call waits for it only until its deadline.
+    in_time(deadline, &CHECKS, move || {
+        #[cfg(test)]
+        if let Some(stall) = stall {
+            stall()
+        }
+        trusted_git(&developer, &Host)
+    })?
+    .map_err(|why| io::Error::other(format!("refuses the developer tools' Git: {why}")))
+}
+
+/// The developer folder `xcode-select -p` prints, asked before `deadline`.
+#[cfg(target_os = "macos")]
+fn selected_developer(deadline: Instant) -> io::Result<PathBuf> {
+    use std::os::unix::process::CommandExt;
+    let none = || {
+        io::Error::other(
+            "cannot find the developer tools' Git: no developer folder is selected (xcode-select -p failed)",
+        )
+    };
+    let mut ask = Command::new(XCODE_SELECT);
+    strip_git_env(&mut ask);
     #[cfg(test)]
     tests::TEST_ENV.with(|vars| {
         for (name, value) in vars.borrow().iter() {
-            find.env(name, value);
+            ask.env(name, value);
         }
     });
-    find.args(["--find", "git"]).current_dir("/").process_group(0);
-    let found = match capture(find, timeout, 4096) {
+    ask.arg("-p").current_dir("/").process_group(0);
+    let found = match capture(ask, deadline, 4096) {
         Ok(found) => found,
         Err(Error::Other(error)) if error.kind() == io::ErrorKind::TimedOut => {
             return Err(timed_out())
         }
-        Err(_) => return Err(cannot()),
+        Err(_) => return Err(none()),
     };
-    let path = String::from_utf8(found.stdout).map_err(|_| cannot())?;
-    let path = Path::new(path.strip_suffix('\n').ok_or_else(cannot)?);
+    let text = String::from_utf8(found.stdout).map_err(|_| none())?;
+    let developer = Path::new(text.strip_suffix('\n').ok_or_else(none)?);
     if !found.status.success()
-        || path.as_os_str().is_empty()
-        || path.to_string_lossy().contains('\n')
-        || !path.is_absolute()
-        || path == Path::new(STUB)
-        || !path.is_file()
+        || developer.as_os_str().is_empty()
+        || developer.to_string_lossy().contains('\n')
+        || !developer.is_absolute()
     {
-        return Err(cannot());
+        return Err(none());
     }
-    Ok(path.to_path_buf())
+    Ok(developer.to_path_buf())
+}
+
+/// How many identity checks may be outstanding in this process, finished
+/// or not: a check left behind on a stalled volume keeps its place until
+/// its work and its one send end, which is before the OS thread's teardown.
+#[cfg(target_os = "macos")]
+static CHECKS: Places = Places::new(8);
+
+/// A count of places, taken without waiting.
+#[cfg(target_os = "macos")]
+struct Places {
+    taken: std::sync::atomic::AtomicUsize,
+    limit: usize,
+}
+
+/// One taken place, given back when dropped.
+#[cfg(target_os = "macos")]
+struct Place(&'static Places);
+
+#[cfg(target_os = "macos")]
+impl Places {
+    const fn new(limit: usize) -> Self {
+        Places {
+            taken: std::sync::atomic::AtomicUsize::new(0),
+            limit,
+        }
+    }
+
+    /// A place, or an error when all are taken.
+    fn take(&'static self) -> io::Result<Place> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.taken
+            .fetch_update(SeqCst, SeqCst, |taken| (taken < self.limit).then_some(taken + 1))
+            .map(|_| Place(self))
+            .map_err(|_| {
+                io::Error::other(
+                    "too many checks of the developer tools' Git are still waiting for the file system",
+                )
+            })
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.taken.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// `work`'s result if it comes before `deadline`, else a time-out error;
+/// with no time left, nothing starts. The work runs on a thread of its own,
+/// which holds a place of `places` until the work and its one send end;
+/// with none free it fails at once and starts no thread (what the caller
+/// ran before, such as the `xcode-select` lookup, has run). When the time
+/// runs out, that thread is left to finish, holding only what `work` owns,
+/// and its result is dropped: nothing keeps it for a later call.
+#[cfg(target_os = "macos")]
+fn in_time<T: Send + 'static>(
+    deadline: Instant,
+    places: &'static Places,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> io::Result<T> {
+    if Instant::now() >= deadline {
+        return Err(timed_out());
+    }
+    let place = places.take()?;
+    // One slot, so the late thread's send never blocks
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    // A failed spawn drops the closure, and the place with it
+    thread::Builder::new().spawn(move || {
+        let _place = place;
+        let _ = send.send(work());
+    })?;
+    by_deadline(deadline, &receive)
+}
+
+/// What `receive` gives before `deadline`: it waits only for the time left
+/// now, and a value it has at the deadline or later, even one queued
+/// earlier, is a time-out.
+#[cfg(target_os = "macos")]
+fn by_deadline<T>(deadline: Instant, receive: &std::sync::mpsc::Receiver<T>) -> io::Result<T> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let got = receive.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    if Instant::now() >= deadline {
+        return Err(timed_out());
+    }
+    got.map_err(|error| match error {
+        RecvTimeoutError::Timeout => timed_out(),
+        RecvTimeoutError::Disconnected => io::Error::other("the check of Git stopped"),
+    })
+}
+
+/// What `trusted_git` reads of one path, without following a link.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    kind: Kind,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    /// Any extended ACL entry, allow or deny
+    acl: bool,
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    File,
+    Folder,
+    Other,
+}
+
+/// The file system as `trusted_git` sees it: the host's, or a test's.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+trait Files {
+    /// The path with every link resolved.
+    fn canonical(&self, path: &Path) -> io::Result<PathBuf>;
+    fn entry(&self, path: &Path) -> io::Result<Entry>;
+}
+
+/// macOS's `admin` group, which may write `/Applications`.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+const ADMIN_GID: u32 = 80;
+
+/// `developer`'s `usr/bin/git`, if only root can change what runs there
+/// (MCR-243): with every link resolved it is still `usr/bin/git` of that
+/// folder, it is a regular file, and it and every folder above it are owned
+/// by root, writable by neither group nor others, and carry no ACL. One
+/// exception: macOS makes `/Applications` writable by the `admin` group,
+/// where Xcode lives; an admin can replace Xcode there, but a sandboxed
+/// session cannot write it. Any ACL entry refuses, whatever it grants: the
+/// developer folders carry none. The path returned, the canonical one, is
+/// the one the runner starts, and never `/usr/bin/git`. The error is the
+/// reason, with its path. This trusts the local tool installation: nothing
+/// pins the file until exec, so root and an unsandboxed admin are trusted
+/// through every later spawn, and the stub is known by its canonical path
+/// only, not by device and inode.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn trusted_git(developer: &Path, files: &impl Files) -> Result<PathBuf, String> {
+    let named = developer.join("usr/bin/git");
+    let shown = |path: &Path, error: io::Error| format!("{}: {error}", path.display());
+    let folder = files.canonical(developer).map_err(|e| shown(developer, e))?;
+    let git = files.canonical(&named).map_err(|e| shown(&named, e))?;
+    if !git.is_absolute() || git != folder.join("usr/bin/git") {
+        return Err(format!(
+            "{} leads to {}, not to usr/bin/git of {}",
+            named.display(),
+            git.display(),
+            folder.display()
+        ));
+    }
+    // Invariant: never the system's `/usr/bin/git`, Apple's stub, which
+    // runs what xcrun's per-user cache names. A developer folder that
+    // resolves to `/` leads there and passes every check below.
+    if git == Path::new("/usr/bin/git") {
+        return Err(format!(
+            "{} is the system's /usr/bin/git, which finds Git through xcrun",
+            named.display()
+        ));
+    }
+    for (at, path) in git.ancestors().enumerate() {
+        let entry = files.entry(path).map_err(|e| shown(path, e))?;
+        let shown = path.display();
+        let (kind, what) = if at == 0 {
+            (Kind::File, "a regular file")
+        } else {
+            (Kind::Folder, "a folder")
+        };
+        if entry.kind != kind {
+            return Err(format!("{shown} is not {what}"));
+        }
+        if entry.uid != 0 {
+            return Err(format!("{shown} is not owned by root"));
+        }
+        if entry.mode & 0o002 != 0 {
+            return Err(format!("{shown} is writable by others"));
+        }
+        if entry.mode & 0o020 != 0 && !(path == Path::new("/Applications") && entry.gid == ADMIN_GID) {
+            return Err(format!("{shown} is writable by its group"));
+        }
+        if entry.acl {
+            return Err(format!("{shown} has an access control list"));
+        }
+    }
+    Ok(git)
+}
+
+/// The host's file system.
+#[cfg(target_os = "macos")]
+struct Host;
+
+#[cfg(target_os = "macos")]
+impl Files for Host {
+    fn canonical(&self, path: &Path) -> io::Result<PathBuf> {
+        std::fs::canonicalize(path)
+    }
+
+    fn entry(&self, path: &Path) -> io::Result<Entry> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path)?;
+        let kind = if meta.file_type().is_file() {
+            Kind::File
+        } else if meta.file_type().is_dir() {
+            Kind::Folder
+        } else {
+            Kind::Other
+        };
+        Ok(Entry {
+            kind,
+            uid: meta.uid(),
+            gid: meta.gid(),
+            mode: meta.mode(),
+            acl: has_acl(path)?,
+        })
+    }
+}
+
+/// Whether `path` itself (a link is not followed) carries an extended ACL
+/// entry of any kind. An error other than "no ACL" is returned, so the
+/// check fails closed.
+#[cfg(target_os = "macos")]
+fn has_acl(path: &Path) -> io::Result<bool> {
+    use std::ffi::{c_char, c_int, c_void, CString};
+    use std::os::unix::ffi::OsStrExt;
+    // <sys/acl.h>
+    const ACL_TYPE_EXTENDED: c_int = 0x0000_0100;
+    extern "C" {
+        fn acl_get_link_np(path: *const c_char, kind: c_int) -> *mut c_void;
+        fn acl_free(object: *mut c_void) -> c_int;
+    }
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: a NUL-terminated path; the ACL returned is freed below.
+    let acl = unsafe { acl_get_link_np(path.as_ptr(), ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        let error = io::Error::last_os_error();
+        // ENOENT: the file, just read by the caller, has no ACL
+        return match error.raw_os_error() {
+            Some(libc::ENOENT) => Ok(false),
+            _ => Err(error),
+        };
+    }
+    // SAFETY: `acl` is a live ACL from acl_get_link_np, freed once.
+    let any = unsafe { has_entry(acl) };
+    // SAFETY: as above
+    unsafe { acl_free(acl) };
+    any
+}
+
+/// Whether the ACL `acl` has an entry.
+///
+/// # Safety
+/// `acl` is a live ACL of the system's ACL functions.
+#[cfg(target_os = "macos")]
+unsafe fn has_entry(acl: *mut std::ffi::c_void) -> io::Result<bool> {
+    use std::ffi::{c_int, c_void};
+    // <sys/acl.h>
+    const ACL_FIRST_ENTRY: c_int = 0;
+    extern "C" {
+        fn acl_get_entry(acl: *mut c_void, entry_id: c_int, entry: *mut *mut c_void) -> c_int;
+        fn acl_valid(acl: *mut c_void) -> c_int;
+    }
+    let mut entry = std::ptr::null_mut();
+    let got = acl_get_entry(acl, ACL_FIRST_ENTRY, &mut entry);
+    let error = io::Error::last_os_error();
+    // Asked only when there is no first entry, after the error was taken
+    let valid = got != 0 && acl_valid(acl) == 0;
+    first_entry(got, error, valid)
+}
+
+/// What `acl_get_entry(acl, ACL_FIRST_ENTRY, _)` returning `got` with
+/// `error` says, `valid` being whether `acl_valid` accepts the ACL. macOS
+/// fails with EINVAL both on an ACL without entries and on one that is not
+/// valid: only the first is "no entry". Any other result is an error, so
+/// the check fails closed.
+#[cfg(target_os = "macos")]
+fn first_entry(got: std::ffi::c_int, error: io::Error, valid: bool) -> io::Result<bool> {
+    match got {
+        0 => Ok(true),
+        -1 if valid && error.raw_os_error() == Some(libc::EINVAL) => Ok(false),
+        -1 => Err(error),
+        _ => Err(io::Error::other(format!("acl_get_entry returned {got}"))),
+    }
+}
+
+/// Major and minor version from `git version` output, such as `git version
+/// 2.54.0 (Apple Git-157)` or `git version 2.54.0.windows.1`.
+pub(crate) fn parse_version(text: &str) -> Option<(u32, u32)> {
+    let mut parts = text.trim().strip_prefix("git version ")?.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
 }
 
 fn local_command(executable: &Path, cwd: &Path) -> Command {
@@ -376,12 +847,6 @@ fn local_command(executable: &Path, cwd: &Path) -> Command {
     // Inherited Git variables can redirect an operation away from its working directory,
     // add configuration, or send traces to a file.
     strip_git_env(&mut command);
-    #[cfg(test)]
-    tests::TEST_ENV.with(|vars| {
-        for (name, value) in vars.borrow().iter() {
-            command.env(name, value);
-        }
-    });
     command
         .args([
             "--no-pager",
@@ -404,9 +869,20 @@ fn local_command(executable: &Path, cwd: &Path) -> Command {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_OPTIONAL_LOCKS", "0")
+        // Load-bearing for MCR-204: an unforced `worktree remove` runs
+        // unconfined and starts `git status`, which with optional locks on
+        // refreshes and writes the index and so fires `post-index-change`.
+        // Every Git start checks it (`capture_git`).
+        .env(OPTIONAL_LOCKS.0, OPTIONAL_LOCKS.1)
         .env("GIT_LFS_SKIP_SMUDGE", "1")
         .current_dir(cwd);
+    // Last, so a test can also replace a setting above.
+    #[cfg(test)]
+    tests::TEST_ENV.with(|vars| {
+        for (name, value) in vars.borrow().iter() {
+            command.env(name, value);
+        }
+    });
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -433,8 +909,18 @@ fn strip_git_env(command: &mut Command) {
     }
 }
 
-fn capture(mut command: Command, timeout: Duration, max_output: usize) -> Result<Output, Error> {
-    let start = Instant::now();
+/// Runs `command` until `deadline`, an instant, not a duration: the time
+/// left is read right before the spawn, so a caller held up on its way
+/// here (review 18565) starts nothing once the deadline has passed. Every
+/// wait after the spawn, and the kill when it runs out, is timed from the
+/// same deadline.
+fn capture(mut command: Command, deadline: Instant, max_output: usize) -> Result<Output, Error> {
+    let budget = deadline.saturating_duration_since(Instant::now());
+    if budget.is_zero() {
+        return Err(timed_out().into());
+    }
+    #[cfg(test)]
+    tests::BUDGETS.with(|budgets| budgets.borrow_mut().push((command.get_program().to_os_string(), budget)));
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -462,7 +948,7 @@ fn capture(mut command: Command, timeout: Duration, max_output: usize) -> Result
                     .map_err(|_| io::Error::other("stderr reader failed"))??;
             }
             if stdout.is_some() || stderr.is_some() {
-                pause(start, timeout)?;
+                pause(deadline)?;
             }
         }
         loop {
@@ -473,7 +959,7 @@ fn capture(mut command: Command, timeout: Duration, max_output: usize) -> Result
                     stderr: err,
                 });
             }
-            pause(start, timeout)?;
+            pause(deadline)?;
         }
     })();
     if result.is_err() {
@@ -497,8 +983,8 @@ fn read_pipe(
     })
 }
 
-fn pause(start: Instant, timeout: Duration) -> io::Result<()> {
-    let remaining = timeout.saturating_sub(start.elapsed());
+fn pause(deadline: Instant) -> io::Result<()> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(timed_out());
     }
@@ -533,17 +1019,53 @@ pub mod tests {
         /// Runs once, after the guards read the configuration and before Git
         /// runs the operation.
         pub static BEFORE_RUN: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+        /// Runs once, after the call took its deadline and before it looks
+        /// up the Git program, as a thread descheduled there would.
+        pub static BEFORE_RESOLVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+        /// Runs once, right before the guard's first configuration scan,
+        /// with the call's deadline, as a thread descheduled there would.
+        pub static BEFORE_SCAN: std::cell::RefCell<Option<Scan>> = const { std::cell::RefCell::new(None) };
+        /// Each process `capture` started on this thread, in order: its
+        /// program and the time it had left, read right before its spawn.
+        pub static BUDGETS: std::cell::RefCell<Vec<(std::ffi::OsString, Duration)>> = const { std::cell::RefCell::new(Vec::new()) };
         /// Variables for the runner's Git (and, on macOS, its lookup) on this
         /// thread: `GIT_CONFIG_SYSTEM` and `GIT_CONFIG_GLOBAL`, so a test does
-        /// not read the person's own files, or xcrun's.
+        /// not read the person's own files, or `DEVELOPER_DIR`.
         pub static TEST_ENV: std::cell::RefCell<Vec<(&'static str, std::path::PathBuf)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// `git version` output that `version` reads instead of asking Git.
+        pub static VERSION: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     }
+
+    #[cfg(target_os = "macos")]
+    thread_local! {
+        /// Runs once inside the identity check of this thread's next call
+        /// that reaches it, before the check, as a stalled developer tools'
+        /// volume would.
+        pub static STALL: std::cell::RefCell<Option<Box<dyn FnOnce() + Send>>> = const { std::cell::RefCell::new(None) };
+        /// The developer folder this thread's next call takes instead of
+        /// asking `xcode-select`.
+        pub static SELECTED: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// A `BEFORE_SCAN` hook, given the call's deadline.
+    pub type Scan = Box<dyn FnOnce(Instant)>;
 
     const TIMEOUT: Duration = Duration::from_secs(5);
 
+    /// How long a test waits for what must happen, independent of the
+    /// budgets under test; a held worker also gives up after it.
+    #[cfg(target_os = "macos")]
+    const WATCHDOG: Duration = Duration::from_secs(60);
+
+    /// How often a test tries a call that ran out of time before the step
+    /// it tests was admitted, doubling the budget each time: a pause there
+    /// of up to 2^7 times the first budget is outgrown.
+    #[cfg(target_os = "macos")]
+    const ATTEMPTS: u32 = 8;
+
     /// Git as a person would run it, outside the runner, without the
     /// person's own global or system configuration.
-    fn raw(cwd: &Path, args: &[&str]) -> Output {
+    pub fn raw(cwd: &Path, args: &[&str]) -> Output {
         let mut command = Command::new("git");
         strip_git_env(&mut command);
         command
@@ -568,6 +1090,22 @@ pub mod tests {
                 "GIT_CONFIG_GLOBAL",
                 if cfg!(windows) { "NUL" } else { "/dev/null" },
             )
+            .env("GIT_CONFIG_SYSTEM", system)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    /// Git as a person would run it with `system` and `global` as its
+    /// configuration files, and none of this process's `GIT_*` variables
+    /// (`GIT_DIR`, `GIT_CONFIG_PARAMETERS` and the like), so it stays in
+    /// `cwd`'s repository and its fixture's settings (review 18097).
+    pub fn raw_with(cwd: &Path, system: &Path, global: &Path, args: &[&str]) -> Output {
+        let mut command = Command::new("git");
+        strip_git_env(&mut command);
+        command
+            .current_dir(cwd)
+            .env("GIT_CONFIG_GLOBAL", global)
             .env("GIT_CONFIG_SYSTEM", system)
             .args(args)
             .output()
@@ -603,7 +1141,7 @@ pub mod tests {
 
     /// The runner's Git on this thread reads `system` as its system
     /// configuration and `global` as its global one, until the guard drops.
-    fn config_files(system: &Path, global: &Path) -> TestEnv {
+    pub fn config_files(system: &Path, global: &Path) -> TestEnv {
         test_env(vec![
             ("GIT_CONFIG_SYSTEM", system.to_path_buf()),
             ("GIT_CONFIG_GLOBAL", global.to_path_buf()),
@@ -611,12 +1149,12 @@ pub mod tests {
     }
 
     /// These variables for the runner on this thread, until the guard drops.
-    fn test_env(vars: Vec<(&'static str, std::path::PathBuf)>) -> TestEnv {
+    pub fn test_env(vars: Vec<(&'static str, std::path::PathBuf)>) -> TestEnv {
         TEST_ENV.with(|env| *env.borrow_mut() = vars);
         TestEnv
     }
 
-    struct TestEnv;
+    pub struct TestEnv;
 
     impl Drop for TestEnv {
         fn drop(&mut self) {
@@ -629,9 +1167,8 @@ pub mod tests {
     /// the real Git, which the process limit refuses: a confined stub exits
     /// 71 and every call failed at its filter scan. Each case starts from a
     /// new, empty cache file, the second with the cache off as well; the
-    /// confined calls and an unconfined one must work. On a Mac with only the
-    /// Command Line Tools the stub needs no `xcodebuild`, and this passes
-    /// without the lookup too.
+    /// confined calls and an unconfined one must work. The runner starts the
+    /// developer folder's Git itself (MCR-243), so no cache is involved.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_cold_xcrun_cache_does_not_stop_the_runner() {
@@ -659,22 +1196,463 @@ pub mod tests {
         }
     }
 
-    /// A real Git that cannot be found refuses the call with a fixed message,
-    /// the operation's included: nothing runs, neither alone nor unconfined.
+    /// A developer folder without Git refuses the call with the reason, the
+    /// operation's included: nothing runs, neither alone nor unconfined.
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_git_xcrun_cannot_find_refuses_the_call() {
+    fn a_git_that_cannot_be_found_refuses_the_call() {
         let fixture = tempfile::tempdir().unwrap();
-        let _env = test_env(vec![("DEVELOPER_DIR", fixture.path().join("missing"))]);
+        let missing = fixture.path().join("missing");
+        let _env = test_env(vec![("DEVELOPER_DIR", missing.clone())]);
         for args in [&["init", "-q"][..], &["worktree", "list"][..]] {
-            let error = run(fixture.path(), args, TIMEOUT, 4096).unwrap_err();
-            assert_eq!(
-                error.to_string(),
-                "Git: cannot find the Git of the developer tools (xcrun --find git failed)",
-                "{args:?}"
+            let error = run(fixture.path(), args, TIMEOUT, 4096).unwrap_err().to_string();
+            assert!(
+                error.starts_with(&format!(
+                    "Git: refuses the developer tools' Git: {}: ",
+                    missing.display()
+                )),
+                "{args:?}: {error}"
             );
         }
         assert!(!fixture.path().join(".git").exists());
+    }
+
+    /// MCR-243: a Git in a developer folder the user can write is refused
+    /// before it runs, here a program that would leave a mark.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_git_the_user_can_replace_never_runs() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = tempfile::tempdir().unwrap();
+        let developer = fixture.path().join("Developer");
+        std::fs::create_dir_all(developer.join("usr/bin")).unwrap();
+        let mark = fixture.path().join("ran");
+        let git = developer.join("usr/bin/git");
+        std::fs::write(&git, format!("#!/bin/sh\necho ran > '{}'\n", mark.display())).unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _env = test_env(vec![("DEVELOPER_DIR", developer)]);
+        let repo = fixture.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let error = run(&repo, &["init", "-q"], TIMEOUT, 4096).unwrap_err().to_string();
+        let canonical = std::fs::canonicalize(&git).unwrap();
+        assert_eq!(
+            error,
+            format!(
+                "Git: refuses the developer tools' Git: {} is not owned by root",
+                canonical.display()
+            )
+        );
+        assert!(!mark.exists() && !repo.join(".git").exists());
+    }
+
+    /// MCR-243: the runner's calls make no blocking read of xcrun's
+    /// per-user cache, whose entries choose what `/usr/bin/git` and `xcrun
+    /// --find` run, and leave the file in place. A lookup through xcrun,
+    /// even with `--no-cache`, writes the file the `xcrun_db` variable
+    /// names. Here that file is a FIFO without a writer: an open for reading
+    /// without `O_NONBLOCK`, by any process, waits for one, which the test
+    /// sees (it can open it for writing then), and at the end the path must
+    /// still be the same FIFO. Not seen: an `O_NONBLOCK` open, a `stat`, a
+    /// failed non-blocking open for writing, or a replacement undone before
+    /// the end.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_runner_reads_and_writes_no_xcrun_cache() {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+        let fixture = tempfile::tempdir().unwrap();
+        let db = fixture.path().join("xcrun_db");
+        let fifo = std::ffi::CString::new(db.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let inode = std::fs::symlink_metadata(&db).unwrap().ino();
+        let repo = fixture.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let (done, result) = std::sync::mpsc::channel();
+        {
+            let (db, repo) = (db.clone(), repo.clone());
+            thread::spawn(move || {
+                let _env = test_env(vec![("xcrun_db", db)]);
+                let first = run(&repo, &["init", "-q"], TIMEOUT, 4096).map(ok);
+                let _ = done.send((first, run(&repo, &["status", "--porcelain"], TIMEOUT, 4096).map(ok)));
+            });
+        }
+        let start = Instant::now();
+        let mut finished = None;
+        while finished.is_none() && start.elapsed() < 4 * TIMEOUT {
+            // Succeeds only while a reader has the FIFO open or waits for a writer
+            let reader = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&db);
+            assert!(reader.is_err(), "the cache was opened for reading");
+            finished = result.recv_timeout(Duration::from_millis(5)).ok();
+        }
+        let (first, second) = finished.expect("the runner did not finish");
+        first.unwrap();
+        assert_eq!(second.unwrap(), "");
+        let meta = std::fs::symlink_metadata(&db).unwrap();
+        assert!(meta.file_type().is_fifo() && meta.ino() == inode, "the cache was replaced");
+    }
+
+    /// The selected developer tools' Git passes the check on this Mac, by
+    /// its canonical path, inside the folder `xcode-select -p` prints.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_selected_developer_tools_git_is_trusted() {
+        use std::os::unix::process::CommandExt;
+        let git = git_program(Instant::now() + TIMEOUT).unwrap();
+        let mut ask = Command::new(XCODE_SELECT);
+        ask.arg("-p").process_group(0);
+        let selected = capture(ask, Instant::now() + TIMEOUT, 4096).unwrap();
+        assert!(selected.status.success(), "{selected:?}");
+        let folder = std::fs::canonicalize(String::from_utf8(selected.stdout).unwrap().trim_end()).unwrap();
+        assert_eq!(git, folder.join("usr/bin/git"));
+        assert_eq!(git, std::fs::canonicalize(&git).unwrap());
+    }
+
+    /// MCR-243 reviews 18243 and 18287: the identity check reads the
+    /// developer tools' volume, which can stall; the call still ends, as a
+    /// time-out, while the check is held. The developer folder is given, so
+    /// the call reaches the check; the check says it started and waits for
+    /// the test, or for the watchdog, which it records: a call that waited
+    /// for it ends only after the watchdog. A call that ran out of time
+    /// before the check was admitted (a pause before admission, review
+    /// 18336) is tried again with twice the budget; the assertions hold for
+    /// the one that entered.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_stalled_identity_check_keeps_the_deadline() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        use std::sync::Arc;
+        let fixture = tempfile::tempdir().unwrap();
+        for attempt in 0..ATTEMPTS {
+            let (entered, entry) = channel();
+            let (release, held) = channel::<()>();
+            let gave_up = Arc::new(AtomicBool::new(false));
+            let watchdog = gave_up.clone();
+            SELECTED.with(|selected| *selected.borrow_mut() = Some(fixture.path().to_path_buf()));
+            STALL.with(|stall| {
+                *stall.borrow_mut() = Some(Box::new(move || {
+                    let _ = entered.send(());
+                    if let Err(RecvTimeoutError::Timeout) = held.recv_timeout(WATCHDOG) {
+                        watchdog.store(true, Ordering::SeqCst);
+                    }
+                }))
+            });
+            let budget = Duration::from_millis(250) * 2u32.pow(attempt);
+            let error = run(fixture.path(), &["init", "-q"], budget, 4096).unwrap_err();
+            // Hooks the call did not reach go, so a check never admitted
+            // drops its sender
+            SELECTED.with(|selected| selected.borrow_mut().take());
+            STALL.with(|stall| stall.borrow_mut().take());
+            match entry.recv_timeout(WATCHDOG) {
+                Ok(()) => {}
+                Err(RecvTimeoutError::Disconnected) => continue,
+                Err(RecvTimeoutError::Timeout) => panic!("an admitted identity check did not start"),
+            }
+            assert!(!gave_up.load(Ordering::SeqCst), "the call waited for the held check");
+            drop(release);
+            assert!(matches!(&error, Error::Other(error) if error.kind() == io::ErrorKind::TimedOut), "{error}");
+            assert!(!fixture.path().join(".git").exists());
+            return;
+        }
+        panic!("the identity check did not start");
+    }
+
+    /// MCR-243 review 18336: the call's deadline is taken once. A lookup of
+    /// Git that is reached after it (the thread was descheduled, or an
+    /// already-spent deadline is passed) fails as a time-out before it
+    /// starts anything: neither `xcode-select` nor the identity check, so
+    /// the developer folder and the stall given for the call stay unused.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_lookup_after_the_deadline_starts_nothing() {
+        let fixture = tempfile::tempdir().unwrap();
+        let given = || {
+            SELECTED.with(|selected| *selected.borrow_mut() = Some(fixture.path().to_path_buf()));
+            STALL.with(|stall| *stall.borrow_mut() = Some(Box::new(|| {})));
+        };
+        let untouched = || {
+            let selected = SELECTED.with(|selected| selected.borrow_mut().take()).is_some();
+            let stall = STALL.with(|stall| stall.borrow_mut().take()).is_some();
+            selected && stall
+        };
+        given();
+        let error = git_program(Instant::now()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(untouched(), "an expired deadline started the lookup");
+        given();
+        BEFORE_RESOLVE.with(|hook| *hook.borrow_mut() = Some(Box::new(|| thread::sleep(Duration::from_millis(100)))));
+        let error = run(fixture.path(), &["init", "-q"], Duration::from_millis(50), 4096).unwrap_err();
+        assert!(BEFORE_RESOLVE.with(|hook| hook.borrow().is_none()));
+        assert!(matches!(&error, Error::Other(error) if error.kind() == io::ErrorKind::TimedOut), "{error}");
+        assert!(untouched(), "the lookup got a budget of its own after the call's deadline");
+        assert!(!fixture.path().join(".git").exists());
+    }
+
+    /// MCR-243 reviews 18336 and 18565: what the lookup and the check
+    /// spend is gone from the rest of the call: each Git start gets only
+    /// what is left of the call's one deadline. The budgets are those
+    /// `capture` read right before each spawn, not what the caller meant to
+    /// pass.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_lookup_leaves_the_operation_only_the_rest() {
+        const SPENT: Duration = Duration::from_millis(300);
+        let fixture = tempfile::tempdir().unwrap();
+        BUDGETS.with(|budgets| budgets.borrow_mut().clear());
+        STALL.with(|stall| *stall.borrow_mut() = Some(Box::new(|| thread::sleep(SPENT))));
+        ok(run(fixture.path(), &["init", "-q"], TIMEOUT, 4096).unwrap());
+        assert!(STALL.with(|stall| stall.borrow().is_none()), "the check did not run");
+        let budgets = git_budgets();
+        // The filter scan, then the operation
+        assert_eq!(budgets.len(), 2, "{budgets:?}");
+        assert!(budgets.iter().all(|&budget| budget <= TIMEOUT - SPENT), "{budgets:?}");
+    }
+
+    /// The time left that each Git start on this thread got, as `capture`
+    /// read it right before the spawn, in order; taken, so the list starts
+    /// empty again. The lookup's `xcode-select` is not a Git start.
+    fn git_budgets() -> Vec<Duration> {
+        BUDGETS
+            .with(|budgets| budgets.take())
+            .into_iter()
+            .filter(|(program, _)| Path::new(program).file_stem() == Some(OsStr::new("git")))
+            .map(|(_, budget)| budget)
+            .collect()
+    }
+
+    /// MCR-243 review 18565: a call held up after it built the operation
+    /// and before Git starts (the validator's case: a 1 s `git init` paused
+    /// 1.5 s there) does not start the operation once its deadline has
+    /// passed: `capture` records no spawn for it, only the filter scan's,
+    /// the call is a time-out, and no repository is made.
+    #[test]
+    fn a_pause_past_the_deadline_before_the_operation_starts_no_git() {
+        let fixture = tempfile::tempdir().unwrap();
+        BUDGETS.with(|budgets| budgets.borrow_mut().clear());
+        BEFORE_RUN.with(|hook| *hook.borrow_mut() = Some(Box::new(|| thread::sleep(Duration::from_millis(1500)))));
+        let error = run(fixture.path(), &["init", "-q"], Duration::from_secs(1), 4096).unwrap_err();
+        assert!(BEFORE_RUN.with(|hook| hook.borrow().is_none()), "the call ended before the operation's start");
+        assert!(matches!(&error, Error::Other(error) if error.kind() == io::ErrorKind::TimedOut), "{error}");
+        assert_eq!(git_budgets().len(), 1, "the operation's Git started after the deadline");
+        assert!(!fixture.path().join(".git").exists(), "Git ran after the deadline");
+    }
+
+    /// A budget spent while the developer folder is asked for ends the call
+    /// there, as a time-out, before any identity check.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_selector_time_out_starts_no_check() {
+        let fixture = tempfile::tempdir().unwrap();
+        STALL.with(|stall| *stall.borrow_mut() = Some(Box::new(|| {})));
+        let error = run(fixture.path(), &["init", "-q"], Duration::from_nanos(1), 4096).unwrap_err();
+        let unused = STALL.with(|stall| stall.borrow_mut().take()).is_some();
+        assert!(matches!(&error, Error::Other(error) if error.kind() == io::ErrorKind::TimedOut), "{error}");
+        assert!(unused, "an identity check started");
+        assert!(!fixture.path().join(".git").exists());
+        // The selector itself, with no time left: a time-out, not "no
+        // developer folder"
+        assert_eq!(selected_developer(Instant::now()).unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// The ACL reader sees an entry the user adds to a file of their own,
+    /// and none on a plain file. The entry only allows, so the fixture
+    /// goes away.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_acl_entry_is_seen() {
+        let fixture = tempfile::tempdir().unwrap();
+        let plain = fixture.path().join("plain");
+        let listed = fixture.path().join("listed");
+        std::fs::write(&plain, "").unwrap();
+        std::fs::write(&listed, "").unwrap();
+        use std::os::unix::process::CommandExt;
+        let mut add = Command::new("/bin/chmod");
+        add.args(["+a", "everyone allow read"]).arg(&listed).process_group(0);
+        let added = capture(add, Instant::now() + TIMEOUT, 4096).unwrap();
+        assert!(added.status.success(), "{added:?}");
+        assert!(!has_acl(&plain).unwrap());
+        assert!(has_acl(&listed).unwrap());
+        fixture.close().unwrap();
+    }
+
+    /// MCR-243 review 18243: only a valid ACL without entries reads as no
+    /// entry; any other failure of `acl_get_entry` is an error.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_acl_that_cannot_be_read_is_an_error() {
+        use std::ffi::{c_int, c_void};
+        extern "C" {
+            fn acl_init(count: c_int) -> *mut c_void;
+            fn acl_free(object: *mut c_void) -> c_int;
+        }
+        let einval = || io::Error::from_raw_os_error(libc::EINVAL);
+        assert!(first_entry(0, einval(), false).unwrap());
+        assert!(!first_entry(-1, einval(), true).unwrap());
+        assert_eq!(first_entry(-1, einval(), false).unwrap_err().raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(first_entry(-1, io::Error::from_raw_os_error(libc::ENOMEM), true).unwrap_err().raw_os_error(), Some(libc::ENOMEM));
+        assert!(first_entry(1, einval(), true).is_err());
+        // This Mac's library: a new ACL is valid and has no entry
+        // SAFETY: a new ACL, freed once
+        unsafe {
+            let empty = acl_init(1);
+            assert!(!empty.is_null());
+            let seen = has_entry(empty);
+            acl_free(empty);
+            assert!(!seen.unwrap());
+        }
+    }
+
+    /// A file system for `trusted_git`: entries by canonical path, and
+    /// links from a path to the canonical path it leads to.
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct Fake {
+        entries: std::collections::BTreeMap<PathBuf, Entry>,
+        links: std::collections::BTreeMap<PathBuf, PathBuf>,
+    }
+
+    #[cfg(unix)]
+    impl Files for Fake {
+        fn canonical(&self, path: &Path) -> io::Result<PathBuf> {
+            // A link anywhere in the path: replace the linked prefix
+            for ancestor in path.ancestors() {
+                if let Some(target) = self.links.get(ancestor) {
+                    let rest = path.strip_prefix(ancestor).unwrap();
+                    let joined = if rest.as_os_str().is_empty() { target.clone() } else { target.join(rest) };
+                    return self.canonical(&joined);
+                }
+            }
+            if self.entries.contains_key(path) {
+                Ok(path.to_path_buf())
+            } else {
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            }
+        }
+
+        fn entry(&self, path: &Path) -> io::Result<Entry> {
+            self.entries.get(path).copied().ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+        }
+    }
+
+    #[cfg(unix)]
+    const ROOT_DIR: Entry = Entry { kind: Kind::Folder, uid: 0, gid: 0, mode: 0o040755, acl: false };
+    #[cfg(unix)]
+    const ROOT_FILE: Entry = Entry { kind: Kind::File, uid: 0, gid: 0, mode: 0o100755, acl: false };
+    #[cfg(unix)]
+    const XCODE: &str = "/Applications/Xcode.app/Contents/Developer";
+    #[cfg(unix)]
+    const CLT: &str = "/Library/Developer/CommandLineTools";
+
+    /// Xcode in `/Applications` (`root:admin`, 0775, as macOS makes it) and
+    /// the Command Line Tools, each folder and file as on this Mac.
+    #[cfg(unix)]
+    fn developer_tools() -> Fake {
+        let mut fake = Fake::default();
+        for dev in [XCODE, CLT] {
+            let git = Path::new(dev).join("usr/bin/git");
+            for path in git.ancestors().skip(1) {
+                fake.entries.insert(path.to_path_buf(), ROOT_DIR);
+            }
+            fake.entries.insert(git, ROOT_FILE);
+            fake.entries.insert(Path::new(dev).join("usr/bin/xed"), ROOT_FILE);
+        }
+        fake.entries.insert("/Applications".into(), Entry { gid: ADMIN_GID, mode: 0o040775, ..ROOT_DIR });
+        fake
+    }
+
+    #[cfg(unix)]
+    fn refused(fake: &Fake, dev: &str) -> String {
+        trusted_git(Path::new(dev), fake).unwrap_err()
+    }
+
+    /// MCR-243: the developer tools' Git as installed passes, by its
+    /// canonical path, also through a linked developer folder.
+    #[cfg(unix)]
+    #[test]
+    fn the_developer_tools_git_passes_the_check() {
+        let mut fake = developer_tools();
+        for dev in [XCODE, CLT] {
+            assert_eq!(trusted_git(Path::new(dev), &fake), Ok(Path::new(dev).join("usr/bin/git")));
+        }
+        // xcode-select's folder may be a link, as `/Applications/Xcode.app` to a versioned Xcode
+        fake.links.insert("/Applications/Xcode-beta.app".into(), "/Applications/Xcode.app".into());
+        assert_eq!(
+            trusted_git(Path::new("/Applications/Xcode-beta.app/Contents/Developer"), &fake),
+            Ok(Path::new(XCODE).join("usr/bin/git"))
+        );
+    }
+
+    /// MCR-243: a Git that leads elsewhere is refused, even to another
+    /// root-owned program of the same folder (the ticket's `xed`) or a
+    /// root-owned Git outside it.
+    #[cfg(unix)]
+    #[test]
+    fn a_git_leading_out_of_its_developer_folder_is_refused() {
+        let mut fake = developer_tools();
+        fake.links.insert(Path::new(XCODE).join("usr/bin/git"), Path::new(XCODE).join("usr/bin/xed"));
+        assert!(refused(&fake, XCODE).contains("leads to /Applications/Xcode.app/Contents/Developer/usr/bin/xed, not to usr/bin/git of"));
+        let mut fake = developer_tools();
+        fake.links.insert(Path::new(XCODE).join("usr/bin/git"), Path::new(CLT).join("usr/bin/git"));
+        assert!(refused(&fake, XCODE).contains("not to usr/bin/git of /Applications/Xcode.app/Contents/Developer"));
+        let mut fake = developer_tools();
+        fake.links.insert(Path::new(XCODE).join("usr"), Path::new(CLT).join("usr"));
+        assert!(refused(&fake, XCODE).contains("leads to /Library/Developer/CommandLineTools/usr/bin/git"));
+        let fake = developer_tools();
+        assert!(refused(&fake, "/Applications/Missing.app/Contents/Developer").starts_with("/Applications/Missing.app/Contents/Developer: "));
+    }
+
+    /// MCR-243 review 18243: a developer folder that resolves to `/` leads
+    /// to the system's `/usr/bin/git`, Apple's stub, root's alone like the
+    /// developer tools' Git: refused all the same, also through a link.
+    #[cfg(unix)]
+    #[test]
+    fn the_system_git_is_never_trusted() {
+        let mut fake = developer_tools();
+        for path in ["/usr", "/usr/bin"] {
+            fake.entries.insert(path.into(), ROOT_DIR);
+        }
+        fake.entries.insert("/usr/bin/git".into(), ROOT_FILE);
+        fake.links.insert("/Applications/Root".into(), "/".into());
+        assert_eq!(refused(&fake, "/"), "/usr/bin/git is the system's /usr/bin/git, which finds Git through xcrun");
+        assert!(refused(&fake, "/Applications/Root").ends_with("is the system's /usr/bin/git, which finds Git through xcrun"));
+        // The same on this Mac's own file system, reading metadata only
+        #[cfg(target_os = "macos")]
+        assert!(trusted_git(Path::new("/"), &Host).unwrap_err().ends_with("finds Git through xcrun"));
+    }
+
+    /// MCR-243: the file and every folder above it are root's alone; the
+    /// one group exception is `/Applications` for `admin`.
+    #[cfg(unix)]
+    #[test]
+    fn a_git_anyone_but_root_can_change_is_refused() {
+        let git = Path::new(XCODE).join("usr/bin/git");
+        let cases: Vec<(PathBuf, Entry, &str)> = vec![
+            (git.clone(), Entry { uid: 501, ..ROOT_FILE }, "usr/bin/git is not owned by root"),
+            (git.clone(), Entry { mode: 0o100775, ..ROOT_FILE }, "usr/bin/git is writable by its group"),
+            (git.clone(), Entry { mode: 0o100757, ..ROOT_FILE }, "usr/bin/git is writable by others"),
+            (git.clone(), Entry { acl: true, ..ROOT_FILE }, "usr/bin/git has an access control list"),
+            (git.clone(), Entry { kind: Kind::Folder, ..ROOT_DIR }, "usr/bin/git is not a regular file"),
+            (git.clone(), Entry { kind: Kind::Other, ..ROOT_FILE }, "usr/bin/git is not a regular file"),
+            (Path::new(XCODE).join("usr/bin"), Entry { gid: ADMIN_GID, mode: 0o040775, ..ROOT_DIR }, "usr/bin is writable by its group"),
+            (Path::new(XCODE).join("usr"), Entry { kind: Kind::File, ..ROOT_FILE }, "Developer/usr is not a folder"),
+            ("/Applications/Xcode.app".into(), Entry { uid: 501, ..ROOT_DIR }, "/Applications/Xcode.app is not owned by root"),
+            ("/Applications/Xcode.app".into(), Entry { acl: true, ..ROOT_DIR }, "/Applications/Xcode.app has an access control list"),
+            ("/Applications".into(), Entry { gid: 20, mode: 0o040775, ..ROOT_DIR }, "/Applications is writable by its group"),
+            ("/Applications".into(), Entry { gid: ADMIN_GID, mode: 0o040777, ..ROOT_DIR }, "/Applications is writable by others"),
+            ("/Applications".into(), Entry { uid: 501, gid: ADMIN_GID, mode: 0o040775, ..ROOT_DIR }, "/Applications is not owned by root"),
+            ("/".into(), Entry { mode: 0o040775, ..ROOT_DIR }, "/ is writable by its group"),
+        ];
+        for (path, entry, reason) in cases {
+            let mut fake = developer_tools();
+            fake.entries.insert(path.clone(), entry);
+            let why = refused(&fake, XCODE);
+            assert!(why.ends_with(reason), "{}: {why}", path.display());
+        }
+        // The admin exception is `/Applications`'s alone: the Command Line Tools have none
+        let mut fake = developer_tools();
+        fake.entries.insert("/Library/Developer".into(), Entry { gid: ADMIN_GID, mode: 0o040775, ..ROOT_DIR });
+        assert!(refused(&fake, CLT).ends_with("/Library/Developer is writable by its group"));
+        assert!(trusted_git(Path::new(XCODE), &fake).is_ok());
     }
 
     /// A filter program that records its own start with shell builtins only,
@@ -795,10 +1773,11 @@ pub mod tests {
 
     /// The runner's Git starts no program on Unix, whatever the configuration
     /// says: here a shell alias. The same alias runs under a plain Git.
-    /// `worktree` still runs Git's own children.
+    /// `worktree remove` still runs Git's own `git status`; `worktree add -b`
+    /// runs alone from Git 2.44, so its `git branch` cannot start.
     #[cfg(unix)]
     #[test]
-    fn the_runners_git_starts_no_program_except_for_worktrees() {
+    fn the_runners_git_starts_no_program_except_to_remove_a_worktree() {
         let fixture = tempfile::tempdir().unwrap();
         let repo = fixture.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
@@ -819,17 +1798,193 @@ pub mod tests {
         let output = run(&repo, &["probe"], TIMEOUT, 4096).unwrap();
         assert!(!output.status.success(), "{output:?}");
         assert!(!ran(&repo), "the alias ran under the runner");
-        // `worktree add -b` runs `git branch`, `worktree remove` runs `git status`.
         let tree = fixture.path().join("tree");
         let tree = tree.to_str().unwrap();
-        ok(run(
+        let version = parse_version(&ok(run(&repo, &["version"], TIMEOUT, 4096).unwrap()));
+        let branched = run(
             &repo,
-            &["worktree", "add", "-b", "side", "--", tree],
+            &["worktree", "add", "--no-checkout", "-b", "side", "--", tree],
             TIMEOUT,
             4096,
         )
-        .unwrap());
-        ok(run(&repo, &["worktree", "remove", "--", tree], TIMEOUT, 4096).unwrap());
+        .unwrap();
+        if version.is_none_or(|v| v >= (2, 44)) {
+            assert!(!branched.status.success(), "{branched:?}");
+            assert!(!Path::new(tree).exists());
+            assert!(!raw(&repo, &["rev-parse", "--verify", "--quiet", "side"]).status.success());
+            ok(run(&repo, &["worktree", "add", "--no-checkout", "--detach", "--", tree], TIMEOUT, 4096).unwrap());
+        } else {
+            ok(branched);
+        }
+        // `worktree remove` runs `git status`.
+        ok(run(&repo, &["worktree", "remove", "--force", "--", tree], TIMEOUT, 4096).unwrap());
+    }
+
+    /// Settles a parsed `git version` line for Git's own formats.
+    /// Review 18100 P3: no Git starts, not even the guard's scan, while its
+    /// optional locks are not off. `GIT_TRACE2_EVENT` shows which Git
+    /// processes started; the control shows the scan is one of them.
+    #[test]
+    fn no_git_starts_with_optional_locks_on() {
+        let dir = tempfile::tempdir().unwrap();
+        // Not `\\?\` on Windows: Git cannot open a trace file at a
+        // verbatim path: it writes none, and "no Git started" proves nothing
+        let repo = dunce::canonicalize(dir.path()).unwrap();
+        committed(&repo, &[("file", "text")]);
+        let trace = repo.join("trace");
+        {
+            let _env = test_env(vec![("GIT_OPTIONAL_LOCKS", "1".into()), ("GIT_TRACE2_EVENT", trace.clone())]);
+            for args in [&["rev-parse", "HEAD"][..], &["worktree", "remove", "--", "elsewhere"]] {
+                let error = run(&repo, args, TIMEOUT, 4096).unwrap_err().to_string();
+                assert!(error.contains("refuses to run Git with optional locks on"), "{args:?}: {error}");
+            }
+            let error = version(&repo, TIMEOUT).unwrap_err().to_string();
+            assert!(error.contains("optional locks"), "{error}");
+            assert!(!trace.exists(), "a Git started: {}", std::fs::read_to_string(&trace).unwrap());
+        }
+        let _env = test_env(vec![("GIT_TRACE2_EVENT", trace.clone())]);
+        ok(run(&repo, &["rev-parse", "HEAD"], TIMEOUT, 4096).unwrap());
+        let events = std::fs::read_to_string(&trace).unwrap();
+        assert!(events.contains("\"event\":\"cmd_name\",") && events.contains("\"name\":\"config\""), "{events}");
+    }
+
+    /// MCR-204 with MCR-243: the guard's configuration scan takes the
+    /// call's one deadline, so a scan reached after it starts no Git. The
+    /// version read of a `worktree add` goes through the same start point.
+    #[test]
+    fn a_config_scan_after_the_deadline_starts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        // Not `\\?\` on Windows: Git cannot open a trace file at a
+        // verbatim path: it writes none, and "no Git started" proves nothing
+        let repo = dunce::canonicalize(dir.path()).unwrap();
+        committed(&repo, &[("file", "text")]);
+        let trace = repo.join("trace");
+        let _env = test_env(vec![("GIT_TRACE2_EVENT", trace.clone())]);
+        let late = |deadline: Instant| thread::sleep(deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(10));
+        for args in [&["rev-parse", "HEAD"][..], &["worktree", "list"]] {
+            BEFORE_SCAN.with(|hook| *hook.borrow_mut() = Some(Box::new(late)));
+            BUDGETS.with(|budgets| budgets.borrow_mut().clear());
+            let error = run(&repo, args, Duration::from_secs(2), 4096).unwrap_err();
+            // No spawn of Git got past `capture`'s check (a Git killed at
+            // once may write no trace).
+            let started: Vec<_> = BUDGETS.with(|budgets| budgets.borrow().clone());
+            assert!(
+                started.iter().all(|(program, _)| Path::new(program).file_stem() != Some(OsStr::new("git"))),
+                "{args:?}: {started:?}"
+            );
+            assert!(BEFORE_SCAN.with(|hook| hook.borrow().is_none()), "{args:?}: the scan was not reached");
+            assert!(matches!(&error, Error::Other(error) if error.kind() == io::ErrorKind::TimedOut), "{args:?}: {error}");
+            assert!(!trace.exists(), "{args:?}: a Git started: {}", std::fs::read_to_string(&trace).unwrap());
+        }
+        // The control: in time, the scan and the operation start.
+        BUDGETS.with(|budgets| budgets.borrow_mut().clear());
+        BEFORE_SCAN.with(|hook| *hook.borrow_mut() = Some(Box::new(|_| ())));
+        ok(run(&repo, &["rev-parse", "HEAD"], TIMEOUT, 4096).unwrap());
+        let events = std::fs::read_to_string(&trace).unwrap();
+        assert!(events.contains("\"name\":\"config\"") && events.contains("\"name\":\"rev-parse\""), "{events}");
+        let started = BUDGETS.with(|budgets| budgets.borrow().iter().filter(|(program, _)| Path::new(program).file_stem() == Some(OsStr::new("git"))).count());
+        assert_eq!(started, 2, "the control's scan and operation");
+    }
+
+    #[test]
+    fn git_versions_parse() {
+        for (text, version) in [
+            ("git version 2.54.0 (Apple Git-157)\n", Some((2, 54))),
+            ("git version 2.54.0.windows.1\n", Some((2, 54))),
+            ("git version 2.39.5\n", Some((2, 39))),
+            ("git version 2.43.0.vfs.0.0\n", Some((2, 43))),
+            ("git version 3.0.0\n", Some((3, 0))),
+            ("git versions 2.54.0\n", None),
+            ("git version two\n", None),
+            ("", None),
+        ] {
+            assert_eq!(parse_version(text), version, "{text:?}");
+        }
+    }
+
+    /// MCR-204 (Unix): a hook registered in configuration after the guard
+    /// read it, on every event, starts at no step of a managed worktree: the
+    /// steps that write a ref or the index run alone. A reference transaction
+    /// whose hook cannot start is refused; an index write goes on without it.
+    /// `worktree remove` runs unconfined, and its `git status` would write a
+    /// stat-changed index and fire `post-index-change` with optional locks on:
+    /// `GIT_OPTIONAL_LOCKS=0` keeps it from writing (review 18097).
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_registered_after_the_guard_looked_does_not_run() {
+        use crate::worktrees::tests::{config_hooks, hook_config};
+        let fixture = tempfile::tempdir().unwrap();
+        let empty = fixture.path().join("empty.gitconfig");
+        std::fs::write(&empty, "").unwrap();
+        let _files = config_files(&empty, &empty);
+        let repo = fixture.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        committed(&repo, &[("file", "original\n")]);
+        let marker = fixture.path().join("hook-ran");
+        let head = ok(raw(&repo, &["rev-parse", "HEAD"])).trim().to_owned();
+        let path = |name: &str| fixture.path().join(name).to_str().unwrap().to_owned();
+        ok(raw(&repo, &["update-ref", "refs/heads/existing", &head]));
+        ok(raw(&repo, &["worktree", "add", "--", &path("checked"), "existing"]));
+        ok(raw(&repo, &["worktree", "add", "--detach", "--", &path("removed"), &head]));
+        let checked = fixture.path().join("checked");
+        let config = repo.join(".git/config");
+        let original = std::fs::read_to_string(&config).unwrap();
+        let late = hook_config(&marker);
+        // Folder, operation, whether it succeeds, and what must hold after.
+        type Step<'a> = (&'a Path, Vec<String>, bool, Box<dyn Fn() -> bool + 'a>);
+        let strings = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let steps: Vec<Step> = vec![
+            (&repo, strings(&["update-ref", "-m", "branch: Created", "refs/heads/new", &head, ""]), false,
+                Box::new(|| !raw(&repo, &["rev-parse", "--verify", "--quiet", "new"]).status.success())),
+            (&repo, strings(&["worktree", "add", "--no-checkout", "--", &path("added"), "existing2"]), false,
+                Box::new(|| !fixture.path().join("added").exists())),
+            (&repo, strings(&["worktree", "add", "--no-checkout", "--detach", "--", &path("scratch"), &head]), false,
+                Box::new(|| !fixture.path().join("scratch").exists() && !repo.join(".git/worktrees/scratch").exists())),
+            (&checked, strings(&["read-tree", "HEAD"]), true, Box::new(|| true)),
+            (&checked, strings(&["checkout-index", "--all", "--index"]), true,
+                Box::new(|| std::fs::read(checked.join("file")).unwrap() == b"original\n")),
+            (&repo, strings(&["worktree", "remove", "--", &path("removed")]), true,
+                Box::new(|| !fixture.path().join("removed").exists())),
+        ];
+        ok(raw(&repo, &["update-ref", "refs/heads/existing2", &head]));
+        for (cwd, args, succeeds, holds) in &steps {
+            std::fs::write(&config, &original).unwrap();
+            let _ = std::fs::remove_file(checked.join("file"));
+            if args[0] == "read-tree" {
+                std::fs::write(checked.join("file"), "original\n").unwrap();
+            }
+            if args[0] == "worktree" && args[1] == "remove" {
+                // A stat change that `git status` would write back to the
+                // index with optional locks on, firing `post-index-change`.
+                std::fs::File::options()
+                    .write(true)
+                    .open(fixture.path().join("removed/file"))
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+                    .unwrap();
+            }
+            let (config, late) = (config.clone(), late.clone());
+            BEFORE_RUN.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    let mut text = std::fs::read_to_string(&config).unwrap();
+                    text.push_str(&late);
+                    std::fs::write(&config, text).unwrap();
+                }))
+            });
+            let output = run(cwd, args, TIMEOUT, 64 * 1024).unwrap();
+            assert!(BEFORE_RUN.with(|slot| slot.borrow().is_none()), "{args:?}");
+            assert!(!marker.exists(), "{args:?} started the late hook: {output:?}");
+            // An older Git has no hook to refuse the transaction.
+            if config_hooks(&repo) {
+                assert_eq!(output.status.success(), *succeeds, "{args:?}: {output:?}");
+                assert!(holds(), "{args:?}: {output:?}");
+            }
+        }
+        if config_hooks(&repo) {
+            // The same registration runs under a plain Git.
+            ok(raw(&repo, &["update-ref", "refs/heads/control", &head]));
+            assert!(marker.exists(), "a plain Git should run the hook");
+        }
     }
 
     /// MCR-194 P1 (Unix): on the operations that run alone, a driver
@@ -1300,8 +2455,103 @@ pub mod tests {
         let mut command = Command::new("/bin/sleep");
         command.arg("10").process_group(0);
         let start = Instant::now();
-        let error = capture(command, Duration::from_millis(30), 4096).unwrap_err();
+        let error = capture(command, Instant::now() + Duration::from_millis(30), 4096).unwrap_err();
         assert!(matches!(error, Error::Other(error) if error.kind() == io::ErrorKind::TimedOut));
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    /// MCR-243 reviews 18243 and 18565: a deadline that has passed starts
+    /// no process. A program that does not exist would fail to start; the
+    /// time-out comes first.
+    #[test]
+    fn an_exhausted_budget_starts_nothing() {
+        let missing = std::env::temp_dir().join("agent-mcr-no-such-program");
+        let error = capture(Command::new(missing), Instant::now(), 4096).unwrap_err();
+        assert!(matches!(&error, Error::Other(error) if error.kind() == io::ErrorKind::TimedOut), "{error}");
+    }
+
+    /// With no time left the identity check does not start; a quick one
+    /// gives its answer.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_check_runs_only_within_its_time() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        static PLACES: Places = Places::new(1);
+        let ran = Arc::new(AtomicBool::new(false));
+        let mark = ran.clone();
+        let error = in_time(Instant::now(), &PLACES, move || mark.store(true, Ordering::SeqCst)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        thread::sleep(Duration::from_millis(100));
+        assert!(!ran.load(Ordering::SeqCst));
+        assert_eq!(in_time(Instant::now() + TIMEOUT, &PLACES, || 7).unwrap(), 7);
+    }
+
+    /// MCR-243 review 18287: an answer queued before the deadline but
+    /// taken at or after it is a time-out (the validator's case: `Ok(7)`
+    /// after 185 ms on a 50 ms budget); taken before, it is the answer.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_answer_taken_after_the_deadline_is_a_time_out() {
+        use std::sync::mpsc::sync_channel;
+        let (send, late) = sync_channel(1);
+        send.send(7).unwrap();
+        let deadline = Instant::now();
+        assert_eq!(by_deadline(deadline, &late).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let (send, early) = sync_channel(1);
+        send.send(7).unwrap();
+        assert_eq!(by_deadline(Instant::now() + TIMEOUT, &early).unwrap(), 7);
+    }
+
+    /// MCR-243 review 18287: checks left behind on a stalled volume are
+    /// capped. With every place held by such a check the next call fails at
+    /// once without running, not as a time-out; once they end, checks run
+    /// again.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn outstanding_checks_are_capped() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        use std::sync::Arc;
+        static PLACES: Places = Places::new(2);
+        let mut releases = Vec::new();
+        for _ in 0..2 {
+            // Until a check is admitted and has entered: a call that ran out
+            // of time before admission (a pause there, review 18336) took no
+            // place and is tried again with twice the budget
+            for attempt in 0..ATTEMPTS {
+                let (entered, entry) = channel();
+                let (release, held) = channel::<()>();
+                let budget = Duration::from_millis(50) * 2u32.pow(attempt);
+                let error = in_time(Instant::now() + budget, &PLACES, move || {
+                    let _ = entered.send(());
+                    let _ = held.recv_timeout(WATCHDOG);
+                })
+                .unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+                match entry.recv_timeout(WATCHDOG) {
+                    Ok(()) => {
+                        releases.push(release);
+                        break;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => continue,
+                    Err(RecvTimeoutError::Timeout) => panic!("an admitted check did not start"),
+                }
+            }
+        }
+        assert_eq!(releases.len(), 2, "no check was admitted");
+        let ran = Arc::new(AtomicBool::new(false));
+        let mark = ran.clone();
+        let error = in_time(Instant::now() + TIMEOUT, &PLACES, move || mark.store(true, Ordering::SeqCst)).unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("too many checks"), "{error}");
+        drop(releases);
+        let start = Instant::now();
+        while PLACES.taken.load(Ordering::SeqCst) > 0 {
+            assert!(start.elapsed() < WATCHDOG, "the released checks kept their places");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(in_time(Instant::now() + TIMEOUT, &PLACES, || 7).unwrap(), 7);
+        assert!(!ran.load(Ordering::SeqCst));
     }
 }

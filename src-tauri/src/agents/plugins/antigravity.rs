@@ -11,7 +11,7 @@ pub struct Antigravity;
 impl Adapter for Antigravity {
     // shortcut: task tracking stays off until this adapter reports turn-end hooks.
     fn profile(&self) -> Profile {
-        Profile { id: "antigravity", label: "Antigravity", command: "agy --mode accept-edits", optional: true, can_supervise: true, task_tracking: false }
+        Profile { id: "antigravity", label: "Antigravity", command: "agy --mode auto", optional: true, can_supervise: true, task_tracking: false, plan_first: false }
     }
     #[cfg(any(unix, test))]
     fn command_line(&self, base: &str, l: &Launch) -> Result<String, String> {

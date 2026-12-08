@@ -1,8 +1,19 @@
 //! Local transcript index. No credential/config files, symlinks, or transcript writes.
 use crate::session_db::Database;
+use crate::transcripts::{qwen_chat_id, qwen_person, Records};
+/// OpenCode's sessions (`sessions/opencode.rs`). Included, not a file
+/// module: the examples take this file by `#[path]`, where a child module's
+/// file would be looked for elsewhere
+pub mod opencode {
+    include!("sessions/opencode.rs");
+}
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+/// Stays 8 through MCR-287: Qwen Code chats are first indexed by this
+/// branch, so no stored index holds a Qwen session whose figures a re-read
+/// would fix; Claude Code's and Codex's parsing is unchanged. Raising it
+/// would re-read every user's whole history once for no gain
 pub const PARSER_VERSION: u32 = 8;
 pub fn digest(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
@@ -11,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_LINE: u64 = 16 * 1024 * 1024;
 const MAX_EVENTS: usize = 300;
@@ -25,8 +36,21 @@ pub struct Usage {
     pub reasoning: u64,
 }
 impl Usage {
-    fn from(v: &Value, claude: bool) -> Self {
+    fn from(v: &Value, records: Records) -> Self {
         let n = |k: &str| v[k].as_u64().unwrap_or(0);
+        // Qwen Code (MCR-287): the prompt count is the whole input side (the
+        // cached count is part of it), the candidates count the whole output
+        // side (the thoughts count is part of it): neither part is added again
+        if records == Records::Qwen {
+            return Self {
+                input: n("promptTokenCount"),
+                cached: n("cachedContentTokenCount"),
+                cache_write: 0,
+                output: n("candidatesTokenCount"),
+                reasoning: n("thoughtsTokenCount"),
+            };
+        }
+        let claude = records == Records::Claude;
         let cached = n(if claude {
             "cache_read_input_tokens"
         } else {
@@ -419,7 +443,9 @@ impl Indexed {
                 provider: provider.into(),
                 origin: if parent.is_some() {
                     "subagent"
-                } else if provider == "claude" {
+                } else if provider == "claude" || provider == "qwen" {
+                    // A Qwen Code chat under `chats` is the session's own
+                    // conversation (MCR-287); only those files are indexed
                     "human"
                 } else {
                     "unknown"
@@ -444,13 +470,17 @@ impl Indexed {
             parked: false,
         }
     }
-    fn usage(&mut self, key: String, usage: Usage, model: String) {
+    /// Adds the positive increments of a response's usage over what was
+    /// already counted for its id; true when the id was not seen before
+    fn usage(&mut self, key: String, usage: Usage, model: String) -> bool {
+        let new = !self.records.contains_key(&key);
         let previous = self.records.entry(key).or_default();
         let delta = usage.delta(previous);
         previous.add(&delta);
         self.session.usage.add(&delta);
         self.session.models.entry(model).or_default().add(&delta);
         self.session.usage_known = true;
+        new
     }
     fn called(&mut self, call: &str, name: &str, fact: &ToolFact) {
         if !call.is_empty() && self.calls.len() < 4096 {
@@ -549,14 +579,14 @@ impl Indexed {
                     }
                     self.usage(
                         strv(p, "response_id"),
-                        Usage::from(&p["usage"], false),
+                        Usage::from(&p["usage"], Records::Codex),
                         self.session.model.clone(),
                     );
                 }
                 "event_msg" => match p["type"].as_str().unwrap_or("") {
                     "token_count" if !self.has_records && self.session.parent_id.is_none() => {
                         if p["info"]["total_token_usage"].is_object() {
-                            let usage = Usage::from(&p["info"]["total_token_usage"], false);
+                            let usage = Usage::from(&p["info"]["total_token_usage"], Records::Codex);
                             let delta = if usage.input < self.cumulative.input {
                                 usage.clone()
                             } else {
@@ -634,6 +664,8 @@ impl Indexed {
                 },
                 _ => {}
             }
+        } else if self.session.provider == "qwen" {
+            self.qwen_row(&r);
         } else {
             if let Some(cwd) = r["cwd"].as_str() {
                 self.session.cwd = cwd.into();
@@ -659,7 +691,7 @@ impl Indexed {
                 if model != "<synthetic>" && !model.is_empty() {
                     self.session.model = model.clone();
                     if m["usage"].is_object() {
-                        let usage = Usage::from(&m["usage"], true);
+                        let usage = Usage::from(&m["usage"], Records::Claude);
                         if r["isSidechain"] != true {
                             self.session.context.response(usage.input);
                             let written = &m["usage"]["cache_creation"];
@@ -743,6 +775,169 @@ impl Indexed {
             }
         }
     }
+    /// Qwen Code records (0.29, MCR-287): Gemini-style `message.parts`,
+    /// `usageMetadata` on the assistant record, tool results as their own
+    /// record. One record per response, deduplicated by its uuid; subagent
+    /// responses are not written to the chat file (only to its telemetry),
+    /// so every response here is the main conversation's. No compaction
+    /// record is known, so none is counted; the cache lifetime is not
+    /// recorded, so a cold wakeup is a response after a pause (as Codex's)
+    fn qwen_row(&mut self, r: &Value) {
+        let at = r["timestamp"].as_str().unwrap_or("");
+        if let Some(cwd) = r["cwd"].as_str().filter(|c| !c.is_empty()) {
+            self.session.cwd = cwd.into();
+            self.session.directories.insert(cwd.into());
+        }
+        if self.session.parent_id.is_none() {
+            if let Some(id) = r["sessionId"].as_str() {
+                self.session.id = id.into();
+            }
+        }
+        match r["type"].as_str().unwrap_or("") {
+            // Only the person's words: a notification recorded as `user`
+            // with `provenance: system` is neither a title nor a user event
+            // (MCR-285 review 18019, 8)
+            "user" if qwen_person(r) => {
+                let text = qwen_text(&r["message"]["parts"]);
+                self.session.title_from(&text);
+                self.session.event(at, "user", text, None);
+            }
+            "assistant" => {
+                let model = strv(r, "model");
+                if !model.is_empty() {
+                    self.session.model = model.clone();
+                }
+                // A record is new by its uuid, whether or not it carries usage:
+                // Qwen's writer leaves `usageMetadata` out when it has no
+                // counts, and a record seen again must add no events or calls
+                // (MCR-285 review 18019, 6). A later record of the same uuid
+                // that does carry counts adds them once, and its response
+                // counts once for the context
+                let key = strv(r, "uuid");
+                let new = !self.records.contains_key(&key);
+                if r["usageMetadata"].is_object() {
+                    let responded = format!("qwen-response:{key}");
+                    let counted = self.records.contains_key(&responded);
+                    let usage = Usage::from(&r["usageMetadata"], Records::Qwen);
+                    self.usage(key, usage.clone(), model);
+                    if !counted {
+                        self.records.insert(responded, Usage::default());
+                        self.session.context.response(usage.input);
+                        self.session.context.paused_response(millis(at), usage.cached, usage.input.saturating_sub(usage.cached));
+                    }
+                    if let Some(window) = r["contextWindowSize"].as_u64() {
+                        self.session.context.window = window;
+                    }
+                } else if new {
+                    self.records.insert(key, Usage::default());
+                }
+                // A record seen again says nothing new: no events, no calls
+                if new {
+                    let mut calls = false;
+                    for part in r["message"]["parts"].as_array().into_iter().flatten() {
+                        if let Some(call) = part.get("functionCall") {
+                            calls = true;
+                            let name = strv(call, "name");
+                            *self.session.tools.entry(name.clone()).or_default() += 1;
+                            let text = call["args"].to_string();
+                            let fact = tool_fact(call, &text, &name, self.offset);
+                            self.called(call["id"].as_str().unwrap_or(""), &name, &fact);
+                            self.session.tool_event(at, "tool", text, Some(name), fact);
+                        } else if part.get("thought").and_then(Value::as_bool) != Some(true) {
+                            if let Some(text) = part["text"].as_str() {
+                                self.session.event(at, "assistant", text.into(), None);
+                            }
+                        }
+                    }
+                    // A response that calls no tool ends the turn; one that
+                    // does is followed by more work (inferred from the records)
+                    self.session.status = if calls { "working" } else { "idle" }.into();
+                }
+            }
+            "tool_result" => {
+                let result = &r["toolCallResult"];
+                let error = match result["status"].as_str() {
+                    Some("success") => Some(false),
+                    Some("error") => Some(true),
+                    _ => None,
+                };
+                for part in r["message"]["parts"].as_array().into_iter().flatten() {
+                    let Some(response) = part.get("functionResponse") else { continue };
+                    let text = value_text(&response["response"]["output"]);
+                    let id = response["id"].as_str().or_else(|| result["callId"].as_str()).unwrap_or("");
+                    self.returned(id, text.len());
+                    let mut fact = tool_fact(response, &text, "", self.offset);
+                    fact.explicit_error = error;
+                    self.session.tool_event(at, "result", text, None, fact);
+                }
+            }
+            "system" => {
+                // A compression is a chat_compression record in the same file
+                // (MCR-287 slice 3, from the 0.29.2 writer): counted once per
+                // uuid; the context it left is its recorded newTokenCount,
+                // else an estimate from the summary's length (4 characters a
+                // token), as Claude's boundary; the next response's cache miss
+                // says nothing of a pause (after_compaction, as Codex's)
+                if r["subtype"].as_str() == Some("chat_compression") {
+                    let key = format!("compression:{}", strv(r, "uuid"));
+                    if self.records.contains_key(&key) {
+                        return;
+                    }
+                    self.records.insert(key, Usage::default());
+                    let payload = &r["systemPayload"];
+                    let post = payload["info"]["newTokenCount"].as_u64().unwrap_or(0);
+                    let now = if post > 0 {
+                        post
+                    } else {
+                        let prefix = payload["summaryPrefixLength"].as_u64().unwrap_or(0) as usize;
+                        let len: usize = payload["compressedHistory"].as_array().map(|h| h.iter().take(prefix).map(|c| value_text(&c["parts"]).len()).sum()).unwrap_or(0);
+                        len as u64 / 4
+                    };
+                    let ctx = &mut self.session.context;
+                    ctx.compactions += 1;
+                    ctx.after_compaction = true;
+                    ctx.now = now;
+                    return;
+                }
+                // A subagent's model response is written only as telemetry
+                // (MCR-287 review): its usage belongs to the session's totals
+                // and per-model totals, never to its context, turns, events or
+                // status. The counts hold the same parts rule as usageMetadata
+                // (verified on real records: cached ≤ input, thoughts ≤ output,
+                // total = input + output). A response without subagent_id is
+                // the main chain's, already counted from its assistant record
+                if r["subtype"].as_str() != Some("ui_telemetry") {
+                    return;
+                }
+                let event = &r["systemPayload"]["uiEvent"];
+                if event["event.name"].as_str() != Some("qwen-code.api_response")
+                    || !event["subagent_id"].as_str().is_some_and(|s| !s.is_empty())
+                {
+                    return;
+                }
+                let n = |k: &str| event[k].as_u64().unwrap_or(0);
+                let usage = Usage {
+                    input: n("input_token_count"),
+                    cached: n("cached_content_token_count"),
+                    cache_write: 0,
+                    output: n("output_token_count"),
+                    reasoning: n("thoughts_token_count"),
+                };
+                // One response once: by its response id, else (a provider
+                // that gives none, MCR-285 review 18019, 5) by the id Qwen
+                // makes for each call (`execution_id`, a fresh UUID), scoped
+                // to the subagent; a response with neither cannot be told
+                // from a replay of itself and is not counted
+                let key = match (strv(event, "response_id"), strv(event, "execution_id")) {
+                    (id, _) if !id.is_empty() => id,
+                    (_, execution) if !execution.is_empty() => format!("subagent-execution:{}:{execution}", strv(event, "subagent_id")),
+                    _ => return,
+                };
+                self.usage(key, usage, strv(event, "model"));
+            }
+            _ => {}
+        }
+    }
     fn park(&mut self) {
         self.session.events = VecDeque::new();
         self.session.pending_events = Vec::new();
@@ -751,11 +946,14 @@ impl Indexed {
         self.parked = true;
     }
 
-    fn read(&mut self, path: &Path, db: Option<&mut Database>) -> Result<u64, String> {
+    /// `counted` gets the metadata calls made, the file opened and the
+    /// checkpoint reloaded (MCR-332).
+    fn read(&mut self, path: &Path, db: Option<&mut Database>, counted: &mut ScanCounters) -> Result<u64, String> {
         if self.parser_version != PARSER_VERSION {
             *self = Self::new(path, &self.session.provider);
             self.reset = true;
         }
+        counted.stats += 1;
         if fs::symlink_metadata(path)
             .map_err(|e| e.to_string())?
             .file_type()
@@ -764,6 +962,9 @@ impl Indexed {
             return Err("Transcript replaced by a symlink".into());
         }
         let mut file = open_transcript(path)?;
+        // The open, the `fstat` inside it and the one below
+        counted.opens += 1;
+        counted.stats += 2;
         let meta = file.metadata().map_err(|e| e.to_string())?;
         let modified = meta
             .modified()
@@ -771,13 +972,7 @@ impl Indexed {
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
-        #[cfg(unix)]
-        let identity = {
-            use std::os::unix::fs::MetadataExt;
-            format!("{}:{}", meta.dev(), meta.ino())
-        };
-        #[cfg(not(unix))]
-        let identity = format!("{:?}", meta.created().ok());
+        let identity = transcript_identity(&file, &meta);
         let replaced = !self.identity.is_empty() && self.identity != identity;
         if !replaced
             && modified == self.modified
@@ -807,6 +1002,7 @@ impl Indexed {
             let rows = db.rows("SELECT checkpoint FROM files WHERE path=?1", &[path.to_string_lossy().as_ref()])?;
             let checkpoint = rows.first().ok_or("Missing checkpoint")?;
             *self = serde_json::from_str(&checkpoint[0]).map_err(|e| format!("Read index checkpoint: {e}"))?;
+            counted.reloads += 1;
         }
         self.identity = identity;
         self.modified = modified;
@@ -844,13 +1040,25 @@ impl Indexed {
             struct RecordType {
                 #[serde(rename = "type")]
                 kind: String,
+                #[serde(default)]
+                subtype: String,
             }
-            let relevant = if self.session.provider == "claude" {
-                serde_json::from_slice::<RecordType>(&line)
+            let relevant = match self.session.provider.as_str() {
+                "claude" => serde_json::from_slice::<RecordType>(&line)
                     .map(|r| r.kind == "assistant" || r.kind == "user" || r.kind == "summary")
-                    .unwrap_or(true)
-            } else {
-                true
+                    .unwrap_or(true),
+                // Qwen Code's other system records (snapshots) carry no
+                // figures; its telemetry holds the subagents' usage and its
+                // chat_compression record the compactions (MCR-287)
+                "qwen" => serde_json::from_slice::<RecordType>(&line)
+                    .map(|r| {
+                        r.kind == "assistant"
+                            || r.kind == "user"
+                            || r.kind == "tool_result"
+                            || (r.kind == "system" && (r.subtype == "ui_telemetry" || r.subtype == "chat_compression"))
+                    })
+                    .unwrap_or(true),
+                _ => true,
             };
             if relevant {
                 match serde_json::from_slice(&line) {
@@ -962,6 +1170,20 @@ fn anchors(file: &mut File, offset: u64) -> Result<(u64, u64), String> {
 fn strv(v: &Value, k: &str) -> String {
     v[k].as_str().unwrap_or("").into()
 }
+/// The text parts of a Qwen Code message, joined; a part marked `thought`
+/// is the model's reasoning, never the person's words (MCR-287)
+fn qwen_text(parts: &Value) -> String {
+    parts
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|p| p.get("thought").and_then(Value::as_bool) != Some(true))
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
 fn value_text(v: &Value) -> String {
     if let Some(s) = v.as_str() {
         s.into()
@@ -974,6 +1196,10 @@ fn value_text(v: &Value) -> String {
         v.to_string()
     }
 }
+/// How long a complete walk of the transcript folders answers the scans
+/// after it (MCR-332): the Journal, the Live list, the stats pane and the
+/// analysis scanner each ask for a walk on their own timers.
+pub const SCAN_REUSE: Duration = Duration::from_millis(1500);
 #[derive(Default)]
 pub struct Index {
     files: HashMap<PathBuf, Indexed>,
@@ -983,6 +1209,58 @@ pub struct Index {
     pub generation: u64,
     pub last_scan: u64,
     pub scan_errors: usize,
+    /// How long a complete walk answers later scans; zero walks at every
+    /// scan. The app's index uses `SCAN_REUSE` (`Index::shared`).
+    pub reuse: Duration,
+    walked: Option<Walked>,
+    counters: ScanCounters,
+    /// The app's index: it publishes its counters (`published`).
+    shared: bool,
+    /// Tests: called after reading this transcript, before its save.
+    #[cfg(test)]
+    pub(crate) after_read: Option<(PathBuf, Box<dyn Fn() + Send>)>,
+}
+/// The last walk, when it was complete (no error, nothing pending, every
+/// listed transcript read, no row left to save): the scans within `reuse` of
+/// it answer from it (MCR-332).
+struct Walked {
+    at: Instant,
+    /// The wall clock at the same moment: `Instant` does not count the time
+    /// a Mac sleeps, so a walk is reused only while both say it is recent
+    /// (a clock set back walks too).
+    wall: SystemTime,
+    /// The home it walked: another home walks.
+    home: PathBuf,
+    scanned: usize,
+}
+/// The index's own work since the app started (MCR-332), counted where the
+/// index does it: scans and walks, the scans that reused a walk, metadata
+/// calls of transcript discovery and of `read` (`lstat`/`fstat`; not the
+/// lookups of the roots) and transcripts opened, checkpoints reloaded from
+/// and saved to SQLite. Not counted: the `metadata` of the pending check,
+/// and an open whose own `fstat` check failed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanCounters {
+    pub scans: u64,
+    pub walks: u64,
+    pub reused: u64,
+    pub stats: u64,
+    pub opens: u64,
+    pub reloads: u64,
+    pub checkpoints: u64,
+    pub bytes_read: u64,
+    pub walk_micros: u64,
+}
+/// The app index's counters after its last scan, for `app_counters` (MCR-332).
+/// A leaf lock, held only to copy them: no other lock is taken while it is
+/// held. A scan takes it under the index lock, and also under the scanner's
+/// grant lock or `sessions_journal_since`'s journal lock; `app_counters`
+/// takes it alone, never the index lock.
+static PUBLISHED: std::sync::Mutex<Option<ScanCounters>> = std::sync::Mutex::new(None);
+/// The app index's counters, if it has scanned.
+pub fn published() -> Option<ScanCounters> {
+    *PUBLISHED.lock().unwrap_or_else(|e| e.into_inner())
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -997,26 +1275,47 @@ pub struct Snapshot {
     pub bytes_read: u64,
     pub current_directory: String,
 }
+/// Lists the transcripts below `root` (MCR-370). Absent, so empty and no
+/// error: a folder whose `read_dir` fails with `NotFound`, which is a
+/// subfolder that vanished after its parent was listed (the root itself,
+/// absent or below a file, `NotFound` or `NotADirectory`, is told apart
+/// before by `scan_where`). Every other failure is an error, so the scan
+/// prunes nothing: a folder that cannot be listed (no permission, or no
+/// search permission on its parent), an entry the listing could not give,
+/// and an entry whose type is unknown, including one that vanished before
+/// `file_type()` asked for it where the file system gives no type in the
+/// listing.
 fn walk(root: &Path, depth: usize, out: &mut Vec<PathBuf>, errors: &mut Vec<String>) {
     if depth == 0 {
         return;
     }
-    if !root.exists() {
-        return;
-    }
     let entries = match fs::read_dir(root) {
         Ok(v) => v,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
         Err(e) => {
             errors.push(format!("{}: {e}", root.display()));
             return;
         }
     };
-    for entry in entries.flatten() {
-        let Ok(t) = entry.file_type() else { continue };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                errors.push(format!("{}: {e}", root.display()));
+                continue;
+            }
+        };
+        let p = entry.path();
+        let t = match entry.file_type() {
+            Ok(t) => t,
+            Err(e) => {
+                errors.push(format!("{}: {e}", p.display()));
+                continue;
+            }
+        };
         if t.is_symlink() {
             continue;
         }
-        let p = entry.path();
         if t.is_dir() {
             walk(&p, depth - 1, out, errors);
         } else if t.is_file() && p.extension().is_some_and(|x| x == "jsonl") {
@@ -1078,6 +1377,7 @@ impl Index {
             indexed.parked = true;
             restored.insert(PathBuf::from(&row[0]), indexed);
         }
+        self.walked = None;
         self.generation = db.rows("SELECT generation FROM analysis_meta WHERE id=1", &[])?[0][0]
             .parse()
             .map_err(|e: std::num::ParseIntError| e.to_string())?;
@@ -1093,8 +1393,18 @@ impl Index {
         }
         self.generation += 1;
         self.files.clear();
+        self.walked = None;
         self.restored_files = 0;
         Ok(())
+    }
+    /// The app's index: scans within `SCAN_REUSE` of a complete walk reuse
+    /// it, and it publishes its counters (MCR-332).
+    pub fn shared() -> Self {
+        Self { reuse: SCAN_REUSE, shared: true, ..Self::default() }
+    }
+    #[cfg(test)]
+    pub fn counters(&self) -> ScanCounters {
+        self.counters
     }
     fn checkpoint(&mut self, path: &Path) -> Result<(), String> {
         let item = self.files.get_mut(path).ok_or("Missing checkpoint")?;
@@ -1230,26 +1540,58 @@ impl Index {
     /// `scan`, with only the sessions `keep` takes summarised into the
     /// snapshot: the index is brought up to date all the same (MCR-139).
     pub fn scan_where(&mut self, home: &Path, workspace: Option<&Path>, keep: impl Fn(&Session) -> bool) -> Snapshot {
+        self.counters.scans += 1;
+        // Within `reuse` of a complete walk of this home: no transcript is
+        // opened or asked, nothing is pruned (MCR-332)
+        let recent = |w: &&Walked| w.at.elapsed() < self.reuse && w.wall.elapsed().is_ok_and(|d| d < self.reuse);
+        if let Some(walked) = self.walked.as_ref().filter(|w| recent(w) && w.home == home) {
+            let scanned = walked.scanned;
+            self.counters.reused += 1;
+            return self.summarise(home, workspace, keep, Vec::new(), scanned, 0, 0);
+        }
         let mut errors = vec![];
         let mut paths = vec![];
         let began = std::time::Instant::now();
+        let began_wall = SystemTime::now();
         let mut discovered = vec![];
-        for (relative, provider) in [(".codex/sessions", "codex"), (".claude/projects", "claude")] {
+        for (relative, provider) in [(".codex/sessions", "codex"), (".claude/projects", "claude"), (".qwen/projects", "qwen")] {
             let root = home.join(relative);
             let mut found = vec![];
-            if fs::symlink_metadata(&root).is_ok_and(|m| m.file_type().is_symlink()) {
-                errors.push(format!("{} is a symlink; skipped", root.display()));
-                continue;
+            // Only a root that is not there is empty: a lookup that failed
+            // (an ancestor without search permission) is an error, and an
+            // error keeps the history (MCR-370)
+            match fs::symlink_metadata(&root) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    errors.push(format!("{} is a symlink; skipped", root.display()));
+                    continue;
+                }
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => continue,
+                Err(e) => {
+                    errors.push(format!("{}: {e}", root.display()));
+                    continue;
+                }
+                Ok(_) => {}
             }
             walk(&root, 8, &mut found, &mut errors);
             for path in found {
+                // Qwen Code: only the person's conversations, the same rule
+                // its adapter resumes by (MCR-287)
+                // exactly <project>/chats/<uuid>.jsonl below the root (MCR-285 review 18019, 7)
+                if provider == "qwen" && path.strip_prefix(&root).ok().and_then(qwen_chat_id).is_none() {
+                    continue;
+                }
                 let modified = path.metadata().ok().and_then(|m| m.modified().ok());
+                self.counters.stats += 1;
                 discovered.push((path, provider, modified));
             }
         }
         discovered.sort_by_key(|(_, _, m)| std::cmp::Reverse(*m));
         let mut pending_files = 0;
         let mut bytes_read = 0;
+        // A listed transcript the read budget left without its read turn
+        // (MCR-332 review 18556): main's pending count does not see one that
+        // was caught up, so the walk is not kept for reuse
+        let mut skipped = false;
         for (path, provider, _) in discovered {
             let item = self
                 .files
@@ -1262,9 +1604,15 @@ impl Index {
                     item.observed_size,
                     item.caught_up,
                 );
-                match item.read(&path, self.database.as_mut()) {
+                match item.read(&path, self.database.as_mut(), &mut self.counters) {
                     Ok(bytes) => bytes_read += bytes,
                     Err(e) => errors.push(format!("{}: {e}", path.display())),
+                }
+                #[cfg(test)]
+                if let Some((hooked, hook)) = &self.after_read {
+                    if *hooked == path {
+                        hook();
+                    }
                 }
                 let changed =
                     old != (
@@ -1277,10 +1625,14 @@ impl Index {
                     item.dirty = true;
                 }
                 if item.dirty {
-                    if let Err(e) = self.checkpoint(&path) {
-                        errors.push(format!("Persist {}: {e}", path.display()));
+                    match self.checkpoint(&path) {
+                        Ok(()) if self.database.is_some() => self.counters.checkpoints += 1,
+                        Ok(()) => {}
+                        Err(e) => errors.push(format!("Persist {}: {e}", path.display())),
                     }
                 }
+            } else {
+                skipped = true;
             }
             let item = &self.files[&path];
             if item.parser_version != PARSER_VERSION
@@ -1291,13 +1643,22 @@ impl Index {
             }
             paths.push(path);
         }
+        // OpenCode keeps its sessions in its own database, not in files
+        // (`opencode`): its sessions are read after the transcripts, in the
+        // same read budget, and kept or pruned by the same rule
+        // Its errors keep its own sessions only: the transcripts are pruned
+        // by theirs
+        let mut store_errors = Vec::new();
+        self.scan_opencode(home, began, &mut paths, &mut store_errors, &mut pending_files, &mut skipped);
         let present: std::collections::HashSet<_> = paths.iter().cloned().collect();
         // A failed directory enumeration must not purge previously indexed history.
-        if errors.is_empty() {
+        let (walked_ok, store_ok) = (errors.is_empty(), store_errors.is_empty());
+        errors.append(&mut store_errors);
+        {
             let deleted: Vec<_> = self
                 .files
                 .keys()
-                .filter(|p| !present.contains(*p))
+                .filter(|p| !present.contains(*p) && if opencode::is_key(p) { store_ok } else { walked_ok })
                 .cloned()
                 .collect();
             for path in deleted {
@@ -1316,6 +1677,89 @@ impl Index {
                 }
                 self.generation += 1;
             }
+        }
+        self.last_scan = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        self.scan_errors = errors.len();
+        self.counters.walks += 1;
+        self.counters.bytes_read += bytes_read;
+        self.counters.walk_micros += began.elapsed().as_micros() as u64;
+        // Kept only with nothing left to do: no error, nothing pending, every
+        // listed transcript read in its turn, and no row whose save is
+        // outstanding (`dirty`, which `analysis_coverage` counts as pending
+        // and main's pending count does not)
+        let complete = errors.is_empty() && pending_files == 0 && !skipped && !self.files.values().any(|i| i.dirty);
+        self.walked = complete.then(|| Walked { at: began, wall: began_wall, home: home.to_path_buf(), scanned: paths.len() });
+        self.summarise(home, workspace, keep, errors, paths.len(), pending_files, bytes_read)
+    }
+
+    /// OpenCode's sessions (`opencode`): each one the store lists is added to
+    /// `paths` by its key, so it is not pruned; one whose turn the read
+    /// budget did not reach is pending, as a transcript's. A store that is
+    /// not there has no sessions; one that is there and cannot be read is an
+    /// error, which keeps every session indexed before (MCR-370)
+    fn scan_opencode(&mut self, home: &Path, began: Instant, paths: &mut Vec<PathBuf>, errors: &mut Vec<String>, pending_files: &mut usize, skipped: &mut bool) {
+        // Its lookup is a root's, which the counters leave out
+        let store = opencode::store_path(home);
+        match fs::symlink_metadata(&store) {
+            Ok(m) if m.file_type().is_symlink() => return errors.push(format!("{} is a symlink; skipped", store.display())),
+            Ok(m) if !m.is_file() => return errors.push(format!("{} is not a file; skipped", store.display())),
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return,
+            Err(e) => return errors.push(format!("{}: {e}", store.display())),
+        }
+        // Read-only: the index never writes OpenCode's store
+        let mut db = match Database::open(&store, true, false) {
+            Ok(db) => db,
+            Err(e) => return errors.push(format!("{}: {e}", store.display())),
+        };
+        self.counters.opens += 1;
+        let rows = match opencode::list(&mut db) {
+            Ok(rows) => rows,
+            Err(e) => return errors.push(format!("{}: {e}", store.display())),
+        };
+        for row in rows {
+            let key = opencode::key(&store, &row.id);
+            let item = self.files.entry(key.clone()).or_insert_with(|| Indexed::opencode(&key, &row.id));
+            if began.elapsed() < Duration::from_millis(750) {
+                match item.read_opencode(&key, &mut db, &row, self.database.as_mut(), &mut self.counters.reloads) {
+                    Ok(true) => item.dirty = true,
+                    Ok(false) => {}
+                    Err(e) => errors.push(format!("{}: {e}", key.display())),
+                }
+                if item.dirty {
+                    match self.checkpoint(&key) {
+                        Ok(()) if self.database.is_some() => self.counters.checkpoints += 1,
+                        Ok(()) => {}
+                        Err(e) => errors.push(format!("Persist {}: {e}", key.display())),
+                    }
+                }
+            } else {
+                *skipped = true;
+            }
+            let item = &self.files[&key];
+            if item.parser_version != PARSER_VERSION || !item.caught_up || item.identity != row.fingerprint {
+                *pending_files += 1;
+            }
+            paths.push(key);
+        }
+    }
+
+    /// The snapshot of what the index holds, `keep`'s sessions only, for a
+    /// walk or for a scan that reuses one: the end of `scan_where` before
+    /// MCR-332. Its time is the walk's (`last_scan`).
+    #[allow(clippy::too_many_arguments)]
+    fn summarise(
+        &mut self,
+        home: &Path,
+        workspace: Option<&Path>,
+        keep: impl Fn(&Session) -> bool,
+        errors: Vec<String>,
+        scanned: usize,
+        pending_files: usize,
+        bytes_read: u64,
+    ) -> Snapshot {
+        if self.shared {
+            *PUBLISHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.counters);
         }
         let mut sessions: Vec<_> = self
             .files
@@ -1340,8 +1784,6 @@ impl Index {
             .then_with(|| a.provider.cmp(&b.provider))
             .then_with(|| a.id.cmp(&b.id))
             .then_with(|| a.source.cmp(&b.source)));
-        self.last_scan = chrono::Utc::now().timestamp_millis().max(0) as u64;
-        self.scan_errors = errors.len();
         Snapshot {
             sessions,
             errors,
@@ -1358,8 +1800,8 @@ impl Index {
                 .to_string_lossy()
                 .into(),
             pending_files,
-            scanned_files: paths.len(),
-            indexed_at: chrono::Utc::now().timestamp_millis().max(0) as u64,
+            scanned_files: scanned,
+            indexed_at: self.last_scan,
         }
     }
 }
@@ -1380,7 +1822,39 @@ fn open_transcript(path: &Path) -> Result<File, String> {
     }
     Ok(file)
 }
+/// What tells a transcript replaced at the same path from the file read
+/// before: `dev:ino` on Unix.
+#[cfg(unix)]
+fn transcript_identity(_file: &File, meta: &fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    format!("{}:{}", meta.dev(), meta.ino())
+}
+/// On Windows the volume serial number and the 64-bit file index of the open
+/// handle (MCR-392). The creation time used before is no identity: NTFS
+/// file-name tunneling gives a file renamed over a recently replaced name the
+/// old file's creation time.
+#[cfg(windows)]
+fn transcript_identity(file: &File, meta: &fs::Metadata) -> String {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle stays open for the life of `file`, and `info` is a
+    // plain struct the call fills.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0 {
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        return format!("{}:{}", info.dwVolumeSerialNumber, index);
+    }
+    // Not expected on an open local handle. If the file id cannot be read,
+    // the creation time is used as before, with its tunneling limit: a stable
+    // value, so a restored checkpoint and a read across slices compare as
+    // they did before MCR-392 (review 18666).
+    format!("{:?}", meta.created().ok())
+}
 pub fn events_before(path: &Path, provider: &str, before: u64) -> Result<Vec<Event>, String> {
+    // An OpenCode session's events are in the index's own database only
+    if provider == opencode::PROVIDER || opencode::is_key(path) {
+        return Err("This session's earlier events are not in the index".into());
+    }
     if fs::symlink_metadata(path)
         .map_err(|e| e.to_string())?
         .file_type()
@@ -1422,10 +1896,20 @@ pub fn events_before(path: &Path, provider: &str, before: u64) -> Result<Vec<Eve
 mod tests {
     use super::*;
     use serde_json::json;
+    /// A Claude transcript's path, built as the walk builds it: its root is
+    /// joined as one string, ".claude/projects" (`Index::scan_where`, its
+    /// `home.join(relative)`, sessions.rs:1557 at MCR-382), and the rest by
+    /// components, as `read_dir` adds them. On Windows the
+    /// walked path's text is `<home>\.claude/projects\<project>\<file>`, and a
+    /// test that compares it as text (SQLite keys, a trigger's `NEW.path`,
+    /// a source) needs that same text (MCR-382).
+    fn claude_transcript(home: &Path, project: &str, file: &str) -> PathBuf {
+        home.join(".claude/projects").join(project).join(file)
+    }
     fn persistent_fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
         let home =
             std::env::temp_dir().join(format!("mdviewer-sqlite-{name}-{}", std::process::id()));
-        let transcript = home.join(".claude/projects/project/session.jsonl");
+        let transcript = claude_transcript(&home, "project", "session.jsonl");
         fs::create_dir_all(transcript.parent().unwrap()).unwrap();
         let cache = home.join("cache/index.sqlite");
         (home, transcript, cache)
@@ -1658,6 +2142,215 @@ mod tests {
         assert_eq!((ctx.now, ctx.window, ctx.compactions), (40_000, 272_000, 1));
         assert_eq!(ctx.tool_bytes.get("shell"), Some(&4));
     }
+    /// Qwen Code (MCR-287): the keys of its records as 0.29 writes them; the
+    /// words are synthetic. The prompt count holds the cached part and the
+    /// candidates count the thoughts: neither is added again. A repeated
+    /// uuid counts once and says nothing new
+    #[test]
+    fn qwen_counts_responses_not_repeated_records() {
+        let mut i = Indexed::new(Path::new("0b8c9630-d8ae-4b6f-a765-44266a0929e0.jsonl"), "qwen");
+        let reply = |uuid: &str, at: &str, prompt: u64, cached: u64, candidates: u64, thoughts: u64, calls: bool| {
+            let mut parts = vec![json!({"text":"reasoning","thought":true}), json!({"text":"an answer"})];
+            if calls {
+                parts.push(json!({"functionCall":{"name":"read_file","args":{"file_path":"/x"},"id":format!("call-{uuid}")}}));
+            }
+            json!({"type":"assistant","uuid":uuid,"sessionId":"s","timestamp":at,"cwd":"/work","model":"qwen3-coder-plus","contextWindowSize":1_000_000,
+                "usageMetadata":{"promptTokenCount":prompt,"cachedContentTokenCount":cached,"candidatesTokenCount":candidates,"thoughtsTokenCount":thoughts,"totalTokenCount":prompt+candidates},
+                "message":{"role":"model","parts":parts}})
+        };
+        i.row(json!({"type":"user","uuid":"u1","timestamp":"2026-01-01T10:00:00Z","cwd":"/work","message":{"role":"user","parts":[{"text":"Fix the login bug"}]}}));
+        i.row(reply("r1", "2026-01-01T10:00:01Z", 100, 0, 10, 4, true));
+        assert_eq!(i.session.status, "working", "a response that calls a tool is followed by more work");
+        i.row(reply("r1", "2026-01-01T10:00:02Z", 100, 0, 10, 4, true));
+        i.row(reply("r2", "2026-01-01T10:00:03Z", 200, 90, 20, 8, false));
+        assert_eq!((i.session.usage.input, i.session.usage.cached, i.session.usage.output, i.session.usage.reasoning, i.session.usage.cache_write), (300, 90, 30, 12, 0));
+        assert_eq!(i.session.models.get("qwen3-coder-plus").map(|u| u.input), Some(300));
+        assert_eq!(i.session.title, "Fix the login bug");
+        assert_eq!(i.session.status, "idle", "a response that calls no tool ends the turn");
+        assert_eq!(i.session.tools.get("read_file"), Some(&1), "a repeated record calls no tool again");
+        let kinds: Vec<&str> = i.session.events.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, ["user", "assistant", "tool", "assistant"], "a thought part is not an event, a repeated record emits none");
+    }
+    #[test]
+    fn qwen_context_tool_output_and_skills_come_from_the_records() {
+        let mut i = Indexed::new(Path::new("q.jsonl"), "qwen");
+        let reply = |uuid: &str, at: &str, prompt: u64, cached: u64, name: &str, args: Value| json!({"type":"assistant","uuid":uuid,"timestamp":at,"cwd":"/work","model":"qwen3-coder-plus","contextWindowSize":1_000_000,
+            "usageMetadata":{"promptTokenCount":prompt,"cachedContentTokenCount":cached,"candidatesTokenCount":5,"thoughtsTokenCount":2,"totalTokenCount":prompt+5},
+            "message":{"role":"model","parts":[{"functionCall":{"name":name,"args":args,"id":format!("call-{uuid}")}}]}});
+        let result = |uuid: &str, call: &str, at: &str, status: &str, output: &str| json!({"type":"tool_result","uuid":uuid,"timestamp":at,"toolCallResult":{"callId":call,"status":status},
+            "message":{"role":"user","parts":[{"functionResponse":{"id":call,"name":"read_file","response":{"output":output}}}]}});
+        i.row(reply("r1", "2026-01-01T10:00:00Z", 1_000, 0, "read_file", json!({"file_path":"/x"})));
+        i.row(result("t1", "call-r1", "2026-01-01T10:00:01Z", "success", "0123456789"));
+        i.row(reply("r2", "2026-01-01T10:01:00Z", 9_000, 1_000, "skill", json!({"skill":"deploy"})));
+        // A pause the cache did not survive; the same response reported again counts once
+        i.row(reply("r3", "2026-01-01T19:00:00Z", 9_500, 500, "read_file", json!({"file_path":"/y"})));
+        i.row(reply("r3", "2026-01-01T19:00:01Z", 9_500, 500, "read_file", json!({"file_path":"/y"})));
+        i.row(result("t3", "call-r3", "2026-01-01T19:00:02Z", "error", "no such file"));
+        let ctx = &i.session.context;
+        assert_eq!((ctx.first, ctx.peak, ctx.now, ctx.window, ctx.compactions), (1_000, 9_500, 9_500, 1_000_000, 0));
+        assert_eq!(ctx.tool_bytes.get("read_file"), Some(&22), "bytes of what the tools returned, matched by call id");
+        assert_eq!(ctx.skills.get("deploy"), Some(&1));
+        assert_eq!((ctx.cold_wakeups, ctx.cold_tokens, ctx.cache_ttl), (1, 9_000, 0));
+        let err = i.session.events.iter().find(|e| e.kind == "result" && e.fact.as_ref().is_some_and(|f| f.call_id == "call-r3")).unwrap();
+        assert_eq!(err.fact.as_ref().unwrap().explicit_error, Some(true));
+    }
+    /// MCR-287 review: a subagent's model response is written only as
+    /// telemetry. Its usage joins the session's totals and per-model totals,
+    /// deduplicated by response_id, and touches nothing else: no context,
+    /// turns, events or status. A telemetry record without subagent_id is the
+    /// main chain's, already counted from its assistant record. Words are synthetic
+    #[test]
+    fn qwen_subagent_usage_comes_from_telemetry_into_the_totals_only() {
+        let mut i = Indexed::new(Path::new("q.jsonl"), "qwen");
+        let tele = |rid: &str, sub: Option<&str>, input: u64, cached: u64, output: u64, thoughts: u64| {
+            let mut event = json!({"event.name":"qwen-code.api_response","response_id":rid,"model":"qwen4-max","status_code":200,
+                "input_token_count":input,"cached_content_token_count":cached,"output_token_count":output,"thoughts_token_count":thoughts,"total_token_count":input+output,
+                "response_text":"words that are never kept"});
+            if let Some(s) = sub {
+                event["subagent_id"] = json!(s);
+                event["subagent_name"] = json!("worker");
+            }
+            json!({"type":"system","subtype":"ui_telemetry","uuid":format!("t-{rid}"),"timestamp":"2026-01-01T10:00:00Z","systemPayload":{"uiEvent":event}})
+        };
+        i.row(json!({"type":"assistant","uuid":"r1","timestamp":"2026-01-01T10:00:00Z","cwd":"/work","model":"qwen3-coder-plus","contextWindowSize":1_000_000,
+            "usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":0,"candidatesTokenCount":10,"thoughtsTokenCount":4,"totalTokenCount":110},
+            "message":{"role":"model","parts":[{"text":"an answer"}]}}));
+        // The main chain's own telemetry: never counted, the assistant record holds it
+        i.row(tele("resp-main-1", None, 100, 0, 10, 4));
+        i.row(tele("resp-empty", Some(""), 999, 0, 9, 0));
+        // Two subagent responses; the first reported twice counts once
+        i.row(tele("resp-sub-1", Some("s1"), 73_413, 0, 1_437, 1_068));
+        i.row(tele("resp-sub-1", Some("s1"), 73_413, 0, 1_437, 1_068));
+        i.row(tele("resp-sub-2", Some("s1"), 74_896, 73_407, 97, 33));
+        // Other events and snapshots say nothing of usage
+        i.row(json!({"type":"system","subtype":"ui_telemetry","systemPayload":{"uiEvent":{"event.name":"qwen-code.tool_call","subagent_id":"s1","input_token_count":999}}}));
+        i.row(json!({"type":"system","subtype":"file_history_snapshot","systemPayload":{"uiEvent":{"event.name":"qwen-code.api_response","subagent_id":"s1","input_token_count":999}}}));
+        let u = &i.session.usage;
+        assert_eq!((u.input, u.cached, u.output, u.reasoning, u.cache_write), (148_409, 73_407, 1_544, 1_105, 0), "cached and thoughts are parts, never added again");
+        assert_eq!(i.session.models.get("qwen4-max").map(|m| (m.input, m.cached, m.output, m.reasoning)), Some((148_309, 73_407, 1_534, 1_101)));
+        assert_eq!(i.session.models.get("qwen3-coder-plus").map(|m| m.input), Some(100));
+        // The context, the events and the status are the assistant record's alone
+        let ctx = &i.session.context;
+        assert_eq!((ctx.first, ctx.peak, ctx.now, ctx.window, ctx.compactions, ctx.cold_wakeups), (100, 100, 100, 1_000_000, 0, 0));
+        assert_eq!(i.session.status, "idle");
+        assert!(i.session.tools.is_empty());
+        let kinds: Vec<&str> = i.session.events.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, ["assistant"]);
+        assert!(i.session.events.iter().all(|e| !e.text.contains("words that are never kept")));
+    }
+    /// MCR-285 review 18019, 5: a subagent response without a response id is
+    /// told apart by its call's execution id (scoped to its subagent), so two
+    /// add up and a replay adds nothing; one with neither id is not counted.
+    /// 6: an assistant record without usage, seen again, calls no tool again;
+    /// a later record of the same uuid with its counts adds them once
+    #[test]
+    fn qwen_records_count_once_without_response_ids_or_usage() {
+        let mut i = Indexed::new(Path::new("q.jsonl"), "qwen");
+        let tele = |uuid: &str, ids: Value, input: u64| {
+            let mut event = json!({"event.name":"qwen-code.api_response","subagent_id":"s1","model":"qwen4-max","input_token_count":input,"output_token_count":1});
+            for (k, v) in ids.as_object().unwrap() {
+                event[k] = v.clone();
+            }
+            json!({"type":"system","subtype":"ui_telemetry","uuid":uuid,"timestamp":"2026-01-01T10:00:00Z","systemPayload":{"uiEvent":event}})
+        };
+        i.row(tele("t1", json!({"response_id":"","execution_id":"x1"}), 100));
+        i.row(tele("t2", json!({"response_id":"","execution_id":"x2"}), 200));
+        i.row(tele("t1", json!({"response_id":"","execution_id":"x1"}), 100));
+        i.row(tele("t3", json!({"execution_id":"x2", "subagent_id":"s2"}), 400));
+        assert_eq!(i.session.usage.input, 700, "two calls add up, a replay adds nothing, another subagent's call is its own");
+        i.row(tele("t4", json!({"response_id":""}), 999));
+        assert_eq!(i.session.usage.input, 700, "a response with no id at all cannot be deduplicated and is not counted");
+        let reply = |usage: Option<u64>, at: &str| {
+            let mut r = json!({"type":"assistant","uuid":"r1","timestamp":at,"cwd":"/work","model":"qwen3-coder-plus",
+                "message":{"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"file_path":"/x"},"id":"call-r1"}}]}});
+            if let Some(input) = usage {
+                r["usageMetadata"] = json!({"promptTokenCount":input,"cachedContentTokenCount":0,"candidatesTokenCount":5,"thoughtsTokenCount":0,"totalTokenCount":input+5});
+            }
+            r
+        };
+        i.row(reply(None, "2026-01-01T10:00:01Z"));
+        i.row(reply(None, "2026-01-01T10:00:02Z"));
+        assert_eq!(i.session.tools.get("read_file"), Some(&1), "a record seen again without usage calls no tool again");
+        i.row(reply(Some(50), "2026-01-01T10:00:03Z"));
+        // Seen again hours later: had its response counted twice, it would
+        // look like a cold wakeup
+        i.row(reply(Some(50), "2026-01-01T19:00:00Z"));
+        assert_eq!(i.session.tools.get("read_file"), Some(&1));
+        assert_eq!((i.session.usage.input, i.session.context.now, i.session.context.cold_wakeups), (750, 50, 0), "the later counts are added once, its response counts once");
+        let kinds: Vec<&str> = i.session.events.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, ["tool"]);
+    }
+    /// MCR-285 review 18019, 8: Qwen's writer records notifications as
+    /// `type: user` with `provenance: system`: no title and no user event
+    #[test]
+    fn a_qwen_notification_is_not_the_persons_prompt() {
+        let mut i = Indexed::new(Path::new("q.jsonl"), "qwen");
+        i.row(json!({"type":"user","uuid":"n1","timestamp":"2026-01-01T10:00:00Z","provenance":"system","message":{"role":"user","parts":[{"text":"Background work completed"}]}}));
+        i.row(json!({"type":"user","uuid":"u1","timestamp":"2026-01-01T10:00:01Z","provenance":"real_user","message":{"role":"user","parts":[{"text":"Fix the login bug"}]}}));
+        assert_eq!(i.session.title, "Fix the login bug");
+        let users: Vec<&str> = i.session.events.iter().filter(|e| e.kind == "user").map(|e| e.text.as_str()).collect();
+        assert_eq!(users, ["Fix the login bug"]);
+    }
+    /// MCR-287 slice 3: a compression counts once per uuid, sets the context
+    /// it left (the recorded count, else the summary estimate) and marks the
+    /// next response's cache miss as no cold wakeup. The usage figures are
+    /// untouched. Words are synthetic
+    #[test]
+    fn qwen_compactions_set_the_context_and_count_once() {
+        let mut i = Indexed::new(Path::new("q.jsonl"), "qwen");
+        let reply = |uuid: &str, at: &str, prompt: u64, cached: u64| json!({"type":"assistant","uuid":uuid,"timestamp":at,"cwd":"/work","model":"qwen3-coder-plus","contextWindowSize":1_000_000,
+            "usageMetadata":{"promptTokenCount":prompt,"cachedContentTokenCount":cached,"candidatesTokenCount":5,"thoughtsTokenCount":2,"totalTokenCount":prompt+5},
+            "message":{"role":"model","parts":[{"text":"an answer"}]}});
+        let compression = |uuid: &str, at: &str, info: Value, history: Value| json!({"type":"system","subtype":"chat_compression","uuid":uuid,"timestamp":at,"cwd":"/work",
+            "systemPayload":{"info":info,"compressedHistory":history,"contextPrefixLength":1,"summaryPrefixLength":1,"completedToolCallIds":[]}});
+        i.row(reply("r1", "2026-01-01T10:00:00Z", 9_000, 0));
+        let info = json!({"originalTokenCount":9_000,"newTokenCount":1_200,"newTokenCountIsEstimated":true,"compressionStatus":1,"triggerReason":"manual","summaryPrefixLength":1});
+        let history = json!([{"role":"user","parts":[{"text":"the summary"}]}]);
+        i.row(compression("c1", "2026-01-01T10:05:00Z", info.clone(), history.clone()));
+        i.row(compression("c1", "2026-01-01T10:05:00Z", info, history));
+        let ctx = &i.session.context;
+        assert_eq!((ctx.compactions, ctx.now, ctx.peak, ctx.first, ctx.after_compaction), (1, 1_200, 9_000, 9_000, true));
+        // the response after the compression: its cache miss is no cold wakeup
+        i.row(reply("r2", "2026-01-01T19:00:00Z", 1_300, 100));
+        let ctx = &i.session.context;
+        assert_eq!((ctx.now, ctx.cold_wakeups, ctx.after_compaction, ctx.compactions), (1_300, 0, false, 1));
+        // a second compression without counts: the summary's length estimates it
+        let no_counts = json!({"originalTokenCount":1_300,"compressionStatus":1,"summaryPrefixLength":1});
+        i.row(compression("c2", "2026-01-01T19:05:00Z", no_counts, json!([{"role":"user","parts":[{"text":"x".repeat(400)}]}])));
+        let ctx = &i.session.context;
+        assert_eq!((ctx.compactions, ctx.now), (2, 100));
+        // No marker event: the record holds no message, and empty-text events are skipped
+        assert!(i.session.events.iter().all(|e| e.kind != "memory"));
+        assert_eq!(i.session.usage.input, 10_300);
+    }
+    #[test]
+    fn qwen_scan_indexes_only_the_chats_conversations() {
+        let home = std::env::temp_dir().join(format!("mdviewer-qwen-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let chats = home.join(".qwen/projects/-work-app/chats");
+        fs::create_dir_all(chats.join("subagents/0b8c9630-d8ae-4b6f-a765-44266a0929e0")).unwrap();
+        let id = "1b8c9630-d8ae-4b6f-a765-44266a0929e0";
+        let row = json!({"type":"user","uuid":"u1","sessionId":id,"timestamp":"2026-01-01T10:00:00Z","cwd":"/work/app","message":{"role":"user","parts":[{"text":"Fix the login bug"}]}});
+        append(&chats.join(format!("{id}.jsonl")), row.clone());
+        // The read path parses telemetry too: a subagent's usage reaches the totals
+        append(&chats.join(format!("{id}.jsonl")), json!({"type":"system","subtype":"ui_telemetry","uuid":"t1","timestamp":"2026-01-01T10:00:01Z","systemPayload":{"uiEvent":{"event.name":"qwen-code.api_response","response_id":"resp-sub-1","subagent_id":"s1","model":"qwen4-max","input_token_count":500,"cached_content_token_count":0,"output_token_count":20,"thoughts_token_count":5}}}));
+        // The read path parses a compression too: the compaction reaches the figures
+        append(&chats.join(format!("{id}.jsonl")), json!({"type":"system","subtype":"chat_compression","uuid":"c1","timestamp":"2026-01-01T10:00:02Z","systemPayload":{"info":{"originalTokenCount":500,"newTokenCount":100,"compressionStatus":1},"compressedHistory":[],"summaryPrefixLength":0}}));
+        append(&chats.join("notes.jsonl"), row.clone());
+        append(&chats.join("subagents/0b8c9630-d8ae-4b6f-a765-44266a0929e0/2b8c9630-d8ae-4b6f-a765-44266a0929e0.jsonl"), row.clone());
+        // MCR-285 review 18019, 7: a chats folder nested deeper under the project is no conversation of it
+        let archive = home.join(".qwen/projects/-work-app/memory/archive/chats");
+        fs::create_dir_all(&archive).unwrap();
+        append(&archive.join("3b8c9630-d8ae-4b6f-a765-44266a0929e0.jsonl"), row);
+        let mut index = Index::default();
+        let s = drain(&mut index, &home);
+        let qwen: Vec<&Session> = s.sessions.iter().filter(|x| x.provider == "qwen").collect();
+        assert_eq!(qwen.len(), 1, "only the conversation under chats, not a note, a subagent's file or an archive");
+        assert_eq!((qwen[0].id.as_str(), qwen[0].origin.as_str(), qwen[0].title.as_str()), (id, "human", "Fix the login bug"));
+        assert_eq!((qwen[0].usage.input, qwen[0].usage.output), (500, 20));
+        assert_eq!((qwen[0].context.compactions, qwen[0].context.now), (1, 100));
+        let _ = fs::remove_dir_all(&home);
+    }
     #[test]
     fn a_request_after_the_cache_expired_is_a_cold_wakeup() {
         let mut c = Indexed::new(Path::new("a.jsonl"), "claude");
@@ -1758,19 +2451,19 @@ mod tests {
         ));
         fs::write(&path, b"{\"type\":\"user\"").unwrap();
         let mut i = Indexed::new(&path, "claude");
-        i.read(&path, None).unwrap();
+        i.read(&path, None, &mut ScanCounters::default()).unwrap();
         assert_eq!(i.offset, 0);
         fs::write(
             &path,
             b"{\"type\":\"user\",\"message\":{\"content\":\"CORE-123 hello\"}}\n",
         )
         .unwrap();
-        i.read(&path, None).unwrap();
-        i.read(&path, None).unwrap();
+        i.read(&path, None, &mut ScanCounters::default()).unwrap();
+        i.read(&path, None, &mut ScanCounters::default()).unwrap();
         assert_eq!(i.session.event_count, 1);
         assert!(i.session.tickets.contains("CORE-123"));
         fs::write(&path, b"{}\n").unwrap();
-        i.read(&path, None).unwrap();
+        i.read(&path, None, &mut ScanCounters::default()).unwrap();
         assert_eq!(i.session.event_count, 0);
         fs::remove_file(path).unwrap();
     }
@@ -1789,8 +2482,622 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut index = Indexed::new(&pipe, "claude");
-            let _ = tx.send((index.read(&pipe, None).is_err(), events_before(&pipe, "claude", 1).is_err()));
+            let _ = tx.send((index.read(&pipe, None, &mut ScanCounters::default()).is_err(), events_before(&pipe, "claude", 1).is_err()));
         });
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the index waited on a pipe"), (true, true));
+    }
+    /// A folder that cannot be listed, or a root whose lookup fails, is an
+    /// error, and a walk with an error prunes nothing (MCR-370). Main took a
+    /// folder that can be read but not searched, and a root below a folder
+    /// without search permission, for empty and deleted their history; a
+    /// folder that cannot be read at all was an error on main too.
+    #[cfg(unix)]
+    #[test]
+    fn an_enumeration_error_keeps_the_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let (home, path, cache) = persistent_fixture("enumeration");
+        let other = claude_transcript(&home, "other", "session-2.jsonl");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        for p in [&path, &other] {
+            append(p, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s","message":{"content":"kept"}}));
+        }
+        let mut index = Index::default();
+        index.open_cache(&cache).unwrap();
+        assert_eq!(drain(&mut index, &home).sessions.len(), 2);
+        // The root can be read but not searched: its folders are listed and
+        // their lookup fails (main's `exists()` said false, with no error)
+        let projects = home.join(".claude/projects");
+        fs::set_permissions(&projects, fs::Permissions::from_mode(0o644)).unwrap();
+        let failed = index.scan(&home, None);
+        fs::set_permissions(&projects, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!failed.errors.is_empty(), "a folder without search permission was taken for empty");
+        assert_eq!(failed.sessions.len(), 2);
+        // A folder that cannot be read: an error on main too
+        let folder = other.parent().unwrap();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).unwrap();
+        let failed = index.scan(&home, None);
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!failed.errors.is_empty(), "the folder could be read");
+        assert_eq!(failed.sessions.len(), 2);
+        // An ancestor of a root without search permission: the root's lookup
+        // fails, which is not a root that is absent (MCR-370)
+        let ancestor = home.join(".claude");
+        fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o000)).unwrap();
+        let failed = index.scan(&home, None);
+        fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(failed.errors.iter().any(|e| e.contains(".claude/projects")), "{:?}", failed.errors);
+        assert_eq!(failed.sessions.len(), 2);
+        assert_eq!(index.cached_events("claude", "s", 10).unwrap().unwrap().len(), 1);
+        drop(index);
+        let mut reopened = Index::default();
+        reopened.open_cache(&cache).unwrap();
+        assert_eq!(reopened.files.len(), 2);
+        // A root that is not there is empty, not an error: its files go
+        fs::remove_dir_all(&ancestor).unwrap();
+        let gone = reopened.scan(&home, None);
+        assert!(gone.errors.is_empty(), "{:?}", gone.errors);
+        assert!(gone.sessions.is_empty());
+        drop(reopened);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// A kept walk is reused only while the wall clock agrees: a Mac that
+    /// slept (its `Instant` stood still) or a clock set back walks again;
+    /// opening or clearing the cache drops it (MCR-332).
+    #[test]
+    fn a_kept_walk_ends_with_sleep_a_clock_set_back_or_a_cleared_cache() {
+        let (home, path, cache) = persistent_fixture("kept");
+        append(&path, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s","message":{"content":"one"}}));
+        let mut index = Index::shared();
+        // A window no scheduling delay closes
+        index.reuse = Duration::from_secs(3600);
+        // The walks one scan made
+        let walked = |index: &mut Index| {
+            let before = index.counters().walks;
+            index.scan(&home, None);
+            index.counters().walks - before
+        };
+        // A walk kept before the cache was opened is not reused after it
+        assert_eq!(walked(&mut index), 1, "walked");
+        assert_eq!(walked(&mut index), 0, "reused before the cache");
+        index.open_cache(&cache).unwrap();
+        assert_eq!(walked(&mut index), 1, "walked after opening the cache");
+        assert_eq!(walked(&mut index), 0, "reused");
+        // Asleep for two hours: the wall clock moved, the `Instant` did not
+        index.walked.as_mut().unwrap().wall -= Duration::from_secs(7200);
+        assert_eq!(walked(&mut index), 1, "walked after sleep");
+        // A clock set back: the walk lies in the future
+        index.walked.as_mut().unwrap().wall += Duration::from_secs(7200);
+        assert_eq!(walked(&mut index), 1, "walked after the clock went back");
+        assert_eq!(walked(&mut index), 0, "reused again");
+        index.clear_cache().unwrap();
+        assert_eq!(walked(&mut index), 1, "walked after clearing the cache");
+        drop(index);
+        fs::remove_dir_all(home).unwrap();
+    }
+    fn claude_usage(id: &str, input: u64) -> Value {
+        json!({"type":"assistant","message":{"id":id,"model":"opus","usage":{"input_tokens":input,"output_tokens":1},"content":[{"type":"text","text":format!("reply {id}")}]}})
+    }
+    /// Within the window of a complete walk a scan opens and asks nothing,
+    /// answers with that walk's rows and time, and prunes nothing (MCR-332).
+    #[test]
+    fn a_second_scan_inside_the_window_opens_no_file() {
+        let (home, path, cache) = persistent_fixture("reuse");
+        let other = claude_transcript(&home, "other", "session-2.jsonl");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        for p in [&path, &other] {
+            append(p, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s","message":{"content":"first"}}));
+        }
+        let mut index = Index::shared();
+        // A window no scheduling delay closes
+        let window = Duration::from_secs(3600);
+        index.reuse = window;
+        index.open_cache(&cache).unwrap();
+        let first = index.scan(&home, None);
+        assert_eq!(first.sessions.len(), 2);
+        // Per transcript: the walk's metadata; read's lstat, open, the fstat
+        // in `open_transcript` and its own
+        let after_first = index.counters();
+        assert_eq!((after_first.walks, after_first.opens, after_first.stats), (1, 2, 8));
+        append(&path, json!({"type":"user","message":{"content":"second"}}));
+        // Inside the window: no walk, no metadata call, no file opened, and
+        // the rows are those of the walk, by every caller, with its time
+        std::thread::sleep(Duration::from_millis(5));
+        let reused = index.scan(&home, None);
+        assert_eq!(reused.indexed_at, first.indexed_at, "the walk's time");
+        let picked = index.scan_where(&home, None, |s| s.source == path.to_string_lossy());
+        let now = index.counters();
+        assert_eq!((now.scans, now.walks, now.opens, now.stats, now.reused), (3, 1, 2, 8, 2));
+        assert_eq!(reused.scanned_files, 2);
+        assert_eq!(reused.bytes_read, 0);
+        assert_eq!(picked.sessions.len(), 1);
+        assert!(reused.sessions.iter().all(|s| s.event_count == 1));
+        // A walk opens every transcript, as on main; the grown one is read,
+        // reloaded from its checkpoint, saved and parked
+        index.reuse = Duration::ZERO;
+        let before = index.counters();
+        let next = index.scan(&home, None);
+        let now = index.counters();
+        assert_eq!((now.opens - before.opens, now.stats - before.stats), (2, 8));
+        assert_eq!((now.reloads - before.reloads, now.checkpoints - before.checkpoints), (1, 1));
+        assert!(index.files[&path].parked);
+        let grown = next.sessions.iter().position(|s| s.source == path.to_string_lossy()).unwrap();
+        assert_eq!(next.sessions[grown].event_count, 2);
+        // The reuse path never prunes: a deleted file stays until a walk
+        index.reuse = window;
+        fs::remove_file(&other).unwrap();
+        assert_eq!(index.scan(&home, None).sessions.len(), 2);
+        index.reuse = Duration::ZERO;
+        assert_eq!(index.scan(&home, None).sessions.len(), 1);
+        drop(index);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// Only a complete walk of the same home is reused: one that left a
+    /// transcript pending or had an error is not, so the Journal's retry
+    /// while ingestion is pending walks and gets the rows, as on main
+    /// (MCR-332).
+    #[test]
+    fn only_a_complete_walk_of_the_same_home_is_reused() {
+        let (home, first, _) = persistent_fixture("complete");
+        let second = claude_transcript(&home, "other", "second.jsonl");
+        fs::create_dir_all(second.parent().unwrap()).unwrap();
+        append(&second, json!({"type":"user","cwd":home.join("repo"),"sessionId":"b","message":{"content":"one"}}));
+        let older = std::time::SystemTime::now() - Duration::from_secs(60);
+        fs::File::options().append(true).open(&second).unwrap().set_modified(older).unwrap();
+        append(&first, json!({"type":"user","cwd":home.join("repo"),"sessionId":"a","message":{"content":"one"}}));
+        let mut index = Index::shared();
+        index.reuse = Duration::from_secs(3600);
+        // The first transcript's read spends main's 750 ms: the second, new,
+        // is not read and is pending
+        index.after_read = Some((first.clone(), Box::new(|| std::thread::sleep(Duration::from_millis(800)))));
+        let partial = index.scan(&home, None);
+        index.after_read = None;
+        assert_eq!((partial.pending_files, partial.sessions.len()), (1, 1));
+        // The retry, inside the window, walks and gets both rows
+        let retry = index.scan(&home, None);
+        assert_eq!(index.counters().walks, 2);
+        assert_eq!((retry.pending_files, retry.sessions.len()), (0, 2));
+        // Complete: reused
+        index.scan(&home, None);
+        assert_eq!((index.counters().walks, index.counters().reused), (2, 1));
+        // Another home walks, and answers with its own sessions
+        let (other, transcript, _) = persistent_fixture("complete-other");
+        append(&transcript, json!({"type":"user","cwd":other.join("repo"),"sessionId":"c","message":{"content":"one"}}));
+        let elsewhere = index.scan(&other, None);
+        assert_eq!(index.counters().walks, 3);
+        assert_eq!(elsewhere.sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["c"]);
+        // A walk with an error is not reused
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            append(&transcript, json!({"type":"user","message":{"content":"two"}}));
+            fs::set_permissions(&transcript, fs::Permissions::from_mode(0o000)).unwrap();
+            // Past the window of the complete walk before it
+            let window = std::mem::replace(&mut index.reuse, Duration::ZERO);
+            let failed = index.scan(&other, None);
+            index.reuse = window;
+            fs::set_permissions(&transcript, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(failed.errors.len(), 1, "{:?}", failed.errors);
+            let walks = index.counters().walks;
+            let next = index.scan(&other, None);
+            assert_eq!(index.counters().walks, walks + 1);
+            assert!(next.errors.is_empty(), "{:?}", next.errors);
+        }
+        fs::remove_dir_all(other).unwrap();
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// A transcript that grows after its read, before its save, is pending,
+    /// as on main (its metadata after the save): the walk is not reused, and
+    /// the retry gets the new event (MCR-332).
+    #[test]
+    fn growth_during_a_save_is_pending() {
+        let (home, path, cache) = persistent_fixture("grows");
+        append(&path, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"one"}}));
+        let mut index = Index::shared();
+        index.reuse = Duration::from_secs(3600);
+        index.open_cache(&cache).unwrap();
+        index.scan(&home, None);
+        // Past the window of that complete walk
+        index.walked = None;
+        append(&path, json!({"type":"user","message":{"content":"two"}}));
+        let grown = path.clone();
+        index.after_read = Some((path.clone(), Box::new(move || append(&grown, json!({"type":"user","message":{"content":"three"}})))));
+        let walks = index.counters().walks;
+        let scan = index.scan(&home, None);
+        index.after_read = None;
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        assert_eq!(scan.sessions[0].event_count, 2);
+        assert_eq!(scan.pending_files, 1);
+        // The retry, inside the window, walks and gets the third event
+        let retry = index.scan(&home, None);
+        assert_eq!(index.counters().walks, walks + 2);
+        assert_eq!((retry.sessions[0].event_count, retry.pending_files), (3, 0));
+        assert_eq!(index.cached_events("claude", "s1", 10).unwrap().unwrap().len(), 3);
+        drop(index);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// The counters count what happened: no save without a database, and
+    /// no open (nor `fstat`) for a transcript that could not be opened
+    /// (MCR-332).
+    #[cfg(unix)]
+    #[test]
+    fn counters_count_only_what_happened() {
+        use std::os::unix::fs::PermissionsExt;
+        let (home, path, _) = persistent_fixture("counted");
+        append(&path, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"one"}}));
+        let mut index = Index::default();
+        let first = index.scan(&home, None);
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
+        let c = index.counters();
+        // The walk's metadata; read's lstat, open and two fstats
+        assert_eq!((c.opens, c.stats, c.checkpoints), (1, 4, 0));
+        append(&path, json!({"type":"user","message":{"content":"two"}}));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let refused = index.scan(&home, None);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(refused.errors.len(), 1, "{:?}", refused.errors);
+        let d = index.counters();
+        // The walk's metadata and read's lstat; the open failed
+        assert_eq!((d.opens - c.opens, d.stats - c.stats), (0, 2));
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// A transcript whose save failed is saved by the next walk, though its
+    /// file did not change, as on main (it stays dirty).
+    #[test]
+    fn a_save_that_failed_is_made_by_the_next_walk() {
+        let (home, path, cache) = persistent_fixture("retry");
+        append(&path, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"one"}}));
+        let mut index = Index::default();
+        index.open_cache(&cache).unwrap();
+        drain(&mut index, &home);
+        index.database.as_mut().unwrap().batch("CREATE TRIGGER no_update BEFORE UPDATE ON files BEGIN SELECT RAISE(ABORT,'rejected'); END;").unwrap();
+        append(&path, json!({"type":"user","message":{"content":"two"}}));
+        let refused = index.scan(&home, None);
+        assert!(refused.errors.iter().any(|e| e.starts_with("Persist")), "{:?}", refused.errors);
+        assert!(index.files[&path].dirty);
+        assert_eq!(refused.sessions[0].event_count, 2, "shown, not saved");
+        index.database.as_mut().unwrap().batch("DROP TRIGGER no_update;").unwrap();
+        let before = index.counters();
+        let saved = index.scan(&home, None);
+        assert!(saved.errors.is_empty(), "{:?}", saved.errors);
+        let after = index.counters();
+        assert_eq!((after.opens - before.opens, after.checkpoints - before.checkpoints), (1, 1));
+        assert!(!index.files[&path].dirty && index.files[&path].parked);
+        assert_eq!(saved.pending_files, 0);
+        drop(index);
+        let mut reopened = Index::default();
+        reopened.open_cache(&cache).unwrap();
+        assert_eq!(reopened.files[&path].session.event_count, 2);
+        assert_eq!(reopened.cached_events("claude", "s1", 10).unwrap().unwrap().len(), 2);
+        drop(reopened);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// A walk whose read budget ran out before a listed transcript is not
+    /// reused, though nothing is pending: a caught-up transcript replaced by
+    /// one of the same length and time adds nothing to main's pending count
+    /// (MCR-332 review 18556). The next scan, inside the production window,
+    /// walks and shows the new title.
+    #[test]
+    fn a_walk_that_skipped_a_transcript_is_not_reused() {
+        let (home, first, _) = persistent_fixture("skipped");
+        let second = claude_transcript(&home, "other", "second.jsonl");
+        fs::create_dir_all(second.parent().unwrap()).unwrap();
+        append(&first, json!({"type":"user","cwd":home.join("repo"),"sessionId":"a","message":{"content":"the newer one"}}));
+        let line = |title: &str| format!("{}\n", json!({"type":"user","cwd":home.join("repo"),"sessionId":"b","message":{"content":title}}));
+        fs::write(&second, line("alpha title text")).unwrap();
+        let older = std::time::SystemTime::now() - Duration::from_secs(60);
+        fs::File::options().append(true).open(&second).unwrap().set_modified(older).unwrap();
+        let mut index = Index::shared();
+        assert_eq!(index.reuse, SCAN_REUSE);
+        let title = |s: &Snapshot| s.sessions.iter().find(|s| s.id == "b").unwrap().title.clone();
+        assert_eq!(title(&index.scan(&home, None)), "alpha title text");
+        // Replaced by another file of the same length, its time kept
+        let replacement = second.with_extension("new");
+        fs::write(&replacement, line("bravo title text")).unwrap();
+        fs::File::options().append(true).open(&replacement).unwrap().set_modified(older).unwrap();
+        fs::rename(&replacement, &second).unwrap();
+        // Past the window of the first walk; the newer transcript spends the
+        // read budget, so the walk reaches the replaced one after it
+        index.walked = None;
+        index.after_read = Some((first.clone(), Box::new(|| std::thread::sleep(Duration::from_millis(800)))));
+        let skipping = index.scan(&home, None);
+        index.after_read = None;
+        assert!(skipping.errors.is_empty(), "{:?}", skipping.errors);
+        assert_eq!(skipping.pending_files, 0, "main's pending count");
+        assert_eq!(title(&skipping), "alpha title text", "not read");
+        // At once, inside the production window: a walk, with the new title
+        let walks = index.counters().walks;
+        let next = index.scan(&home, None);
+        assert_eq!(index.counters().walks, walks + 1, "reused a walk that skipped a transcript");
+        assert_eq!(title(&next), "bravo title text");
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// Two files at one path, the second renamed over the first with the same
+    /// length and modified time, have different identities on Windows; one
+    /// file opened twice keeps its identity (MCR-392).
+    #[cfg(windows)]
+    #[test]
+    fn a_file_renamed_over_a_transcript_has_another_identity() {
+        let dir = std::env::temp_dir().join(format!("mcr-identity-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.jsonl");
+        let older = std::time::SystemTime::now() - Duration::from_secs(60);
+        let make = |p: &Path, text: &str| {
+            fs::write(p, text).unwrap();
+            fs::File::options().append(true).open(p).unwrap().set_modified(older).unwrap();
+        };
+        let identity = |p: &Path| {
+            let file = open_transcript(p).unwrap();
+            let meta = file.metadata().unwrap();
+            (transcript_identity(&file, &meta), meta.len(), meta.modified().unwrap())
+        };
+        // `serial:index`, not the creation-time fallback, so a failed lookup
+        // cannot pass the `assert_ne!` below
+        let file_id = |id: &str| {
+            let parts: Vec<&str> = id.split(':').collect();
+            parts.len() == 2 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        };
+        make(&path, "alpha\n");
+        let first = identity(&path);
+        assert!(file_id(&first.0), "{}", first.0);
+        assert_eq!(identity(&path), first, "the same file");
+        let replacement = dir.join("t.new");
+        make(&replacement, "bravo\n");
+        fs::rename(&replacement, &path).unwrap();
+        let second = identity(&path);
+        assert!(file_id(&second.0), "{}", second.0);
+        assert_eq!((second.1, second.2), (first.1, first.2), "same length and time");
+        assert_ne!(second.0, first.0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    /// A walk that leaves a row to save is not reused, though it had no error
+    /// and nothing pending (MCR-332 review 18551, 3): a save refused once,
+    /// then a walk that reaches the row after the read budget. The next scan
+    /// walks and saves it.
+    #[test]
+    fn a_walk_that_left_a_save_is_not_reused() {
+        let (home, first, cache) = persistent_fixture("outstanding");
+        let second = claude_transcript(&home, "other", "second.jsonl");
+        fs::create_dir_all(second.parent().unwrap()).unwrap();
+        append(&first, json!({"type":"user","cwd":home.join("repo"),"sessionId":"a","message":{"content":"one"}}));
+        append(&second, json!({"type":"user","cwd":home.join("repo"),"sessionId":"b","message":{"content":"one"}}));
+        let older = std::time::SystemTime::now() - Duration::from_secs(60);
+        let age = |p: &Path| fs::File::options().append(true).open(p).unwrap().set_modified(older).unwrap();
+        age(&second);
+        let mut index = Index::shared();
+        index.reuse = Duration::from_secs(3600);
+        index.open_cache(&cache).unwrap();
+        drain(&mut index, &home);
+        let stored = |index: &mut Index| {
+            let rows = index.database.as_mut().unwrap().rows("SELECT count(*) FROM events WHERE path=?1", &[second.to_string_lossy().as_ref()]).unwrap();
+            rows[0][0].clone()
+        };
+        // The second's next event is read, and its save refused once
+        let refused = second.to_string_lossy().to_string();
+        index.database.as_mut().unwrap().batch(&format!("CREATE TRIGGER no_update BEFORE UPDATE ON files WHEN NEW.path='{refused}' BEGIN SELECT RAISE(ABORT,'rejected'); END;")).unwrap();
+        append(&second, json!({"type":"user","message":{"content":"two"}}));
+        age(&second);
+        index.walked = None;
+        let failed = index.scan(&home, None);
+        assert!(failed.errors.iter().any(|e| e.starts_with("Persist")), "{:?}", failed.errors);
+        assert!(index.files[&second].dirty);
+        index.database.as_mut().unwrap().batch("DROP TRIGGER no_update;").unwrap();
+        // The first, newer, spends the read budget: the walk reaches the
+        // second after it, so neither reads nor saves it
+        append(&first, json!({"type":"user","message":{"content":"two"}}));
+        index.after_read = Some((first.clone(), Box::new(|| std::thread::sleep(Duration::from_millis(800)))));
+        let quiet = index.scan(&home, None);
+        index.after_read = None;
+        assert!(quiet.errors.is_empty(), "{:?}", quiet.errors);
+        assert_eq!(quiet.pending_files, 0, "main's pending count");
+        assert_eq!(index.analysis_coverage()["pendingFiles"], 1);
+        assert!(index.files[&second].dirty);
+        assert_eq!(stored(&mut index), "1");
+        // The next scan, inside the window, walks and saves it
+        let walks = index.counters().walks;
+        let saved = index.scan(&home, None);
+        assert_eq!(index.counters().walks, walks + 1, "reused a walk that left a save");
+        assert!(saved.errors.is_empty(), "{:?}", saved.errors);
+        assert!(!index.files[&second].dirty);
+        assert_eq!(stored(&mut index), "2");
+        assert_eq!(index.analysis_coverage()["pendingFiles"], 0);
+        // Now complete: reused
+        index.scan(&home, None);
+        assert_eq!(index.counters().walks, walks + 1);
+        drop(index);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// A walk with a listing error is not reused, though it left nothing
+    /// pending and no row to save: the folder's files are not listed (MCR-370),
+    /// and a reused answer would say no error (MCR-332).
+    #[cfg(unix)]
+    #[test]
+    fn a_walk_with_a_listing_error_is_not_reused() {
+        use std::os::unix::fs::PermissionsExt;
+        let (home, path, _) = persistent_fixture("listing");
+        let other = claude_transcript(&home, "other", "session-2.jsonl");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        for p in [&path, &other] {
+            append(p, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s","message":{"content":"one"}}));
+        }
+        let mut index = Index::shared();
+        index.reuse = Duration::from_secs(3600);
+        let folder = other.parent().unwrap();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).unwrap();
+        let first = index.scan(&home, None);
+        let second = index.scan(&home, None);
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!((first.pending_files, second.pending_files), (0, 0));
+        assert!(!first.errors.is_empty(), "the folder could be listed");
+        assert_eq!(index.counters().walks, 2, "reused a walk with an error");
+        assert!(!second.errors.is_empty(), "{:?}", second.errors);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// The index file of 0.2.3 opens, and what this build writes is what
+    /// 0.2.3 reads: no schema change, the same checkpoint keys (MCR-332).
+    #[test]
+    fn an_older_index_file_still_opens() {
+        let (home, path, cache) = persistent_fixture("older");
+        append(&path, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"from 0.2.3"}}));
+        let line = fs::metadata(&path).unwrap().len();
+        // As 0.2.3 (v0.2.3, sessions.rs:1045-1056) made it, with its checkpoint of that line
+        let mut reading = Indexed::new(&path, "claude");
+        reading.read(&path, None, &mut ScanCounters::default()).unwrap();
+        let mut old = serde_json::to_value(&reading).unwrap();
+        old["session"]["events"] = json!([]);
+        fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        {
+            let mut db = Database::open(&cache, false, false).unwrap();
+            db.batch("PRAGMA journal_mode=WAL;
+                CREATE TABLE files(path TEXT PRIMARY KEY, checkpoint TEXT NOT NULL);
+                CREATE TABLE events(path TEXT NOT NULL REFERENCES files(path) ON DELETE CASCADE, seq INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(path,seq));
+                CREATE TABLE analysis_meta(id INTEGER PRIMARY KEY, generation INTEGER NOT NULL);
+                INSERT INTO analysis_meta VALUES(1,41);
+                PRAGMA user_version=1;").unwrap();
+            db.execute("INSERT INTO files(path,checkpoint) VALUES(?1,?2)", &[path.to_string_lossy().as_ref(), &old.to_string()]).unwrap();
+        }
+        let mut index = Index::shared();
+        index.open_cache(&cache).unwrap();
+        assert_eq!(index.generation, 41);
+        assert_eq!(index.files[&path].offset, line);
+        append(&path, claude_usage("m1", 4));
+        let shown = index.scan(&home, None);
+        assert!(shown.errors.is_empty(), "{:?}", shown.errors);
+        assert_eq!(shown.sessions[0].usage.input, 4);
+        assert_eq!(shown.sessions[0].event_count, 2);
+        let db = index.database.as_mut().unwrap();
+        assert_eq!(db.rows("PRAGMA user_version", &[]).unwrap()[0][0], "1");
+        let tables = db.rows("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name", &[]).unwrap();
+        assert_eq!(tables.concat(), ["analysis_meta", "events", "files"]);
+        let written: Value = serde_json::from_str(&db.rows("SELECT checkpoint FROM files", &[]).unwrap()[0][0]).unwrap();
+        let mut keys: Vec<_> = written.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        // The fields of 0.2.3's Indexed that it saves
+        assert_eq!(keys, ["calls", "caught_up", "cumulative", "has_records", "identity", "modified", "observed_size", "offset", "parser_version", "prefix_hash", "records", "session", "tail_hash"]);
+        drop(index);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// Event reads only read SQLite, as on main: none waits for another
+    /// writer under the grant and index locks, and revocation is not held
+    /// up (MCR-332).
+    #[test]
+    fn event_reads_do_not_wait_for_a_writer() {
+        use crate::session_analysis::Grant;
+        use crate::session_mcp::Service;
+        use std::sync::{Arc, Mutex};
+        const BOUND: Duration = Duration::from_millis(250);
+        let (home, path, cache) = persistent_fixture("writer");
+        append(&path, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"start"}}));
+        let mut index = Index::default();
+        index.open_cache(&cache).unwrap();
+        drain(&mut index, &home);
+        append(&path, claude_usage("m1", 1));
+        index.scan(&home, None);
+        append(&path, json!({"type":"assistant","message":{"id":"m2","model":"opus","content":[{"type":"tool_use","id":"t1","name":"memory","input":{"note":"x"}}]}}));
+        append(&path, claude_usage("m3", 1));
+        index.scan(&home, None);
+        assert!(!index.files[&path].dirty, "saved by the walk that read it");
+        let count = index.files[&path].session.event_count;
+        let mut other = Database::open(&cache, false, false).unwrap();
+        other.batch("BEGIN IMMEDIATE").unwrap();
+        let began = Instant::now();
+        let events = index.analysis_events("claude", "s1", 0, 100).unwrap();
+        let recent = index.cached_events("claude", "s1", count).unwrap().unwrap();
+        let memory = index.memory_events("claude", "s1").unwrap();
+        assert!(began.elapsed() < BOUND, "{:?}", began.elapsed());
+        assert_eq!(events.iter().map(|e| e.seq).collect::<Vec<_>>(), (1..=count).collect::<Vec<_>>());
+        assert_eq!(recent.iter().map(|e| e.seq).collect::<Vec<_>>(), (1..=count).collect::<Vec<_>>());
+        assert_eq!(events.last().unwrap().text, "reply m3");
+        assert_eq!(memory.len(), 1);
+        // An MCP client reading that session while the grant is revoked
+        let index = Arc::new(Mutex::new(index));
+        let service = Arc::new(Service::default());
+        *service.grant.lock().unwrap() = Grant { enabled: true, excerpts: true, ..Grant::default() };
+        let began = Instant::now();
+        service.call(&index, "test", "get_session", json!({"session":"claude:s1"})).unwrap();
+        assert!(began.elapsed() < BOUND, "{:?}", began.elapsed());
+        let (answering, answered_once) = std::sync::mpsc::channel();
+        let reader = {
+            let (service, index) = (service.clone(), index.clone());
+            std::thread::spawn(move || {
+                let mut answered = 0;
+                while service.call(&index, "test", "get_session", json!({"session":"claude:s1"})).is_ok() {
+                    answered += 1;
+                    let _ = answering.send(());
+                }
+                answered
+            })
+        };
+        // Revoked while the reader is answering
+        answered_once.recv().unwrap();
+        let began = Instant::now();
+        service.revoke();
+        assert!(began.elapsed() < BOUND, "{:?}", began.elapsed());
+        assert!(reader.join().unwrap() > 0);
+        other.batch("ROLLBACK").unwrap();
+        drop(other);
+        drop(index);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// A save that failed stops no other save: the next transcript read in
+    /// the walk is saved too, as on main.
+    #[test]
+    fn a_save_that_failed_stops_no_other() {
+        let (home, first, cache) = persistent_fixture("other");
+        let second = claude_transcript(&home, "other", "second.jsonl");
+        fs::create_dir_all(second.parent().unwrap()).unwrap();
+        append(&first, json!({"type":"user","cwd":home.join("repo"),"sessionId":"a","message":{"content":"one"}}));
+        append(&second, json!({"type":"user","cwd":home.join("repo"),"sessionId":"b","message":{"content":"one"}}));
+        let mut index = Index::default();
+        index.open_cache(&cache).unwrap();
+        drain(&mut index, &home);
+        let refused = first.to_string_lossy().to_string();
+        index.database.as_mut().unwrap().batch(&format!("CREATE TRIGGER no_update BEFORE UPDATE ON files WHEN NEW.path='{refused}' BEGIN SELECT RAISE(ABORT,'rejected'); END;")).unwrap();
+        // The refused one is newer, so it is read and saved first
+        append(&second, json!({"type":"user","message":{"content":"two"}}));
+        let older = std::time::SystemTime::now() - Duration::from_secs(60);
+        fs::File::options().append(true).open(&second).unwrap().set_modified(older).unwrap();
+        append(&first, json!({"type":"user","message":{"content":"two"}}));
+        let scan = index.scan(&home, None);
+        assert_eq!(scan.errors.len(), 1, "{:?}", scan.errors);
+        assert!(scan.errors[0].contains(&refused), "{:?}", scan.errors);
+        assert!(!index.files[&second].dirty, "saved");
+        assert_eq!(index.cached_events("claude", "b", 10).unwrap().unwrap().len(), 2);
+        drop(index);
+        fs::remove_dir_all(home).unwrap();
+    }
+    /// A walk with a read error prunes nothing, as on main: under a held
+    /// writer it begins no deletion, so it does not wait.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_error_prunes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let (home, path, cache) = persistent_fixture("unreadable");
+        let gone = claude_transcript(&home, "other", "gone.jsonl");
+        fs::create_dir_all(gone.parent().unwrap()).unwrap();
+        append(&path, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s1","message":{"content":"one"}}));
+        append(&gone, json!({"type":"user","cwd":home.join("repo"),"sessionId":"s2","message":{"content":"one"}}));
+        let mut index = Index::default();
+        index.open_cache(&cache).unwrap();
+        drain(&mut index, &home);
+        fs::remove_file(&gone).unwrap();
+        append(&path, json!({"type":"user","message":{"content":"two"}}));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let mut other = Database::open(&cache, false, false).unwrap();
+        other.batch("BEGIN IMMEDIATE").unwrap();
+        let began = Instant::now();
+        let scan = index.scan(&home, None);
+        let took = began.elapsed();
+        other.batch("ROLLBACK").unwrap();
+        drop(other);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(scan.errors.len(), 1, "{:?}", scan.errors);
+        assert!(scan.errors[0].contains("ermission"), "{:?}", scan.errors);
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        assert!(index.files.contains_key(&gone), "pruned nothing");
+        let next = index.scan(&home, None);
+        assert!(next.errors.is_empty(), "{:?}", next.errors);
+        assert!(!index.files.contains_key(&gone));
+        drop(index);
+        fs::remove_dir_all(home).unwrap();
     }
 }
