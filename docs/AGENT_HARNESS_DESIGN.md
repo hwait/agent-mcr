@@ -596,7 +596,7 @@ roles:
       mode: acceptEdits
       plan_first: true
       push: delivery
-      deny: [...]
+      deny_sets: [force-push]   # sets of rules the harness holds
   validator:
     label: Validator
     rules: validator
@@ -616,7 +616,7 @@ roles:
 | `skills` | Names, at most 16 | Forced: see "Forced skills" |
 | `agent` | One agent | One of the agents turned on in Settings → Harnesses. The Supervisor's is one that can supervise (`can_supervise`) |
 | `model`, `effort` | What the session starts with | Only what the agent takes; see "Models and efforts from the agents" |
-| `permissions` | `mode`, `plan_first`, `push`, `deny`, `only`, `worktree` | The chosen agent's own modes. No bypass mode, no `auto`, no allow list, no extra arguments: `profiles::check` decides, as today |
+| `permissions` | `mode`, `plan_first`, `push`, `deny_sets`, `deny`, `only`, `worktree` | `deny_sets` names sets of rules the harness holds (`push-and-merge` is `NO_DELIVERY_DENIES`, `force-push` is the fourteen `FORCE_PUSH_DENIES`), so a fix to a set reaches every role; `deny` is the role's own rules. The chosen agent's own modes. No bypass mode, no `auto`, no allow list, no extra arguments: `profiles::check` decides, as today |
 
 A role runs on one agent. The same job on two agents is two roles (`validator` on Codex, `validator-claude` on Claude Code), which is what today's nine profiles are.
 
