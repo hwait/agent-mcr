@@ -18,6 +18,42 @@ export const HARNESS_PREFERENCES_CHANGED = 'harness-preferences-changed';
  * and a URL with credentials is refused.
  */
 export interface LocalModelServer { name: string; baseUrl: string; models: string[]; defaultModel: string | null; agents: string[] }
+
+/** One role of roles.yaml (MCR-400), in the file's own field names; a field left out is not set */
+export interface RoleDef {
+  label?: string;
+  summary?: string;
+  /** The harness's own rules: lead, validator, implementer, sre or backlog; left out: none */
+  rules?: string;
+  definition?: string;
+  skills?: string[];
+  agent: string;
+  model?: string;
+  fallback_model?: string;
+  effort?: string;
+  permissions?: {
+    mode?: string;
+    plan_first?: boolean;
+    push?: 'none' | 'delivery' | 'feature-branches';
+    deny_sets?: DenySet[];
+    deny?: string[];
+    only?: string[];
+    worktree?: 'scratch';
+  };
+  mcp?: string[];
+  contract?: { done?: string[]; report_status_every_min?: number; owner_words?: string[] };
+  limits?: { max_executors?: number; tokens_soft?: number; reservations?: string[] };
+}
+export type DenySet = 'force-push' | 'push-and-merge';
+export interface RolesFile { roles: Record<string, RoleDef>; skills?: Record<string, { description: string; text: string }> }
+/** Each role in file order with the id it is started as, or the check's fault */
+export interface RolesView { roles: { name: string; id?: string; fault?: string; deliversWithoutAsking?: boolean }[]; file: RolesFile }
+/** An agent a role can run on, and what it takes */
+export interface RoleAgent {
+  id: string; label: string; enabled: boolean; supervises: boolean; takesTasks: boolean;
+  model: boolean; fallbackModel: boolean; efforts: string[]; modes: string[]; tools: boolean; planFirst: boolean;
+}
+export interface RolesRead { text?: string; saved: boolean; error?: string; unreadable?: boolean; view?: RolesView; agents: RoleAgent[] }
 /**
  * The runner restart resumed sessions under new ids (MCR-271): a window event whose `detail` is
  * the map old id → new id, sent by Settings (`BackgroundPanel`) for Live, which moves its panes,
@@ -648,6 +684,14 @@ export const harnessApi = {
   /** Saves it (validated by the service), or takes it away with null */
   saveLocalModelServer: async (server: LocalModelServer | null) =>
     (await invoke<{ server: LocalModelServer | null }>('harness_local_model_server', server ? { server } : { clear: true })).server,
+  /** The roles file and what the Roles screen needs (MCR-400) */
+  roles: () => invoke<RolesRead>('roles_read'),
+  /** The YAML view's text read as roles, or the error with its line */
+  parseRoles: (text: string) => invoke<{ view?: RolesView; error?: string }>('roles_parse', { text }),
+  /** The form's roles as the file's text */
+  renderRoles: (file: RolesFile) => invoke<{ text: string; view: RolesView }>('roles_render', { file }),
+  /** Writes roles.yaml; refused when the text does not parse or has no Supervisor */
+  saveRoles: (text: string) => invoke<void>('roles_save', { text }),
   /** The background processes and the person's decision about them; starts nothing */
   background: () => invoke<Background>('harness_background'),
   /** Asks in a native dialog; resolves to whether they are allowed now */
