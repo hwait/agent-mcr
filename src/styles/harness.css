@@ -736,3 +736,4 @@ textarea.roles-input { resize: vertical; line-height: 1.4; }
 .roles-yaml { display: flex; flex-direction: column; gap: 6px; }
 .roles-yaml textarea { box-sizing: border-box; width: 100%; min-height: 420px; resize: vertical; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-1); color: var(--text); font-family: var(--font-mono); font-size: 12px; line-height: 1.5; tab-size: 2; white-space: pre; }
 .roles-yaml textarea:focus { border-color: var(--accent); outline: none; }
+.roles-outside { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; padding: 6px 8px; font-size: 12px; background: var(--warn-bg); color: var(--text); border-left: 3px solid var(--warn); border-radius: 4px; }

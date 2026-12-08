@@ -327,9 +327,11 @@ pub async fn roles_read() -> Result<Value, String> {
         let prefs = crate::harness_preferences::HarnessPreferences::load(&dir)?;
         let read = crate::roles::read(&dir);
         let agents = crate::roles::agents(&prefs);
+        // Whether the file changed outside this screen: the service keeps what was saved here
+        let outside = service(json!({"op": "roles_changed"})).unwrap_or_else(|e| json!({ "unknown": e }));
         Ok(match (&read.text, &read.roles) {
-            (_, Ok(file)) => json!({ "text": read.shown(), "saved": read.text.is_some(), "view": crate::roles::view(file), "agents": agents }),
-            (Some(text), Err(error)) => json!({ "text": text, "saved": true, "error": error, "agents": agents }),
+            (_, Ok(file)) => json!({ "text": read.shown(), "saved": read.text.is_some(), "view": crate::roles::view(file), "agents": agents, "outside": outside }),
+            (Some(text), Err(error)) => json!({ "text": text, "saved": true, "error": error, "agents": agents, "outside": outside }),
             (None, Err(error)) => json!({ "saved": false, "error": error, "unreadable": true, "agents": agents }),
         })
     })
@@ -358,7 +360,17 @@ pub async fn roles_render(file: crate::roles::RolesFile) -> Result<Value, String
 /// owner's decision of 2026-12-08); the file must parse and keep the Supervisor
 #[tauri::command]
 pub async fn roles_save(text: String) -> Result<(), String> {
-    blocking(move || crate::roles::save(&config_dir()?, &text)).await
+    blocking(move || {
+        crate::roles::save(&config_dir()?, &text)?;
+        service(json!({"op": "roles_saved"})).map(|_| ()).map_err(|e| format!("Saved; the service did not note it, so the screen may say the file changed outside it: {e}"))
+    })
+    .await
+}
+
+/// The operator read roles.yaml as it is and takes it as theirs: the notice goes
+#[tauri::command]
+pub async fn roles_accept() -> Result<(), String> {
+    blocking(|| service(json!({"op": "roles_saved"})).map(|_| ())).await
 }
 
 /// The local model server and the agents it is given to: read it, set it

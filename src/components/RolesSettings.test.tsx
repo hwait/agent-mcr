@@ -7,7 +7,7 @@ import { harnessApi, type RoleAgent, type RolesFile, type RolesView } from '../u
 
 vi.mock('../utils/harness', async importOriginal => ({
   ...await importOriginal<object>(),
-  harnessApi: { roles: vi.fn(), parseRoles: vi.fn(), renderRoles: vi.fn(), saveRoles: vi.fn() },
+  harnessApi: { roles: vi.fn(), parseRoles: vi.fn(), renderRoles: vi.fn(), saveRoles: vi.fn(), acceptRoles: vi.fn() },
 }));
 
 const agents: RoleAgent[] = [
@@ -117,4 +117,16 @@ it('cannot edit a file it cannot read', async () => {
   await act(async () => root.render(<RolesSettings/>)); await flush();
   expect(q('[role="alert"]').textContent).toContain('only the Supervisor is offered');
   expect(button('Save')).toBeUndefined();
+});
+
+it('says when the file changed outside the screen, and lets the operator take it as theirs', async () => {
+  vi.mocked(harnessApi.roles).mockResolvedValueOnce({ text: TEXT, saved: true, view: view(file), agents, outside: { changed: true } });
+  vi.mocked(harnessApi.acceptRoles).mockResolvedValue();
+  await act(async () => root.render(<RolesSettings/>)); await flush();
+  expect(q('.roles-outside').textContent).toContain('changed outside this screen');
+  // A notice only: the roles are shown and can be edited
+  expect(rows()).toEqual(['Supervisor', 'Lead', 'Validator']);
+  await act(async () => button('I read it; it is mine')!.click()); await flush();
+  expect(harnessApi.acceptRoles).toHaveBeenCalledTimes(1);
+  expect(q('.roles-outside')).toBeNull();
 });

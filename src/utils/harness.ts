@@ -53,7 +53,8 @@ export interface RoleAgent {
   id: string; label: string; enabled: boolean; supervises: boolean; takesTasks: boolean;
   model: boolean; fallbackModel: boolean; efforts: string[]; modes: string[]; tools: boolean; planFirst: boolean;
 }
-export interface RolesRead { text?: string; saved: boolean; error?: string; unreadable?: boolean; view?: RolesView; agents: RoleAgent[] }
+/** `outside`: whether roles.yaml changed since it was last saved from Settings → Roles, as the service keeps it (MCR-400) */
+export interface RolesRead { text?: string; saved: boolean; error?: string; unreadable?: boolean; view?: RolesView; agents: RoleAgent[]; outside?: { changed?: boolean; unknown?: string } }
 /**
  * The runner restart resumed sessions under new ids (MCR-271): a window event whose `detail` is
  * the map old id → new id, sent by Settings (`BackgroundPanel`) for Live, which moves its panes,
@@ -692,6 +693,8 @@ export const harnessApi = {
   renderRoles: (file: RolesFile) => invoke<{ text: string; view: RolesView }>('roles_render', { file }),
   /** Writes roles.yaml; refused when the text does not parse or has no Supervisor */
   saveRoles: (text: string) => invoke<void>('roles_save', { text }),
+  /** The operator takes roles.yaml as it is now: the changed-outside notice goes */
+  acceptRoles: () => invoke<void>('roles_accept'),
   /** The background processes and the person's decision about them; starts nothing */
   background: () => invoke<Background>('harness_background'),
   /** Asks in a native dialog; resolves to whether they are allowed now */

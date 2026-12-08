@@ -1382,6 +1382,7 @@ fn main() {
             harness_commands::roles_parse,
             harness_commands::roles_render,
             harness_commands::roles_save,
+            harness_commands::roles_accept,
             harness_commands::harness_background,
             harness_commands::harness_background_allow,
             harness_commands::harness_agent_check,

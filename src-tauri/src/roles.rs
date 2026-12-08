@@ -345,6 +345,48 @@ pub fn expand_all(file: &RolesFile) -> (Vec<AgentProfile>, Vec<Fault>) {
 
 /// Writes the file whole, readable by the owner only, after it parsed. Called
 /// only by the app on the person's Save
+/// Where the service keeps the digest of roles.yaml as last saved from
+/// Settings → Roles (MCR-400): in the secret store, which an agent cannot
+/// write without a prompt, rather than beside the file, which it can. A
+/// notice only: a changed file is still read and blocks nothing
+#[cfg_attr(test, allow(dead_code))]
+pub const KEYCHAIN_SERVICE: &str = "cc.lambdahouse.agent-mcr.roles";
+const KNOWN_ACCOUNT: &str = "roles.yaml";
+
+/// The store of that digest; no test reaches the Keychain
+pub fn known_vault() -> Box<dyn crate::vault::Vault> {
+    #[cfg(test)]
+    return Box::new(crate::vault::Held::default());
+    #[cfg(not(test))]
+    Box::new(crate::vault::Keychain::new(KEYCHAIN_SERVICE, "The digest of roles.yaml"))
+}
+
+/// The digest of the file as it is now; none when there is no file (the
+/// seed is offered)
+fn file_digest(config_dir: &Path) -> Option<String> {
+    read(config_dir).text.map(|t| crate::profiles::digest(t.as_bytes()))
+}
+
+/// The service, on the app's word after a save: the file as it is now is the
+/// operator's. It reads the file itself; the app sends no digest
+pub fn mark_known(config_dir: &Path, vault: &dyn crate::vault::Vault) -> Result<(), String> {
+    match file_digest(config_dir) {
+        Some(d) => vault.set(KNOWN_ACCOUNT, &d),
+        None => vault.delete(KNOWN_ACCOUNT),
+    }
+    .map_err(|why| format!("Not kept: {}", why.0))
+}
+
+/// Whether roles.yaml differs from what was last saved from the screen:
+/// `{"changed": bool}`, or `{"unknown": why}` when the store did not answer
+pub fn changed(config_dir: &Path, vault: &dyn crate::vault::Vault) -> serde_json::Value {
+    let now = file_digest(config_dir);
+    match vault.get(KNOWN_ACCOUNT) {
+        Ok(known) => serde_json::json!({ "changed": known != now }),
+        Err(why) => serde_json::json!({ "unknown": why.0 }),
+    }
+}
+
 pub fn save(config_dir: &Path, text: &str) -> Result<(), String> {
     if text.len() as u64 > MAX_FILE {
         return Err(format!("{FILE} would be larger than {} KB", MAX_FILE / 1024));
@@ -528,6 +570,28 @@ mod tests {
             assert!(read(dir.path()).roles.unwrap_err().contains("link"));
             assert!(save(dir.path(), SEED).is_err());
         }
+    }
+
+    #[test]
+    fn a_file_written_outside_the_screen_is_noticed_and_nothing_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = crate::vault::Held::default();
+        // No file and nothing kept: the seed is offered, nothing changed
+        assert_eq!(changed(dir.path(), &vault), serde_json::json!({"changed": false}));
+        save(dir.path(), SEED).unwrap();
+        assert_eq!(changed(dir.path(), &vault), serde_json::json!({"changed": true}), "saved but not yet marked");
+        mark_known(dir.path(), &vault).unwrap();
+        assert_eq!(changed(dir.path(), &vault), serde_json::json!({"changed": false}));
+        // Another program writes the file: noticed, and the file still loads
+        std::fs::write(dir.path().join(FILE), format!("{SEED}\n# added\n")).unwrap();
+        assert_eq!(changed(dir.path(), &vault), serde_json::json!({"changed": true}));
+        assert!(read(dir.path()).roles.is_ok());
+        mark_known(dir.path(), &vault).unwrap();
+        assert_eq!(changed(dir.path(), &vault), serde_json::json!({"changed": false}));
+        // A store that does not answer is said so, never taken for "unchanged"
+        vault.refuse(Some(crate::vault::KEYCHAIN_REFUSED));
+        assert_eq!(changed(dir.path(), &vault), serde_json::json!({"unknown": crate::vault::KEYCHAIN_REFUSED.0}));
+        assert!(mark_known(dir.path(), &vault).is_err());
     }
 
     #[test]

@@ -88,6 +88,10 @@ export default function RolesSettings() {
     editFile({ ...file, roles: { ...file.roles, [name]: def } });
   };
 
+  const accept = async () => {
+    setBusy(true);
+    try { await harnessApi.acceptRoles(); await load(); } catch (e) { setError(String(e)); } finally { setBusy(false); }
+  };
   const dirty = !read.saved || text !== savedText;
   const faults = info.filter(r => r.fault).length;
   const comments = formEdited && /^\s*#/m.test(savedText ?? '');
@@ -109,6 +113,11 @@ export default function RolesSettings() {
       <Button size="sm" disabled={busy || !file || !!yamlError} onClick={add}>Add a role…</Button>
       <Button variant="primary" size="sm" disabled={busy || !dirty || !!yamlError} onClick={() => void save()}>Save</Button>
     </div>
+    {read.outside?.changed && <div className="roles-outside" role="alert">
+      <span>roles.yaml changed outside this screen since it was last saved here: another program, or an agent, wrote it. It is read as it is; read the roles before you start one.</span>
+      <Button size="sm" disabled={busy} onClick={() => void accept()}>I read it; it is mine</Button>
+    </div>}
+    {read.outside?.unknown && <p className="roles-hint">Whether roles.yaml changed outside this screen is not known: {read.outside.unknown}.</p>}
     {view === 'yaml' || !file
       ? <div className="roles-yaml">
           <textarea aria-label="roles.yaml" value={text} spellCheck={false} wrap="off" disabled={busy} onChange={e => editText(e.target.value)}/>
