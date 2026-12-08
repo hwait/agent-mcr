@@ -223,6 +223,32 @@ describe('Changes pane', () => {
     expect(host.textContent).toContain('The work tree the agent last worked in.');
   });
 
+  it('drops a pick whose tree went away, and follows from a pick of the agent\'s own folder', async () => {
+    const trees = [{ path: '/work/repo', branch: 'main' }, { path: '/work/repo/wt/p', branch: 'p' }];
+    const c = changes();
+    const at = (root: string, followed: boolean, list = trees) => vi.mocked(changesApi.read).mockResolvedValue({ ...c, trees: list, followed, repo: { ...c.repo!, root } });
+    const select = () => host.querySelector<HTMLSelectElement>('select.hs-changes-tree')!;
+    const choose = async (value: string) => { await act(async () => { select().value = value; select().dispatchEvent(new Event('change', { bubbles: true })); }); await flush(); };
+    at('/work/repo', false);
+    await act(async () => root.render(<ChangesPane session={hosted()} active hint="/elsewhere"/>)); await flush();
+    at('/work/repo/wt/p', true);
+    await choose('/work/repo/wt/p');
+    expect(select().value).toBe('/work/repo/wt/p');
+    // The agent moves into the picked tree; following it reads again, and says so
+    await act(async () => root.render(<ChangesPane session={hosted()} active hint="/work/repo/wt/p"/>)); await flush();
+    const before = vi.mocked(changesApi.read).mock.calls.length;
+    await choose('');
+    expect(vi.mocked(changesApi.read).mock.calls.length).toBe(before + 1);
+    expect(host.textContent).toContain('The work tree the agent last worked in.');
+    // Pick the main tree, then its answer no longer lists it: the pick is dropped and the pane follows
+    at('/work/repo', false, [{ path: '/work/repo/wt/p', branch: 'p' }]);
+    await choose('/work/repo');
+    at('/work/repo/wt/p', true);
+    await flush();
+    expect(changesApi.read).toHaveBeenLastCalledWith('h1', '/work/repo/wt/p');
+    expect(host.querySelector('select.hs-changes-tree')).toBeNull();
+  });
+
   it('shows the branch alone when the repository has one work tree', async () => {
     vi.mocked(changesApi.read).mockResolvedValue({ ...changes(), trees: [{ path: '/work/repo', branch: 'mcr-1-thing' }] });
     await act(async () => root.render(<ChangesPane session={hosted()} active/>)); await flush();

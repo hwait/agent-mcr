@@ -50,8 +50,12 @@ function GitChanges({ session, active, hint }: { session: Hosted; active: boolea
   const [picked, setPicked] = useState<{ id: string; path: string } | null>(null);
   const pick = picked?.id === id ? picked.path : '';
   const target = pick || hint || '';
+  // What a read asks for: the same path asked as a pick and as the agent's are two asks
+  const ask = `${pick ? 'pick' : 'follow'}:${target}`;
   const targetNow = useRef(target);
   targetNow.current = target;
+  const askNow = useRef(ask);
+  askNow.current = ask;
   const pickNow = useRef(pick);
   pickNow.current = pick;
   const asked = useRef<string | null>(null);
@@ -62,13 +66,15 @@ function GitChanges({ session, active, hint }: { session: Hosted; active: boolea
   const load = useCallback((pressed = false) => {
     const mine = ++request.current;
     if (pressed) showBusy(true);
-    asked.current = targetNow.current;
-    const picking = !!pickNow.current;
+    asked.current = askNow.current;
+    const picking = pickNow.current;
     changesApi.read(id, targetNow.current || undefined)
       .then(c => {
         if (request.current !== mine) return;
         readAt.current = Date.now();
-        if (fromPickNow.current !== picking) { fromPickNow.current = picking; setFromPick(picking); }
+        if (fromPickNow.current !== !!picking) { fromPickNow.current = !!picking; setFromPick(!!picking); }
+        // A pick Rust no longer takes (its tree went away) is dropped: the pane follows again
+        if (picking && (!c.followed || !c.trees.some(t => t.path === picking))) setPicked(p => p?.id === id && p.path === picking ? null : p);
         // Set only what changed: two updates queued together render even when both say the same
         const next = keepSame(shown.current.data, c);
         if (next !== shown.current.data) { shown.current.data = next; setData(next); }
@@ -92,8 +98,8 @@ function GitChanges({ session, active, hint }: { session: Hosted; active: boolea
   // Another tree (a pick, or the agent moved) reads again, keeping what is shown until the answer.
   // Not a poll: the hint changes only when the agent's folder does.
   useEffect(() => {
-    if (active && asked.current !== null && asked.current !== target) load();
-  }, [active, target, load]);
+    if (active && asked.current !== null && asked.current !== ask) load();
+  }, [active, ask, load]);
 
   const repo = data?.repo ?? null;
   // What is shown is where the agent last worked: Rust took the hint, and no pick asked for it
