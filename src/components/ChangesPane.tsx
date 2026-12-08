@@ -54,20 +54,22 @@ function GitChanges({ session, active, hint }: { session: Hosted; active: boolea
   const pickNow = useRef(pick);
   pickNow.current = pick;
   const asked = useRef<string | null>(null);
-  // The tree the agent was last found in: picking it again follows the agent again
-  const agentTree = useRef<{ id: string; root: string } | null>(null);
+  // The tree the agent was last found in, and the hint that found it: picking that tree
+  // again follows the agent again, while the agent is still where that hint said
+  const agentTree = useRef<{ id: string; root: string; hint: string } | null>(null);
 
   const load = useCallback((pressed = false) => {
     const mine = ++request.current;
     if (pressed) showBusy(true);
     asked.current = targetNow.current;
     const following = !pickNow.current;
+    const from = targetNow.current;
     changesApi.read(id, targetNow.current || undefined)
       .then(c => {
         if (request.current !== mine) return;
         readAt.current = Date.now();
         // A following read that follows nothing forgets the agent's tree: picking it is a pick again
-        if (following) agentTree.current = c.followed && c.repo ? { id, root: c.repo.root } : null;
+        if (following) agentTree.current = c.followed && c.repo ? { id, root: c.repo.root, hint: from } : null;
         // Set only what changed: two updates queued together render even when both say the same
         const next = keepSame(shown.current.data, c);
         if (next !== shown.current.data) { shown.current.data = next; setData(next); }
@@ -102,7 +104,7 @@ function GitChanges({ session, active, hint }: { session: Hosted; active: boolea
     <GitBranch size={13} aria-hidden/>
     {repo ? <>
       {data && data.trees.length > 1 && data.trees.some(t => t.path === repo.root)
-        ? <select className="hs-changes-tree" aria-label="Work tree" title={repo.root} value={repo.root} onChange={e => setPicked(agentTree.current?.id === id && agentTree.current.root === e.target.value ? null : { id, path: e.target.value })}>
+        ? <select className="hs-changes-tree" aria-label="Work tree" title={repo.root} value={repo.root} onChange={e => setPicked(agentTree.current?.id === id && agentTree.current.hint === (hint ?? '') && agentTree.current.root === e.target.value ? null : { id, path: e.target.value })}>
           {data.trees.map(t => <option key={t.path} value={t.path} title={t.path}>{treeLabel(t)}</option>)}
         </select>
         : <strong title={repo.root}>{repo.branch ?? 'detached head'}</strong>}
