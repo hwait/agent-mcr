@@ -57,6 +57,14 @@
   --cat-green: #91d6b3;
   --cat-tan: #d3aa8d;
   --cat-orange: #f08a4b;
+  /* Session tile colours (Agent MCR), as iTerm2's tab colours */
+  --tag-red: #f28b82;
+  --tag-orange: #f6ad6b;
+  --tag-yellow: #f2d675;
+  --tag-green: #8fd694;
+  --tag-blue: #8ab4f8;
+  --tag-purple: #c58af9;
+  --tag-grey: #a0a4ab;
   /* A folder's icon in the file trees and the agent documents' folders */
   --folder-color: #dcb67a;
 
@@ -152,6 +160,14 @@
   --cat-green: #216d47;
   --cat-tan: #8a5a3c;
   --cat-orange: #b5530f;
+  /* Session tile colours (Agent MCR), as iTerm2's tab colours */
+  --tag-red: #c5221f;
+  --tag-orange: #c0570c;
+  --tag-yellow: #9a7400;
+  --tag-green: #1e7e34;
+  --tag-blue: #1a63c7;
+  --tag-purple: #7b3fc4;
+  --tag-grey: #6b7078;
   --folder-color: #c29a4a;
 
   --scrollbar-thumb: #c4c4c4;
