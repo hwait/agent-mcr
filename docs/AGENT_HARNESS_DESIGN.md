@@ -639,24 +639,29 @@ A role runs on one agent. The same job on two agents is two roles (`validator` o
 Settings → **Roles**, with two views of the same draft and one Save.
 
 ```
-Roles                                              [ Form | YAML ]      [Add a role…]   [Save]
+Roles                                   [ Form | YAML ]      [Add a role…]   [Save]
 
-  Supervisor    Claude Code · opus · high                               [Edit…]
-  Lead          Claude Code · opus · high · pushes and merges           [Edit…] [Delete]
-  Lead Codex    Codex · high · pushes and merges                        [Edit…] [Delete]
-  Validator     Codex · high                                            [Edit…] [Delete]
-  …
+  Supervisor                       │  Lead
+  Claude Code · opus · high        │  Role ............ name, label, harness rules
+▶ Lead                             │  Definition ...... text
+  Claude Code · opus · high ·      │  Skills .......... list, add, editor
+  pushes and merges                │  Agent ........... one of the provided agents
+  Lead Codex                       │  Model and effort
+  Codex · high · pushes and merges │  Permissions
+  Validator                        │  In short
+  Codex · high                     │                                [Delete role]
+  …                                │
 ```
 
-- **Form view** is the lineup. "Edit…" and "Add a role…" open the role dialog.
+- **Form view** is master and detail: the lineup on the left, the selected role's form on the right. A row is selected by a click or the arrow keys; rows carry no buttons. "Add a role…" adds a role to the lineup and selects it.
 - **YAML view** is the whole file as text, editable. A switch back to the form goes through Rust: text that does not parse, or a role that fails the check, keeps the person in the YAML view with the fault and its line.
 - **Save** writes the file whole (temporary file, then rename). There is no dialog and no approval. A session that runs keeps the text it was started with (its pin) until it is restarted with `refresh_profile`.
 - Comments typed in the YAML view are kept as long as the file is saved from there. A save after a change in the form writes the file anew, without them, and says so first.
-- No row is marked as built in or as the person's own. The Supervisor's row has no Delete.
+- No row is marked as built in or as the person's own. Delete is part of the form ("Delete role" at its foot); the Supervisor's form has none, and says why.
 
-#### The role dialog
+#### The role form
 
-One modal for adding and for editing, read from top to bottom:
+The detail of the form view, the same for a new role and an existing one, read from top to bottom:
 
 1. **Name and label.** For the Supervisor the name is fixed.
 2. **Harness rules:** none, or one of the kinds. Fixed for the Supervisor.
@@ -666,7 +671,9 @@ One modal for adding and for editing, read from top to bottom:
 6. **Model and effort** for that agent: a picker where the agent lists its models, free text always.
 7. **Permissions** for that agent: its own modes, "Show me its plan first" where it can, push for a role with a lead's rules, the deny presets and "More rules" where it takes tool rules. A change of agent clears what the new agent cannot take and says which.
 8. A short **"In short"** block says in fixed sentences what the role may do (the sentences of "The approval dialog" below, now shown in the form instead of a dialog).
-9. **Done** puts the role into the draft. Nothing is on disk before Save.
+9. **Delete role**, at the foot, takes the role out of the draft and selects the next one. Not for the Supervisor.
+
+A change in the form goes into the draft at once; nothing is on disk before Save.
 
 #### No approval: what that changes
 
