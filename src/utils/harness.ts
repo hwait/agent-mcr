@@ -1003,7 +1003,7 @@ export function sessionSummary(h: Hosted, now: number): { lead: string; text: st
   return status ? { lead: '', text: status, full } : null;
 }
 
-/** What a row's state mark says: `done` is an idle session that left a message, `idle` one that left none. */
+/** What a row's state mark says: `done` is an idle session that left a message (shown "Stopped": its task may go on), `idle` one that left none. */
 export type StateMarkKind = 'working' | 'done' | 'idle' | 'waiting' | 'starting' | 'running' | 'exited' | 'failed';
 
 /**
@@ -1017,7 +1017,7 @@ export function stateMark(h: Hosted, now: number): { kind: StateMarkKind; label:
   if (state === 'working' && t) return { kind: 'working', label: `Working ${runningFor(t.since, now)}` };
   if (state === 'idle' && t) {
     return t.lastMessage?.trim()
-      ? { kind: 'done', label: `Done ${runningFor(t.lastMessageAt || t.since, now)} ago` }
+      ? { kind: 'done', label: `Stopped ${runningFor(t.lastMessageAt || t.since, now)} ago` }
       : { kind: 'idle', label: `Idle ${runningFor(t.since, now)}` };
   }
   if (state === 'waiting') return { kind: 'waiting', label: 'Waiting for you' };

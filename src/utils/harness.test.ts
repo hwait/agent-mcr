@@ -49,7 +49,7 @@ describe('session summary', () => {
   it('marks a row with its state and since when, working and done apart', () => {
     expect(stateMark(tracked({ state: 'working', status: 'running the regrade' }), now)).toEqual({ kind: 'working', label: 'Working 12m' });
     // A finished turn is done, timed from its last message; an idle session that said nothing is idle
-    expect(stateMark(tracked({ lastMessage: 'All 69 tests pass.', lastMessageAt: now - 5 * 60_000 }), now)).toEqual({ kind: 'done', label: 'Done 5m ago' });
+    expect(stateMark(tracked({ lastMessage: 'All 69 tests pass.', lastMessageAt: now - 5 * 60_000 }), now)).toEqual({ kind: 'done', label: 'Stopped 5m ago' });
     expect(stateMark(tracked({}), now)).toEqual({ kind: 'idle', label: 'Idle 12m' });
     expect(stateMark(tracked({ state: 'waiting', lastMessage: 'May I?' }), now)).toEqual({ kind: 'waiting', label: 'Waiting for you' });
     expect(stateMark(tracked({ state: 'starting' }), now)).toEqual({ kind: 'starting', label: 'Starting' });
