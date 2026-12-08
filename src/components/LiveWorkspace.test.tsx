@@ -521,7 +521,7 @@ describe('Live workspace', () => {
     const items = () => [...host.querySelectorAll('[role="menuitem"]')].map(b => b.textContent?.trim());
     const options = (label: string) => [...host.querySelectorAll(`form[aria-label="Connect ${label} to a supervisor"] option`)].map(o => o.textContent);
     await act(async () => button('Actions for Agy work').click());
-    expect(items()).toEqual(['Connect to supervisor…', 'Copy reference', 'Close session']);
+    expect(items()).toEqual(['Connect to supervisor…', 'Colour…', 'Copy reference', 'Close session']);
     // It may work for a tracked agent
     await act(async () => ([...host.querySelectorAll('[role="menuitem"]')].find(b => b.textContent?.includes('Connect to supervisor')) as HTMLButtonElement).click()); await flush();
     expect(options('Agy work')).toEqual(['Works for…', 'Fixing tests']);
@@ -545,7 +545,7 @@ describe('Live workspace', () => {
     expect(host.querySelector('[role="menu"]')).toBeNull();
     const item = (text: string) => [...host.querySelectorAll('[role="menuitem"]')].find(b => b.textContent?.includes(text)) as HTMLButtonElement;
     await act(async () => button('Actions for Fixing tests').click());
-    expect([...host.querySelectorAll('[role="menuitem"]')].map(b => b.textContent?.trim())).toEqual(['New executor (Claude Code) · Preview', 'New executor (Codex) · Preview', 'New executor (Qwen Code) · Preview', 'Connect to supervisor…', 'Copy reference', 'Restart (reload settings)', 'Close session']);
+    expect([...host.querySelectorAll('[role="menuitem"]')].map(b => b.textContent?.trim())).toEqual(['New executor (Claude Code) · Preview', 'New executor (Codex) · Preview', 'New executor (Qwen Code) · Preview', 'Connect to supervisor…', 'Colour…', 'Copy reference', 'Restart (reload settings)', 'Close session']);
     await act(async () => item('Copy reference').click()); await flush();
     // A pointer, not a paragraph: the id the mcr tools take, and the name for the reader
     expect(copy.mock.calls[0][0]).toBe("mcr:r1 'Fixing tests'");
@@ -1905,5 +1905,115 @@ describe('a missing agent (MCR-281)', () => {
       expect(harnessApi.spawn).toHaveBeenLastCalledWith('claude', '/work/repo', 120, 32, undefined, undefined, planning);
       await act(async () => root.render(<></>));
     }
+  });
+});
+
+describe('tile colours', () => {
+  const chat: Hosted = { ...running, harness: { profile: 'claude', state: 'working', name: '', agentSession: 'c1' } as Hosted['harness'] };
+  const row = () => rows().find(r => r.textContent?.includes('Fixing tests')) as HTMLLIElement;
+  const strip = () => host.querySelector('[role="radiogroup"][aria-label="Colour for Fixing tests"]');
+  const radio = (name: string) => host.querySelector(`[role="radio"][aria-label="${name}"]`) as HTMLButtonElement;
+  const openStrip = async () => {
+    await act(async () => button('Actions for Fixing tests').click());
+    await act(async () => ([...host.querySelectorAll('[role="menuitem"]')].find(b => b.textContent?.includes('Colour…')) as HTMLButtonElement).click());
+  };
+  const render = async (list: Hosted[] = [chat]) => {
+    vi.mocked(harnessApi.list).mockResolvedValue(list);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+  };
+
+  it("shows a sub-chat in its parent's colour, and its own strip says None", async () => {
+    const child: Hosted = { ...running, id: 'k1', title: 'Planning', harness: { profile: 'claude', state: 'idle', name: '', agentSession: 'c2', supervisor: 'r1' } as Hosted['harness'] };
+    useStore.getState().setLiveList(p => ({ ...p, colours: { c1: 'blue' } }));
+    await render([chat, child]);
+    const kid = rows().find(r => r.textContent?.includes('Planning')) as HTMLLIElement;
+    expect(kid.className).toContain('tagged');
+    expect(kid.style.getPropertyValue('--tile')).toBe('var(--tag-blue)');
+    await act(async () => button('Actions for Planning').click());
+    await act(async () => ([...host.querySelectorAll('[role="menuitem"]')].find(b => b.textContent?.includes('Colour…')) as HTMLButtonElement).click());
+    expect(host.querySelector('[role="radio"][aria-checked="true"]')?.getAttribute('aria-label')).toBe('None');
+  });
+
+  it('colours a tile from its menu', async () => {
+    await render();
+    await openStrip();
+    expect([...strip()!.querySelectorAll('[role="radio"]')].map(r => r.getAttribute('aria-label'))).toEqual(['None', 'Red', 'Orange', 'Yellow', 'Green', 'Blue', 'Purple', 'Grey']);
+    expect(radio('None').getAttribute('aria-checked')).toBe('true');
+    await act(async () => radio('Blue').click());
+    expect(row().classList.contains('tagged')).toBe(true);
+    expect(row().style.getPropertyValue('--tile')).toBe('var(--tag-blue)');
+    expect(strip()).toBeNull();
+    expect(useStore.getState().liveList.colours).toEqual({ 'hosted:r1': 'blue', c1: 'blue' });
+  });
+
+  it('None clears the colour', async () => {
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, colours: { c1: 'red' } } });
+    await render();
+    expect(row().classList.contains('tagged')).toBe(true);
+    await openStrip();
+    expect(radio('Red').getAttribute('aria-checked')).toBe('true');
+    await act(async () => radio('None').click());
+    expect(row().classList.contains('tagged')).toBe(false);
+    expect(useStore.getState().liveList.colours).toEqual({});
+  });
+
+  it('Escape closes the strip without a change', async () => {
+    await render();
+    await openStrip();
+    await act(async () => { strip()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+    expect(strip()).toBeNull();
+    expect(useStore.getState().liveList.colours).toEqual({});
+  });
+
+  it('a colour keeps the selected and idle marks', async () => {
+    const done: Hosted = { ...chat, id: 'd1', title: 'Old chat', harness: { ...chat.harness!, state: 'idle', agentSession: 'c2' } };
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, colours: { c1: 'green', c2: 'grey' } } });
+    await render([chat, done]);
+    await act(async () => (row().querySelector('.hs-item') as HTMLButtonElement).click());
+    expect([...row().classList]).toEqual(expect.arrayContaining(['selected', 'tagged']));
+    const old = rows().find(r => r.textContent?.includes('Old chat'))!;
+    expect([...old.classList]).toEqual(expect.arrayContaining(['idle', 'tagged']));
+  });
+
+  it('an earlier row shows its conversation colour', async () => {
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, colours: { c9: 'purple' } } });
+    vi.mocked(harnessApi.resumable).mockResolvedValue([{ agent: 'claude', id: 'c9', cwd: '/work/repo', modified: 1, title: 'Plan review' }]);
+    await render();
+    await act(async () => (host.querySelector('.hs-earlier-toggle') as HTMLButtonElement).click());
+    const earlier = host.querySelector('.hs-earlier-row') as HTMLLIElement;
+    expect(earlier.classList.contains('tagged')).toBe(true);
+    expect(earlier.style.getPropertyValue('--tile')).toBe('var(--tag-purple)');
+  });
+
+  it('a closed chat keeps its colour while the history is still being read', async () => {
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, colours: { c1: 'red' } } });
+    vi.mocked(harnessApi.resumable).mockResolvedValue([{ agent: 'claude', id: 'other', cwd: '/work/repo', modified: 1 }]);
+    await render([chat]);
+    vi.mocked(harnessApi.resumable).mockReturnValue(new Promise(() => {}));
+    vi.mocked(harnessApi.list).mockResolvedValue([]);
+    await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
+    expect(useStore.getState().liveList.colours).toEqual({ c1: 'red', 'hosted:r1': 'red' });
+  });
+
+  it('a colour given before the conversation is known follows it', async () => {
+    const early: Hosted = { ...chat, harness: { ...chat.harness!, agentSession: null } };
+    await render([early]);
+    await openStrip();
+    await act(async () => radio('Red').click());
+    expect(useStore.getState().liveList.colours).toEqual({ 'hosted:r1': 'red' });
+    vi.mocked(harnessApi.list).mockResolvedValue([chat]);
+    await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
+    expect(useStore.getState().liveList.colours).toEqual({ 'hosted:r1': 'red', c1: 'red' });
+    expect(row().style.getPropertyValue('--tile')).toBe('var(--tag-red)');
+  });
+
+  it('a colour stays on a chat whose conversation changes (/clear), and on the earlier one', async () => {
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, colours: { 'hosted:r1': 'green', c1: 'green' } } });
+    await render([chat]);
+    expect(row().style.getPropertyValue('--tile')).toBe('var(--tag-green)');
+    vi.mocked(harnessApi.list).mockResolvedValue([{ ...chat, harness: { ...chat.harness!, agentSession: 'c2' } }]);
+    await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
+    expect(row().style.getPropertyValue('--tile')).toBe('var(--tag-green)');
+    expect(useStore.getState().liveList.colours).toEqual({ 'hosted:r1': 'green', c1: 'green', c2: 'green' });
   });
 });
