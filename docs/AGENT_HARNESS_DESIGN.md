@@ -27,6 +27,7 @@
 | D15 | Sessions form supervisor/executor trees (MCR-41). Any agent session can have executors: the operator creates one or connects an existing session in the app, and a hosted agent can create its own with `executor_create`. A supervising session gets the task tools (`task_assign`, `task_wait`, `task_status`, `session_status`, `session_result`, `terminal_read`) for its executors and theirs, and for nobody else; it never types into a terminal and never answers a permission prompt (D6). An executor's reports reach its supervisor as well as the operator. An agent starts executors only in its own folder or below it; anywhere else is the operator's action. The tree is bounded (5 levels, 12 executors per session). A supervisor that ends leaves its executors independent, and nothing attaches them again by itself. This widens D5a: creating sessions is no longer limited to the supervisor surface. The root Supervisor stays as it is. A session registers what it waits for outside itself (`wait_register`); a wait that runs past its time goes to the session's supervisor, or the root Supervisor, and after as long again to the operator (a mark on the session and a notification; when the session already waits on the operator for something else, the notification alone). What the session wrote about its wait is passed on quoted, as its words. A wait is at least five minutes, and one session's waits wake somebody at most four times an hour. A supervising session may end an idle executor it started itself (`executor_end`, MCR-46). Executors have no switch: they are always available and marked Preview in 1.0. D9 (groups) is not built; a supervisor's tree is the group for these tools | 2026-11-17 |
 | D16 | **Proposed, awaits the owner's signature** (MCR-49 slice 1; the owner's go of 2026-11-18 and decisions of 2026-11-19 are in MCR-49 comments 15591 and 15805). Memory reaches sessions as a local MCP server, `mcr-memory`, that the harness service serves and registers for every session it starts, next to `mcr`. The server is a router of connected memories whose contract is the teob memory MCP tools, passed through unchanged; slice 1 has one backend, a remote memory service at the address the person enters (MCR-246: memory is a preview, off on a fresh install, and no address is built in; while it is off no session gets the server; an install that kept a sign-in to `mcp.memory.teob.cc` before keeps it and counts as on). Amends D3a for memory as D14 does for Slack: the operator signs in once (OAuth 2.1 with PKCE, loopback redirect) and the tokens are held on this Mac, in the macOS Keychain, by the service alone. No token reaches a session's configuration or environment. Replaces D3's gateway row for memory. Off until the operator connects it in the app after a native dialog; marked Preview. The server is not called `memory`, a common name for a person's own MCP server that ours would replace or share its pre-approval with (owner, 2026-11-19, MCR-80). `mcp__mcr-memory` is pre-approved for Claude sessions, and a call that names no memory goes to `mcr-agents` (owner, 2026-11-19). Parked with the harness work: a tool allow-list, pinned descriptions and a per-session identity sent to the memory service | proposed 2026-11-19 |
 | D17 | **Proposed, awaits the owner's signature** (MCR-177; the plan is MCR-177 comment 17319, the comparison of the stores MCR-101 comment 17318). Amends D14 and D16 for where the tokens are kept, and nothing else: the Slack tokens and the memory sign-in are held by the harness service alone in the system's secret store (`vault.rs`): the macOS Keychain, Windows Credential Manager (built with D13), and on Linux the desktop's Secret Service over D-Bus (gnome-keyring, KWallet, KeePassXC); never in a file. A store that is locked, refuses or does not answer is never taken for a missing token: the sign-in is kept and the reason is shown. On Linux the service never unlocks the keyring or raises a prompt, not even one the keyring asks for to confirm a write or a removal (that call is unavailable instead); the app unlocks it only on the person's action (Connect, Disconnect, Unlock keyring). Stated plainly: Credential Manager and the Secret Service keep no rule per program, so any program that runs as the person, agents included, can read the tokens while the store is unlocked; the Keychain's access list asks first (not verified for these items, MCR-91). D13's "Linux remains separately gated" stands: this gives Linux a store, not support | proposed 2026-11-26 |
+| D18 | **Proposed, awaits the owner's signature** (design of 2026-12-08, section "Agent profiles in the app"; continues MCR-126). Operator profile files are approved and edited in the app and nowhere else. The app writes a profile file and its approval only after a native dialog whose text Rust built from the exact bytes that get approved; no service operation and no agent or supervisor tool writes or approves a profile. The editor offers only what `profiles::check` accepts. `auto` and `push = "feature-branches"` stay refused until a decision of their own (D18a, slice E4) and a security review | — |
 
 ### What is built (revision 5)
 
@@ -554,6 +555,340 @@ How it holds together:
 - **One status for the window.** `src/memoryConnection.ts` holds the status for Settings and the Live list's connect card: one poll while a sign-in is under way, a read when either is shown and on focus. The card ("Connect team memory", after the background gate, while memory is not connected) has the name field, "Sign in with GitHub…" and "Not now"; "Not now" is the Live list's `memoryCardDismissed`, reset by a read that shows memory connected, so the card returns after a sign-out.
 
 Facts the design depends on, as the memory side gave them on 2026-11-19 (teob-ai `703c5d8b`): registration is stateless and accepts a loopback redirect with any port; the access token lives one hour; every refresh rotates the refresh token; the server keeps no MCP session and answers in JSON.
+
+## Agent profiles in the app: approval and editor (D18 proposed, MCR-126)
+
+**Status:** design of 2026-12-08. Nothing of it is built. It continues MCR-126, whose service slices (P1 facts, P2 launch by profile) are built and described in `docs/ARCHITECTURE.md`, "Agent profiles". It has no issue of its own yet. Three points wait for the owner; they are listed under "Open for the owner".
+
+**Goal.** The operator makes, changes and approves agent profiles in the app: role, agent, model, effort, permission mode, tool rules, contract and limits, without writing TOML by hand. A profile file that anything else wrote or changed is used only after the operator has seen what it sets and approved that exact text.
+
+### What is there today
+
+| Part | State |
+|---|---|
+| `AgentProfile`, the allow-list `check`, nine built-ins, `load` with its `invalid` and `not_approved` lists | Built |
+| Approval by content hash (`profile-approvals.json`, `profiles::approve`) | Built and tested, but nothing in the app calls `approve`. So no operator file can be used today |
+| Pins of launched versions (`.versions/<id>/<digest>.toml`), `refresh_profile` | Built |
+| Start menus list the usable profiles (`picker` in `harness_status`, while the supervision preview is on) | Built |
+| Supervisor tool `profiles_list`: `agentProfiles`, `invalid`, `notApproved`, `compare` | Built |
+| What an agent can take from a profile (`Adapter::expresses`) | In Rust only. `adapter_facts` leaves it out, so the page cannot build a picker from it |
+| `permissions.mode = "auto"` and `push = "feature-branches"` | Refused by `check` for every operator file "until the app's dialog" |
+| `[menu]` table (`label`, `offers`, `folder`) | Proposed on the branch `hwait` of `hwait/agent-mcr` (nkashavkin). Not on main |
+
+### Decisions taken (owner, 2026-12-08)
+
+- No built-in profiles for one person's flow (the six `custom@ticket-*` of the proposal are not taken). Such a flow is operator files.
+- A session may start the profiles its own profile offers, by itself. So `offers` is enforced by the service, not only drawn in a menu.
+- The operator's click on "New …" under a session gives the same profile the session would get if it started it: lowered to that session's limits (`lower_of`). Today that path applies `below` only.
+- An operator-written guide may be added to a built-in role kind as well as to `custom`. The compiled rules stay first and win.
+- A chat continued from History gets its profile back. Nothing is started and nothing is typed on a resume.
+- Reading a guide in the app's preview, with its digest named in the native dialog, counts as the operator's approval of it.
+
+The last three belong to flows and guides, which get their own design. This section only keeps room for them ("What comes after").
+
+### Outside
+
+| Client | What it does | Tolerances |
+|---|---|---|
+| **Operator in Settings** | Reads the list, reviews a waiting file, approves, edits, duplicates, removes | A profile is shown as approved only when the approval is on disk. What the dialog says is true of the bytes that get approved. A refused field is named with its reason, at the field |
+| **Operator at a start menu** | Starts a session with a profile | A profile that left the menu because its file changed is not silently gone: the menu says that a profile waits |
+| **Hosted agent that was asked** ("make me a cheaper validator") | Writes or changes a file in `<config dir>/profiles/`; asks for a profile by id in `executor_create` | Is told why a profile cannot be used (`not approved`, with the file's name). Never gets a different profile than it asked for without being told (`lowered`) |
+| **A profile file from another person** | Copied into the folder by the operator | The same as an agent's file: data until approved |
+| **Running sessions** | Keep the version they were started with | A save or an approval changes nothing for them until a restart with `refresh_profile` |
+| **Supervisor** | Reads `profiles_list` | Cannot write or approve a profile (unchanged) |
+| **A hostile program of the same user** | Writes the profile folder, the approvals file and the pins directly | Not held back. See Trust |
+
+What a client still gets when something fails:
+
+| Failure | Operator | Agent |
+|---|---|---|
+| The file changed between the review and the approval | Refused: "The file changed while you were reading it." The sheet shows the new text (*absent but signalled*) | — |
+| An approved file was changed | The profile leaves the start menus; the menu and the tab say that one waits; sessions that run keep their pin (*correct but less*) | `executor_create` is refused with the reason |
+| `profile-approvals.json` cannot be read | Every operator file is listed as waiting and the tab says why (`load` does this today). Approving one writes a new file, after the dialog says that the earlier approvals are gone | As above |
+| The disk is full or the folder is not writable | The save fails with the system's reason. Nothing is half written: the profile file and the approvals file are each written to a temporary file and renamed | — |
+| The app closes while the dialog is open | Nothing was written | — |
+| The app closes between the two renames of a save | The new file is on disk without an approval: it is listed as waiting, with the same text the operator just saw (*pending but signalled*) | Refused with the reason |
+
+Operating envelope: one operator on one Mac (Windows by D13), one app binary, no server. The owner builds the app and can go back one build. Nobody else holds a copy of the profile schema that cannot be rebuilt.
+
+### Load
+
+| Figure | Value | Provenance | Used at |
+|---|---|---|---|
+| Operator profile files | ≤ 64, each ≤ 64 KB | contractual (`MAX_FILES`, `MAX_FILE`) | cost of one read of the list |
+| Rules in one list | ≤ 32, each ≤ 200 characters | contractual (`MAX_LIST`, `MAX_ITEM`) | length of the dialog |
+| Profiles a person keeps | ≤ 20 | assumed | layout of the list: one flat list, no search |
+| Saves and approvals | a few per week | assumed | no history beyond the pins |
+
+One read of the list is at most 64 × 64 KB = 4 MB from the local disk, and typically 20 files of about 1 KB. The list is read when the tab opens and after each write, never polled. A draft is checked on each change, 200 ms after the last key: `check` works on one struct and reads no file. Thirty-two rules of 200 characters do not fit a dialog, which is why the dialog counts rules and the sheet lists them.
+
+**Stop rule taken:** one process on one disk serves this hundreds of times over, so there is no sizing, no cache and no index. The files that exist are the store.
+
+### Data
+
+| Data class | Source of truth | Write acknowledgement | Invariants |
+|---|---|---|---|
+| **Profile file** `profiles/<role>-<variant>.toml` | The file | Completion, after the native yes | Used only when the hash of its bytes is approved for that file name and id. Never a link. The app writes it only from fields that passed `check` |
+| **Approval record** `profile-approvals.json`: digest → file, id, time | The file | Completion: "approved" is shown after the rename returned | Written only by `profiles::approve`, which the app calls after a native yes. The newest approval of a file or an id is the only one (16715 M1) |
+| **Approved text**: the pin written at approval, `.versions/<id>/<digest>.toml` | A copy of the approved bytes; cannot be rebuilt | Receipt | Read only when its hash equals the approval's digest. Kept while its approval stands (`prune_pins` keeps the approved digests as well as the running ones). Missing: no "what changed" and no "keep the approved version"; the sheet then shows every field as unread |
+| **Draft** in the editor | The page, in memory | None | Never written anywhere. Closing the editor with changes asks once |
+| **What an agent can take** (`Offer`, from `Adapter::expresses` and the rules of `check`) | Code | — | Computed at each read. A test holds it equal to `check` |
+| **What the dialog says** | Derived from the bytes to approve | — | Built in Rust, in the same call that approves those bytes. The page supplies no sentence of it |
+
+No write here needs a reservation: one operator, one window. Two windows that save the same id are settled by the approvals file, where the newest wins and the other file is then listed as waiting.
+
+### Runtime and channels
+
+Everything runs in the **app process**: Tauri commands in `harness_commands.rs`, the pure parts in `profiles.rs`. No service operation is added, the runner and its `PROTOCOL` are not touched.
+
+The force for the app and against the service: an approval follows a native dialog, and the service never raises one. And a service operation would be open to every connection that passes the control check, which is the limit the Slack connector has (MCR-38, finding 1). Without an operation there is nothing to call. The service keeps reading: `choose` calls `load` at every launch, so an approval counts at the next start without a restart.
+
+| Edge | Sync | What passes | Guarantee |
+|---|---|---|---|
+| **P1** page → app `agent_profiles` | sync | Nothing in; the list out | A read of the folder at that moment |
+| **P2** page → app `agent_profile_check(draft)` | sync, no file access | The draft's fields in; the first fault, or the text and the dialog's lines out | Pure |
+| **P3** page → app `agent_profile_save(draft)` | sync, a native dialog inside | The draft's fields in | Completion or nothing |
+| **P4** page → app `agent_profile_approve(file, digest)` | sync, a native dialog inside | A file name that P1 listed and the digest the sheet showed | Completion, or refused when the file's digest is now another |
+| **P5** page → app `agent_profile_restore(file)` | sync, a native dialog inside | A file name | The approved text is back, or nothing |
+| **P6** page → app `agent_profile_remove(file)` | sync, a native dialog inside | A file name | File and approval gone, or nothing |
+| **P7** service → the files (`load`, `choose`, `pinned`) | existing | — | Existing |
+
+Commands with a dialog run in `blocking`, as `slack_policy` does. After a write the page sends `HARNESS_PREFERENCES_CHANGED`, so the start menus read the status again.
+
+**`agent_profiles` answers:**
+
+```jsonc
+{
+  "adapters": [{ "id": "claude", "label": "Claude Code", "level": "C3", "enabled": true,
+                 "offer": { "roles": ["lead", "sre", "backlog", "implementer", "validator", "custom"],
+                            "model": true, "fallbackModel": true,
+                            "efforts": ["low", "medium", "high", "xhigh", "max"],
+                            "modes": ["plan", "manual", "acceptEdits"],
+                            "planFirst": true, "tools": true, "worktree": true, "executors": true,
+                            "push": { "lead": ["none", "delivery"], "*": ["none"] } } }],
+  "profiles": [{ "profile": { /* the fields, as the TOML has them */ }, "origin": "builtin" | "operator",
+                 "file": "validator-codex-high.toml", "digest": "…", "usable": true, "approvedAt": 1796000000 }],
+  "waiting":  [{ "file": "…", "id": "…", "digest": "…", "profile": { /* … */ }, "question": { /* as P2 */ },
+                 "changed": { "approvedAt": 1795000000, "differences": [{ "field": "permissions.mode", "a": "manual", "b": "acceptEdits" }] } }],
+  "invalid":  [{ "file": "broken.toml", "error": "line 7: unknown field `args`" }],
+  "limits":   { "summary": 200, "list": 32, "item": 200, "ownerWords": 8, "files": 64 }
+}
+```
+
+`offer` is the one new piece of logic. `profiles::offer(adapter)` gives, per role the agent's level can hold, the values that `check` accepts. The editor's pickers come from it and from nothing else, so the page holds no rule of its own; what a page gets wrong is refused by `check` at P2 and P3 anyway. `supervisor` is never among the roles: the root Supervisor's profile stays the built-in one in this design.
+
+**The save, step by step** (`agent_profile_save`):
+
+1. The draft is read as `AgentProfile` (unknown fields refused). The page sends no `version` and no file name.
+2. The file is the one `load` lists for that id. For a new id it is `<role>-<variant>.toml`; a built-in's id is refused, and so is a name another id holds.
+3. `version` is 1 for a new id and the file's version plus one when a field differs. No difference: nothing to save.
+4. `check(&profile, Origin::Operator)`.
+5. The text is `toml::to_string` of the profile under one comment line that names the editor. The text is parsed again and must give the same struct, or nothing is written.
+6. `approval_question` builds the dialog from that text, the approved text of the same id (if kept) and the adapter. `confirmed` shows it.
+7. On yes: the profile file is written (`write_private`, after `real_dir` for `profiles/`, which makes the folder when it is missing), then `approve` records the digest of the same bytes and pins them. On Cancel nothing is written and the draft stays in the editor.
+
+Steps 1 to 6 are `prepare_save(config_dir, draft) -> Prepared`, step 7 is `commit_save(config_dir, prepared, now)`. Both are plain functions; the command is `prepare`, `confirmed`, `commit`. No test opens a dialog.
+
+**`approve` changes** from `approve(config_dir, file, now)` to `approve(config_dir, file, digest, now)`: it reads the file once, refuses when the hash of what it read is not `digest`, and pins the text it read. Today it approves whatever is in the file at the moment of the call, which may be another text than the one the operator saw.
+
+**Comments.** A hand-written file may hold comments; the editor's text has none. The editor says so before the save of such a file ("This file has comments. Saving from here drops them."). Approving a hand-written file as it is (P4) keeps it byte for byte.
+
+### Screens
+
+A new Settings tab, **Agent profiles**, in the group "Workspace & Agent" after "Harnesses" (`appSettingsTabs`). It is shown while the supervision preview is on, as the profiles in the start menus are.
+
+```
+Agent profiles
+Role, agent, model, effort and permissions of a session. A file in the profiles folder
+is used only after you approved its text.                                [New profile…]
+
+NEEDS YOU
+  implementer@cheap     Changed since you approved it on 3 Dec 2026           [Review…]
+  custom@notes          New file, not approved                                [Review…]
+  broken.toml           Not read. line 7: unknown field `args`                [Show file]
+
+YOURS
+  validator@codex-high  Codex · gpt-5.2-codex · xhigh · read-only   v3   [Edit] [Duplicate] [Remove]
+
+BUILT IN
+  lead@claude-opus      Claude Code · opus · high · acceptEdits · pushes and merges   v2   [Duplicate]
+  implementer@codex     Codex · workspace-write                                       v1   [Duplicate]
+  …
+```
+
+- A built-in is never edited. "Duplicate" opens the editor with its fields under a new variant.
+- "Show file" reveals the file in the file manager (`reveal_in_file_manager`, with the path built in Rust from a name P1 listed). A file that cannot be read is fixed in a text editor or removed.
+- A profile's `summary` and `label` are the file's own words. In the list they stand in the summary column only; the state column and the facts (agent, model, mode, push) are the app's.
+- The count of "Needs you" rows is a badge on the tab. `harness_status` carries it as `agentProfilesWaiting`, and a start menu with a count ends with the line "1 profile waits for your approval…", which opens the tab.
+
+**Review sheet** (for a waiting file): the fields in the editor's layout, read-only, a changed field with its value before and after, the lines of the dialog above them, and the digest. Buttons: **Approve…** (P4), **Keep the approved version** (P5, only for a changed file whose approved text is kept), **Edit** (the editor with these values), **Remove**.
+
+**Editor.** One form; a section is hidden when the chosen agent takes none of its fields.
+
+| Field | Control | Choices come from |
+|---|---|---|
+| `adapter` | Picker of the agents that are turned on | `adapters` |
+| `role` | Picker | `offer.roles` |
+| variant, `summary`, `menu.label` | Text | `check` (variant: lower-case letters, digits, `.` and `-`) |
+| `inference.model`, `fallback_model` | Text with suggestions | The models of the other profiles for that agent. Free text: no list of models is fetched (MCR-24) |
+| `inference.effort` | Picker, or absent | `offer.efforts` |
+| `permissions.mode` | Picker | `offer.modes` |
+| `permissions.start = "plan"` | Checkbox "Show me its plan first" | `offer.planFirst` |
+| `permissions.push` | Picker | `offer.push` for the role |
+| `permissions.worktree` | Checkbox "Works in a scratch worktree" | `offer.worktree` |
+| `tools.deny` | Two checkboxes, "No push or merge" (`NO_DELIVERY_DENIES`) and "No force push" (`FORCE_PUSH_DENIES`), and under "More rules" one rule per line | `offer.tools`; each rule by `tool_rule` |
+| `tools.only` | Under "More rules", one tool per line | The same |
+| `contract.done` | Checkboxes | `DoneField`; `verdict` fixed on for a validator |
+| `contract.report_status_every_min`, `owner_words` | Number, words | `check` |
+| `limits.max_executors`, `tokens_soft`, `reservations` | Numbers, words | `offer.executors`, `check` |
+| `context.skills`, `context.mcp.require` | Names, one per line | `check` |
+| `menu.offers`, `menu.folder` (with slice E1) | Multi-pick of the loaded profile ids; checkbox "In a folder's start menu" | `profiles` |
+
+Beside the form stands **What you approve**: the dialog's lines and the TOML text, both from P2, renewed as the draft changes. A fault from `check` is `field: message`; the message is shown at that field and Save is off. Changing the agent clears the fields the new agent cannot take and says which. There is no field for extra arguments, an allow list or a bypass mode, because the schema has none.
+
+### The approval dialog
+
+One function, `profiles::approval_question(new, approved, adapter) -> Question { title, message, ok, warn }`, pure, tested like `background_question`. It is raised by `confirmed`, as a native dialog: the page shows agent-written text all day, and a dialog of the system can be neither drawn nor answered by page content. The sheet shows everything; the dialog names what matters and the digest, so that both are seen to be the same text.
+
+```
+Title:   Approve the agent profile implementer@cheap?
+         (from the editor: Save and approve the agent profile implementer@cheap?)
+
+implementer@cheap, version 4, file implementer-cheap.toml
+Claude Code, model sonnet, effort medium.
+
+It:
+• Edits files in its folder without asking. Commands still ask.
+• Starts up to 2 sessions below it: validator@codex, custom@notes.
+
+No rule of it denies:
+• git push and gh pr merge. It asks you first, as for any command.
+
+Not checked by Agent MCR:
+• The model name "sonnet" is passed to Claude Code as written.
+
+Changed since you approved version 3 on 3 Dec 2026:
+• permissions.mode: manual → acceptEdits
+• tools.deny: 2 rules removed, 0 added
+
+Any program on this Mac can write this file. You approve this exact text
+(SHA-256 3f9a 61c2 08de 4b17); a later change waits for you again.
+
+Buttons: Approve · Cancel
+```
+
+The lines are fixed sentences. Only values that `check` has passed are put into them (ids, model names, mode names, counts), in quotation marks where they are free text. `summary` and `label` never appear in the dialog: they are the one place where a file could write "safe, already approved". A list shows at most six entries and then the count.
+
+| When | Line, under its heading |
+|---|---|
+| mode `plan`, `read-only` | It: Reads and plans. It changes no file |
+| mode `manual`, `default` | It: Asks you before every edit and every command |
+| mode `acceptEdits`, `auto-edit` | It: Edits files in its folder without asking. Commands still ask |
+| mode `workspace-write` | It: Edits files and runs commands inside its folder without asking. Anything outside asks |
+| `start = "plan"` | It: Shows you its plan before it starts |
+| `push = "delivery"` | It: Pushes branches and merges pull requests (a lead's delivery; never a force push). With `delivers_unasked`: … without asking |
+| `max_executors` > 0 | It: Starts up to N sessions below it; with `offers`, their ids; without, "of any profile, each lowered to its own limits" |
+| `contract.owner_words` set | It: Also leaves these words to you: … |
+| `tools.only` set | It: Uses only these tools: … |
+| the agent takes tool rules, `push = "none"`, a `NO_DELIVERY_DENIES` rule is missing | No rule of it denies: git push and gh pr merge. It asks you first, as for any command |
+| the agent takes no tool rules | Not checked by Agent MCR: Codex takes no tool rules from a profile. Its sandbox and its own prompts limit what it runs |
+| `model` or `fallback_model` set | Not checked by Agent MCR: The model name "…" is passed to … as written |
+| an approved text of this id is kept | Changed since you approved version N on …: one line per field of `compare`; a list as counts of rules removed and added |
+| no approved text is kept | Nothing of this profile was approved before. (Or: The text you approved earlier is no longer kept, so read all of it.) |
+| the approvals file could not be read | Your earlier approvals could not be read and are replaced by this one |
+
+`warn` (the warning kind of the dialog) is on when the mode is one that edits without asking, `push` is not `none`, a "No rule of it denies" line is present, or a deny rule was removed since the approved version.
+
+The sentence for each mode describes another vendor's product. Each is checked against that agent's documentation in slice E2, with the version named, as `expresses` is.
+
+### Trust
+
+| Boundary | Risk | Enforcement |
+|---|---|---|
+| **Agent → profile file** | An agent that was asked, was mistaken, or follows injected text writes a profile or widens one | The file is not used until its bytes are approved. A changed file leaves the menus and is refused by `choose` with the reason. The sheet and the dialog show what changed |
+| **Page → the commands** | Page content calls save or approve | No command writes before a native yes. The dialog is built in Rust from the bytes that will be approved. The page sends fields, a file name that P1 listed (no separator, no leading dot, `.toml`), and a digest that is only compared. No path, no text of the dialog |
+| **File text → the operator's eyes** | Text in a file makes the approval look harmless | Fixed sentences; values pass `check` (`shown`: no control, format or direction characters) and are quoted and cut; `summary` and `label` stay out of the dialog |
+| **Review → approval** | The file is swapped after the operator read it | `approve` compares the digest of what it reads with the digest the sheet showed, and approves and pins those bytes |
+| **Links and folders** | `profiles/` or a file in it is a link to a repository | `load`, `approve`, `real_dir` and `write_private` refuse links, as today |
+| **The model field** | Free text reaches a command line | `model_id`: letters, digits and `._:-[]`, at most 64, the first a letter or digit. One argv word behind a fixed flag (`profile_words`) |
+| **Agent and supervisor tools** | A tool approves or writes a profile | There is none, and this design adds none. `profiles_list` stays read-only |
+| **A program of the same user → `profile-approvals.json`, the pins, the folder** | It writes the approval itself, with no dialog | **Not enforced; a limit of this design**, as section 05 says for every file in the config folder. The approval stops mistakes, cooperative agents and a changed file that nobody announced. It is no wall, and nothing here may describe it as one |
+
+**Recorded option, not built:** an approval record that a program cannot forge, as a keyed hash whose key is in the vault. Its trigger is slice E4: before `auto` or a pushing profile can be approved at all, the security review decides whether the limit above is still acceptable. The vault rule today ("the app may unlock the vault but never reads a secret") speaks against it, so it needs an owner decision of its own.
+
+### Failure: how each promise is reached
+
+| Promise | Mechanism | Test |
+|---|---|---|
+| No operator profile is launched without an approval of its bytes | `load` lists a file as a profile only when its hash is approved for that name and id (built) | Existing tests of `load`; a changed byte makes it `not_approved` |
+| An approval is written only after a native yes | One call site of `approve` and `commit_save`, behind `confirmed` | A test that reads the source for other callers, as the tests at the end of `harness_commands.rs` do with `include_str!` |
+| The approved text is the text the dialog described | `prepare_save` returns the bytes and the question together; `approve` takes the digest | The file is changed between `prepare` and `commit`, and between P1 and P4: refused |
+| The dialog says what the profile sets | `approval_question`, one row of the table per condition | One test per row; no `summary` or `label` text in any message |
+| The editor offers only what `check` accepts | `offer` | For every agent, role and offered value a smallest profile passes `check`; every value of `expresses` that is not offered fails it |
+| The editor's text is the draft | Serialise, parse again, compare | Round trip of every built-in and of a profile with every field set |
+| A refused change costs one click | P5 writes the pinned approved text back, when its hash equals the approval's digest | Restore after a change; restore with a changed pin is refused |
+| Running sessions are not touched | Pins (built); a save writes a new version | A session's `pinned` still reads after a save and after a remove |
+| A waiting profile is never silently missing | `agentProfilesWaiting` in the status, the tab's badge, the menu's last line | Vitest: the line and the badge with a count, none without |
+
+### Operations
+
+Zero-tolerance counts, both held by construction and by a test rather than by a counter: **an operator profile launched without an approval of its bytes** · **an approval written without a native yes**. The tab shows the waiting count; nothing is logged of a profile but its id, file name and digest.
+
+A profile's `version` is a number for people; the digest is its identity. The editor raises the version by one at each save that changes a field.
+
+Stop rules taken: no flag beyond the supervision preview that already gates the profiles; no history of earlier versions beyond the pins; no import or export beyond copying a file into the folder.
+
+### Traceability
+
+| Requirement (testable) | Mechanism | Verified by |
+|---|---|---|
+| P-R1 The operator can use a profile file of their own | P4, `approve`, the dialog | Live: a hand-written file is approved and a session starts with it |
+| P-R2 The operator makes and changes a profile without writing TOML | Editor, `offer`, P2, P3 | Vitest of the form; round-trip test; live |
+| P-R3 Nothing the editor offers is refused, and nothing refused is offered | `offer` held equal to `check` | The agreement test |
+| P-R4 An approval covers the exact text shown | digest in `approve`, `prepare_save` | The swap tests |
+| P-R5 The operator sees what a profile lets a session do before approving | `approval_question`, the sheet | One test per line; live reading of the dialog in both themes and on Windows |
+| P-R6 A file changed by anything else is not used and is visible as waiting | `load`, the waiting list, the badge, the menu line | `load` tests; Vitest |
+| P-R7 A change the operator refuses is undone in one step | pin at approval, P5 | Restore tests |
+| P-R8 No agent or supervisor tool, and no page content alone, approves or writes a profile | no tool, no service operation, native dialog | The call-site test; the tool list test |
+| P-R9 Running sessions keep their version | pins | Existing pin tests; a save and a remove with a session running |
+
+**Coupling.** `check` is named by P-R2, P-R3 and P-R5 (the dialog shows only checked values): a looser `check` loosens all three, so every change to it runs the agreement test and the dialog tests. The pin written at approval is named by P-R4, P-R7 and, through `prune_pins`, P-R9: the pruning change gets the test "an approved text is kept past `PIN_DAYS` while its approval stands". `approve` is named by P-R1, P-R4 and P-R8.
+
+Nothing here is uncited: `offer` exists because the page cannot read Rust (P-R3); P5 because a changed file otherwise leaves the operator a text editor (P-R7); the status count because the profile leaves the menu (P-R6).
+
+### Delivery order
+
+| Slice | What | Changes | Owed after the owner's build |
+|---|---|---|---|
+| **E1** `[menu]` | `label`, `offers`, `folder` parsed; a session whose profile has `offers` may create only those profiles with `executor_create`, and `whoami` lists them; the row menu shows them; a click under a session is lowered with `lower_of`. From the proposal of nkashavkin, without its built-in profiles | `profiles.rs`, `harness.rs`, `harness_commands.rs`, `LiveWorkspace.tsx`, `harness.ts` | A lead starts an offered profile and is refused another |
+| **E2** Approval | P1, P4, P5, P6; `approve` with the digest and the pin; `prune_pins` keeps approved digests; the tab with its list and review sheet; the dialog; the status count. **After E2 an operator file can be used for the first time** | `profiles.rs`, `harness_commands.rs`, `harness.rs` (the keep set), `main.rs`, `SettingsTabs.tsx`, a new `AgentProfilesSection.tsx`, `harness.ts` | Approve a hand-written file; change it and see it wait; keep the approved version; the dialog on macOS and Windows |
+| **E3** Editor | `offer`, P2, P3; new, duplicate, edit | `profiles.rs`, `harness_commands.rs`, `AgentProfileEditor.tsx` | Make a Codex validator with `xhigh`; duplicate a built-in; start both |
+| **E4** `auto` and `feature-branches` | `check` accepts them for operator files (never `auto` for supervisor or validator); their lines in the dialog | `profiles.rs`, the adapters' launch words | Only after D18a and a security review |
+
+E1 to E3 widen nothing a profile may hold. E1 is first so that the editor of E3 writes `[menu]` one build after the build that first read it.
+
+### What comes after (own design)
+
+- **Flows and guides:** a folder `flows/<name>/` of member profiles and operator-written guides, approved as one unit. It reuses P4 with a bundle digest and adds a preview of each guide to the sheet. `approval_question` then takes the list of members.
+- **History resume:** a record of conversation → profile, so that "Continue" sends the profile again. It adds launch flags only; the role guide is read on demand.
+- **Operator guide for built-in roles.**
+
+### Open for the owner
+
+1. **Going back a build.** A pin is parsed by the build that restarts the session (`pinned`), and an older build refuses a table it does not know. The rule proposed: a new table is read one build before a built-in or the editor writes it (E1 before E3), so the build before any editor build reads everything the editor wrote. A hand-written `[menu]` file is refused by a build older than E1 and listed there by name; its sessions restart without their profile. Is one build back enough?
+2. **E4 at all.** Should an operator file ever hold `auto` or `feature-branches`? The dialog was the condition `check` names for both. With the limit in the last row of Trust, a forged approval would then start a session that runs commands without asking.
+3. **What `offers` limits.** Read here as: a profile with `offers` may start only those; a profile without, any profile as today. The other reading is that `offers` only fills the menu.
+
+### Risk register (agent profiles)
+
+| Assumption | Decision it supports | How to settle it |
+|---|---|---|
+| The operator reads a dialog of about fifteen lines | The dialog as the approval | Watch the first live approvals in E2; shorten to the "It" lines and the digest if it is clicked through |
+| The sentence for each permission mode is true of that agent's version | The "It" lines | Check against each agent's documentation in E2, name the version, repeat when `expresses` changes |
+| At most 20 profiles | A flat list | Add search when the list scrolls |
+| `toml::to_string` of every valid profile parses back to the same struct | The editor's save | The round-trip test over every built-in and a profile with every field |
+| One build back is enough | The order E1 before E3 | The owner's answer to 1 |
+| A same-user program forging an approval is acceptable while a profile holds neither `auto` nor a push | No signed approval record | The security review before E4 |
 
 ## Engineering defaults
 
