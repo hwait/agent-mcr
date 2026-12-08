@@ -11358,7 +11358,9 @@ mod tests {
         let started = h.tool("session_create", &json!({"profile": "implementer@claude-opus", "cwd": cwd, "name": "impl"})).unwrap();
         let id = started["id"].as_str().unwrap().to_string();
         let first = line(0);
-        assert!(first.contains("exec claude '--permission-mode' 'acceptEdits' '--model' 'opus' '--fallback-model' 'sonnet' '--effort' 'high' '--disallowedTools' 'Bash(git push:*)' 'Bash(gh pr merge:*)' --mcp-config"), "{first}");
+        let guard = crate::agents::config_guard(&dir).iter().map(|r| format!("'{r}'")).collect::<Vec<_>>().join(" ");
+        assert!(first.contains(&format!("exec claude '--permission-mode' 'acceptEdits' '--model' 'opus' '--fallback-model' 'sonnet' '--effort' 'high' '--disallowedTools' 'Bash(git push:*)' 'Bash(gh pr merge:*)' {guard} --mcp-config")), "{first}");
+        assert!(guard.contains("Edit(//") && guard.contains("/**)"), "{guard}");
         assert!(first.contains("claude-plugin-implementer"), "{first}");
         assert!(dir.join("claude-plugin-implementer/skills/role/SKILL.md").is_file());
         // An old built-in id names the role it was seeded as
@@ -11392,7 +11394,7 @@ mod tests {
         let out = h.agent_tool("lead", "executor_create", &json!({"profile": "implementer@claude-opus", "name": "worker"})).unwrap();
         assert!(out["lowered"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("lowered to manual")), "{out}");
         let lowered = line(2);
-        assert!(lowered.contains("'--permission-mode' 'manual'") && lowered.contains("'--disallowedTools' 'Bash(git push:*)' 'Bash(gh pr merge:*)' 'Edit' 'Write' --mcp-config"), "{lowered}");
+        assert!(lowered.contains("'--permission-mode' 'manual'") && lowered.contains(&format!("'--disallowedTools' 'Bash(git push:*)' 'Bash(gh pr merge:*)' 'Edit' 'Write' {guard} --mcp-config")), "{lowered}");
         let record = lock(&h.store).sessions[out["id"].as_str().unwrap()].agent_profile.clone().unwrap();
         assert!(record.lowered && record.id == "implementer@implementer");
         assert!(crate::profiles::pinned(&dir, &record).unwrap().profile.tools.deny.contains(&"Edit".to_string()));
