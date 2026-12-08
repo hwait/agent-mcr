@@ -10,7 +10,7 @@ vi.mock('../utils/changes', async importOriginal => ({ ...await importOriginal<o
 
 const hosted = (id = 'h1'): Hosted => ({ id, pid: 1, argv: [], cwd: '/work/repo/sub', started: 1, cols: 80, rows: 24, title: '', exit: null, meta: { profile: 'codex' } });
 const changes = (): Changes => ({
-  note: null,
+  note: null, trees: [], followed: false,
   repo: {
     root: '/work/repo', branch: 'mcr-1-thing', head: '0123456789abcdef0123456789abcdef01234567',
     base: { name: 'origin/main', ahead: 2, behind: 1, mergeBase: 'f'.repeat(40) }, baseNote: null,
@@ -39,8 +39,8 @@ describe('Changes pane', () => {
   it('shows the branch, head, base and upstream, the commits ahead, the files and a diff', async () => {
     vi.mocked(changesApi.read).mockResolvedValue(changes());
     await act(async () => root.render(<ChangesPane session={hosted()} active/>)); await flush();
-    // The page names the session, never a folder
-    expect(changesApi.read).toHaveBeenCalledWith('h1');
+    // The page names the session; with no hint, no folder
+    expect(changesApi.read).toHaveBeenCalledWith('h1', undefined);
     const text = host.textContent ?? '';
     expect(host.querySelector('.hs-changes-head strong')?.textContent).toBe('mcr-1-thing');
     expect(host.querySelector('.hs-changes-sha')?.textContent).toBe('0123456789ab');
@@ -76,7 +76,7 @@ describe('Changes pane', () => {
     expect(changesApi.read).toHaveBeenCalledTimes(3);
     // Another session in the pane is read for that session
     await act(async () => root.render(<ChangesPane session={hosted('h2')} active/>));
-    expect(changesApi.read).toHaveBeenLastCalledWith('h2');
+    expect(changesApi.read).toHaveBeenLastCalledWith('h2', undefined);
   });
 
   it('reads nothing while the Live view is not shown', async () => {
@@ -102,7 +102,7 @@ describe('Changes pane', () => {
   });
 
   it('says why when there is nothing to show', async () => {
-    vi.mocked(changesApi.read).mockResolvedValue({ repo: null, note: 'This folder is not in a git work tree.' });
+    vi.mocked(changesApi.read).mockResolvedValue({ repo: null, note: 'This folder is not in a git work tree.', trees: [], followed: false });
     await act(async () => root.render(<ChangesPane session={hosted()} active/>)); await flush();
     expect(host.textContent).toContain('This folder is not in a git work tree.');
     await act(async () => root.unmount()); root = createRoot(host);
@@ -156,5 +156,103 @@ describe('Changes pane', () => {
     expect(shown).toContain('the work tree may put the staged change back');
     expect(shown).toContain('A commit would still take the staged change');
     expect(shown).not.toMatch(/agree|undone in the work tree/);
+  });
+
+  it('reads where the agent last worked, and says so', async () => {
+    vi.mocked(changesApi.read).mockResolvedValue({ ...changes(), followed: true });
+    await act(async () => root.render(<ChangesPane session={hosted()} active hint="/work/repo/wt/a/src"/>)); await flush();
+    expect(changesApi.read).toHaveBeenCalledWith('h1', '/work/repo/wt/a/src');
+    expect(host.textContent).toContain('The work tree the agent last worked in.');
+    // The agent moved: one read more, and what is shown stays until it answers
+    await act(async () => root.render(<ChangesPane session={hosted()} active hint="/work/repo/wt/b"/>)); await flush();
+    expect(changesApi.read).toHaveBeenCalledTimes(2);
+    expect(changesApi.read).toHaveBeenLastCalledWith('h1', '/work/repo/wt/b');
+  });
+
+  it('lists the other work trees and reads the one picked, for that session only', async () => {
+    const trees = [{ path: '/work/repo', branch: 'main' }, { path: '/work/repo/wt/a', branch: 'mcr-1-thing' }, { path: '/work/repo/wt/b', branch: null }];
+    const c = changes();
+    const at = (root: string, followed = true) => vi.mocked(changesApi.read).mockResolvedValue({ ...c, trees, followed, repo: { ...c.repo!, root } });
+    at('/work/repo/wt/a');
+    await act(async () => root.render(<ChangesPane session={hosted()} active hint="/work/repo/wt/a"/>)); await flush();
+    const select = () => host.querySelector<HTMLSelectElement>('select.hs-changes-tree')!;
+    const options = () => [...select().options].map(o => o.textContent);
+    expect(options()).toEqual(['mcr-1-thing · agent', 'main', 'b (detached)']);
+    expect(select().value).toBe('');
+    const choose = async (value: string) => { await act(async () => { select().value = value; select().dispatchEvent(new Event('change', { bubbles: true })); }); await flush(); };
+    at('/work/repo');
+    await choose('/work/repo');
+    expect(changesApi.read).toHaveBeenLastCalledWith('h1', '/work/repo');
+    // A pick is no longer the agent's tree, even though Rust took it as a hint
+    expect(host.textContent).not.toContain('The work tree the agent last worked in.');
+    expect(options()).toEqual(['Follow the agent', 'main', 'mcr-1-thing', 'b (detached)']);
+    expect(select().value).toBe('/work/repo');
+    // Another session in the same pane starts from its own hint, not the pick
+    at('/work/other');
+    await act(async () => root.render(<ChangesPane session={hosted('h2')} active hint="/work/other"/>)); await flush();
+    expect(vi.mocked(changesApi.read).mock.calls.filter(([id]) => id === 'h2')).toEqual([['h2', '/work/other']]);
+  });
+
+  it('follows the agent again from any pick: after it moved, after another session, before any hint', async () => {
+    const trees = [{ path: '/work/repo', branch: 'main' }, { path: '/work/repo/wt/w', branch: 'w' }, { path: '/work/repo/wt/y', branch: 'y' }];
+    const c = changes();
+    const at = (root: string, followed = true) => vi.mocked(changesApi.read).mockResolvedValue({ ...c, trees, followed, repo: { ...c.repo!, root } });
+    const select = () => host.querySelector<HTMLSelectElement>('select.hs-changes-tree')!;
+    const choose = async (value: string) => { await act(async () => { select().value = value; select().dispatchEvent(new Event('change', { bubbles: true })); }); await flush(); };
+    // No hint yet: the session's tree, then a pick
+    at('/work/repo', false);
+    await act(async () => root.render(<ChangesPane session={hosted()} active/>)); await flush();
+    expect([...select().options][0].textContent).toBe('mcr-1-thing');
+    at('/work/repo/wt/w');
+    await choose('/work/repo/wt/w');
+    expect([...select().options][0].textContent).toBe('The session folder');
+    // The hint arrives, and the agent moves, while the pick holds: nothing to read
+    const before = vi.mocked(changesApi.read).mock.calls.length;
+    await act(async () => root.render(<ChangesPane session={hosted()} active hint="/work/repo/wt/y"/>)); await flush();
+    expect(vi.mocked(changesApi.read).mock.calls.length).toBe(before);
+    // Another session and back: the pick is kept for this one
+    at('/work/other', false);
+    await act(async () => root.render(<ChangesPane session={hosted('h2')} active hint="/work/other"/>)); await flush();
+    at('/work/repo/wt/w');
+    await act(async () => root.render(<ChangesPane session={hosted()} active hint="/work/repo/wt/y"/>)); await flush();
+    expect(select().value).toBe('/work/repo/wt/w');
+    expect([...select().options][0].textContent).toBe('Follow the agent');
+    at('/work/repo/wt/y');
+    await choose('');
+    expect(changesApi.read).toHaveBeenLastCalledWith('h1', '/work/repo/wt/y');
+    expect(host.textContent).toContain('The work tree the agent last worked in.');
+  });
+
+  it('drops a pick whose tree went away, and follows from a pick of the agent\'s own folder', async () => {
+    const trees = [{ path: '/work/repo', branch: 'main' }, { path: '/work/repo/wt/p', branch: 'p' }];
+    const c = changes();
+    const at = (root: string, followed: boolean, list = trees) => vi.mocked(changesApi.read).mockResolvedValue({ ...c, trees: list, followed, repo: { ...c.repo!, root } });
+    const select = () => host.querySelector<HTMLSelectElement>('select.hs-changes-tree')!;
+    const choose = async (value: string) => { await act(async () => { select().value = value; select().dispatchEvent(new Event('change', { bubbles: true })); }); await flush(); };
+    at('/work/repo', false);
+    await act(async () => root.render(<ChangesPane session={hosted()} active hint="/elsewhere"/>)); await flush();
+    at('/work/repo/wt/p', true);
+    await choose('/work/repo/wt/p');
+    expect(select().value).toBe('/work/repo/wt/p');
+    // The agent moves into the picked tree; following it reads again, and says so
+    await act(async () => root.render(<ChangesPane session={hosted()} active hint="/work/repo/wt/p"/>)); await flush();
+    const before = vi.mocked(changesApi.read).mock.calls.length;
+    await choose('');
+    expect(vi.mocked(changesApi.read).mock.calls.length).toBe(before + 1);
+    expect(host.textContent).toContain('The work tree the agent last worked in.');
+    // Pick the main tree, then its answer no longer lists it: the pick is dropped and the pane follows
+    at('/work/repo', false, [{ path: '/work/repo/wt/p', branch: 'p' }]);
+    await choose('/work/repo');
+    at('/work/repo/wt/p', true);
+    await flush();
+    expect(changesApi.read).toHaveBeenLastCalledWith('h1', '/work/repo/wt/p');
+    expect(host.querySelector('select.hs-changes-tree')).toBeNull();
+  });
+
+  it('shows the branch alone when the repository has one work tree', async () => {
+    vi.mocked(changesApi.read).mockResolvedValue({ ...changes(), trees: [{ path: '/work/repo', branch: 'mcr-1-thing' }] });
+    await act(async () => root.render(<ChangesPane session={hosted()} active/>)); await flush();
+    expect(host.querySelector('select')).toBeNull();
+    expect(host.querySelector('.hs-changes-head strong')?.textContent).toBe('mcr-1-thing');
   });
 });

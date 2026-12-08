@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { GitBranch, RotateCw, ShieldAlert } from 'lucide-react';
-import { aheadBehind, changesApi, counts, diffLines, fileKey, findFile, pickFile, sideTotals, stagedLabel, type ChangedFile, type Changes, type ChangeSide, type Which } from '../utils/changes';
+import { aheadBehind, changesApi, counts, diffLines, fileKey, findFile, pickFile, sideTotals, stagedLabel, treeLabel, type ChangedFile, type Changes, type ChangeSide, type Which } from '../utils/changes';
 import { keepSame } from '@lambda-house/ui';
 import type { Hosted } from '../utils/harness';
 
@@ -15,18 +15,25 @@ const time = (ms: number) => new Date(ms).toLocaleTimeString(undefined, { hour: 
  * discards, pushes or fetches. The agent documents of the session's folder
  * are a pane of their own beside it (SessionDocuments.tsx).
  *
+ * Which tree: the one the agent last worked in (`hint`, its transcript's
+ * latest folder; agents often work in a linked worktree while the session
+ * sits in the repository's main one), else the session's folder. A picker
+ * lists the repository's work trees when it has more than one; its first
+ * option drops the pick (follows the agent again). Rust takes a hint or a
+ * pick only when git names it a tree of the session's repository.
+ *
  * Nothing polls (MCR-139): it reads when it is shown for a session, when the
  * window comes back to the front and when Refresh is pressed, and an answer
  * that says the same renders nothing. It is mounted only for the focused
  * pane while its side pane is open.
  */
-export default function ChangesPane({ session, active }: { session: Hosted; active: boolean }) {
+export default function ChangesPane({ session, active, hint }: { session: Hosted; active: boolean; hint?: string }) {
   return <aside className="hs-stats hs-changes" aria-label="Session changes">
-    <GitChanges session={session} active={active}/>
+    <GitChanges session={session} active={active} hint={hint}/>
   </aside>;
 }
 
-function GitChanges({ session, active }: { session: Hosted; active: boolean }) {
+function GitChanges({ session, active, hint }: { session: Hosted; active: boolean; hint?: string }) {
   const [data, setData] = useState<Changes | null>(null);
   const [error, setError] = useState('');
   // Only a press of Refresh shows that a read is under way: a read on focus
@@ -39,14 +46,35 @@ function GitChanges({ session, active }: { session: Hosted; active: boolean }) {
   const request = useRef(0);
   const shown = useRef<{ data: Changes | null; error: string }>({ data: null, error: '' });
   const id = session.id;
+  // A tree picked here holds for the session it was picked for
+  const [picked, setPicked] = useState<{ id: string; path: string } | null>(null);
+  const pick = picked?.id === id ? picked.path : '';
+  const target = pick || hint || '';
+  // What a read asks for: the same path asked as a pick and as the agent's are two asks
+  const ask = `${pick ? 'pick' : 'follow'}:${target}`;
+  const targetNow = useRef(target);
+  targetNow.current = target;
+  const askNow = useRef(ask);
+  askNow.current = ask;
+  const pickNow = useRef(pick);
+  pickNow.current = pick;
+  const asked = useRef<string | null>(null);
+  // Whether what is shown was read for a pick: only an answer read without one follows the agent
+  const [fromPick, setFromPick] = useState(false);
+  const fromPickNow = useRef(false);
 
   const load = useCallback((pressed = false) => {
     const mine = ++request.current;
     if (pressed) showBusy(true);
-    changesApi.read(id)
+    asked.current = askNow.current;
+    const picking = pickNow.current;
+    changesApi.read(id, targetNow.current || undefined)
       .then(c => {
         if (request.current !== mine) return;
         readAt.current = Date.now();
+        if (fromPickNow.current !== !!picking) { fromPickNow.current = !!picking; setFromPick(!!picking); }
+        // A pick Rust no longer takes (its tree went away) is dropped: the pane follows again
+        if (picking && (!c.followed || !c.trees.some(t => t.path === picking))) setPicked(p => p?.id === id && p.path === picking ? null : p);
         // Set only what changed: two updates queued together render even when both say the same
         const next = keepSame(shown.current.data, c);
         if (next !== shown.current.data) { shown.current.data = next; setData(next); }
@@ -67,14 +95,28 @@ function GitChanges({ session, active }: { session: Hosted; active: boolean }) {
     return () => { window.removeEventListener('focus', again); request.current++; };
   }, [active, load]);
 
+  // Another tree (a pick, or the agent moved) reads again, keeping what is shown until the answer.
+  // Not a poll: the hint changes only when the agent's folder does.
+  useEffect(() => {
+    if (active && asked.current !== null && asked.current !== ask) load();
+  }, [active, ask, load]);
+
   const repo = data?.repo ?? null;
+  // What is shown is where the agent last worked: Rust took the hint, and no pick asked for it
+  const following = !!data?.followed && !pick && !fromPick;
   const selected = repo ? pickFile(repo, chosen) : '';
   const file = repo && selected ? findFile(repo, selected) : null;
 
   const head = <header className="hs-changes-head">
     <GitBranch size={13} aria-hidden/>
     {repo ? <>
-      <strong title={repo.root}>{repo.branch ?? 'detached head'}</strong>
+      {data && (data.trees.length > 1 || pick)
+        // The first option is no pick: the agent's tree (or the session's); the others pick a tree
+        ? <select className="hs-changes-tree" aria-label="Work tree" title={repo.root} value={pick} onChange={e => setPicked(e.target.value ? { id, path: e.target.value } : null)}>
+          <option value="">{pick ? (hint ? 'Follow the agent' : 'The session folder') : `${repo.branch ?? 'detached head'}${following ? ' · agent' : ''}`}</option>
+          {data.trees.filter(t => pick || t.path !== repo.root).map(t => <option key={t.path} value={t.path} title={t.path}>{treeLabel(t)}</option>)}
+        </select>
+        : <strong title={repo.root}>{repo.branch ?? 'detached head'}</strong>}
       {repo.head && <code className="hs-changes-sha" title={repo.head}>{repo.head.slice(0, 12)}</code>}
     </> : <strong>Changes</strong>}
     <button type="button" className="hs-changes-refresh" onClick={() => load(true)} disabled={busy} title={readAt.current ? `Read at ${time(readAt.current)}. Read the work tree again (nothing is fetched)` : 'Read the work tree again (nothing is fetched)'} aria-label="Refresh changes">
@@ -88,6 +130,7 @@ function GitChanges({ session, active }: { session: Hosted; active: boolean }) {
     if (!repo) return <p className="hs-stats-note">{data.note ?? 'No git work tree here.'}</p>;
     return <>
       <section className="hs-changes-tracks">
+        {following && <p className="hs-stats-note" title={repo.root}>The work tree the agent last worked in.</p>}
         {repo.base
           ? <p><span className="hs-changes-label">Base</span> {repo.base.name}: {aheadBehind(repo.base)}</p>
           : <p className="hs-stats-note">{repo.baseNote}</p>}
