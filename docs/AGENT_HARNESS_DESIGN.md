@@ -792,6 +792,7 @@ The lines are fixed sentences. Only values that `check` has passed are put into 
 | `tools.only` set | It: Uses only these tools: … |
 | the agent takes tool rules, `push = "none"`, a `NO_DELIVERY_DENIES` rule is missing | No rule of it denies: git push and gh pr merge. It asks you first, as for any command |
 | the agent takes no tool rules | Not checked by Agent MCR: Codex takes no tool rules from a profile. Its sandbox and its own prompts limit what it runs |
+| the agent has no modes (Pi, OpenCode, Antigravity) | Not checked by Agent MCR: … is started as its own settings say. A profile cannot set how it asks |
 | `model` or `fallback_model` set | Not checked by Agent MCR: The model name "…" is passed to … as written |
 | an approved text of this id is kept | Changed since you approved version N on …: one line per field of `compare`; a list as counts of rules removed and added |
 | no approved text is kept | Nothing of this profile was approved before. (Or: The text you approved earlier is no longer kept, so read all of it.) |
