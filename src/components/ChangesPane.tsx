@@ -18,8 +18,9 @@ const time = (ms: number) => new Date(ms).toLocaleTimeString(undefined, { hour: 
  * Which tree: the one the agent last worked in (`hint`, its transcript's
  * latest folder; agents often work in a linked worktree while the session
  * sits in the repository's main one), else the session's folder. A picker
- * lists the repository's work trees when it has more than one. Rust takes a
- * hint or a pick only when it is one of the trees it found itself.
+ * lists the repository's work trees when it has more than one; its first
+ * option drops the pick (follows the agent again). Rust takes a hint or a
+ * pick only when git names it a tree of the session's repository.
  *
  * Nothing polls (MCR-139): it reads when it is shown for a session, when the
  * window comes back to the front and when Refresh is pressed, and an answer
@@ -54,22 +55,20 @@ function GitChanges({ session, active, hint }: { session: Hosted; active: boolea
   const pickNow = useRef(pick);
   pickNow.current = pick;
   const asked = useRef<string | null>(null);
-  // The tree the agent was last found in, and the hint that found it: picking that tree
-  // again follows the agent again, while the agent is still where that hint said
-  const agentTree = useRef<{ id: string; root: string; hint: string } | null>(null);
+  // Whether what is shown was read for a pick: only an answer read without one follows the agent
+  const [fromPick, setFromPick] = useState(false);
+  const fromPickNow = useRef(false);
 
   const load = useCallback((pressed = false) => {
     const mine = ++request.current;
     if (pressed) showBusy(true);
     asked.current = targetNow.current;
-    const following = !pickNow.current;
-    const from = targetNow.current;
+    const picking = !!pickNow.current;
     changesApi.read(id, targetNow.current || undefined)
       .then(c => {
         if (request.current !== mine) return;
         readAt.current = Date.now();
-        // A following read that follows nothing forgets the agent's tree: picking it is a pick again
-        if (following) agentTree.current = c.followed && c.repo ? { id, root: c.repo.root, hint: from } : null;
+        if (fromPickNow.current !== picking) { fromPickNow.current = picking; setFromPick(picking); }
         // Set only what changed: two updates queued together render even when both say the same
         const next = keepSame(shown.current.data, c);
         if (next !== shown.current.data) { shown.current.data = next; setData(next); }
@@ -97,15 +96,19 @@ function GitChanges({ session, active, hint }: { session: Hosted; active: boolea
   }, [active, target, load]);
 
   const repo = data?.repo ?? null;
+  // What is shown is where the agent last worked: Rust took the hint, and no pick asked for it
+  const following = !!data?.followed && !pick && !fromPick;
   const selected = repo ? pickFile(repo, chosen) : '';
   const file = repo && selected ? findFile(repo, selected) : null;
 
   const head = <header className="hs-changes-head">
     <GitBranch size={13} aria-hidden/>
     {repo ? <>
-      {data && data.trees.length > 1 && data.trees.some(t => t.path === repo.root)
-        ? <select className="hs-changes-tree" aria-label="Work tree" title={repo.root} value={repo.root} onChange={e => setPicked(agentTree.current?.id === id && agentTree.current.hint === (hint ?? '') && agentTree.current.root === e.target.value ? null : { id, path: e.target.value })}>
-          {data.trees.map(t => <option key={t.path} value={t.path} title={t.path}>{treeLabel(t)}</option>)}
+      {data && (data.trees.length > 1 || pick)
+        // The first option is no pick: the agent's tree (or the session's); the others pick a tree
+        ? <select className="hs-changes-tree" aria-label="Work tree" title={repo.root} value={pick} onChange={e => setPicked(e.target.value ? { id, path: e.target.value } : null)}>
+          <option value="">{pick ? (hint ? 'Follow the agent' : 'The session folder') : `${repo.branch ?? 'detached head'}${following ? ' · agent' : ''}`}</option>
+          {data.trees.filter(t => pick || t.path !== repo.root).map(t => <option key={t.path} value={t.path} title={t.path}>{treeLabel(t)}</option>)}
         </select>
         : <strong title={repo.root}>{repo.branch ?? 'detached head'}</strong>}
       {repo.head && <code className="hs-changes-sha" title={repo.head}>{repo.head.slice(0, 12)}</code>}
@@ -121,7 +124,7 @@ function GitChanges({ session, active, hint }: { session: Hosted; active: boolea
     if (!repo) return <p className="hs-stats-note">{data.note ?? 'No git work tree here.'}</p>;
     return <>
       <section className="hs-changes-tracks">
-        {data.followed && !pick && <p className="hs-stats-note" title={repo.root}>The work tree the agent last worked in.</p>}
+        {following && <p className="hs-stats-note" title={repo.root}>The work tree the agent last worked in.</p>}
         {repo.base
           ? <p><span className="hs-changes-label">Base</span> {repo.base.name}: {aheadBehind(repo.base)}</p>
           : <p className="hs-stats-note">{repo.baseNote}</p>}
