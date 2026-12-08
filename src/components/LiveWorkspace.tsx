@@ -1523,7 +1523,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                     }}>
                       {onScreen => <>
                         {!parked && stats && isFocused && <SessionStats session={h} active={active} onScreen={onScreen}/>}
-                        {!parked && side === 'changes' && isFocused && <ChangesPane session={h} active={active}/>}
+                        {!parked && side === 'changes' && isFocused && <ChangesPane session={h} active={active} hint={indexedSession(h, metrics)?.cwd}/>}
                         {!parked && side === 'documents' && isFocused && <DocumentsPane folder={h.cwd} active={active}/>}
                       </>}
                     </PaneBody>

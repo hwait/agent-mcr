@@ -42,7 +42,7 @@
 //! `--encoding=UTF-8`, and a count git refuses is an error, never "even".
 
 use serde::Serialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Bytes of one diff call (all files of one side); the rest is not loaded
 pub const PATCH_LIMIT: usize = 2 * 1024 * 1024;
@@ -109,13 +109,29 @@ pub struct Out {
     pub truncated: bool,
 }
 
-#[derive(Serialize, Debug, PartialEq)]
+#[derive(Serialize, Debug, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Changes {
     /// None: the folder is not in a git work tree
     pub repo: Option<Repo>,
     pub note: Option<String>,
+    /// The work trees the pane may show instead (`place`), for its picker
+    pub trees: Vec<Tree>,
+    /// The tree shown is the one the page's hint named (`place`)
+    pub followed: bool,
 }
+
+/// One work tree of a repository: its top folder and its branch
+#[derive(Serialize, Debug, PartialEq, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Tree {
+    pub path: String,
+    /// None: a detached head, or a name with the shape of a credential
+    pub branch: Option<String>,
+}
+
+/// Work trees listed for the picker, the main one included
+pub const MAX_TREES: usize = 20;
 
 #[derive(Serialize, Debug, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
@@ -206,11 +222,11 @@ const CHANGED_DURING: &str = "no diff now: git status listed it, then it changed
 pub fn read(git: &dyn Git, cwd: &Path) -> Result<Changes, String> {
     let plain = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
     let Some(top) = git.run(cwd, &plain(&["rev-parse", "--show-toplevel"]), LINE_LIMIT)? else {
-        return Ok(Changes { repo: None, note: Some("This folder is not in a git work tree.".into()) });
+        return Ok(Changes { note: Some("This folder is not in a git work tree.".into()), ..Changes::default() });
     };
     let root = line(&top.stdout);
     if root.is_empty() {
-        return Ok(Changes { repo: None, note: Some("This folder is not in a git work tree.".into()) });
+        return Ok(Changes { note: Some("This folder is not in a git work tree.".into()), ..Changes::default() });
     }
     let dir = Path::new(&root);
     let r = Reader { git, dir };
@@ -306,7 +322,116 @@ pub fn read(git: &dyn Git, cwd: &Path) -> Result<Changes, String> {
         name(&mut t.name);
     }
     repo.hidden = hidden + repo.committed.files.iter().chain(&repo.uncommitted.files).map(|f| f.hidden).sum::<usize>();
-    Ok(Changes { repo: Some(repo), note: None })
+    Ok(Changes { repo: Some(repo), ..Changes::default() })
+}
+
+/// Where the pane reads, and what its picker offers.
+pub struct Place {
+    pub folder: PathBuf,
+    pub trees: Vec<Tree>,
+    pub followed: bool,
+}
+
+/// The folder the pane reads for a session whose folder is `folder`, given
+/// the page's `hint` (the folder the agent's transcript last named, or a
+/// tree the operator picked). The hint is a path the page sends, so it only
+/// selects: it is taken when it lies in one of the work trees of the
+/// session folder's repository (the tree that holds it is read), or below
+/// the session folder (a session started above the repository it works
+/// in). Anything else reads the session folder, as without a hint.
+pub fn place(git: &dyn Git, folder: &Path, hint: Option<&str>) -> Place {
+    let found = trees(git, folder).unwrap_or_default();
+    let hint = hint.map(Path::new).filter(|h| h.is_absolute()).and_then(|h| dunce::canonicalize(h).ok());
+    let Some(hint) = hint else {
+        return Place { folder: folder.into(), trees: found, followed: false };
+    };
+    if let Some(tree) = holding(&found, &hint) {
+        return Place { folder: tree, trees: found, followed: true };
+    }
+    let base = dunce::canonicalize(folder).unwrap_or_else(|_| folder.into());
+    if hint.starts_with(&base) {
+        // Only the trees below the session folder: the picker offers what this takes
+        let theirs: Vec<Tree> = trees(git, &hint).unwrap_or_default().into_iter().filter(|t| Path::new(&t.path).starts_with(&base)).collect();
+        let folder = holding(&theirs, &hint).unwrap_or(hint);
+        return Place { folder, trees: theirs, followed: true };
+    }
+    Place { folder: folder.into(), trees: found, followed: false }
+}
+
+/// The innermost tree that holds `path` (both canonical)
+fn holding(trees: &[Tree], path: &Path) -> Option<PathBuf> {
+    trees.iter().map(|t| PathBuf::from(&t.path)).filter(|t| path.starts_with(t)).max_by_key(|t| t.as_os_str().len())
+}
+
+/// The work trees of the repository that holds `folder`, main first, at
+/// most `MAX_TREES`. Linked trees are found by reading
+/// `<common dir>/worktrees/*/gitdir`, not with `git worktree list`, which
+/// the runner does not confine (`git::UNCONFINED`); each is kept only when
+/// git, run in it, names it as its top and the same common directory.
+pub fn trees(git: &dyn Git, folder: &Path) -> Result<Vec<Tree>, String> {
+    let Some((asked, common)) = tree_at(git, folder)? else { return Ok(vec![]) };
+    // The main tree of a repository that is not bare holds the common directory as `.git`
+    let mut candidates: Vec<PathBuf> = common.parent().filter(|_| common.file_name().is_some_and(|n| n == ".git")).map(Path::to_path_buf).into_iter().collect();
+    let mut linked: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(common.join("worktrees")) {
+        for entry in entries.flatten().take(MAX_TREES * 4) {
+            let Ok(text) = read_small(&entry.path().join("gitdir")) else { continue };
+            let dot_git = PathBuf::from(text.trim_end_matches(['\n', '\r']));
+            if dot_git.is_absolute() && dot_git.file_name().is_some_and(|n| n == ".git") {
+                if let Some(top) = dot_git.parent() {
+                    linked.push(top.to_path_buf());
+                }
+            }
+        }
+    }
+    linked.sort();
+    candidates.extend(linked);
+    let same = |a: &Path, b: &Path| dunce::canonicalize(a).ok().is_some_and(|a| dunce::canonicalize(b).ok() == Some(a));
+    let mut found: Vec<Tree> = Vec::new();
+    for candidate in candidates {
+        if found.len() >= MAX_TREES {
+            break;
+        }
+        if !candidate.is_dir() {
+            continue;
+        }
+        if let Some((tree, its_common)) = tree_at(git, &candidate)? {
+            if same(&its_common, &common) && same(Path::new(&tree.path), &candidate) && !found.iter().any(|t| t.path == tree.path) {
+                found.push(tree);
+            }
+        }
+    }
+    // The tree asked from is always offered, also past the cap
+    if !found.iter().any(|t| t.path == asked.path) {
+        found.push(asked);
+    }
+    Ok(found)
+}
+
+/// The top, branch and common directory of the work tree that holds `dir`
+fn tree_at(git: &dyn Git, dir: &Path) -> Result<Option<(Tree, PathBuf)>, String> {
+    let args = |a: &[&str]| a.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+    let Some(out) = git.run(dir, &args(&["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"]), LINE_LIMIT)? else { return Ok(None) };
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut lines = text.lines();
+    let (Some(top), Some(common)) = (lines.next().filter(|l| !l.is_empty()), lines.next().filter(|l| !l.is_empty())) else { return Ok(None) };
+    if crate::secret_shape::looks_secret(top) {
+        return Ok(None);
+    }
+    let path = dunce::canonicalize(top).map(|p| p.display().to_string()).unwrap_or_else(|_| top.to_string());
+    let branch = git
+        .run(Path::new(&path), &args(&["symbolic-ref", "--quiet", "--short", "HEAD"]), LINE_LIMIT)?
+        .map(|o| line(&o.stdout))
+        .filter(|b| !b.is_empty() && !crate::secret_shape::looks_secret(b));
+    Ok(Some((Tree { path, branch }, PathBuf::from(common))))
+}
+
+/// A small file's text: a `gitdir` file holds one path
+fn read_small(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(path)?.take(4096).read_to_string(&mut text)?;
+    Ok(text)
 }
 
 struct Reader<'a> {
@@ -792,6 +917,98 @@ mod tests {
         assert_eq!(dunce::canonicalize(&r.root).unwrap(), dunce::canonicalize(&work).unwrap());
         assert_eq!(r.uncommitted.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), vec!["a.txt"]);
         assert_eq!(r.committed.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), vec!["deep/er/x.txt"]);
+    }
+
+    fn real(p: &Path) -> String {
+        dunce::canonicalize(p).unwrap().display().to_string()
+    }
+
+    /// A clone with a linked work tree inside it (as `.claude/tracks/*/wt/*`)
+    /// on branch `feature`, one commit ahead
+    fn with_linked() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let (tmp, work) = clone();
+        let linked = work.join(".claude/tracks/t/wt/feature");
+        git(&work, &["worktree", "add", "-q", "-b", "feature", linked.to_str().unwrap()]);
+        write(&linked, "sub/f.txt", "feature\n");
+        git(&linked, &["add", "."]);
+        git(&linked, &["commit", "-qm", "feature"]);
+        (tmp, work, linked)
+    }
+
+    #[test]
+    fn the_trees_of_a_repository_are_its_main_and_linked_work_trees() {
+        let (_tmp, work, linked) = with_linked();
+        let found = trees(&SharedGit::started(), &work).unwrap();
+        assert_eq!(found, vec![Tree { path: real(&work), branch: Some("main".into()) }, Tree { path: real(&linked), branch: Some("feature".into()) }]);
+        // Asked from the linked tree, the same list
+        assert_eq!(trees(&SharedGit::started(), &linked.join("sub")).unwrap(), found);
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(trees(&SharedGit::started(), tmp.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_hint_inside_a_linked_tree_reads_that_tree() {
+        let (_tmp, work, linked) = with_linked();
+        let hint = linked.join("sub").display().to_string();
+        let got = place(&SharedGit::started(), &work, Some(&hint));
+        assert!(got.followed);
+        assert_eq!(got.folder.display().to_string(), real(&linked));
+        assert_eq!(got.trees.len(), 2);
+        let r = repo(&got.folder);
+        assert_eq!(r.branch.as_deref(), Some("feature"));
+        assert_eq!(r.commits.len(), 1);
+        // The main tree, as the picker names it
+        let main = place(&SharedGit::started(), &work, Some(&real(&work)));
+        assert!(main.followed);
+        assert_eq!(main.folder.display().to_string(), real(&work));
+    }
+
+    #[test]
+    fn a_hint_outside_the_repository_and_the_session_folder_is_ignored() {
+        let (_tmp, work, _linked) = with_linked();
+        let other = tempfile::tempdir().unwrap();
+        init(other.path());
+        let hints = [Some(other.path().display().to_string()), Some("relative/path".into()), Some(work.join("gone").display().to_string()), Some(String::new()), None];
+        for hint in hints {
+            let got = place(&SharedGit::started(), &work, hint.as_deref());
+            assert!(!got.followed, "{hint:?}");
+            assert_eq!(got.folder, work, "{hint:?}");
+            assert_eq!(got.trees.len(), 2, "{hint:?}");
+        }
+    }
+
+    #[test]
+    fn a_hint_in_a_repository_below_a_session_folder_outside_git_reads_it() {
+        let (tmp, work, linked) = with_linked();
+        // A linked tree outside the session folder is not offered: the hint could not take it
+        let away = tempfile::tempdir().unwrap();
+        let outside = away.path().join("outside");
+        git(&work, &["worktree", "add", "-q", "-b", "outside", outside.to_str().unwrap()]);
+        assert_eq!(trees(&SharedGit::started(), &work).unwrap().len(), 3);
+        let hint = linked.join("sub").display().to_string();
+        let got = place(&SharedGit::started(), tmp.path(), Some(&hint));
+        assert!(got.followed);
+        assert_eq!(got.folder.display().to_string(), real(&linked));
+        assert_eq!(got.trees.iter().map(|t| t.path.clone()).collect::<Vec<_>>(), vec![real(&work), real(&linked)]);
+        let refused = place(&SharedGit::started(), tmp.path(), Some(&outside.display().to_string()));
+        assert!(!refused.followed && refused.trees.is_empty());
+        assert_eq!(refused.folder, tmp.path());
+    }
+
+    #[test]
+    fn finding_the_trees_calls_only_subcommands_the_runner_confines() {
+        struct Seen(std::cell::RefCell<Vec<String>>);
+        impl Git for Seen {
+            fn run(&self, dir: &Path, args: &[String], limit: usize) -> Result<Option<Out>, String> {
+                self.0.borrow_mut().push(args[0].clone());
+                SharedGit::started().run(dir, args, limit)
+            }
+        }
+        let (_tmp, work, linked) = with_linked();
+        let seen = Seen(Default::default());
+        assert!(place(&seen, &work, Some(&linked.display().to_string())).followed);
+        let used: std::collections::BTreeSet<String> = seen.0.into_inner().into_iter().collect();
+        assert_eq!(used, ["rev-parse", "symbolic-ref"].into_iter().map(String::from).collect());
     }
 
     #[test]
