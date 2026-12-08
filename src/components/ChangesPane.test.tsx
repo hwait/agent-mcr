@@ -169,17 +169,19 @@ describe('Changes pane', () => {
     expect(changesApi.read).toHaveBeenLastCalledWith('h1', '/work/repo/wt/b');
   });
 
-  it('reads nothing when the agent moves within the tree shown', async () => {
+  it('picks the tree the agent was in after it moved where the pane cannot follow', async () => {
     const trees = [{ path: '/work/repo', branch: 'main' }, { path: '/work/repo/wt/a', branch: 'mcr-1-thing' }];
     const c = changes();
     vi.mocked(changesApi.read).mockResolvedValue({ ...c, trees, followed: true, repo: { ...c.repo!, root: '/work/repo/wt/a' } });
     await act(async () => root.render(<ChangesPane session={hosted()} active hint="/work/repo/wt/a"/>)); await flush();
-    await act(async () => root.render(<ChangesPane session={hosted()} active hint="/work/repo/wt/a/src-tauri/src"/>)); await flush();
-    expect(changesApi.read).toHaveBeenCalledTimes(1);
-    // Out of it into the main tree (which holds the linked one): read
-    await act(async () => root.render(<ChangesPane session={hosted()} active hint="/work/repo/docs"/>)); await flush();
-    expect(changesApi.read).toHaveBeenCalledTimes(2);
-    expect(changesApi.read).toHaveBeenLastCalledWith('h1', '/work/repo/docs');
+    // The agent left for a folder Rust refuses: the session's tree is shown
+    vi.mocked(changesApi.read).mockResolvedValue({ ...c, trees, followed: false, repo: { ...c.repo!, root: '/work/repo' } });
+    await act(async () => root.render(<ChangesPane session={hosted()} active hint="/elsewhere"/>)); await flush();
+    const select = host.querySelector<HTMLSelectElement>('select.hs-changes-tree')!;
+    expect(select.value).toBe('/work/repo');
+    await act(async () => { select.value = '/work/repo/wt/a'; select.dispatchEvent(new Event('change', { bubbles: true })); }); await flush();
+    expect(changesApi.read).toHaveBeenLastCalledWith('h1', '/work/repo/wt/a');
+    expect(changesApi.read).toHaveBeenCalledTimes(3);
   });
 
   it('lists the work trees and reads the one picked, for that session only', async () => {

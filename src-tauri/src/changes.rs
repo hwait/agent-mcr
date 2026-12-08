@@ -379,9 +379,12 @@ pub fn trees(common: &Path, shown: &Path) -> Vec<Tree> {
         }
     }
     let mut linked: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(common.join("worktrees")) {
+    let admins = dunce::canonicalize(common.join("worktrees")).ok();
+    if let (Some(admins), Ok(entries)) = (admins.as_deref(), std::fs::read_dir(common.join("worktrees"))) {
         for entry in entries.flatten().take(MAX_TREES * 4) {
-            if let Some(top) = dunce::canonicalize(entry.path()).ok().and_then(|admin| linked_top(&admin)) {
+            // An entry that is a link into another repository's admin folders is none of this one's
+            let admin = dunce::canonicalize(entry.path()).ok().filter(|a| a.parent() == Some(admins));
+            if let Some(top) = admin.and_then(|admin| linked_top(&admin)) {
                 linked.push(top);
             }
         }
@@ -1023,6 +1026,20 @@ mod tests {
                 assert_eq!(got.folder, session);
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_admin_entry_linking_into_another_repository_is_not_listed() {
+        let (_tmp, work, _linked) = with_linked();
+        let (_other_tmp, other, other_linked) = with_linked();
+        std::os::unix::fs::symlink(admin(&other), work.join(".git/worktrees/borrowed")).unwrap();
+        let listed = offered(&work);
+        assert_eq!(listed.len(), 2);
+        assert!(!listed.iter().any(|t| t.path == real(&other_linked)), "{listed:?}");
+        // Nor followed from this session
+        assert!(!place(&SharedGit::started(), &work, Some(&other_linked.display().to_string())).followed);
+        drop(other);
     }
 
     #[cfg(unix)]

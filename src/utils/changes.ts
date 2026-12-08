@@ -64,12 +64,6 @@ export const changesApi = {
   read: (id: string, tree?: string) => invoke<Changes>('harness_changes', { id, tree: tree || null }),
 };
 
-/** The innermost listed tree that holds `path` (a linked tree may sit inside the main one) */
-export function treeHolding(trees: Tree[], path: string): string | undefined {
-  const holds = (top: string) => path === top || path.startsWith(/[\\/]$/.test(top) ? top : `${top}/`) || path.startsWith(`${top}\\`);
-  return trees.map(t => t.path).filter(holds).sort((a, b) => b.length - a.length)[0];
-}
-
 /** A tree's name in the picker: its branch, else its folder's name */
 export const treeLabel = (t: Tree) => t.branch ?? `${t.path.split(/[\\/]/).filter(Boolean).pop() ?? t.path} (detached)`;
 
