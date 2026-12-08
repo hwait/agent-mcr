@@ -51,16 +51,22 @@ function GitChanges({ session, active, hint }: { session: Hosted; active: boolea
   const target = pick || hint || '';
   const targetNow = useRef(target);
   targetNow.current = target;
+  const pickNow = useRef(pick);
+  pickNow.current = pick;
   const asked = useRef<string | null>(null);
+  // The tree the agent was last found in: picking it again follows the agent again
+  const agentTree = useRef<{ id: string; root: string } | null>(null);
 
   const load = useCallback((pressed = false) => {
     const mine = ++request.current;
     if (pressed) showBusy(true);
     asked.current = targetNow.current;
+    const following = !pickNow.current;
     changesApi.read(id, targetNow.current || undefined)
       .then(c => {
         if (request.current !== mine) return;
         readAt.current = Date.now();
+        if (following && c.followed && c.repo) agentTree.current = { id, root: c.repo.root };
         // Set only what changed: two updates queued together render even when both say the same
         const next = keepSame(shown.current.data, c);
         if (next !== shown.current.data) { shown.current.data = next; setData(next); }
@@ -94,7 +100,7 @@ function GitChanges({ session, active, hint }: { session: Hosted; active: boolea
     <GitBranch size={13} aria-hidden/>
     {repo ? <>
       {data && data.trees.length > 1 && data.trees.some(t => t.path === repo.root)
-        ? <select className="hs-changes-tree" aria-label="Work tree" title={repo.root} value={repo.root} onChange={e => setPicked({ id, path: e.target.value })}>
+        ? <select className="hs-changes-tree" aria-label="Work tree" title={repo.root} value={repo.root} onChange={e => setPicked(agentTree.current?.id === id && agentTree.current.root === e.target.value ? null : { id, path: e.target.value })}>
           {data.trees.map(t => <option key={t.path} value={t.path} title={t.path}>{treeLabel(t)}</option>)}
         </select>
         : <strong title={repo.root}>{repo.branch ?? 'detached head'}</strong>}

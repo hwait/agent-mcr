@@ -181,6 +181,10 @@ describe('Changes pane', () => {
     expect(changesApi.read).toHaveBeenLastCalledWith('h1', '/work/repo');
     // A pick is no longer the agent's tree
     expect(host.textContent).not.toContain('The work tree the agent last worked in.');
+    // Picking the agent's tree again follows the agent again
+    await act(async () => { select.value = '/work/repo/wt/a'; select.dispatchEvent(new Event('change', { bubbles: true })); }); await flush();
+    expect(changesApi.read).toHaveBeenLastCalledWith('h1', '/work/repo/wt/a');
+    expect(host.textContent).toContain('The work tree the agent last worked in.');
     // Another session in the same pane starts from its own hint, not the pick
     await act(async () => root.render(<ChangesPane session={hosted('h2')} active hint="/work/other"/>)); await flush();
     expect(changesApi.read).toHaveBeenLastCalledWith('h2', '/work/other');

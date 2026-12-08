@@ -820,9 +820,10 @@ pub async fn harness_changes(id: String, tree: Option<String>) -> Result<Value, 
     blocking(move || {
         let list = Client::connect(&socket()?).and_then(|mut c| c.call(json!({"op": "list"}))).map_err(|_| "The runner is not running.".to_string())?;
         let cwd = session_folder(&list, &id)?;
-        // The trees get a deadline of their own: a slow listing leaves the read its time
-        let place = crate::changes::place(&crate::changes::SharedGit::started(), &cwd, tree.as_deref());
-        let mut changes = crate::changes::read(&crate::changes::SharedGit::started(), &place.folder)?;
+        // One deadline for the whole answer: the place costs two rev-parse calls at most
+        let git = crate::changes::SharedGit::started();
+        let place = crate::changes::place(&git, &cwd, tree.as_deref());
+        let mut changes = crate::changes::read(&git, &place.folder)?;
         // As the trees name it, so the picker can mark the tree shown
         if let Some(repo) = changes.repo.as_mut() {
             if let Ok(real) = dunce::canonicalize(&repo.root) {
