@@ -600,11 +600,18 @@ roles:
   validator:
     label: Validator
     rules: validator
+    skills: [review-commit]   # written below
     agent: codex
     effort: high
     permissions:
       mode: workspace-write
       worktree: scratch
+skills:                     # skills written in the role dialog; a role names those it loads
+  review-commit:
+    description: How to review one commit against its issue
+    text: |
+      Read the issue first, then the diff. Run the tests that changed.
+      Say APPROVE or REQUEST CHANGES, naming the lines you checked.
 ```
 
 | Part | Holds | Rule |
@@ -613,7 +620,8 @@ roles:
 | `label` | What menus show | One line |
 | `rules` | `lead`, `validator`, `implementer`, `sre`, `backlog`, or left out | The harness's own rules, contract and tools for that kind, as `Role` gives them today. A new role has none (`custom`). The Supervisor's are fixed and not written |
 | `definition` | The role in the person's words, at most 16 KB | After `ROLE_COMMON` and the rules' part, which win. Read through `guide` and, in Claude Code, the skill `agent-mcr:role`; never typed into a terminal |
-| `skills` | Names, at most 16 | Forced: see "Forced skills" |
+| `skills` | Names, at most 16 | Each one written in this file (the top-level `skills:`) or installed for the agent by its own means. See "Skills" |
+| top-level `skills:` | Per skill: `description` (one line: when to load it), `text` (Markdown, at most 64 KB) | Shared: a skill named by two roles is one entry |
 | `agent` | One agent | One of the agents turned on in Settings → Harnesses. The Supervisor's is one that can supervise (`can_supervise`) |
 | `model`, `effort` | What the session starts with | Only what the agent takes; see "Models and efforts from the agents" |
 | `permissions` | `mode`, `plan_first`, `push`, `deny_sets`, `deny`, `only`, `worktree` | `deny_sets` names sets of rules the harness holds (`push-and-merge` is `NO_DELIVERY_DENIES`, `force-push` is the fourteen `FORCE_PUSH_DENIES`), so a fix to a set reaches every role; `deny` is the role's own rules. The chosen agent's own modes. No bypass mode, no `auto`, no allow list, no extra arguments: `profiles::check` decides, as today |
@@ -653,7 +661,7 @@ One modal for adding and for editing, read from top to bottom:
 1. **Name and label.** For the Supervisor the name is fixed.
 2. **Harness rules:** none, or one of the kinds. Fixed for the Supervisor.
 3. **Definition**, a text box.
-4. **Forced skills**, with a mark beside each that is not installed for the chosen agent.
+4. **Skills:** the skills the role loads, each marked as written in the file, installed for the chosen agent, or missing. "Add a skill" picks one of the file's, one installed for the agent, or a new one; a written skill opens in an editor of its name, description and text, which says which other roles use it.
 5. **Agent:** one of the provided agents that are turned on in Settings → Harnesses. An agent that is turned off is listed as off, with where to turn it on. There is no way to add an agent of one's own here.
 6. **Model and effort** for that agent: a picker where the agent lists its models, free text always.
 7. **Permissions** for that agent: its own modes, "Show me its plan first" where it can, push for a role with a lead's rules, the deny presets and "More rules" where it takes tool rules. A change of agent clears what the new agent cannot take and says which.
@@ -670,7 +678,20 @@ What follows from it, stated plainly:
 - What still bounds a role is `profiles::check`: no bypass or danger mode, no `auto`, no extra arguments, no allow list, a delivering role only with a lead's rules and the force-push denies. And `lower_of`: an executor is never wider than the session that creates it. Inside those bounds a file edit can turn `manual` into `acceptEdits`, drop deny rules, add `push: delivery` to a role with a lead's rules (on Claude Code that pushes and merges without asking), or rewrite a definition.
 - The rules that say otherwise must change with the code: in `CLAUDE.md`, "load a profile by id only, an operator file only when approved" and "only the operator … approves operator profile files"; in `docs/ARCHITECTURE.md`, the approval paragraph of "Agent profiles". Operator files in `profiles/*.toml` and `profile-approvals.json`, for which no build ever had an approval screen, are retired.
 
-**Proposed, not asked for:** the screen says when the file on disk is not the text it last saved ("Changed outside this screen on … · Show what changed"). It blocks nothing and approves nothing; it only makes a change visible. It is open point 2.
+#### Keeping agents out of `roles.yaml`
+
+On one user account every program the owner runs can write what the owner can, agents included: the check bounds what a role may hold, not who writes the file. With skills written into it (see "Skills"), an edited skill is instructions to every session of that role, so the file matters more than a profile did. Three layers, cheapest first.
+
+1. **The agents' own guards** (R1). An agent that asks before writing outside its folder stops itself:
+   - Codex: its `workspace-write` sandbox lets Codex and the commands it runs write only inside the session's folder and its writable roots; a write to the config folder waits for the operator at its prompt. It is an OS sandbox, so it holds for any command Codex runs. `read-only` writes nowhere.
+   - Claude Code: every launch gets deny rules for the config folder (`Edit` and `Write` of it, by absolute path). A shell command that writes there is not caught by a rule, but asks the operator as every command does in the modes `check` allows; the pre-approved delivery commands write nothing there. Whether Claude Code's own command sandbox can confine writes to the folder, which would close the shell path too, is checked in R1 against its version.
+   - Qwen Code: whether `auto-edit` asks before an edit outside the folder is checked in R1.
+   - OpenCode, Pi, Antigravity: the harness sets none of their permissions, so nothing here keeps them out.
+   - `session_create` refuses a session folder that is the config folder or contains it.
+2. **A notice for a change made outside the screen** (owner: yes; R1). On Save the app stores the digest of the bytes it wrote in the secret store, as an item of its own (the app writes, the service reads, as for Slack tokens; on macOS another program cannot change that item without a Keychain prompt). Before every launch under a role the service compares the file with it. A difference blocks nothing: the Roles screen says "Changed outside this screen on …" with what changed, a session started under the changed file carries the mark "role file changed outside the app" in its row, and Save or "Keep as it is" stores the new digest. A locked Keychain is said as "cannot compare". On Windows and Linux the store keeps no rule per program (D17), so a program that sets out to can update the digest as well: there the notice catches mistakes, not intent.
+3. **A wall, if wanted later: the file owned by the administrator.** `roles.yaml` lives in a folder only an administrator can write (`/Library/Application Support/Agent MCR/`; `%ProgramData%` on Windows), and the app saves it through the system's administrator prompt (password or Touch ID; UAC). No program running as the owner changes it without that prompt. The cost is a prompt at every Save and a privileged step in the app; and a hostile program can draw a fake prompt to fish for the password, so one is answered only right after pressing Save. Not in R1 to R3: the open point below.
+
+Not chosen: signing the file with a key in the secret store. The app would have to read a secret, which the rules forbid, and on Windows and Linux any program of the user reads the key.
 
 #### Models and efforts from the agents
 
@@ -693,15 +714,18 @@ So: yes for three of five. `Adapter::catalog()` runs the agent's own list comman
 - `codex debug models` is a debugging command and may change. A list that cannot be read leaves the fixed list and free text, and says so.
 - For OpenCode and Antigravity a list alone sets nothing. R2 proposes that the Antigravity adapter passes `--model` and `--mode` (never `auto`); OpenCode stays as it is until its start takes a model.
 
-#### Forced skills
+#### Skills
 
-Today `context.skills` is a list of names that a session is shown in `whoami`; nothing reads it at a launch. "Forced" is read here as three things, in this order of delivery:
+**Today.** Nothing is typed or pasted into a session for its role. At each launch the harness writes a plugin folder per role into the config folder (`claude-plugin-<role>`: the skills `agent-mcr:peers`, `agent-mcr:reporting` and `agent-mcr:role`, whose text is `role_guide`; `role_plugin` and `write_tree`) and passes it to Claude Code with `--plugin-dir`. Codex gets one fixed paragraph as `developer_instructions` (`PEER_NOTE`) and reads its role guide through the `guide` tool of the `mcr` server. An agent loads a skill when its description says to; nothing checks that it did. A profile's `context.skills` are names shown in `whoami` and nothing else.
 
-1. **Present, or no start.** Before a launch the service looks for each named skill where that agent keeps skills. A missing one refuses the start and names the skill and the place. Where each agent keeps skills is checked per agent in R3; an agent without skills refuses a role that names any.
-2. **Named first in the role guide.** The guide a session reads begins with "Load these skills before anything else: …".
-3. **Seen to be loaded** (Claude Code only, later): its hooks report the skill tool, so the harness can show that a forced skill was not loaded by the end of the first turn. For the other agents the harness cannot see it, and the role dialog says so.
+**Now (owner, 2026-12-08): skills are written in the role dialog and reach a session the same way.**
 
-A role file holds the names of skills, not their text. A skill is installed for an agent by that agent's own means.
+- The file holds skills under a top-level `skills:` map: a name, a one-line `description` (when to load it) and the `text` in Markdown, at most 64 KB each. A role names the skills it loads. A skill named by two roles is one entry, and its editor says which roles a change reaches.
+- A role may also name a skill installed for its agent by the agent's own means (today's `main-line`, `discovered-work`, `close-out`). Those are names only. Before a launch the service looks for them where that agent keeps skills (the places `agent.rs` already knows: `~/.claude/skills` and plugins, `~/.codex/skills`, `~/.qwen/skills`); a missing one refuses the launch with its name and the place.
+- **Claude Code:** each written skill of the role goes into the role's plugin folder as `skills/<name>/SKILL.md`, written from the file at each launch beside `agent-mcr:role` and passed with `--plugin-dir` as today. It is loaded as `agent-mcr:<name>`. A copy changed in that folder is written again at the next launch.
+- **Codex and Qwen Code:** the `guide` tool gives the role's written skills after its role guide, and a new tool `skill(name)` gives one. Codex's fixed paragraph gains one fixed sentence that names them (names only, through the name check).
+- **OpenCode, Pi, Antigravity:** they get neither the plugin nor the `mcr` server from a launch, so a role with written skills on them is refused with that reason.
+- **"Forced"** works as the role guide does today: `agent-mcr:role` begins "Load these skills before anything else: …", and Codex's sentence says the same. Skill text is never typed into a terminal and never put on a command line. A mark for a skill that was not loaded by the end of the first turn needs Claude Code's hooks and comes later.
 
 #### What revision 3 replaces
 
@@ -714,24 +738,28 @@ A role file holds the names of skills, not their text. A skill is installed for 
 | `approve` with a digest, "Keep the approved version", the waiting count | Gone with the approval |
 | The trust table's rows on approval | "No approval: what that changes" above. The rows on the page's commands, the model field and links still hold |
 | Model as free text only | A picker from `Adapter::catalog()` where the agent has a list |
-| `context.skills` as names | Forced skills |
+| `context.skills` as names | Skills written in the role dialog and shipped like the role guide, or installed skills checked by name |
 | Slices E1 to E4 | R1 to R3 below. `[menu]` with its offers, flows, `auto` and `feature-branches` are parked |
 
 #### Delivery order (revision 3)
 
 | Slice | What | Owed after the owner's build |
 |---|---|---|
-| **R1** Roles | `roles.rs`: the file, the seed, `expand`, the old-id table; the YAML library; `load` reads roles; the tab with both views, the role dialog, Save; the approval code and its rules retired. **After R1 the person edits roles** | Change the Lead's effort and start a lead; add a role on Codex and start it; break the YAML and see the line; delete a role |
+| **R1** Roles | `roles.rs`: the file, the seed, `expand`, the old-id table; the YAML library; `load` reads roles; the tab with both views, the role dialog, Save; the approval code and its rules retired; the agents' guards for the config folder and the change notice. **After R1 the person edits roles** | Change the Lead's effort and start a lead; add a role on Codex and start it; break the YAML and see the line; delete a role |
 | **R2** Ask the agent | `Adapter::catalog()` for Codex, OpenCode and Antigravity; Refresh; efforts per model; the Antigravity adapter passes `--model` and `--mode` | The pickers show each agent's own list; a list that fails leaves free text |
-| **R3** Forced skills | The presence check at a launch, the first lines of the guide, the Claude Code mark | A role with a missing skill is refused with its name |
+| **R3** Skills | The top-level `skills:` map; the Skills part of the role dialog with its editor; written skills into Claude Code's plugin folder and through `guide` and `skill`; the presence check of installed skills; the first sentence of the role skill | A role with a written skill starts on Claude Code and on Codex, and each session can quote it; a missing installed skill refuses the start with its name |
+
+#### Decided (owner, 2026-12-08, on revision 3)
+
+1. "Harness rules" stays a field of a role.
+2. A notice when the file changed outside the screen: yes. See "Keeping agents out of `roles.yaml`".
+3. The app asks the agents for their lists of models and efforts, on a click.
+4. Skills are written in the role dialog and reach a session the way the role guide does today. See "Skills".
+5. No compatibility with an older build: an earlier build restarts a session of a role without its role.
 
 #### Open for the owner (revision 3)
 
-1. **Harness rules stay a field.** "No built-in except Supervisor" is read as: no fixed roles. The harness's own rules for a lead or a validator (who may deliver, that a validator is independent) still exist in code, and a role picks them with `rules:`. Without that field no role could deliver, or every role could.
-2. **A notice when the file changed outside the screen.** Proposed above; nothing blocks. Or nothing at all.
-3. **May the app ask the agents for their lists?** A list command contacts the agent's vendor and, for Codex, is a debugging command. It runs only on a click.
-4. **Is "forced" strong enough?** Present or no start, named first in the guide, seen to be loaded only in Claude Code.
-5. **Going back a build:** a pin written by this build is not read by an older one, which restarts such a session without its role.
+1. **A wall for `roles.yaml`.** Layers 1 and 2 of "Keeping agents out of `roles.yaml`" go into R1. Should the file later be owned by the administrator, with a password or Touch ID prompt at every Save?
 
 ### What is there today
 
