@@ -1168,10 +1168,11 @@ impl Adapter for Codex {
         conversation.map(|c| crate::harness::codex_subagents(home, c, since)).unwrap_or_default()
     }
     /// `-m`, `-c model_reasoning_effort` and `-s` with `-a on-request`
-    /// (codex-cli 0.170; the effort key is still to verify live). No
-    /// fallback model and no tool lists: Codex has no flag for them
+    /// (codex-cli 0.170; the effort key is still to verify live; `xhigh`
+    /// is in codex-cli 0.173). No fallback model and no tool lists: Codex
+    /// has no flag for them
     fn expresses(&self) -> Expresses {
-        Expresses { model: true, fallback_model: false, efforts: &["low", "medium", "high"], modes: &["read-only", "workspace-write"], tools: false, plan_first: false }
+        Expresses { model: true, fallback_model: false, efforts: &["low", "medium", "high", "xhigh"], modes: &["read-only", "workspace-write"], tools: false, plan_first: false }
     }
     /// The sandbox with `on-request` in place of the bare pair, then `-m` and
     /// the effort as a TOML literal (`model_reasoning_effort` is a config key
@@ -3006,6 +3007,14 @@ mod tests {
         assert!(!claude.codex_sockets() && claude.claude_uses_auto());
         let codex = Launch { profile: "codex", auto_root: Some("~/work"), ..Default::default() };
         assert!(!codex.claude_uses_auto());
+    }
+
+    #[test]
+    fn codex_passes_xhigh() {
+        let text = "id = \"custom@x\"\nversion = 1\nrole = \"custom\"\nadapter = \"codex\"\n[inference]\neffort = \"xhigh\"\n[permissions]\nmode = \"workspace-write\"\n";
+        let p = crate::profiles::parse(text, crate::profiles::Origin::Operator).expect("codex takes xhigh");
+        let words = adapter("codex").profile_words(&p).unwrap();
+        assert!(words.iter().any(|w| w == "model_reasoning_effort='xhigh'"), "{words:?}");
     }
 
     /// MCR-318: the app learns which agent plans first from the adapter, and

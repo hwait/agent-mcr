@@ -981,10 +981,11 @@ export function gist(message: string, max = 220): string {
 }
 
 /**
- * What a live session is doing, or what it finished with, for its row.
+ * What a live session is doing, or where its last turn stopped, for its row.
  * `lead` says since when; `text` is the agent's own status while it works,
  * and when its turn has ended, how its last message begins (its status when
- * it left no message). `full` is the whole of both, for a tooltip.
+ * it left no message). A turn that ends says "Stopped", not "Done": the agent
+ * may only be waiting, and its task go on. `full` is the whole of both, for a tooltip.
  */
 export function sessionSummary(h: Hosted, now: number): { lead: string; text: string; full: string } | null {
   const t = h.harness;
@@ -997,12 +998,12 @@ export function sessionSummary(h: Hosted, now: number): { lead: string; text: st
     const ended = t.lastMessageAt || t.since;
     const text = gist(last) || status;
     if (!text) return null;
-    return { lead: last ? `Done ${runningFor(ended, now)} ago` : `Idle ${runningFor(ended, now)}`, text, full };
+    return { lead: last ? `Stopped ${runningFor(ended, now)} ago` : `Idle ${runningFor(ended, now)}`, text, full };
   }
   return status ? { lead: '', text: status, full } : null;
 }
 
-/** What a row's state mark says: `done` is an idle session that left a message, `idle` one that left none. */
+/** What a row's state mark says: `done` is an idle session that left a message (shown "Stopped": its task may go on), `idle` one that left none. */
 export type StateMarkKind = 'working' | 'done' | 'idle' | 'waiting' | 'starting' | 'running' | 'exited' | 'failed';
 
 /**
@@ -1016,7 +1017,7 @@ export function stateMark(h: Hosted, now: number): { kind: StateMarkKind; label:
   if (state === 'working' && t) return { kind: 'working', label: `Working ${runningFor(t.since, now)}` };
   if (state === 'idle' && t) {
     return t.lastMessage?.trim()
-      ? { kind: 'done', label: `Done ${runningFor(t.lastMessageAt || t.since, now)} ago` }
+      ? { kind: 'done', label: `Stopped ${runningFor(t.lastMessageAt || t.since, now)} ago` }
       : { kind: 'idle', label: `Idle ${runningFor(t.since, now)}` };
   }
   if (state === 'waiting') return { kind: 'waiting', label: 'Waiting for you' };

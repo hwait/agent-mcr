@@ -37,9 +37,9 @@ describe('session summary', () => {
     expect(sessionSummary(tracked({ state: 'working', status: 'running the regrade' }), now)).toMatchObject({ lead: 'Working 12m', text: 'running the regrade' });
     // Still shown at work without a status: how long it has been at it
     expect(sessionSummary(tracked({ state: 'working' }), now)).toMatchObject({ lead: 'Working 12m', text: '' });
-    // A finished turn: how its last message begins, timed from when it ended; the rest is in the tooltip
+    // A turn that ended (the task may go on): how its last message begins, timed from when it ended; the rest is in the tooltip
     const done = sessionSummary(tracked({ status: 'reviewing', lastMessage: '**All 69 tests pass.**\n\nDetails…', lastMessageAt: now - 5 * 60_000 }), now);
-    expect(done).toMatchObject({ lead: 'Done 5m ago', text: 'All 69 tests pass.' });
+    expect(done).toMatchObject({ lead: 'Stopped 5m ago', text: 'All 69 tests pass.' });
     expect(done?.full).toBe('Status: reviewing\n\nLast message:\n**All 69 tests pass.**\n\nDetails…');
     // No message yet: its own status
     expect(sessionSummary(tracked({ status: 'waiting for CI' }), now)).toMatchObject({ lead: 'Idle 12m', text: 'waiting for CI' });
@@ -49,7 +49,7 @@ describe('session summary', () => {
   it('marks a row with its state and since when, working and done apart', () => {
     expect(stateMark(tracked({ state: 'working', status: 'running the regrade' }), now)).toEqual({ kind: 'working', label: 'Working 12m' });
     // A finished turn is done, timed from its last message; an idle session that said nothing is idle
-    expect(stateMark(tracked({ lastMessage: 'All 69 tests pass.', lastMessageAt: now - 5 * 60_000 }), now)).toEqual({ kind: 'done', label: 'Done 5m ago' });
+    expect(stateMark(tracked({ lastMessage: 'All 69 tests pass.', lastMessageAt: now - 5 * 60_000 }), now)).toEqual({ kind: 'done', label: 'Stopped 5m ago' });
     expect(stateMark(tracked({}), now)).toEqual({ kind: 'idle', label: 'Idle 12m' });
     expect(stateMark(tracked({ state: 'waiting', lastMessage: 'May I?' }), now)).toEqual({ kind: 'waiting', label: 'Waiting for you' });
     expect(stateMark(tracked({ state: 'starting' }), now)).toEqual({ kind: 'starting', label: 'Starting' });

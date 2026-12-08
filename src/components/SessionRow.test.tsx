@@ -67,7 +67,7 @@ it('draws the meters in their own column: working filled, done with a check, the
   const done = hosted({ harness: { ...hosted().harness!, state: 'idle', lastMessage: 'Fixed', lastMessageAt: now - 120_000 } });
   await act(async () => root.render(<HostedRow hosted={done} label="build" board={{ entries: 0, needs: 0 }}/>));
   const mark = host.querySelector('.hs-state.done')!;
-  expect(mark.textContent).toBe('Done 2m ago');
+  expect(mark.textContent).toBe('Stopped 2m ago');
   // A check in place of the dot, with the same word for a reader that cannot see it
   expect(mark.querySelector('svg')?.getAttribute('aria-label')).toBe('idle');
   expect(host.querySelector('.hs-dot')).toBeNull();

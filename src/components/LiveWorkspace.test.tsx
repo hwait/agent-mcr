@@ -151,7 +151,7 @@ it('advances hosted row and Supervisor ages while the list stamp stays the same'
     const rowLabels = () => rows().map(row => row.textContent).join('\n');
     const supervisorAge = () => host.querySelector('.hs-supervisor .hs-lead')?.textContent;
     expect(rowLabels()).toContain('Working 2m');
-    expect(rowLabels()).toContain('Done 4m ago');
+    expect(rowLabels()).toContain('Stopped 4m ago');
     expect(rowLabels()).toContain('exited with 0 · just now');
     expect(supervisorAge()).toBe('Working 2m');
     vi.mocked(hostedDetail).mockClear();
@@ -159,7 +159,7 @@ it('advances hosted row and Supervisor ages while the list stamp stays the same'
     expect(hostedDetail).not.toHaveBeenCalled();
     await act(async () => { await vi.advanceTimersByTimeAsync(28_000); });
     expect(rowLabels()).toContain('Working 3m');
-    expect(rowLabels()).toContain('Done 5m ago');
+    expect(rowLabels()).toContain('Stopped 5m ago');
     expect(rowLabels()).toContain('exited with 0 · 1 min ago');
     expect(supervisorAge()).toBe('Working 3m');
   } finally { vi.useRealTimers(); }
