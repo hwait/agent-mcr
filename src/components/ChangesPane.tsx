@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { GitBranch, RotateCw, ShieldAlert } from 'lucide-react';
-import { aheadBehind, changesApi, counts, diffLines, fileKey, findFile, pickFile, sideTotals, stagedLabel, treeLabel, type ChangedFile, type Changes, type ChangeSide, type Which } from '../utils/changes';
+import { aheadBehind, changesApi, counts, diffLines, fileKey, findFile, pickFile, sideTotals, stagedLabel, treeHolding, treeLabel, type ChangedFile, type Changes, type ChangeSide, type Which } from '../utils/changes';
 import { keepSame } from '@lambda-house/ui';
 import type { Hosted } from '../utils/harness';
 
@@ -56,6 +56,8 @@ function GitChanges({ session, active, hint }: { session: Hosted; active: boolea
   const asked = useRef<string | null>(null);
   // The tree the agent was last found in: picking it again follows the agent again
   const agentTree = useRef<{ id: string; root: string } | null>(null);
+  // Whether what is shown was read following the agent (no pick)
+  const shownFollowing = useRef(false);
 
   const load = useCallback((pressed = false) => {
     const mine = ++request.current;
@@ -66,6 +68,7 @@ function GitChanges({ session, active, hint }: { session: Hosted; active: boolea
       .then(c => {
         if (request.current !== mine) return;
         readAt.current = Date.now();
+        shownFollowing.current = following;
         if (following && c.followed && c.repo) agentTree.current = { id, root: c.repo.root };
         // Set only what changed: two updates queued together render even when both say the same
         const next = keepSame(shown.current.data, c);
@@ -87,10 +90,14 @@ function GitChanges({ session, active, hint }: { session: Hosted; active: boolea
     return () => { window.removeEventListener('focus', again); request.current++; };
   }, [active, load]);
 
-  // Another tree (a pick, or the agent moved) reads again, keeping what is shown until the answer
+  // Another tree (a pick, or the agent moved) reads again, keeping what is shown until the answer.
+  // The agent moving within the tree shown reads nothing.
   useEffect(() => {
-    if (active && asked.current !== null && asked.current !== target) load();
-  }, [active, target, load]);
+    if (!active || asked.current === null || asked.current === target) return;
+    const now = shown.current.data;
+    if (!pick && hint && shownFollowing.current && now?.followed && now.repo && treeHolding(now.trees, hint) === now.repo.root) { asked.current = target; return; }
+    load();
+  }, [active, target, load, pick, hint]);
 
   const repo = data?.repo ?? null;
   const selected = repo ? pickFile(repo, chosen) : '';

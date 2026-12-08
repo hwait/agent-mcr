@@ -169,6 +169,19 @@ describe('Changes pane', () => {
     expect(changesApi.read).toHaveBeenLastCalledWith('h1', '/work/repo/wt/b');
   });
 
+  it('reads nothing when the agent moves within the tree shown', async () => {
+    const trees = [{ path: '/work/repo', branch: 'main' }, { path: '/work/repo/wt/a', branch: 'mcr-1-thing' }];
+    const c = changes();
+    vi.mocked(changesApi.read).mockResolvedValue({ ...c, trees, followed: true, repo: { ...c.repo!, root: '/work/repo/wt/a' } });
+    await act(async () => root.render(<ChangesPane session={hosted()} active hint="/work/repo/wt/a"/>)); await flush();
+    await act(async () => root.render(<ChangesPane session={hosted()} active hint="/work/repo/wt/a/src-tauri/src"/>)); await flush();
+    expect(changesApi.read).toHaveBeenCalledTimes(1);
+    // Out of it into the main tree (which holds the linked one): read
+    await act(async () => root.render(<ChangesPane session={hosted()} active hint="/work/repo/docs"/>)); await flush();
+    expect(changesApi.read).toHaveBeenCalledTimes(2);
+    expect(changesApi.read).toHaveBeenLastCalledWith('h1', '/work/repo/docs');
+  });
+
   it('lists the work trees and reads the one picked, for that session only', async () => {
     const trees = [{ path: '/work/repo', branch: 'main' }, { path: '/work/repo/wt/a', branch: 'mcr-1-thing' }, { path: '/work/repo/wt/b', branch: null }];
     const c = changes();
