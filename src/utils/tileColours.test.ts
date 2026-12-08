@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { adoptColour, shownColour, hostedColourKey, isTileColour, setColour, TILE_COLOURS, type TileColour } from './tileColours';
+import { adoptColour, colourSession, ownColour, shownColour, hostedColourKey, isTileColour, setColour, TILE_COLOURS, type TileColour } from './tileColours';
 import { normalizeLiveList } from '../store';
 import type { Hosted } from './harness';
 
@@ -8,8 +8,8 @@ const hosted = (id: string, agentSession?: string) => ({ id, harness: agentSessi
 describe('tile colours', () => {
   it('lists seven colours in iTerm2 order', () => expect(TILE_COLOURS).toEqual(['red', 'orange', 'yellow', 'green', 'blue', 'purple', 'grey']));
 
-  it('keys by conversation, else by hosted id', () => {
-    expect(hostedColourKey(hosted('h1', 'c1'))).toBe('c1');
+  it('keys a running session by its own id, whatever conversation it holds', () => {
+    expect(hostedColourKey(hosted('h1', 'c1'))).toBe('hosted:h1');
     expect(hostedColourKey(hosted('h1'))).toBe('hosted:h1');
   });
 
@@ -21,12 +21,43 @@ describe('tile colours', () => {
     expect(setColour(one, 'c2', 'none')).toBe(one);
   });
 
-  it('moves a hosted colour to the conversation once known', () => {
-    expect(adoptColour({ 'hosted:h1': 'red' }, hosted('h1', 'c1'))).toEqual({ c1: 'red' });
-    expect(adoptColour({ 'hosted:h1': 'red', c1: 'green' }, hosted('h1', 'c1'))).toEqual({ c1: 'green' });
+  it('colours a session and its conversation together, and None clears both', () => {
+    const both = colourSession({}, hosted('h1', 'c1'), 'blue');
+    expect(both).toEqual({ 'hosted:h1': 'blue', c1: 'blue' });
+    expect(colourSession(both, hosted('h1', 'c1'), 'blue')).toBe(both);
+    expect(colourSession(both, hosted('h1', 'c1'), 'none')).toEqual({});
+    // Before the agent reports a conversation there is only the session
+    expect(colourSession({}, hosted('h1'), 'red')).toEqual({ 'hosted:h1': 'red' });
+    // Another conversation the session held keeps its mark: its earlier row is still that ticket's
+    expect(colourSession({ ...both, c0: 'blue' }, hosted('h1', 'c1'), 'none')).toEqual({ c0: 'blue' });
+  });
+
+  it("a session's own colour is its session's, else its conversation's", () => {
+    expect(ownColour(hosted('h1', 'c1'), { 'hosted:h1': 'red', c1: 'green' })).toBe('red');
+    expect(ownColour(hosted('h1', 'c1'), { c1: 'green' })).toBe('green');
+    expect(ownColour(hosted('h1'), { c1: 'green' })).toBeUndefined();
+  });
+
+  it('gives the colour to the conversation once known, and keeps it on the session', () => {
+    expect(adoptColour({ 'hosted:h1': 'red' }, hosted('h1', 'c1'))).toEqual({ 'hosted:h1': 'red', c1: 'red' });
     const same: Record<string, TileColour> = { 'hosted:h1': 'red' };
     expect(adoptColour(same, hosted('h1'))).toBe(same);
     expect(adoptColour(same, hosted('h2', 'c2'))).toBe(same);
+  });
+
+  it('follows a session into a new conversation (/clear), the earlier one keeps its mark', () => {
+    const before = colourSession({}, hosted('h1', 'c1'), 'red');
+    const after = adoptColour(before, hosted('h1', 'c2'));
+    expect(after).toEqual({ 'hosted:h1': 'red', c1: 'red', c2: 'red' });
+    expect(ownColour(hosted('h1', 'c2'), after)).toBe('red');
+    expect(adoptColour(after, hosted('h1', 'c2'))).toBe(after);
+  });
+
+  it('a coloured chat continued from history colours its new session', () => {
+    expect(adoptColour({ c1: 'green' }, hosted('h2', 'c1'))).toEqual({ c1: 'green', 'hosted:h2': 'green' });
+    // Where both have a colour neither is changed, and the session's is shown
+    const both: Record<string, TileColour> = { 'hosted:h1': 'red', c1: 'green' };
+    expect(adoptColour(both, hosted('h1', 'c1'))).toBe(both);
   });
 
   it('knows its colours', () => {

@@ -18,7 +18,7 @@ import { cacheClass, indexedSession, useSessionMetrics } from './SessionMetrics'
 import { EarlierRow, HostedRow, hostedDetail, needsYou, ProgramLine } from './SessionRow';
 import { agentProfileTitle, canRestart, directorySections, ENDED_ROW_GRACE_MS, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, harnessApi, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
 import { useStore } from '../store';
-import { adoptColour, shownColour, hostedColourKey, setColour, TILE_COLOUR_LABEL, TILE_COLOURS, type TileColour } from '../utils/tileColours';
+import { adoptColour, colourSession, ownColour, shownColour, TILE_COLOUR_LABEL, TILE_COLOURS, type TileColour } from '../utils/tileColours';
 import { EMPTY_HISTORY, renamed, step, visit } from '../utils/liveHistory';
 import { liveNav } from '../utils/liveNav';
 import { PLATFORM } from '../utils/platform';
@@ -355,7 +355,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const [colouring, setColouring] = useState('');
   const pickColour = (h: Hosted, colour: TileColour | 'none') => {
     setColouring('');
-    setLiveList(p => { const colours = setColour(p.colours, hostedColourKey(h), colour); return colours === p.colours ? p : { ...p, colours }; });
+    setLiveList(p => { const colours = colourSession(p.colours, h, colour); return colours === p.colours ? p : { ...p, colours }; });
   };
   // The pane beside the terminal, usage, changes (MCR-176) or documents, or none: this viewer's preference.
   // 'hs-stats' is the older key, from when usage was the only one; 'hs-changes-tab' is from when
@@ -985,11 +985,13 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     const known = new Set(pastSessions.map(r => r.id));
     if (liveList.hiddenSessions.some(id => !known.has(id))) setLiveList(p => ({ ...p, hiddenSessions: p.hiddenSessions.filter(id => known.has(id)) }));
   }, [pastSessions, liveList.hiddenSessions, setLiveList]);
-  // A colour given before the agent reported its conversation follows the conversation. Colours are never
-  // dropped by what the lists show: a closed chat is missing from both until the history is read again, a
-  // harness turned off or a chat older than the history leaves it too, and the map stays a few bytes
+  // A session's colour marks each conversation it holds: the first once the agent reports it, a new one after
+  // `/clear`; a coloured chat continued from history colours its session. Colours are never dropped by what
+  // the lists show: a closed chat is missing from both until the history is read again, a harness turned off
+  // or a chat older than the history leaves it too, and the map stays a few bytes
   useEffect(() => {
-    if (!Object.keys(liveList.colours).some(key => key.startsWith('hosted:'))) return;
+    // Asked before any write: `hosted` is a new list at every read, and a write of the same settings is still a write
+    if (hosted.reduce(adoptColour, liveList.colours) === liveList.colours) return;
     setLiveList(p => { const colours = hosted.reduce(adoptColour, p.colours); return colours === p.colours ? p : { ...p, colours }; });
   }, [hosted, liveList.colours, setLiveList]);
 
@@ -1016,7 +1018,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     };
   };
   const supervisorSummary = supervisor ? sessionSummary(supervisor, Date.now()) : null;
-  const supervisorColour = supervisor ? liveList.colours[hostedColourKey(supervisor)] : undefined;
+  const supervisorColour = supervisor ? ownColour(supervisor, liveList.colours) : undefined;
   const hostedById = useMemo(() => new Map(hosted.map(h => [h.id, h])), [hosted]);
   const latestRowHandlers = useRef<RowHandlers | null>(null);
   useLayoutEffect(() => {
@@ -1073,7 +1075,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
       peerNames={h.peers?.map(id => names.get(id) ?? id).join(', ') ?? ''}
       supervisorName={names.get(h.harness?.supervisor ?? '') ?? 'a session'}
       session={session} boardEntries={boards.get(h.id)?.entries ?? 0} boardNeeds={boards.get(h.id)?.needs ?? 0} clock={rowUsesClock(h, session) ? rowClock : 0}
-      choices={binding === h.id ? bindingChoices : null} colour={shownColour(h, hostedById, liveList.colours)} ownColour={liveList.colours[hostedColourKey(h)]} colouring={colouring === h.id} handlers={rowHandlers}/>;
+      choices={binding === h.id ? bindingChoices : null} colour={shownColour(h, hostedById, liveList.colours)} ownColour={ownColour(h, liveList.colours)} colouring={colouring === h.id} handlers={rowHandlers}/>;
   };
 
   const sidebarOverride = pluginRegistry.getOverride('live:sidebar');

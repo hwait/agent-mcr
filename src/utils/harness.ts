@@ -1200,7 +1200,7 @@ export interface LiveListPrefs {
    * window saw the Sessions grant on (it is never offered again, also after a revoke), `dismissed` after Not now
    */
   earlierOffer?: 'granted' | 'dismissed';
-  /** Tile colours by conversation id (`hosted:<id>` before one is known): visual only, per window (`tileColours.ts`) */
+  /** Tile colours by running session (`hosted:<id>`) and by each conversation it held: visual only, per window (`tileColours.ts`) */
   colours: Record<string, TileColour>;
 }
 export const DEFAULT_LIVE_LIST: LiveListPrefs = { hiddenFolders: [], shownFolders: [], hiddenSessions: [], hideNoise: true, memoryCardDismissed: false, supervisorStarted: false, colours: {} };

@@ -1943,7 +1943,7 @@ describe('tile colours', () => {
     expect(row().classList.contains('tagged')).toBe(true);
     expect(row().style.getPropertyValue('--tile')).toBe('var(--tag-blue)');
     expect(strip()).toBeNull();
-    expect(useStore.getState().liveList.colours).toEqual({ c1: 'blue' });
+    expect(useStore.getState().liveList.colours).toEqual({ 'hosted:r1': 'blue', c1: 'blue' });
   });
 
   it('None clears the colour', async () => {
@@ -1992,7 +1992,7 @@ describe('tile colours', () => {
     vi.mocked(harnessApi.resumable).mockReturnValue(new Promise(() => {}));
     vi.mocked(harnessApi.list).mockResolvedValue([]);
     await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
-    expect(useStore.getState().liveList.colours).toEqual({ c1: 'red' });
+    expect(useStore.getState().liveList.colours).toEqual({ c1: 'red', 'hosted:r1': 'red' });
   });
 
   it('a colour given before the conversation is known follows it', async () => {
@@ -2003,7 +2003,17 @@ describe('tile colours', () => {
     expect(useStore.getState().liveList.colours).toEqual({ 'hosted:r1': 'red' });
     vi.mocked(harnessApi.list).mockResolvedValue([chat]);
     await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
-    expect(useStore.getState().liveList.colours).toEqual({ c1: 'red' });
+    expect(useStore.getState().liveList.colours).toEqual({ 'hosted:r1': 'red', c1: 'red' });
     expect(row().style.getPropertyValue('--tile')).toBe('var(--tag-red)');
+  });
+
+  it('a colour stays on a chat whose conversation changes (/clear), and on the earlier one', async () => {
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, colours: { 'hosted:r1': 'green', c1: 'green' } } });
+    await render([chat]);
+    expect(row().style.getPropertyValue('--tile')).toBe('var(--tag-green)');
+    vi.mocked(harnessApi.list).mockResolvedValue([{ ...chat, harness: { ...chat.harness!, agentSession: 'c2' } }]);
+    await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
+    expect(row().style.getPropertyValue('--tile')).toBe('var(--tag-green)');
+    expect(useStore.getState().liveList.colours).toEqual({ 'hosted:r1': 'green', c1: 'green', c2: 'green' });
   });
 });
