@@ -316,6 +316,51 @@ pub async fn harness_preferences(app: tauri::AppHandle, preferences: Option<crat
     .await
 }
 
+/// Settings → Roles (MCR-400): the roles file as text, with what the form
+/// needs. `saved`: the text is the file's; false: no file yet, the seed is
+/// shown. A file that cannot be parsed comes back as text with its error, for
+/// the YAML view; one that cannot be read at all (a link, too large) cannot be edited
+#[tauri::command]
+pub async fn roles_read() -> Result<Value, String> {
+    blocking(|| {
+        let dir = config_dir()?;
+        let prefs = crate::harness_preferences::HarnessPreferences::load(&dir)?;
+        let read = crate::roles::read(&dir);
+        let agents = crate::roles::agents(&prefs);
+        Ok(match (&read.text, &read.roles) {
+            (_, Ok(file)) => json!({ "text": read.shown(), "saved": read.text.is_some(), "view": crate::roles::view(file), "agents": agents }),
+            (Some(text), Err(error)) => json!({ "text": text, "saved": true, "error": error, "agents": agents }),
+            (None, Err(error)) => json!({ "saved": false, "error": error, "unreadable": true, "agents": agents }),
+        })
+    })
+    .await
+}
+
+/// The YAML view's text read as roles: the form's data, or the error with its line
+#[tauri::command]
+pub async fn roles_parse(text: String) -> Result<Value, String> {
+    blocking(move || {
+        Ok(match crate::roles::parse(&text) {
+            Ok(file) => json!({ "view": crate::roles::view(&file) }),
+            Err(error) => json!({ "error": error }),
+        })
+    })
+    .await
+}
+
+/// The form's roles as the file's text, written anew (comments are not kept)
+#[tauri::command]
+pub async fn roles_render(file: crate::roles::RolesFile) -> Result<Value, String> {
+    blocking(move || Ok(json!({ "text": crate::roles::render(&file)?, "view": crate::roles::view(&file) }))).await
+}
+
+/// Writes the roles file on the person's Save. No dialog and no approval (the
+/// owner's decision of 2026-12-08); the file must parse and keep the Supervisor
+#[tauri::command]
+pub async fn roles_save(text: String) -> Result<(), String> {
+    blocking(move || crate::roles::save(&config_dir()?, &text)).await
+}
+
 /// The local model server and the agents it is given to: read it, set it
 /// (`server`), or take it away (`clear`). Validated by the service
 #[tauri::command]

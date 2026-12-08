@@ -45,6 +45,7 @@ mod agent_plugin;
 mod harness_preferences;
 mod local_model;
 mod profiles;
+mod roles;
 mod previews;
 mod harness_commands;
 mod app_counters;
@@ -1377,6 +1378,10 @@ fn main() {
             harness_commands::harness_status,
             harness_commands::harness_preferences,
             harness_commands::harness_local_model_server,
+            harness_commands::roles_read,
+            harness_commands::roles_parse,
+            harness_commands::roles_render,
+            harness_commands::roles_save,
             harness_commands::harness_background,
             harness_commands::harness_background_allow,
             harness_commands::harness_agent_check,
