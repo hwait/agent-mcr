@@ -738,3 +738,9 @@ textarea.roles-input { resize: vertical; line-height: 1.4; }
 .roles-yaml textarea { box-sizing: border-box; width: 100%; min-height: 420px; resize: vertical; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-1); color: var(--text); font-family: var(--font-mono); font-size: 12px; line-height: 1.5; tab-size: 2; white-space: pre; }
 .roles-yaml textarea:focus { border-color: var(--accent); outline: none; }
 .roles-outside { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; padding: 6px 8px; font-size: 12px; background: var(--warn-bg); color: var(--text); border-left: 3px solid var(--warn); border-radius: 4px; }
+
+/* The Live list's update and runner bars (MCR-401) */
+.hs-update-bars { display: flex; flex-direction: column; gap: 6px; margin: 6px 8px; }
+.hs-update { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 8px; font-size: 12px; line-height: 1.4; border-left: 3px solid var(--accent); background: var(--accent-bg); border-radius: 4px; }
+.hs-update > span:first-child { flex: 1 1 200px; min-width: 0; }
+.hs-update-go { display: inline-flex; gap: 6px; }

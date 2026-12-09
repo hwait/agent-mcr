@@ -373,6 +373,29 @@ pub async fn roles_accept() -> Result<(), String> {
     blocking(|| service(json!({"op": "roles_saved"})).map(|_| ())).await
 }
 
+/// Whether Homebrew has a newer Agent MCR than the one running (MCR-401):
+/// asked by the app only, never the service; Homebrew makes the request
+#[tauri::command]
+pub async fn update_check() -> Result<Value, String> {
+    blocking(crate::update::check).await
+}
+
+/// Homebrew replaced this app's program file (`update::replaced`)
+#[tauri::command]
+pub fn update_replaced() -> bool {
+    crate::update::replaced()
+}
+
+/// The update the person started has ended well and replaced the program
+/// file: the window starts again on the new one. No question, unlike Quit:
+/// sessions, in the runner, keep running
+#[tauri::command]
+pub fn update_restart(app: tauri::AppHandle) {
+    if crate::update::replaced() {
+        app.restart();
+    }
+}
+
 /// The local model server and the agents it is given to: read it, set it
 /// (`server`), or take it away (`clear`). Validated by the service
 #[tauri::command]
