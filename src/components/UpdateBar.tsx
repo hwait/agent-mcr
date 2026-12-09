@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button } from '@lambda-house/ui';
-import { SESSIONS_MOVED, UPDATE_INSTALL, harnessApi, type UpdateCheck } from '../utils/harness';
-import { RUNNER_ASKED, UPDATE_FOUND, UPDATE_LAST, UPDATE_LOOK, asksRunner, buildKey, dueForCheck, releaseUrl } from '../utils/update';
+import { SESSIONS_MOVED, harnessApi, type UpdateCheck } from '../utils/harness';
+import { RUNNER_ASKED, UPDATE_FOUND, UPDATE_LAST, UPDATE_LOOK, asksRunner, buildKey, dueForCheck, releaseUrl, startUpdate, updateCommand } from '../utils/update';
 import { runnerLine } from './Background';
 import { openExternal } from '../utils/tauri';
 
@@ -63,7 +63,7 @@ export default function UpdateBar({ home, ready, onStarted }: { home: string | u
   }, [ready, readRunner, restart]);
 
   useEffect(() => {
-    const on = (e: Event) => { setFound((e as CustomEvent<UpdateCheck>).detail); setLater(false); };
+    const on = (e: Event) => { setFound((e as CustomEvent<UpdateCheck | null>).detail); setLater(false); setConfirming(false); };
     window.addEventListener(UPDATE_FOUND, on);
     return () => window.removeEventListener(UPDATE_FOUND, on);
   }, []);
@@ -73,9 +73,10 @@ export default function UpdateBar({ home, ready, onStarted }: { home: string | u
     if (!home) { setError('Agent MCR does not know your home folder, where the update runs.'); return; }
     setBusy(true); setError('');
     try {
-      const h = await harnessApi.install(offer?.install ?? UPDATE_INSTALL, home, 120, 32);
+      if (!offer) return;
+      const id = await startUpdate(offer, home);
       setLater(true); setConfirming(false);
-      onStarted?.(h.id);
+      onStarted?.(id);
     } catch (e) { setError(err(e)); }
     finally { setBusy(false); }
   };
@@ -84,7 +85,7 @@ export default function UpdateBar({ home, ready, onStarted }: { home: string | u
   return <div className="hs-update-bars">
     {offer && <div className="hs-update" role="status" aria-label="Update">
       {confirming
-        ? <span>Homebrew runs <code>{offer.install === 'agent-mcr-reinstall' ? 'brew reinstall' : 'brew upgrade'} --cask agent-mcr</code> in a terminal here; answer it there if it asks. When it has installed the new version, Agent MCR starts again. Sessions keep running.</span>
+        ? <span>Homebrew runs <code>{updateCommand(offer)}</code> in a terminal here; answer it there if it asks. When it has installed the new version, Agent MCR starts again. Sessions keep running.</span>
         : <span>Agent MCR {offer.latest} is out; this is {offer.running}. <a href={releaseUrl(offer.latest)} onClick={e => { e.preventDefault(); void openExternal(releaseUrl(offer.latest)).catch(() => {}); }}>What's new</a></span>}
       <span className="hs-update-go">
         {confirming

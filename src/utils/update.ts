@@ -1,7 +1,7 @@
 // Updating Agent MCR from within the app (MCR-401): when to ask Homebrew,
 // and the runner question once per build. What is kept lives in
 // localStorage, the window's own.
-import type { Background } from './harness';
+import { UPDATE_INSTALL, harnessApi, type Background, type UpdateCheck } from './harness';
 
 /** `off` when the person turned the daily check off in Settings → About */
 export const UPDATE_LOOK = 'mcr-update-look';
@@ -31,6 +31,18 @@ export function asksRunner(background: Background, asked: string | null): boolea
   const runner = background.units.find(u => u.name === 'runner');
   const key = buildKey(background);
   return background.consent === 'allowed' && !!runner?.running && !!(runner.differs || runner.tooOld) && !!key && asked !== key;
+}
+
+/** The words for what Update now does, in the bar and in Settings → About */
+export const updateCommand = (found: UpdateCheck) => `${found.via === 'brew' && found.install === 'agent-mcr-reinstall' ? 'brew reinstall' : 'brew upgrade'} --cask agent-mcr`;
+
+/** Start the update's terminal in `home`; its id, for Live to show it. The window stays open (`UpdateRun` starts it again) */
+export async function startUpdate(found: UpdateCheck, home: string): Promise<string> {
+  const id = found.via === 'brew' ? found.install ?? UPDATE_INSTALL : UPDATE_INSTALL;
+  const h = await harnessApi.install(id, home, 120, 32);
+  // The Live list's bar offers it no more
+  window.dispatchEvent(new CustomEvent(UPDATE_FOUND, { detail: null }));
+  return h.id;
 }
 
 /** Where a release's notes are read */
