@@ -16,7 +16,9 @@ import { useSessionsView } from '../sessionsView';
 import { MemoryCard } from './MemoryCard';
 import { cacheClass, indexedSession, useSessionMetrics } from './SessionMetrics';
 import { EarlierRow, HostedRow, hostedDetail, needsYou, ProgramLine } from './SessionRow';
-import { agentProfileLabel, agentProfileTitle, canRestart, directorySections, ENDED_ROW_GRACE_MS, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, harnessApi, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
+import UpdateBar from './UpdateBar';
+import { UpdateRun } from './UpdateRun';
+import { UPDATE_INSTALL, agentProfileLabel, agentProfileTitle, canRestart, directorySections, ENDED_ROW_GRACE_MS, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, harnessApi, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
 import { useStore } from '../store';
 import { adoptColour, colourSession, ownColour, shownColour, TILE_COLOUR_LABEL, TILE_COLOURS, type TileColour } from '../utils/tileColours';
 import { EMPTY_HISTORY, renamed, step, visit } from '../utils/liveHistory';
@@ -1217,6 +1219,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
         {supervisor && <RowMenu label="Actions for the supervisor" actions={actions(supervisor)}/>}
         {supervisor && colouring === supervisor.id && <ColourStrip label="the supervisor" value={supervisorColour ?? 'none'} onPick={c => pickColour(supervisor, c)} onClose={() => setColouring('')}/>}
       </div>
+      {/* A newer Agent MCR, and a runner of another build (MCR-401) */}
+      <UpdateBar home={status?.home} ready={!!status && !gate}/>
       {/* An install's own terminal is not a first session: the card goes on to step 2 after it (review 17904 P2-2) */}
       <Welcome consent={gate ?? (status ? 'allowed' : null)} sessions={listed ? hosted.some(h => !h.meta.install) : null} status={status} starting={starting} onAllowed={connect} onFolder={addFolder} onStart={(p, dir) => void start(p, dir)} installing={installing} installed={installed} onInstall={id => void runInstall(id, null)}/>
       {status && <EarlierOffer refused={resumableRefused} granted={sessionAccess} error={earlierError}/>}
@@ -1493,7 +1497,9 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                 );
                 // An install's own terminal (MCR-281): what it does, then the start it was for
                 const target = h.meta.install ? installFor[h.id] : undefined;
-                const installStrip = !parked && h.meta.install
+                const installStrip = !parked && h.meta.install === UPDATE_INSTALL
+                  ? <UpdateRun session={h}/>
+                  : !parked && h.meta.install
                   ? <InstallRun session={h} onStart={target ? () => startAgain(target) : undefined} onInstalled={() => setInstalled(n => n + 1)}/>
                   : null;
                 // The backstop: an agent that ended at once because its program was not found. The start after it is

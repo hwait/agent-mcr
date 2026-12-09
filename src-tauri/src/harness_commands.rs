@@ -373,6 +373,21 @@ pub async fn roles_accept() -> Result<(), String> {
     blocking(|| service(json!({"op": "roles_saved"})).map(|_| ())).await
 }
 
+/// Whether Homebrew has a newer Agent MCR than the one running (MCR-401):
+/// asked by the app only, never the service; Homebrew makes the request
+#[tauri::command]
+pub async fn update_check() -> Result<Value, String> {
+    blocking(crate::update::check).await
+}
+
+/// The window closes for an update the page has just started in a terminal
+/// (`agent_install::UPDATE`): sessions, and that terminal, keep running in
+/// the runner. No question, unlike Quit: the person asked for the update
+#[tauri::command]
+pub fn update_quit(app: tauri::AppHandle) {
+    app.exit(0);
+}
+
 /// The local model server and the agents it is given to: read it, set it
 /// (`server`), or take it away (`clear`). Validated by the service
 #[tauri::command]

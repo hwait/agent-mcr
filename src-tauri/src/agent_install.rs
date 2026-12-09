@@ -190,6 +190,23 @@ pub const TABLE: &[Install] = &[
     },
 ];
 
+/// Agent MCR's own update through Homebrew (MCR-401), offered by the app
+/// when `update::check` finds a newer cask, and run like an install: on the
+/// person's click, in a terminal they watch. The window quits after it
+/// starts, Homebrew replaces the app (the cask quits it too), and `open`
+/// starts the new one. Not an agent, so not in `TABLE`
+pub const UPDATE: Install = Install {
+    id: "agent-mcr-update",
+    agent: "agent-mcr",
+    system: System::Unix,
+    line: "brew upgrade --cask agent-mcr && open -b cc.lambdahouse.agent-mcr",
+    windows: &[],
+    needs: Some(Needs::Brew),
+    runs: true,
+    note: "",
+    docs: "https://github.com/lambda-house/agent-mcr/releases",
+};
+
 /// The entries for a system, in the table's order
 pub fn for_system(system: System) -> impl Iterator<Item = &'static Install> {
     TABLE.iter().filter(move |i| i.system == system)
@@ -197,7 +214,7 @@ pub fn for_system(system: System) -> impl Iterator<Item = &'static Install> {
 
 /// An entry that Install for me may run on this system, by id
 pub fn runnable(id: &str, system: System) -> Result<&'static Install, String> {
-    for_system(system).find(|i| i.id == id && i.runs).ok_or_else(|| "No such install command".to_string())
+    for_system(system).chain(std::iter::once(&UPDATE).filter(move |u| u.system == system)).find(|i| i.id == id && i.runs).ok_or_else(|| "No such install command".to_string())
 }
 
 /// What the runner starts for an install: on Unix the entry's line in the
@@ -237,6 +254,14 @@ mod tests {
     /// the flag that would stop that is untried there (MCR-321). The panel
     /// offers the command to copy and the vendor's guide
     const COPY_ONLY: &[(&str, System)] = &[("antigravity", System::Windows)];
+
+    #[test]
+    fn the_update_runs_on_unix_only_and_is_the_fixed_line() {
+        assert_eq!(runnable("agent-mcr-update", System::Unix).unwrap().line, "brew upgrade --cask agent-mcr && open -b cc.lambdahouse.agent-mcr");
+        assert!(runnable("agent-mcr-update", System::Windows).is_err());
+        assert!(!UPDATE.line.contains("sudo") && TABLE.iter().all(|i| i.id != UPDATE.id));
+        assert!(UPDATE.line.contains(crate::update::CASK));
+    }
 
     #[test]
     fn every_entry_is_fixed_and_never_uses_sudo() {

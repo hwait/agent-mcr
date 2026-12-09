@@ -30,6 +30,7 @@ mod task_copy;
 mod harness;
 mod harness_perf;
 mod upgrade;
+mod update;
 mod banner;
 mod git;
 mod worktrees;
@@ -1383,6 +1384,8 @@ fn main() {
             harness_commands::roles_render,
             harness_commands::roles_save,
             harness_commands::roles_accept,
+            harness_commands::update_check,
+            harness_commands::update_quit,
             harness_commands::harness_background,
             harness_commands::harness_background_allow,
             harness_commands::harness_agent_check,

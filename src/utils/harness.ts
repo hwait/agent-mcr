@@ -53,6 +53,10 @@ export interface RoleAgent {
   id: string; label: string; enabled: boolean; supervises: boolean; takesTasks: boolean;
   model: boolean; fallbackModel: boolean; efforts: string[]; modes: string[]; tools: boolean; planFirst: boolean;
 }
+/** Whether Homebrew has a newer Agent MCR (MCR-401): `via` null when Homebrew did not install this app */
+export type UpdateCheck = { via: null; running: string } | { via: 'brew'; running: string; latest: string; newer: boolean };
+/** The fixed install-table line that updates Agent MCR through Homebrew (`agent_install::UPDATE`) */
+export const UPDATE_INSTALL = 'agent-mcr-update';
 /** `outside`: whether roles.yaml changed since it was last saved from Settings → Roles, as the service keeps it (MCR-400) */
 export interface RolesRead { text?: string; saved: boolean; error?: string; unreadable?: boolean; view?: RolesView; agents: RoleAgent[]; outside?: { changed?: boolean; unknown?: string } }
 /**
@@ -714,6 +718,10 @@ export const harnessApi = {
    * The runner restart, asked in a native dialog; its Claude Code and Codex sessions resume (MCR-251 S3).
    * Null when the person cancelled; else `moved`, each resumed session's old id to its new one (MCR-271)
    */
+  /** Ask Homebrew whether a newer Agent MCR is out (the app asks; Homebrew makes the request) */
+  updateCheck: () => invoke<UpdateCheck>('update_check'),
+  /** Close the window for an update just started in a terminal: sessions keep running */
+  updateQuit: () => invoke<void>('update_quit'),
   restartRunner: () => invoke<{ moved: Record<string, string> } | null>('harness_runner_restart'),
   /** The welcome card's "On this Mac" line: the login shell's PATH searched for the agents, at most about 7 s */
   agentCheck: () => invoke<AgentCheck>('harness_agent_check'),
