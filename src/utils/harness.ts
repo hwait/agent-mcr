@@ -175,6 +175,8 @@ export interface Resumable {
 /** An agent profile the app may start a session from (MCR-126): the service loads and checks it again */
 export interface AgentProfileChoice {
   id: string; version: number; role: string; adapter: string; summary: string; model?: string | null; effort?: string | null; mode?: string | null;
+  /** The role's label from roles.yaml (MCR-400); empty or absent: the id is shown */
+  label?: string;
   /** Its launch pre-approves pushing and merging pull requests (a delivering profile on Claude Code); absent from an older build */
   deliversWithoutAsking?: boolean;
 }
@@ -182,10 +184,17 @@ export interface AgentProfileChoice {
 /** What the tooltip says of a profile that pushes and merges without the operator's prompt (MCR-251, owner's decision 17755) */
 export const DELIVERS_WITHOUT_ASKING = 'Pushes branches and merges pull requests without asking.';
 
+/** A profile's name in a start menu: its label from roles.yaml, else its id */
+export function agentProfileLabel(p: AgentProfileChoice): string {
+  return p.label?.trim() || p.id;
+}
+
 /** The tooltip of a profile in a start menu: what it is, how it runs, and whether it delivers without asking */
 export function agentProfileTitle(p: AgentProfileChoice): string {
   const how = [p.model && `model ${p.model}`, p.effort && `effort ${p.effort}`, p.mode && `mode ${p.mode}`].filter(Boolean).join(', ');
-  const what = `${p.summary || p.id} (v${p.version}${how ? `; ${how}` : ''})`;
+  // The menu shows the label, so the id goes here (MCR-400)
+  const inner = [p.id, how].filter(Boolean).join('; ');
+  const what = p.summary ? `${p.summary} (${inner})` : inner;
   return p.deliversWithoutAsking ? `${what}. ${DELIVERS_WITHOUT_ASKING}` : what;
 }
 
