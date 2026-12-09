@@ -469,8 +469,8 @@ describe('Live workspace', () => {
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
     await act(async () => button('Start a session in /work/repo').click());
     const title = (id: string) => ([...host.querySelectorAll('[role="menuitem"]')].find(b => b.textContent?.trim() === id) as HTMLElement).getAttribute('title');
-    expect(title('lead@claude-opus')).toBe('Leads one track (v2; model opus, effort high, mode acceptEdits). Pushes branches and merges pull requests without asking.');
-    expect(title('lead@codex')).toBe('Leads one track (v2; effort high, mode workspace-write)');
+    expect(title('lead@claude-opus')).toBe('Leads one track (lead@claude-opus; model opus, effort high, mode acceptEdits). Pushes branches and merges pull requests without asking.');
+    expect(title('lead@codex')).toBe('Leads one track (lead@codex; effort high, mode workspace-write)');
   });
 
   it('lists sessions under their folder, with the state on the dot', async () => {

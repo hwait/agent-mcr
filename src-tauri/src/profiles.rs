@@ -1259,7 +1259,7 @@ pub fn picker(config_dir: &Path, prefs: &crate::harness_preferences::HarnessPref
         .map(|e| {
             let p = &e.profile;
             let unasked = crate::agents::adapter(&p.adapter).delivers_unasked(p);
-            json!({ "id": p.id, "version": p.version, "role": p.role, "adapter": p.adapter, "summary": p.summary, "model": p.inference.model, "effort": p.inference.effort, "mode": p.permissions.mode, "start": p.permissions.start, "deliversWithoutAsking": unasked })
+            json!({ "id": p.id, "label": p.label, "version": p.version, "role": p.role, "adapter": p.adapter, "summary": p.summary, "model": p.inference.model, "effort": p.inference.effort, "mode": p.permissions.mode, "start": p.permissions.start, "deliversWithoutAsking": unasked })
         })
         .collect()
 }
@@ -2464,6 +2464,10 @@ mod tests {
         assert_eq!(flag("lead@lead-codex"), false, "Codex keeps its on-request approvals");
         assert_eq!(flag("implementer@implementer"), false);
         assert!(offered.iter().all(|p| p["deliversWithoutAsking"].is_boolean()));
+        // The menu names a role by its label (MCR-400)
+        let label = |id: &str| offered.iter().find(|p| p["id"] == id).unwrap()["label"].clone();
+        assert_eq!(label("lead@lead"), "Lead");
+        assert_eq!(label("lead@lead-codex"), "Lead Codex");
 
         // For every built-in: the flag is exactly what its launch pre-approves
         let unasked = |p: &AgentProfile| {

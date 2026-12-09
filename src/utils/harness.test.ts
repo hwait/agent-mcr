@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { normalizeLiveList } from '../store';
-import { agentProfileTitle, canRestart, canUnlockStore, DEFAULT_LIVE_LIST, folderVisibility, temporaryFolder, type DirSection, gist, heldNote, hostedLabel, hostedState, pastedImage, needLinks, pointerMatcher, pointerSpans, programHint, runningFor, secretStoreName, sessionLinks, sessionReference, sessionSummary, stateMark, shellQuote, showHostedRow, type Hosted, relationRows, executorsBelow, supervisorChoices, reportGroups, type Report, directorySections, pathBelow, subfolderTag, type Resumable, unframe, frameStart, frameReplay } from './harness';
+import { agentProfileLabel, agentProfileTitle, canRestart, canUnlockStore, DEFAULT_LIVE_LIST, folderVisibility, temporaryFolder, type DirSection, gist, heldNote, hostedLabel, hostedState, pastedImage, needLinks, pointerMatcher, pointerSpans, programHint, runningFor, secretStoreName, sessionLinks, sessionReference, sessionSummary, stateMark, shellQuote, showHostedRow, type Hosted, relationRows, executorsBelow, supervisorChoices, reportGroups, type Report, directorySections, pathBelow, subfolderTag, type Resumable, unframe, frameStart, frameReplay } from './harness';
 
 const hosted = (over: Partial<Hosted> = {}): Hosted => ({ id: 'a', pid: 1, argv: ['/bin/zsh', '-l', '-i', '-c', 'exec codex'], cwd: '/w', started: 0, cols: 80, rows: 24, title: '', lastOutput: 0, exit: null, meta: {}, ...over });
 
@@ -549,16 +549,23 @@ describe('programHint (MCR-115)', () => {
 describe('agentProfileTitle', () => {
   it('says what a profile is and how it runs, leaving out what it does not set', () => {
     expect(agentProfileTitle({ id: 'implementer@claude-opus', version: 1, role: 'implementer', adapter: 'claude', summary: 'Builds one issue', model: 'opus', effort: 'high', mode: 'acceptEdits' }))
-      .toBe('Builds one issue (v1; model opus, effort high, mode acceptEdits)');
+      .toBe('Builds one issue (implementer@claude-opus; model opus, effort high, mode acceptEdits)');
     expect(agentProfileTitle({ id: 'lead@codex', version: 2, role: 'lead', adapter: 'codex', summary: '', model: null, effort: 'high', mode: 'workspace-write' }))
-      .toBe('lead@codex (v2; effort high, mode workspace-write)');
-    expect(agentProfileTitle({ id: 'custom@pi', version: 1, role: 'custom', adapter: 'pi', summary: 'Pi' })).toBe('Pi (v1)');
+      .toBe('lead@codex; effort high, mode workspace-write');
+    expect(agentProfileTitle({ id: 'custom@pi', version: 1, role: 'custom', adapter: 'pi', summary: 'Pi' })).toBe('Pi (custom@pi)');
+  });
+
+  it('names a role by its label in the menu, and by its id when it has none (MCR-400)', () => {
+    const lead = { id: 'lead@lead', version: 1, role: 'lead', adapter: 'claude', summary: 'Leads one track' };
+    expect(agentProfileLabel({ ...lead, label: 'Lead' })).toBe('Lead');
+    expect(agentProfileLabel({ ...lead, label: '  ' })).toBe('lead@lead');
+    expect(agentProfileLabel(lead)).toBe('lead@lead');
   });
 
   it('says that a delivering profile pushes and merges without asking, from the flag and not the id (MCR-251 17755)', () => {
     const lead = { id: 'lead@claude-opus', version: 2, role: 'lead', adapter: 'claude', summary: 'Leads one track', model: 'opus', mode: 'acceptEdits' };
     expect(agentProfileTitle({ ...lead, deliversWithoutAsking: true }))
-      .toBe('Leads one track (v2; model opus, mode acceptEdits). Pushes branches and merges pull requests without asking.');
+      .toBe('Leads one track (lead@claude-opus; model opus, mode acceptEdits). Pushes branches and merges pull requests without asking.');
     // lead@codex asks first; an older build sends no flag
     expect(agentProfileTitle({ ...lead, id: 'lead@codex', adapter: 'codex', deliversWithoutAsking: false })).not.toContain('without asking');
     expect(agentProfileTitle(lead)).not.toContain('without asking');
