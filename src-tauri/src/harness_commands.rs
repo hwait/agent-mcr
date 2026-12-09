@@ -865,16 +865,30 @@ pub async fn harness_copy_text(text: String) -> Result<(), String> {
 }
 
 /// The Changes pane of a session (MCR-176): what its git work tree holds
-/// against the base, read only (`changes::read`). The page names the
-/// session and nothing else; the folder is the runner's record of it. The
-/// runner is asked without being started: with no runner there is no session.
+/// against the base, read only (`changes::read`). The folder is the
+/// runner's record of the session. `tree` is the page's hint (where the
+/// agent last worked, or a tree picked in the pane): it only selects one of
+/// the trees `changes::place` finds from that folder, else it is ignored.
+/// The runner is asked without being started: with no runner there is no
+/// session.
 #[tauri::command]
-pub async fn harness_changes(id: String) -> Result<Value, String> {
+pub async fn harness_changes(id: String, tree: Option<String>) -> Result<Value, String> {
     valid_id(&id)?;
     blocking(move || {
         let list = Client::connect(&socket()?).and_then(|mut c| c.call(json!({"op": "list"}))).map_err(|_| "The runner is not running.".to_string())?;
         let cwd = session_folder(&list, &id)?;
-        let changes = crate::changes::read(&crate::changes::SharedGit::started(), &cwd)?;
+        // One deadline for the whole answer: the place costs two rev-parse calls at most
+        let git = crate::changes::SharedGit::started();
+        let place = crate::changes::place(&git, &cwd, tree.as_deref());
+        let mut changes = crate::changes::read(&git, &place.folder)?;
+        // As the trees name it, so the picker can mark the tree shown
+        if let Some(repo) = changes.repo.as_mut() {
+            if let Ok(real) = dunce::canonicalize(&repo.root) {
+                repo.root = real.display().to_string();
+            }
+        }
+        changes.trees = place.trees;
+        changes.followed = place.followed;
         serde_json::to_value(changes).map_err(|e| e.to_string())
     })
     .await
