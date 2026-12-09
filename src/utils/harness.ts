@@ -54,9 +54,10 @@ export interface RoleAgent {
   model: boolean; fallbackModel: boolean; efforts: string[]; modes: string[]; tools: boolean; planFirst: boolean;
 }
 /** Whether Homebrew has a newer Agent MCR (MCR-401): `via` null when Homebrew did not install this app */
-export type UpdateCheck = { via: null; running: string } | { via: 'brew'; running: string; latest: string; newer: boolean; updateFailed?: string | null };
-/** The fixed install-table line that updates Agent MCR through Homebrew (`agent_install::UPDATE`) */
+export type UpdateCheck = { via: null; running: string } | { via: 'brew'; running: string; latest: string; newer: boolean; installed?: string; install?: string; updateFailed?: string | null };
+/** The fixed install-table lines that update Agent MCR through Homebrew (`agent_install::UPDATE`, `REINSTALL`) */
 export const UPDATE_INSTALL = 'agent-mcr-update';
+export const isUpdateInstall = (id: string | undefined) => id === UPDATE_INSTALL || id === 'agent-mcr-reinstall';
 /** `outside`: whether roles.yaml changed since it was last saved from Settings → Roles, as the service keeps it (MCR-400) */
 export interface RolesRead { text?: string; saved: boolean; error?: string; unreadable?: boolean; view?: RolesView; agents: RoleAgent[]; outside?: { changed?: boolean; unknown?: string } }
 /**
@@ -720,8 +721,10 @@ export const harnessApi = {
    */
   /** Ask Homebrew whether a newer Agent MCR is out (the app asks; Homebrew makes the request) */
   updateCheck: () => invoke<UpdateCheck>('update_check'),
-  /** Close the window for an update just started in a terminal: sessions keep running */
-  updateQuit: () => invoke<void>('update_quit'),
+  /** Homebrew replaced this app's program file since the window started */
+  updateReplaced: () => invoke<boolean>('update_replaced'),
+  /** Start the window again on the replaced program file; sessions keep running */
+  updateRestart: () => invoke<void>('update_restart'),
   restartRunner: () => invoke<{ moved: Record<string, string> } | null>('harness_runner_restart'),
   /** The welcome card's "On this Mac" line: the login shell's PATH searched for the agents, at most about 7 s */
   agentCheck: () => invoke<AgentCheck>('harness_agent_check'),

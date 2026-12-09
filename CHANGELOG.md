@@ -4,7 +4,7 @@
 
 ### Updates
 
-- Agent MCR looks for a new version once a day, when Homebrew installed it: it asks Homebrew, which fetches the tap; the app sends no request of its own. A newer version is offered at the top of the Live list. **Update…** says what happens, and **Update now** runs `brew upgrade --cask agent-mcr` in a terminal you can watch, closes the window, and opens the new version when Homebrew is done. Sessions keep running. Settings → About turns the daily look off and has **Check now**.
+- Agent MCR looks for a new version once a day, when Homebrew installed it: it asks Homebrew, which fetches the tap; the app sends no request of its own. A newer version is offered at the top of the Live list. **Update…** says what happens, and **Update now** runs `brew upgrade --cask agent-mcr` in a terminal shown in the window, where you answer Homebrew if it asks. When the new version is installed, Agent MCR starts again on it. Sessions keep running. Settings → About turns the daily look off and has **Check now**.
 - The first time a new version opens while the runner still runs an earlier build, it asks once whether to restart the runner, with who continues and who ends. **Later** leaves a line with the same button at the top of the Live list.
 - A copy that Homebrew did not install, and Windows, are not updated this way.
 

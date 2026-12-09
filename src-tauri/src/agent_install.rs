@@ -207,6 +207,10 @@ pub const UPDATE: Install = Install {
     docs: "https://github.com/lambda-house/agent-mcr/releases",
 };
 
+/// The same when Homebrew's record is already the newest but the app is
+/// older (it was replaced by hand): `brew upgrade` would do nothing
+pub const REINSTALL: Install = Install { id: "agent-mcr-reinstall", line: "brew reinstall --cask agent-mcr && open -b cc.lambdahouse.agent-mcr", ..UPDATE };
+
 /// The entries for a system, in the table's order
 pub fn for_system(system: System) -> impl Iterator<Item = &'static Install> {
     TABLE.iter().filter(move |i| i.system == system)
@@ -214,7 +218,7 @@ pub fn for_system(system: System) -> impl Iterator<Item = &'static Install> {
 
 /// An entry that Install for me may run on this system, by id
 pub fn runnable(id: &str, system: System) -> Result<&'static Install, String> {
-    for_system(system).chain(std::iter::once(&UPDATE).filter(move |u| u.system == system)).find(|i| i.id == id && i.runs).ok_or_else(|| "No such install command".to_string())
+    for_system(system).chain([&UPDATE, &REINSTALL].into_iter().filter(move |u| u.system == system)).find(|i| i.id == id && i.runs).ok_or_else(|| "No such install command".to_string())
 }
 
 /// What the runner starts for an install: on Unix the entry's line in the
@@ -259,6 +263,7 @@ mod tests {
     fn the_update_runs_on_unix_only_and_is_the_fixed_line() {
         assert_eq!(runnable("agent-mcr-update", System::Unix).unwrap().line, "brew upgrade --cask agent-mcr && open -b cc.lambdahouse.agent-mcr");
         assert!(runnable("agent-mcr-update", System::Windows).is_err());
+        assert_eq!(runnable("agent-mcr-reinstall", System::Unix).unwrap().line, "brew reinstall --cask agent-mcr && open -b cc.lambdahouse.agent-mcr");
         assert!(!UPDATE.line.contains("sudo") && TABLE.iter().all(|i| i.id != UPDATE.id));
         assert!(UPDATE.line.contains(crate::update::CASK));
     }

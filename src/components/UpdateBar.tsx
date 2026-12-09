@@ -10,12 +10,14 @@ const err = (e: unknown) => (e instanceof Error ? e.message : String(e));
 /**
  * The top of the Live list after and before an update (MCR-401; the owner's
  * decisions of 9 Dec 2026). A newer Agent MCR from Homebrew: Update… asks
- * once more, then runs the fixed update line in a terminal here and closes
- * the window, which Homebrew's `open` starts again. A runner of another build:
+ * once more, then runs the fixed update line in a terminal here and shows
+ * it, so whatever Homebrew asks is answered there. The window stays open:
+ * `UpdateRun` starts it again once Homebrew has replaced it (review of the
+ * first end-to-end test: a window closed at once left nothing to watch). A runner of another build:
  * asked once per app build through the native restart dialog; Later leaves
  * its line here with the same button.
  */
-export default function UpdateBar({ home, ready }: { home: string | undefined; ready: boolean }) {
+export default function UpdateBar({ home, ready, onStarted }: { home: string | undefined; ready: boolean; /** The update's terminal, to show it */ onStarted?: (id: string) => void }) {
   const [found, setFound] = useState<UpdateCheck | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [later, setLater] = useState(false);
@@ -66,21 +68,23 @@ export default function UpdateBar({ home, ready }: { home: string | undefined; r
     return () => window.removeEventListener(UPDATE_FOUND, on);
   }, []);
 
+  const offer = found?.via === 'brew' && found.newer && !later ? found : null;
   const update = async () => {
     if (!home) { setError('Agent MCR does not know your home folder, where the update runs.'); return; }
     setBusy(true); setError('');
     try {
-      await harnessApi.install(UPDATE_INSTALL, home, 120, 32);
-      await harnessApi.updateQuit();
-    } catch (e) { setError(err(e)); setBusy(false); }
+      const h = await harnessApi.install(offer?.install ?? UPDATE_INSTALL, home, 120, 32);
+      setLater(true); setConfirming(false);
+      onStarted?.(h.id);
+    } catch (e) { setError(err(e)); }
+    finally { setBusy(false); }
   };
 
-  const offer = found?.via === 'brew' && found.newer && !later ? found : null;
   if (!offer && !runner && !error) return null;
   return <div className="hs-update-bars">
     {offer && <div className="hs-update" role="status" aria-label="Update">
       {confirming
-        ? <span>Updating closes this window. Homebrew runs <code>brew upgrade --cask agent-mcr</code> in a terminal here, then opens Agent MCR again. Sessions keep running.</span>
+        ? <span>Homebrew runs <code>{offer.install === 'agent-mcr-reinstall' ? 'brew reinstall' : 'brew upgrade'} --cask agent-mcr</code> in a terminal here; answer it there if it asks. When it has installed the new version, Agent MCR starts again. Sessions keep running.</span>
         : <span>Agent MCR {offer.latest} is out; this is {offer.running}. <a href={releaseUrl(offer.latest)} onClick={e => { e.preventDefault(); void openExternal(releaseUrl(offer.latest)).catch(() => {}); }}>What's new</a></span>}
       <span className="hs-update-go">
         {confirming

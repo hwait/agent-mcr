@@ -8,7 +8,7 @@ import { RUNNER_ASKED, UPDATE_LAST, UPDATE_LOOK } from '../utils/update';
 
 vi.mock('../utils/harness', async importOriginal => ({
   ...await importOriginal<object>(),
-  harnessApi: { background: vi.fn(), restartRunner: vi.fn(), updateCheck: vi.fn(), install: vi.fn(), updateQuit: vi.fn() },
+  harnessApi: { background: vi.fn(), restartRunner: vi.fn(), updateCheck: vi.fn(), install: vi.fn(), updateReplaced: vi.fn(), updateRestart: vi.fn() },
 }));
 
 const background = (differs: boolean): Background => ({
@@ -19,7 +19,8 @@ const background = (differs: boolean): Background => ({
 let root: Root; let host: HTMLDivElement;
 const flush = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); }); };
 const button = (name: string) => [...host.querySelectorAll('button')].find(b => b.textContent === name) as HTMLButtonElement | undefined;
-const render = async (home = '/Users/me') => { await act(async () => root.render(<UpdateBar home={home} ready/>)); await flush(); };
+const started = vi.fn();
+const render = async (home = '/Users/me') => { await act(async () => root.render(<UpdateBar home={home} ready onStarted={started}/>)); await flush(); };
 
 beforeEach(() => {
   vi.resetAllMocks();
@@ -27,13 +28,13 @@ beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   host = document.createElement('div'); document.body.append(host); root = createRoot(host);
   vi.mocked(harnessApi.background).mockResolvedValue(background(false));
-  vi.mocked(harnessApi.updateCheck).mockResolvedValue({ via: 'brew', running: '0.3.0', latest: '0.3.1', newer: true });
-  vi.mocked(harnessApi.install).mockResolvedValue({} as never);
-  vi.mocked(harnessApi.updateQuit).mockResolvedValue();
+  vi.mocked(harnessApi.updateCheck).mockResolvedValue({ via: 'brew', running: '0.3.0', latest: '0.3.1', newer: true, installed: '0.3.0', install: 'agent-mcr-update' });
+  vi.mocked(harnessApi.install).mockResolvedValue({ id: 'up1' } as never);
+  started.mockReset();
 });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
 
-it('offers a newer version, asks once more, then runs the update line and closes the window', async () => {
+it('offers a newer version, asks once more, then runs the update line and shows its terminal; the window stays', async () => {
   await render();
   expect(host.textContent).toContain('Agent MCR 0.3.1 is out; this is 0.3.0.');
   // A pending update is offered again at the next open, not a day later
@@ -43,7 +44,9 @@ it('offers a newer version, asks once more, then runs the update line and closes
   expect(harnessApi.install).not.toHaveBeenCalled();
   await act(async () => button('Update now')!.click()); await flush();
   expect(harnessApi.install).toHaveBeenCalledWith('agent-mcr-update', '/Users/me', 120, 32);
-  expect(harnessApi.updateQuit).toHaveBeenCalledTimes(1);
+  expect(started).toHaveBeenCalledWith('up1');
+  expect(harnessApi.updateRestart).not.toHaveBeenCalled();
+  expect(host.textContent).not.toContain('Update now');
 });
 
 it('stays quiet when nothing is newer, when Homebrew did not install it, and while turned off', async () => {
@@ -71,7 +74,7 @@ it('Later hides the offer; a failed start keeps the window open and says why', a
   await act(async () => button('Update…')!.click()); await flush();
   await act(async () => button('Update now')!.click()); await flush();
   expect(host.querySelector('[role="alert"]')!.textContent).toBe('Install brew first');
-  expect(harnessApi.updateQuit).not.toHaveBeenCalled();
+  expect(started).not.toHaveBeenCalled();
 });
 
 it('asks about a runner of another build once per build, and keeps its line after Later', async () => {
@@ -87,4 +90,13 @@ it('asks about a runner of another build once per build, and keeps its line afte
   expect(harnessApi.restartRunner).toHaveBeenCalledTimes(1);
   await act(async () => button('Restart now (restarts 3 sessions)…')!.click()); await flush();
   expect(harnessApi.restartRunner).toHaveBeenCalledTimes(2);
+});
+
+it('reinstalls when Homebrew already records the newest version', async () => {
+  vi.mocked(harnessApi.updateCheck).mockResolvedValueOnce({ via: 'brew', running: '0.2.9', latest: '0.3.0', newer: true, installed: '0.3.0', install: 'agent-mcr-reinstall' });
+  await render();
+  await act(async () => button('Update…')!.click()); await flush();
+  expect(host.textContent).toContain('brew reinstall --cask agent-mcr');
+  await act(async () => button('Update now')!.click()); await flush();
+  expect(harnessApi.install).toHaveBeenCalledWith('agent-mcr-reinstall', '/Users/me', 120, 32);
 });

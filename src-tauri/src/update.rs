@@ -98,13 +98,30 @@ pub fn check() -> Result<Value, String> {
     }
     let Some(brew) = brew() else { return Ok(json!({ "via": null, "running": running })) };
     // Installed through Homebrew? A list without it, or a failing list, means no
-    match run(&brew, &["list", "--cask", "--versions", CASK]) {
-        Ok(listed) if listed.split_whitespace().next() == Some(CASK) => {}
+    let installed = match run(&brew, &["list", "--cask", "--versions", CASK]) {
+        Ok(listed) if listed.split_whitespace().next() == Some(CASK) => listed.split_whitespace().nth(1).unwrap_or("").to_string(),
         _ => return Ok(json!({ "via": null, "running": running })),
-    }
+    };
     let update_failed = run(&brew, &["update", "--quiet"]).err();
     let latest = cask_version(&run(&brew, &["info", "--cask", "--json=v2", CASK])?)?;
-    Ok(json!({ "via": "brew", "running": running, "latest": latest, "newer": newer(&latest, running), "updateFailed": update_failed }))
+    Ok(json!({ "via": "brew", "running": running, "latest": latest, "newer": newer(&latest, running), "installed": installed, "install": install_for(&latest, &installed).id, "updateFailed": update_failed }))
+}
+
+/// The line that brings the app to `latest`: an upgrade while Homebrew's
+/// own record is older, else a reinstall (the app was replaced by hand with
+/// an older one, and `brew upgrade` would do nothing)
+pub fn install_for(latest: &str, installed: &str) -> &'static crate::agent_install::Install {
+    if newer(latest, installed) { &crate::agent_install::UPDATE } else { &crate::agent_install::REINSTALL }
+}
+
+/// Homebrew replaced this app's program file since it started: another
+/// file at its path, there whole (a missing one is not yet replaced)
+pub fn replaced() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    match (crate::upgrade::stamp_of(&exe), crate::upgrade::build()) {
+        (Some(now), Some(started)) => now != started,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -122,6 +139,13 @@ mod tests {
         assert!(!newer("latest", "0.3.0"), "an unreadable version is never offered");
         assert!(!newer("0.4", "0.3.0"));
         assert!(!newer("0.4.0.1", "0.3.0"));
+    }
+
+    #[test]
+    fn an_older_record_upgrades_and_a_current_one_reinstalls() {
+        assert_eq!(install_for("0.3.1", "0.3.0").id, "agent-mcr-update");
+        assert_eq!(install_for("0.3.0", "0.3.0").id, "agent-mcr-reinstall");
+        assert_eq!(install_for("0.3.0", "").id, "agent-mcr-reinstall");
     }
 
     #[test]

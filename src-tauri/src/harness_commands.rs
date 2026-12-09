@@ -380,12 +380,20 @@ pub async fn update_check() -> Result<Value, String> {
     blocking(crate::update::check).await
 }
 
-/// The window closes for an update the page has just started in a terminal
-/// (`agent_install::UPDATE`): sessions, and that terminal, keep running in
-/// the runner. No question, unlike Quit: the person asked for the update
+/// Homebrew replaced this app's program file (`update::replaced`)
 #[tauri::command]
-pub fn update_quit(app: tauri::AppHandle) {
-    app.exit(0);
+pub fn update_replaced() -> bool {
+    crate::update::replaced()
+}
+
+/// The update the person started has ended well and replaced the program
+/// file: the window starts again on the new one. No question, unlike Quit:
+/// sessions, in the runner, keep running
+#[tauri::command]
+pub fn update_restart(app: tauri::AppHandle) {
+    if crate::update::replaced() {
+        app.restart();
+    }
 }
 
 /// The local model server and the agents it is given to: read it, set it
