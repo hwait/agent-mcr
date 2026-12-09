@@ -1,6 +1,38 @@
 # Changelog
 
-## Unreleased
+## Agent MCR 0.3.0 (2026-12-09)
+
+### Roles
+
+- Every agent role the app offers is now in one file, `roles.yaml` in Agent MCR's config folder, and Settings has a **Roles** tab to edit it: the list of roles beside the selected role's form, or the whole file as YAML. A role runs on one agent, with its model, fallback model, effort, permissions, contract and limits, and an optional definition in your own words. Save checks the file first. A role with a fault is not offered; the others are.
+- Without the file, the app offers the roles it had built in: Supervisor, Lead, Lead Codex, Validator, Validator Claude, Implementer, Implementer Codex, SRE and Backlog. Only the Supervisor cannot be deleted.
+- A role's id is now `<rules>@<name>` (`lead@lead`, `validator@validator`). The earlier built-in ids (`lead@claude-opus`, `implementer@codex`, …) still name the same roles, so running and pinned sessions keep theirs. The start menu names a role by its label.
+- Profile files in `profiles/` are no longer read, and there is no approval step any more. Move a profile of your own into Settings → Roles (**Add a role…**).
+- A role's definition reaches its session through the role's skill (Claude Code) and the `guide` tool, after the harness's own rules for that kind of role, which win. It is never typed into a terminal.
+- Any program you run, agents included, can write `roles.yaml`. Claude Code sessions with a role are denied editing Agent MCR's config folder with their file tools (a shell command still asks you), and Codex's sandbox writes only in its folder. When the file changed since you last saved it in Settings → Roles, the tab says so; the file is still read as it is. Read a role before you start it.
+
+### Live
+
+- Each agent session's pane shows its own board over its terminal, with what it published for you (a lead's also holds its executors'), when there is anything on it.
+- A session's row has two columns: its words, and a meter column with one state mark, the context bar and the board mark.
+- A session whose turn ended says "Stopped", not "Done": its task may go on.
+- Shift+Enter in an agent's terminal starts a new line instead of sending the line (Claude Code, Codex and Qwen Code).
+- A tile in the Live list can have one of seven colours (**Colour…** in its menu). A sub-chat without a colour of its own shows its parent's.
+- **Changes** shows the work tree the agent works in: the folder its transcript last names, when session access is on, or the one you pick in the pane's header when the repository has several work trees.
+- The Usage pane shows the estimated cost when it is known, the models used, every tool, and the session's effort, events, times, tickets and memory references. History's Usage tab adds cache writes and reasoning per model.
+- When an Enter is eaten after dropped keys, the terminal now says so. A click on a session held only by an unsent line places its line once Claude Code's input box is shown empty (MCR-354).
+
+### Agents working together
+
+- A delivering lead on Claude Code is denied pushing a version tag: a tag starts a release, and that is yours (MCR-254).
+- A Codex role may use effort `xhigh` (codex-cli 0.173 and later).
+
+### Fixes
+
+- A screen the harness could not read decides nothing: it neither marks a session nor ends the hold on your unsent line (MCR-362).
+- A second harness service refuses to start (MCR-385).
+- The harness service builds the full session list less often and skips writes that change nothing (MCR-333, MCR-335).
+- On Windows, a transcript replaced at the same path is told apart by its file id, no longer by its creation time (MCR-392).
 
 ### OpenCode
 
@@ -24,14 +56,14 @@
 ### Plan first
 
 - A Claude Code session you start by hand now starts in plan mode: it looks around and shows you its plan before it changes anything. The New agent dialog has **Start in plan mode**, on by default; turn it off to start as before. A folder's **+** menu follows the default.
-- The built-in `lead@claude-opus` profile (version 3) starts in plan mode too: a lead plans its track, and starts its executors once you approved the plan. Its implementers start as before, in auto under an auto-mode root.
+- The Lead role (`lead@lead`, formerly `lead@claude-opus`) starts in plan mode too (`plan_first` in `roles.yaml`): a lead plans its track, and starts its executors once you approved the plan. Its implementers start as before, in auto under an auto-mode root.
 - The plan reaches the Board: when a session presents its plan, Reports shows it under **Plan** (a long one with **Show whole plan**), the session is marked as waiting for you, and you get a notification when it starts to wait (a second plan presented while it already waits sends none). You answer the plan in the session's terminal, as before. The session's next plan replaces it; an approved one says so, with the text as the session first presented it.
 - A plan's text is kept in memory only, never in the state file, and is shown to you alone: after a restart of the harness service the Plan row sends you to the terminal, and `reports_list` gives other sessions the row without the text.
 - The state file's layout number is 3. A downgrade to an earlier build keeps a copy of the file aside before it writes its own.
 - While a plan waits for your answer, no task or notice is typed into the session, and a supervisor cannot assign, type or interrupt there.
 - Under an auto-mode root, a session that plans first and would otherwise have started in auto there is trusted and allowed as any other session there. Which mode it works in after the plan is your choice in Claude Code's plan dialog.
-- A lead started below a session whose tool list leaves out `ExitPlanMode` does not start in plan mode, since it could not present a plan there; the result of `executor_create` says so. A profile of your own with `start = "plan"` needs that tool.
-- A restart puts a session back into plan mode if the mode it last reported was plan, or if it started in plan mode and has reported no mode since. The Supervisor never starts in plan mode, at a restart either. A profile of your own whose mode is plan starts in plan at every start, as before.
+- A lead started below a session whose tool list leaves out `ExitPlanMode` does not start in plan mode, since it could not present a plan there; the result of `executor_create` says so. A role of your own with `plan_first` needs that tool.
+- A restart puts a session back into plan mode if the mode it last reported was plan, or if it started in plan mode and has reported no mode since. The Supervisor never starts in plan mode, at a restart either. A role of your own whose mode is plan starts in plan at every start, as before.
 - Codex, Qwen Code and the other agents start as before: plan first is Claude Code's only.
 - A plan that looks as if it held a credential is not shown under Reports and never leaves the session; read it in the terminal.
 
