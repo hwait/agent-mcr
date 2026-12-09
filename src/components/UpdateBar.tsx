@@ -51,9 +51,12 @@ export default function UpdateBar({ home, ready }: { home: string | undefined; r
       }
     }).catch(() => {});
     if (dueForCheck(Date.now(), localStorage.getItem(UPDATE_LAST), localStorage.getItem(UPDATE_LOOK))) {
-      localStorage.setItem(UPDATE_LAST, String(Date.now()));
-      // Quiet when it fails: About's Check now says why
-      Promise.resolve().then(() => harnessApi.updateCheck()).then(setFound).catch(() => {});
+      // Quiet when it fails: About's Check now says why. Only an answer with
+      // nothing newer waits a day: a pending update is offered at each open
+      Promise.resolve().then(() => harnessApi.updateCheck()).then(found => {
+        if (!(found.via === 'brew' && found.newer)) localStorage.setItem(UPDATE_LAST, String(Date.now()));
+        setFound(found);
+      }).catch(() => {});
     }
   }, [ready, readRunner, restart]);
 

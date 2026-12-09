@@ -54,7 +54,7 @@ export interface RoleAgent {
   model: boolean; fallbackModel: boolean; efforts: string[]; modes: string[]; tools: boolean; planFirst: boolean;
 }
 /** Whether Homebrew has a newer Agent MCR (MCR-401): `via` null when Homebrew did not install this app */
-export type UpdateCheck = { via: null; running: string } | { via: 'brew'; running: string; latest: string; newer: boolean };
+export type UpdateCheck = { via: null; running: string } | { via: 'brew'; running: string; latest: string; newer: boolean; updateFailed?: string | null };
 /** The fixed install-table line that updates Agent MCR through Homebrew (`agent_install::UPDATE`) */
 export const UPDATE_INSTALL = 'agent-mcr-update';
 /** `outside`: whether roles.yaml changed since it was last saved from Settings → Roles, as the service keeps it (MCR-400) */

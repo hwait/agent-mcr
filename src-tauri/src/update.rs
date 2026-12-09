@@ -87,7 +87,10 @@ fn cask_version(info: &str) -> Result<String, String> {
 
 /// What the page shows: `{"via": null}` when Homebrew did not install the
 /// app (or this is not a Mac), else `{"via": "brew", "running", "latest",
-/// "newer"}`. `brew update` is asked first, so `latest` is the tap's now
+/// "newer"}`. `brew update` is asked first, so `latest` is the tap's now. It
+/// fails as a whole when any tap fails (one removed upstream, on the owner's
+/// Mac `homebrew/cask-versions`), though it updated the others: then the
+/// check goes on with what Homebrew has, and says why in `updateFailed`
 pub fn check() -> Result<Value, String> {
     let running = crate::upgrade::version();
     if !cfg!(target_os = "macos") {
@@ -99,9 +102,9 @@ pub fn check() -> Result<Value, String> {
         Ok(listed) if listed.split_whitespace().next() == Some(CASK) => {}
         _ => return Ok(json!({ "via": null, "running": running })),
     }
-    run(&brew, &["update", "--quiet"])?;
+    let update_failed = run(&brew, &["update", "--quiet"]).err();
     let latest = cask_version(&run(&brew, &["info", "--cask", "--json=v2", CASK])?)?;
-    Ok(json!({ "via": "brew", "running": running, "latest": latest, "newer": newer(&latest, running) }))
+    Ok(json!({ "via": "brew", "running": running, "latest": latest, "newer": newer(&latest, running), "updateFailed": update_failed }))
 }
 
 #[cfg(test)]

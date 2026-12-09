@@ -36,7 +36,8 @@ afterEach(async () => { await act(async () => root.unmount()); host.remove(); })
 it('offers a newer version, asks once more, then runs the update line and closes the window', async () => {
   await render();
   expect(host.textContent).toContain('Agent MCR 0.3.1 is out; this is 0.3.0.');
-  expect(Number(localStorage.getItem(UPDATE_LAST))).toBeGreaterThan(0);
+  // A pending update is offered again at the next open, not a day later
+  expect(localStorage.getItem(UPDATE_LAST)).toBeNull();
   await act(async () => button('Update…')!.click()); await flush();
   expect(host.textContent).toContain('brew upgrade --cask agent-mcr');
   expect(harnessApi.install).not.toHaveBeenCalled();
@@ -49,6 +50,7 @@ it('stays quiet when nothing is newer, when Homebrew did not install it, and whi
   vi.mocked(harnessApi.updateCheck).mockResolvedValueOnce({ via: 'brew', running: '0.3.1', latest: '0.3.1', newer: false });
   await render();
   expect(host.textContent).toBe('');
+  expect(Number(localStorage.getItem(UPDATE_LAST))).toBeGreaterThan(0);
   await act(async () => root.unmount()); root = createRoot(host); localStorage.clear();
   vi.mocked(harnessApi.updateCheck).mockResolvedValueOnce({ via: null, running: '0.3.0' });
   await render();

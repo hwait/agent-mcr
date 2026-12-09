@@ -25,7 +25,7 @@ const About: React.FC = () => {
     harnessApi.updateCheck().then(found => {
       localStorage.setItem(UPDATE_LAST, String(Date.now()));
       if (found.via === null) setSaid('Homebrew did not install this copy of Agent MCR, so it is not updated from here: download a new version from the releases page.');
-      else if (!found.newer) setSaid(`Agent MCR ${found.running} is the newest Homebrew has (${found.latest}).`);
+      else if (!found.newer) setSaid(`Agent MCR ${found.running} is the newest Homebrew has (${found.latest}).${found.updateFailed ? ` Homebrew could not update every tap: ${found.updateFailed}` : ''}`);
       else { setSaid(`Agent MCR ${found.latest} is out: the Live list offers it.`); window.dispatchEvent(new CustomEvent(UPDATE_FOUND, { detail: found })); }
     }).catch(e => setSaid(String(e))).finally(() => setChecking(false));
   };
