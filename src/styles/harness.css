@@ -691,3 +691,50 @@ textarea.hs-local-ids { resize: vertical; line-height: 1.4; }
 .hs-swatch[data-colour='blue'] { --swatch: var(--tag-blue); }
 .hs-swatch[data-colour='purple'] { --swatch: var(--tag-purple); }
 .hs-swatch[data-colour='grey'] { --swatch: var(--tag-grey); }
+
+/* Settings → Roles (MCR-400): a bar with the view switch and Save, then the lineup beside the selected role's form, or the file as text */
+.roles-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.roles-status { flex: 1 1 200px; min-width: 0; font-size: 12px; color: var(--text-muted); line-height: 1.4; }
+.roles-seg { display: inline-flex; border: 1px solid var(--line); border-radius: 5px; overflow: hidden; }
+.roles-seg button { border: 0; background: var(--surface-1); color: var(--text); font: inherit; font-size: 12px; padding: 3px 12px; cursor: pointer; }
+.roles-seg button + button { border-left: 1px solid var(--line); }
+.roles-seg button[aria-selected="true"] { background: var(--accent); color: var(--canvas); }
+.roles-split { display: grid; grid-template-columns: minmax(150px, 210px) minmax(0, 1fr); gap: 12px; align-items: start; }
+@media (max-width: 640px) { .roles-split { grid-template-columns: minmax(0, 1fr); } }
+.roles-lineup { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; position: sticky; top: 0; }
+.roles-row { display: flex; flex-direction: column; gap: 1px; width: 100%; text-align: left; border: 0; border-left: 3px solid transparent; background: transparent; color: var(--text); font: inherit; font-size: 12px; padding: 6px 8px; cursor: pointer; }
+.roles-row + .roles-row { border-top: 1px solid var(--line); }
+.roles-row:hover { background: var(--hover); }
+.roles-row.on { background: var(--accent-bg); border-left-color: var(--accent); }
+.roles-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.roles-row-name { display: flex; gap: 6px; align-items: center; font-weight: 600; overflow-wrap: anywhere; }
+.roles-row-what { color: var(--text-muted); font-size: 11px; overflow-wrap: anywhere; }
+.roles-fault-mark { font-size: 10px; font-weight: 600; color: var(--danger); background: var(--danger-bg); border-radius: 8px; padding: 0 6px; }
+.roles-form { display: flex; flex-direction: column; gap: 7px; min-width: 0; border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; background: var(--surface-2); }
+.roles-form h4 { margin: 6px 0 0; padding-top: 6px; border-top: 1px solid var(--line); font-size: 10px; letter-spacing: .06em; text-transform: uppercase; color: var(--text-muted); font-weight: 600; }
+.roles-form-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.roles-id { color: var(--text-muted); font-size: 11px; }
+.roles-field { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 3px 8px; align-items: center; font-size: 12px; }
+.roles-field.top { align-items: start; }
+.roles-label { color: var(--text-muted); }
+.roles-control { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.roles-control select { max-width: 100%; }
+.roles-hint { color: var(--text-muted); font-size: 11px; line-height: 1.35; }
+.roles-input { box-sizing: border-box; width: 100%; min-width: 0; padding: 3px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface-1); color: var(--text); font: inherit; font-size: 12px; }
+input.roles-input { height: 24px; }
+textarea.roles-input { resize: vertical; line-height: 1.4; }
+.roles-input:focus { border-color: var(--accent); }
+.roles-input:disabled { opacity: .6; }
+.roles-number { width: 120px; }
+.roles-mono { font-family: var(--font-mono); }
+.roles-check { display: inline-flex; gap: 6px; align-items: center; }
+.roles-checks { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.roles-short { margin: 0; padding-left: 18px; font-size: 12px; line-height: 1.45; border-left: 3px solid var(--accent); }
+.roles-foot { display: flex; align-items: center; gap: 8px; margin-top: 6px; padding-top: 8px; border-top: 1px solid var(--line); }
+.roles-error { color: var(--danger); margin: 0; font-size: 12px; }
+.roles-fault { padding: 6px 8px; border: 1px solid var(--danger-line); background: var(--danger-bg); border-radius: 4px; }
+.roles-cleared { margin: 0; padding: 6px 8px; font-size: 12px; background: var(--warn-bg); color: var(--warn); border-radius: 4px; }
+.roles-yaml { display: flex; flex-direction: column; gap: 6px; }
+.roles-yaml textarea { box-sizing: border-box; width: 100%; min-height: 420px; resize: vertical; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-1); color: var(--text); font-family: var(--font-mono); font-size: 12px; line-height: 1.5; tab-size: 2; white-space: pre; }
+.roles-yaml textarea:focus { border-color: var(--accent); outline: none; }
+.roles-outside { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; padding: 6px 8px; font-size: 12px; background: var(--warn-bg); color: var(--text); border-left: 3px solid var(--warn); border-radius: 4px; }

@@ -198,14 +198,14 @@ pub fn claude_plugin() -> [(&'static str, String); 3] {
 }
 
 /// The plugin of a session with a role: the two skills and its role guide
-/// as the skill `agent-mcr:role` (MCR-126 P2), in a folder per role.
-pub fn role_plugin(role: &str) -> Vec<(&'static str, String)> {
+/// (`profiles::guide_for`) as the skill `agent-mcr:role` (MCR-126 P2), in a
+/// folder per role kind, or per role when the operator defined it (MCR-400).
+pub fn role_plugin(role: &str, guide: &str) -> Vec<(&'static str, String)> {
     let mut files: Vec<(&'static str, String)> = claude_plugin().into_iter().collect();
     files.push((
         "skills/role/SKILL.md",
         format!(
-            "---\nname: role\ndescription: Your role in Agent MCR as your agent profile sets it ({role}): its contract, what done means for it, its owner words and what it never does. Read at the start of a session, before you report done, and before any step that may need the owner's word.\n---\n\n{}",
-            crate::profiles::role_guide(role)
+            "---\nname: role\ndescription: Your role in Agent MCR as your agent profile sets it ({role}): its contract, what done means for it, its owner words and what it never does. Read at the start of a session, before you report done, and before any step that may need the owner's word.\n---\n\n{guide}"
         ),
     ));
     files
@@ -4269,6 +4269,8 @@ pub struct Harness {
     slack: Arc<Slack>,
     /// The memory server (D16): the sign-in and the router of the `mcr-memory` MCP server
     memory: Arc<Memory>,
+    /// The digest of roles.yaml as last saved from Settings → Roles (`roles::changed`)
+    roles_known: Box<dyn crate::vault::Vault>,
     /// Per session that has not reported yet: the output time at which its
     /// screen was last read for a prompt, and the question found (MCR-71)
     screens: Mutex<BTreeMap<String, Screen>>,
@@ -4506,7 +4508,7 @@ impl Harness {
         store.sessions.values_mut().for_each(|t| t.tools = false);
         // Who asked whom is not in the file: the questions kept there tell it again (MCR-291, review 17940)
         store.asked = store.messages.values().filter(|m| m.expects_reply).map(|m| (m.id.clone(), Asked { asker: m.from.clone(), peer: m.to.clone(), created: m.created })).collect();
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
+        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
         // What the first update is compared with (MCR-330): the store as read
         // and set up above, serialised as it would be written, so an update
         // that changes nothing after a start is no change. Before anything
@@ -5361,11 +5363,19 @@ impl Harness {
         let (settings, mcp) = (self.dir.join(settings), self.dir.join(mcp));
         // A session with a role gets the plugin with its role skill too (agent-mcr:role);
         // the bare root Supervisor gets the supervisor's (16647 M5)
-        let role = chosen.as_ref().map(|c| c.profile.role.as_str()).or(supervisor.then_some("supervisor"));
+        // A role the operator defined gets a folder of its own: its guide holds the definition (MCR-400)
+        let role = match chosen.as_ref() {
+            Some(c) if !c.profile.definition.trim().is_empty() => {
+                let name = c.profile.id.split_once('@').map_or("", |(_, n)| n);
+                Some((format!("{}-{name}", c.profile.role.as_str()), c.profile.role.as_str(), crate::profiles::guide_for(&c.profile)))
+            }
+            Some(c) => Some((c.profile.role.as_str().to_string(), c.profile.role.as_str(), crate::profiles::guide_for(&c.profile))),
+            None => supervisor.then(|| ("supervisor".to_string(), "supervisor", crate::profiles::role_guide("supervisor"))),
+        };
         let plugin = match role {
-            Some(role) if agent.files(&exe, supervisor, memory).iter().any(|(name, _)| name.starts_with("claude-plugin/")) => {
-                let folder = self.dir.join(format!("claude-plugin-{role}"));
-                crate::profiles::write_tree(&folder, &role_plugin(role))?;
+            Some((folder, kind, guide)) if agent.files(&exe, supervisor, memory).iter().any(|(name, _)| name.starts_with("claude-plugin/")) => {
+                let folder = self.dir.join(format!("claude-plugin-{folder}"));
+                crate::profiles::write_tree(&folder, &role_plugin(kind, &guide))?;
                 folder
             }
             _ => self.dir.join("claude-plugin"),
@@ -6957,7 +6967,7 @@ impl Harness {
                 let recorded = lock(&self.store).sessions.get(me).and_then(|t| t.agent_profile.clone());
                 let role = match recorded {
                     Some(r) => Some(match crate::profiles::pinned(&self.dir, &r) {
-                        Ok(l) => format!("{}\nYour profile: {} v{}{}. whoami shows its fields.\n", crate::profiles::role_guide(l.profile.role.as_str()), l.profile.id, l.profile.version, if l.lowered { ", lowered to your creator's ceiling" } else { "" }),
+                        Ok(l) => format!("{}\nYour profile: {} v{}{}. whoami shows its fields.\n", crate::profiles::guide_for(&l.profile), l.profile.id, l.profile.version, if l.lowered { ", lowered to your creator's ceiling" } else { "" }),
                         Err(e) => format!("{}\nYour profile {} v{} cannot be read now ({e}); its role guide is above.\n", crate::profiles::role_guide(&r.role), r.id, r.version),
                     }),
                     None if self.session(me).is_ok_and(|s| s["meta"]["role"] == "supervisor") => Some(format!("{}\nYou were started without an agent profile: a bare Supervisor.\n", crate::profiles::role_guide("supervisor"))),
@@ -8083,6 +8093,9 @@ impl Harness {
             // `name`: the person's part of the client name (MCR-196); the memory module cleans it.
             // `address`: the memory service's address the person entered (MCR-246), checked there
             "memory_connect" => self.memory.connect(req["name"].as_str(), req["address"].as_str()),
+            // MCR-400: the app saved roles.yaml from its screen; the service reads the file itself
+            "roles_saved" => crate::roles::mark_known(&self.dir, self.roles_known.as_ref()).map(|()| json!({})),
+            "roles_changed" => Ok(crate::roles::changed(&self.dir, self.roles_known.as_ref())),
             "memory_disconnect" => Ok(self.memory.disconnect()),
             // Memory is a preview the person turns on and off (MCR-246); off ends a sign-in
             "memory_switch" => match req["on"].as_bool() {
@@ -10948,8 +10961,10 @@ mod tests {
     #[test]
     fn profiles_list_v2_shows_levels_agent_profiles_refusals_and_compare() {
         let dir = Path::new("/tmp").join(format!("mcr-profiles-{}", runner::random_id()));
-        std::fs::create_dir_all(dir.join("profiles")).unwrap();
-        std::fs::write(dir.join("profiles/bad.toml"), "id = \"implementer@y\"\nversion = 1\nrole = \"implementer\"\nadapter = \"claude\"\n[permissions]\nmode = \"bypassPermissions\"\n").unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut roles = crate::roles::parse(crate::roles::SEED).unwrap();
+        roles.roles.insert("bad".into(), serde_yaml::from_str("rules: implementer\nagent: claude\npermissions:\n  mode: bypassPermissions\n").unwrap());
+        std::fs::write(dir.join(crate::roles::FILE), crate::roles::render(&roles).unwrap()).unwrap();
         let harness = Harness::open(&dir);
         let out = harness.tool("profiles_list", &json!({"compare": ["validator@codex", "validator@claude-opus"]})).unwrap();
         // The launch profiles stay where they were
@@ -10959,20 +10974,20 @@ mod tests {
         assert_eq!(adapter("claude")["supervisorSafe"], true);
         assert_eq!(adapter("codex")["level"], "C2");
         assert_eq!(adapter("pi")["enabled"], false);
-        let implementer = out["agentProfiles"].as_array().unwrap().iter().find(|p| p["id"] == "implementer@claude-opus").unwrap().clone();
+        let implementer = out["agentProfiles"].as_array().unwrap().iter().find(|p| p["id"] == "implementer@implementer").unwrap().clone();
         assert_eq!(implementer["usable"], true);
-        assert_eq!(implementer["origin"], "builtin");
+        assert_eq!(implementer["origin"], "operator", "from the roles file");
         assert!(implementer["ownerWords"].as_array().unwrap().contains(&json!("build")));
-        assert_eq!(out["invalid"][0]["file"], "bad.toml");
+        assert_eq!(out["invalid"][0]["file"], "roles.yaml: bad");
         assert!(out["invalid"][0]["error"].as_str().unwrap().contains("permissions.mode"));
         assert!(out["ceiling"].as_str().unwrap().contains("best-effort"));
         assert!(out["compare"]["differences"].as_array().unwrap().iter().any(|d| d["field"] == "adapter"));
         assert!(harness.tool("profiles_list", &json!({"compare": ["validator@codex"]})).unwrap_err().contains("two"));
-        assert!(harness.tool("profiles_list", &json!({"compare": ["validator@codex", "implementer@y"]})).unwrap_err().contains("no valid agent profile"));
+        assert!(harness.tool("profiles_list", &json!({"compare": ["validator@codex", "implementer@bad"]})).unwrap_err().contains("no valid agent profile"));
         // A disabled adapter makes its profiles unusable, with the reason
         harness.control(&json!({"op": "harness_preferences", "preferences": {"enabledProfiles": ["claude", "shell"], "supervisorProfile": "claude"}})).unwrap();
         let out = harness.tool("profiles_list", &json!({})).unwrap();
-        let codex = out["agentProfiles"].as_array().unwrap().iter().find(|p| p["id"] == "validator@codex").unwrap().clone();
+        let codex = out["agentProfiles"].as_array().unwrap().iter().find(|p| p["id"] == "validator@validator").unwrap().clone();
         assert_eq!(codex["usable"], false);
         assert!(codex["why"].as_str().unwrap().contains("disabled"));
         std::fs::remove_dir_all(dir).unwrap();
@@ -11348,21 +11363,29 @@ mod tests {
         let started = h.tool("session_create", &json!({"profile": "implementer@claude-opus", "cwd": cwd, "name": "impl"})).unwrap();
         let id = started["id"].as_str().unwrap().to_string();
         let first = line(0);
-        assert!(first.contains("exec claude '--permission-mode' 'acceptEdits' '--model' 'opus' '--fallback-model' 'sonnet' '--effort' 'high' '--disallowedTools' 'Bash(git push:*)' 'Bash(gh pr merge:*)' --mcp-config"), "{first}");
+        let guard = crate::agents::config_guard(&dir).iter().map(|r| format!("'{r}'")).collect::<Vec<_>>().join(" ");
+        assert!(first.contains(&format!("exec claude '--permission-mode' 'acceptEdits' '--model' 'opus' '--fallback-model' 'sonnet' '--effort' 'high' '--disallowedTools' 'Bash(git push:*)' 'Bash(gh pr merge:*)' {guard} --mcp-config")), "{first}");
+        assert!(guard.contains("Edit(//") && guard.contains("/**)"), "{guard}");
         assert!(first.contains("claude-plugin-implementer"), "{first}");
         assert!(dir.join("claude-plugin-implementer/skills/role/SKILL.md").is_file());
-        assert_eq!((started["agentProfile"]["id"].as_str(), started["roleKind"].as_str(), started["profileLabel"].as_str()), (Some("implementer@claude-opus"), Some("implementer"), Some("implementer@claude-opus v1")));
+        // An old built-in id names the role it was seeded as
+        assert_eq!((started["agentProfile"]["id"].as_str(), started["roleKind"].as_str(), started["profileLabel"].as_str()), (Some("implementer@implementer"), Some("implementer"), Some("implementer@implementer v1")));
         let recorded = lock(&h.store).sessions[&id].agent_profile.clone().unwrap();
-        assert_eq!(crate::profiles::pinned(&dir, &recorded).unwrap().profile.id, "implementer@claude-opus");
+        assert_eq!(crate::profiles::pinned(&dir, &recorded).unwrap().profile.id, "implementer@implementer");
         // A bare launch is today's line, with no record
         h.tool("session_create", &json!({"profile": "claude", "cwd": cwd})).unwrap();
         assert!(line(1).contains("exec claude --permission-mode acceptEdits --mcp-config"));
         assert!(lock(&h.store).sessions.values().filter(|t| t.agent_profile.is_some()).count() == 1);
 
         // Refused before anything starts
+        // A profile file of the builds before roles is not read; a role that fails the check says why
         std::fs::create_dir_all(dir.join("profiles")).unwrap();
         std::fs::write(dir.join("profiles/mine.toml"), "id = \"custom@mine\"\nversion = 1\nrole = \"custom\"\nadapter = \"claude\"\n[permissions]\nmode = \"manual\"\n").unwrap();
-        assert!(h.tool("session_create", &json!({"profile": "custom@mine", "cwd": cwd})).unwrap_err().contains("not approved"));
+        assert!(h.tool("session_create", &json!({"profile": "custom@mine", "cwd": cwd})).unwrap_err().contains("No usable agent profile"));
+        let mut roles = crate::roles::parse(crate::roles::SEED).unwrap();
+        roles.roles.insert("loose".into(), serde_yaml::from_str("agent: claude\npermissions:\n  mode: auto\n").unwrap());
+        std::fs::write(dir.join(crate::roles::FILE), crate::roles::render(&roles).unwrap()).unwrap();
+        assert!(h.tool("session_create", &json!({"profile": "custom@loose", "cwd": cwd})).unwrap_err().contains("permissions.mode"));
         assert!(h.tool("session_create", &json!({"profile": "custom@nothing", "cwd": cwd})).unwrap_err().contains("No usable agent profile"));
         assert!(h.tool("session_create", &json!({"profile": "supervisor@claude-opus", "cwd": cwd})).unwrap_err().contains("root Supervisor only"));
         assert_eq!(spawned.lock().unwrap().len(), 2);
@@ -11376,9 +11399,9 @@ mod tests {
         let out = h.agent_tool("lead", "executor_create", &json!({"profile": "implementer@claude-opus", "name": "worker"})).unwrap();
         assert!(out["lowered"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("lowered to manual")), "{out}");
         let lowered = line(2);
-        assert!(lowered.contains("'--permission-mode' 'manual'") && lowered.contains("'--disallowedTools' 'Bash(git push:*)' 'Bash(gh pr merge:*)' 'Edit' 'Write' --mcp-config"), "{lowered}");
+        assert!(lowered.contains("'--permission-mode' 'manual'") && lowered.contains(&format!("'--disallowedTools' 'Bash(git push:*)' 'Bash(gh pr merge:*)' 'Edit' 'Write' {guard} --mcp-config")), "{lowered}");
         let record = lock(&h.store).sessions[out["id"].as_str().unwrap()].agent_profile.clone().unwrap();
-        assert!(record.lowered && record.id == "implementer@claude-opus");
+        assert!(record.lowered && record.id == "implementer@implementer");
         assert!(crate::profiles::pinned(&dir, &record).unwrap().profile.tools.deny.contains(&"Edit".to_string()));
 
         // MCR-147: Claude recorded a suggestion acceptance before the assignment.
@@ -11410,7 +11433,7 @@ mod tests {
         let record = lock(&h.store).sessions[out["id"].as_str().unwrap()].agent_profile.clone().unwrap();
         assert_eq!(record.id, "custom@bare-codex");
         // Started under the lead's profile, which is recorded for a refresh (16771 M2)
-        assert_eq!(record.ceiling.as_deref().map(|c| c.id.as_str()), Some("backlog@claude-opus"));
+        assert_eq!(record.ceiling.as_deref().map(|c| c.id.as_str()), Some("backlog@backlog"));
         // The lead's profile allows two executors: a third is refused (16771 M1)
         assert!(h.agent_tool("lead", "executor_create", &json!({"profile": "claude"})).unwrap_err().contains("allows 2 executors"));
         // A validator's allows none, so it starts no Codex that could edit what it reviews
@@ -12160,10 +12183,8 @@ mod tests {
         h.launch_home = Some(home.clone());
         h.launch_os = os;
         *lock(&h.sockets_check) = Some(Box::new(|_: &[(String, String)], _: &dyn Fn(String) -> Vec<String>| panic!("no root is known, so nothing may be checked")));
-        // A read-only Codex profile of the operator's, approved
-        std::fs::create_dir_all(dir.join("profiles")).unwrap();
-        std::fs::write(dir.join("profiles/ro.toml"), "id = \"custom@codex-ro\"\nversion = 1\nrole = \"custom\"\nadapter = \"codex\"\n\n[permissions]\nmode = \"read-only\"\npush = \"none\"\n").unwrap();
-        crate::profiles::approve(&dir, "ro.toml", 1).unwrap();
+        // A read-only Codex role of the operator's
+        std::fs::write(dir.join(crate::roles::FILE), format!("{}  codex-ro:\n    agent: codex\n    permissions:\n      mode: read-only\n", crate::roles::SEED.split("\nskills:").next().unwrap().trim_end_matches('\n').to_string() + "\n")).unwrap();
         let macos = h.launch_os() == crate::agents::CODEX_SOCKETS_OS;
         let plain = "exec codex --sandbox workspace-write --ask-for-approval on-request ";
         for (broken, kind) in [(&b"{\"roots\":"[..], auto_mode::INVALID), (&b"{\"roots\":[\"~/work\"],\"more\":1}"[..], auto_mode::INVALID), (&b"{\"roots\":[\"work\"]}"[..], auto_mode::RELATIVE_ROOT), (&b""[..], auto_mode::CANNOT_READ)] {

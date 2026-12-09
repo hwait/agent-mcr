@@ -919,11 +919,26 @@ impl Adapter for Claude {
         }
     }
     fn profile_words(&self, p: &crate::profiles::AgentProfile) -> Result<Vec<String>, String> {
-        Ok(self.profile_launch_words(p, p.permissions.mode.as_deref().unwrap_or("acceptEdits"), false))
+        Ok(self.profile_launch_words(p, p.permissions.mode.as_deref().unwrap_or("acceptEdits"), false, &[]))
     }
     fn takes_mcp(&self) -> bool {
         true
     }
+}
+
+/// What keeps a role session's file tools out of the app's config folder
+/// (MCR-400): roles.yaml, auto-mode.json and the rest are the operator's.
+/// Claude Code's own rules for absolute paths (`//`). A shell command that
+/// writes there is not caught: it asks the operator, as any command does in
+/// the modes a role may have. Unix only: on Windows its path rules are not
+/// verified, and a path holding text a rule cannot carry gets none
+pub fn config_guard(config_dir: &Path) -> Vec<String> {
+    let dir = config_dir.to_string_lossy();
+    if !cfg!(unix) || !dir.starts_with('/') || dir.contains(['"', '%', '\'', '\\', '*', '(', ')']) {
+        return Vec::new();
+    }
+    let dir = dir.trim_end_matches('/');
+    ["Edit", "Write"].map(|tool| format!("{tool}(/{dir}/**)")).to_vec()
 }
 
 impl Claude {
@@ -931,8 +946,10 @@ impl Claude {
     /// The tool lists are variadic flags: each rule is a word of its own, and
     /// the harness's own flags (`--settings` always) follow them, so nothing
     /// after a list is taken as a rule. A rule never starts with `-`.
-    /// `cmd_exe`: the words go through `cmd_line`, which refuses `"`
-    fn profile_launch_words(&self, p: &crate::profiles::AgentProfile, mode: &str, cmd_exe: bool) -> Vec<String> {
+    /// `cmd_exe`: the words go through `cmd_line`, which refuses `"`.
+    /// `guard`: deny rules every launch with a profile gets besides its own
+    /// (`config_guard`)
+    fn profile_launch_words(&self, p: &crate::profiles::AgentProfile, mode: &str, cmd_exe: bool, guard: &[String]) -> Vec<String> {
         let mut w = vec!["--permission-mode".into(), mode.into()];
         let i = &p.inference;
         for (flag, value) in [("--model", &i.model), ("--fallback-model", &i.fallback_model), ("--effort", &i.effort)] {
@@ -948,9 +965,10 @@ impl Claude {
             w.extend(only.iter().cloned());
         }
         let delivers = p.delivers();
-        if delivers || !p.tools.deny.is_empty() {
+        if delivers || !p.tools.deny.is_empty() || !guard.is_empty() {
             w.push("--disallowedTools".into());
             w.extend(p.tools.deny.iter().cloned());
+            w.extend(guard.iter().filter(|r| !p.tools.deny.contains(r)).cloned());
             if delivers {
                 // Protect the pre-approved commands even with an older pinned profile.
                 for rule in [
@@ -1005,7 +1023,7 @@ impl Claude {
     fn launch_words(&self, l: &Launch, cmd_exe: bool) -> Vec<String> {
         let mode = l.claude_mode();
         let mut words = match l.agent {
-            Some(p) => self.profile_launch_words(p, mode, cmd_exe),
+            Some(p) => self.profile_launch_words(p, mode, cmd_exe, &config_guard(Path::new(l.settings).parent().unwrap_or(Path::new("")))),
             None => vec!["--permission-mode".into(), mode.into()],
         };
         if l.claude_uses_auto() {
@@ -2741,6 +2759,21 @@ mod tests {
     }
 
     #[test]
+    fn role_sessions_are_kept_out_of_the_config_folder() {
+        let guard = config_guard(Path::new("/Users/me/Library/Application Support/agent-mcr/"));
+        if cfg!(unix) {
+            assert_eq!(guard, ["Edit(//Users/me/Library/Application Support/agent-mcr/**)", "Write(//Users/me/Library/Application Support/agent-mcr/**)"]);
+            assert!(guard.iter().all(|r| !r.starts_with('-') && !r.contains(['"', '%', '\''])));
+        }
+        // A path a rule cannot carry gets none, rather than a broken rule
+        assert!(config_guard(Path::new("/Users/o'neil/cfg")).is_empty());
+        assert!(config_guard(Path::new("relative")).is_empty());
+        // A bare launch is today's line: no guard
+        let bare = Launch { profile: "claude", settings: "/cfg/claude-hooks.json", ..Default::default() };
+        assert!(!shell_words(&command_line(&bare).unwrap()).iter().any(|w| w.starts_with("Edit(")));
+    }
+
+    #[test]
     fn profiles_reach_both_launch_paths_through_the_mapping_only() {
         use crate::profiles::{choose, lower_of, Push};
 
@@ -2812,7 +2845,10 @@ mod tests {
                             }
                             assert_eq!(added_denies.iter().any(|r| r.contains('"')), !cmd_exe, "{}", p.id);
                         } else {
-                            assert!(words[end].starts_with("--"));
+                            // MCR-400: then the rules that keep it out of the config folder
+                            let guard = config_guard(Path::new("/cfg"));
+                            assert_eq!(&words[end..end + guard.len()], &guard[..], "{}", p.id);
+                            assert!(words[end + guard.len()].starts_with("--"));
                         }
                     }
                     if p.adapter == "codex" {
