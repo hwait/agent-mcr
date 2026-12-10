@@ -5969,11 +5969,23 @@ impl Harness {
     /// its word not here yet), the box is the operator's again: the hold
     /// comes back and nothing is written
     fn type_into(&self, session: &str, data: &str) -> Result<(), String> {
+        // Nothing to write is no input: the runner asks no mark for it, so it spends none (review r11, 4)
+        if data.is_empty() {
+            return self.type_into_at(session, data, None);
+        }
         let proof = lock(&self.proof_marks).remove(session);
-        // Only while nothing has stamped the hold since: a word, an Enter or a placement drops it
-        let mark = proof.filter(|(_, at)| lock(&self.store).sessions.get(session).is_some_and(|t| !t.draft && t.typed == *at)).map(|(mark, _)| mark);
+        let Some((mark, at)) = proof else { return self.type_into_at(session, data, None) };
+        let (draft, typed) = lock(&self.store).sessions.get(session).map_or((false, 0), |t| (t.draft, t.typed));
+        // A word came after the caller asked (review r11, 1): the line is held, nothing is written
+        if draft {
+            return Err(HELD_LINE.to_string());
+        }
+        // Stamped since (an Enter, a cleared hold): the proof is spent, the write is as before
+        let mark = (typed == at).then_some(mark);
         let wrote = self.type_into_at(session, data, mark);
-        if mark.is_some() && wrote.as_ref().is_err_and(|e| e.contains(runner::INPUT_MOVED)) {
+        if let (Some(_), Err(e)) = (mark, &wrote) {
+            // Refused, or not known to have gone in or not (a reply that timed out, review r11, 4):
+            // the box may hold the operator's line, so the hold comes back
             self.update(|s| {
                 if let Some(t) = s.sessions.get_mut(session) {
                     (t.draft, t.typed, t.held_told) = (true, now_ms(), false);
@@ -5981,7 +5993,9 @@ impl Harness {
                 }
             });
             // A held line: a task goes back into the queue, as for a hold the store knew
-            return Err(HELD_LINE.to_string());
+            if e.contains(runner::INPUT_MOVED) {
+                return Err(HELD_LINE.to_string());
+            }
         }
         wrote
     }
@@ -15282,6 +15296,24 @@ mod tests {
         harness.type_into("codex_empty", "a task").unwrap();
         assert_eq!(lock(&harness.typed).as_ref().unwrap().len(), 1);
         assert!(!lock(&harness.proof_marks).contains_key("codex_empty"));
+        // Review r11, 1: a word that came after the caller asked, with a proof waiting: nothing is written
+        harness.update(|s| s.sessions.get_mut("codex_empty").unwrap().draft = true);
+        lock(&harness.proof_marks).insert("codex_empty".into(), (5, 1));
+        assert_eq!(harness.type_into("codex_empty", "a task"), Err(HELD_LINE.to_string()));
+        assert_eq!(lock(&harness.typed).as_ref().unwrap().len(), 1);
+        // Review r11, 4: an empty write spends no proof, and a reply that timed out gives the hold back
+        let stamp = harness.update(|s| {
+            let t = s.sessions.get_mut("codex_empty").unwrap();
+            clear_draft(t, now_ms());
+            t.typed
+        });
+        lock(&harness.proof_marks).insert("codex_empty".into(), (6, stamp));
+        harness.type_into("codex_empty", "").unwrap();
+        assert_eq!(lock(&harness.proof_marks).get("codex_empty"), Some(&(6, stamp)));
+        lock(&harness.timed_out_marks).insert(6);
+        assert_eq!(harness.type_into("codex_empty", "a notice"), Err("Timed out waiting for the runner".to_string()));
+        assert!(draft("codex_empty") && !lock(&harness.proof_marks).contains_key("codex_empty"));
+        assert_eq!(lock(&harness.typed).as_ref().unwrap().len(), 2, "the empty write is the only one typed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
