@@ -85,7 +85,7 @@ fn facts(out: &mut String, a: &dyn Adapter) {
         "history: records={:?} transcripts={:?} interrupt={} working={} idle={} level={:?}",
         a.records(),
         a.transcripts(),
-        interrupt(a.interrupt()),
+        interrupt(a.envelope().stop.idle),
         interrupt(a.interrupt_in("working")),
         interrupt(a.interrupt_in("idle")),
         crate::profiles::level(a)

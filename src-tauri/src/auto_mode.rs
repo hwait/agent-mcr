@@ -36,7 +36,8 @@ pub fn matching_root(
     supervisor: bool,
 ) -> Result<RootMatch, String> {
     let mut matched = RootMatch::default();
-    if !matches!(adapter, "claude" | "codex") || supervisor {
+    // Only an agent whose envelope says what a root does to it (MCR-405)
+    if crate::agents::adapter(adapter).envelope().surface.under_root == crate::agents::envelope::UnderRoot::Nothing || supervisor {
         return Ok(matched);
     }
     let path = config_dir.join(CONFIG);

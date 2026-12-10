@@ -11,6 +11,7 @@ pub use crate::agents::command_line;
 #[cfg(any(windows, test))]
 pub use crate::agents::{cmd_line, windows_args};
 pub use crate::agents::Launch;
+use crate::agents::Facts;
 use crate::auto_mode;
 use crate::cockpit::{self, Cockpit};
 use crate::ipc::{self, Listener, Stream};

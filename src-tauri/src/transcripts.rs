@@ -5,7 +5,7 @@
 use std::path::Path;
 
 /// The transcript format the context figures are read from (`transcript_stats`).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Records {
     #[default]
     Claude,

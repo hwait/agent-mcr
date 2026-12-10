@@ -4,6 +4,7 @@ mod antigravity;
 mod pi;
 mod opencode;
 
+use crate::agents::Facts;
 use super::Adapter;
 #[cfg(any(unix, test))]
 use super::Launch;
