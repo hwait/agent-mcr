@@ -105,7 +105,7 @@ function OnThisMac({ check, checked }: { check: AgentCheck | null; checked: Agen
  * Install for me (MCR-281) runs a command of the fixed table in a terminal
  * pane on the person's click; the others are copied.
  */
-export function Welcome({ consent, sessions, status, starting, onAllowed, onFolder, onStart, installing = false, installed = 0, onInstall }: {
+export function Welcome({ consent, sessions, status, starting, onAllowed, onFolder, onStart, installing = false, installed = 0, onInstall, onChecked }: {
   consent: Consent;
   /** Whether the last list read shows any hosted session; null before the first read */
   sessions: boolean | null;
@@ -121,6 +121,8 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
   installed?: number;
   /** Install for me: an install command's id, run in a terminal of its own */
   onInstall?: (id: string) => void;
+  /** A check of the card answered: the start menus ask again which agents are installed (MCR-406 review r2) */
+  onChecked?: () => void;
 }) {
   const progress = useStore(s => s.liveList.welcome);
   const setLiveList = useStore(s => s.setLiveList);
@@ -154,13 +156,15 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
 
   const [check, setCheck] = useState<AgentCheck | null>(null);
   const mounted = useRef(true);
+  const onCheckedRef = useRef(onChecked);
+  onCheckedRef.current = onChecked;
   useEffect(() => () => { mounted.current = false; }, []);
   // Check again keeps what the last check said on screen, busy, until the new answer (review 17763 P3.2)
   const [checking, setChecking] = useState(false);
   const runCheck = useCallback((again = false) => {
     if (again) setChecking(true); else setCheck(null);
     Promise.resolve().then(() => harnessApi.agentCheck())
-      .then(c => { if (mounted.current) setCheck(c ?? UNCHECKED); })
+      .then(c => { if (mounted.current) { setCheck(c ?? UNCHECKED); onCheckedRef.current?.(); } })
       .catch(() => { if (mounted.current) setCheck(UNCHECKED); })
       .finally(() => { if (mounted.current) setChecking(false); });
   }, []);

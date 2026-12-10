@@ -358,9 +358,10 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
       .catch(() => { if (mounted.current) setFoundAgents(undefined); });
   }, []);
   // New agent starts on an agent it offers, never on one that is not installed (MCR-406 review r1)
+  // Not while it looks: Terminal, offered alone then, would stay chosen once agents are found (review r2)
   useEffect(() => {
-    if (startable.length && !startable.some(p => p.id === profile)) setProfile((startable.find(p => p.id !== 'shell') ?? startable[0]).id);
-  }, [startable, profile]);
+    if (!lookingForAgents && startable.length && !startable.some(p => p.id === profile)) setProfile((startable.find(p => p.id !== 'shell') ?? startable[0]).id);
+  }, [startable, profile, lookingForAgents]);
   const resumable = useMemo(() => pastSessions.filter(r => status?.profiles.some(p => p.id === r.agent)), [pastSessions, status]);
   const [resume, setResume] = useState('');
   /** New agent dialog: start in plan mode, where the harness can (MCR-318). On unless the person turns it off */
@@ -984,12 +985,12 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const connect_to = (id: string, supervisorId: string | null) => { setBinding(''); act(async () => { await harnessApi.bind(id, supervisorId); }); };
   const actions = (h: Hosted): Action[] => [
     // Any agent session can have executors; the Supervisor sees everything already
-    ...(isAgent(h) && !isSupervisor(h) && supervisionOn ? offered(knownAgents(), foundAgents).filter(a => a.takesTasks).map(a => ({ label: `New executor (${a.label}) · Beta`, icon: <CornerDownRight size={13}/>, run: () => void startExecutor(h.cwd, h.id, a.id) })) : []),
+    ...(isAgent(h) && !isSupervisor(h) && supervisionOn ? offered(knownAgents(), foundAgents).filter(a => a.takesTasks && startable.some(p => p.id === a.id)).map(a => ({ label: `New executor (${a.label}) · Beta`, icon: <CornerDownRight size={13}/>, run: () => void startExecutor(h.cwd, h.id, a.id) })) : []),
     ...(!h.exit && !isSupervisor(h) && !h.harness?.supervisor && supervisionOn ? [{ label: 'Connect to supervisor…', icon: <Link2 size={13}/>, run: () => setBinding(h.id) }] : []),
     ...(!h.exit && h.harness?.supervisor ? [{ label: 'Detach from supervisor', icon: <Unlink size={13}/>, run: () => connect_to(h.id, null) }] : []),
     { label: 'Colour…', icon: <Palette size={13}/>, run: () => setColouring(h.id) },
     { label: 'Copy reference', icon: <Copy size={13}/>, run: () => copyReference(h) },
-    ...(canRestart(h) ? [{ label: 'Restart (reload settings)', icon: <RotateCw size={13}/>, run: () => restart(h) }] : []),
+    ...(canRestart(h, !!status?.legacyService) ? [{ label: 'Restart (reload settings)', icon: <RotateCw size={13}/>, run: () => restart(h) }] : []),
     ...(!h.exit ? [{ label: 'Close session', icon: <X size={13}/>, run: () => close(h) }] : []),
     ...(h.exit && h.harness?.attention?.report ? [{ label: 'Mark report as seen', icon: <Check size={13}/>, run: () => act(() => harnessApi.ack(h.id, h.harness!.attention!.since)) }] : []),
   ];
@@ -1037,7 +1038,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   }, [hosted, liveList.colours, setLiveList]);
 
   // A conversation of an agent that is no longer installed is not offered to resume here (MCR-406 review r1)
-  const projectResumables = useMemo(() => resumable.filter(r => r.cwd === cwd && (!Array.isArray(foundAgents) || foundAgents.includes(r.agent))), [resumable, cwd, foundAgents]);
+  // and none while the check has not answered (review r2): undefined, it could not tell, offers every one
+  const projectResumables = useMemo(() => resumable.filter(r => r.cwd === cwd && (foundAgents === undefined || (!!foundAgents && foundAgents.includes(r.agent)))), [resumable, cwd, foundAgents]);
   const selectedResume = useMemo(() => projectResumables.find(r => r.id === resume) ?? null, [projectResumables, resume]);
   const selectProjectCwd = (dir: string) => { setCwd(dir); setResume(''); };
 
@@ -1192,7 +1194,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                   </span>
                 </button>;
               })}
-              {projectResumables.length === 0 && <p className="hs-modal-hint">No past sessions recorded for this folder yet.</p>}
+              {projectResumables.length === 0 && !lookingForAgents && <p className="hs-modal-hint">No past sessions recorded for this folder yet.</p>}
             </div>
           </div>
         </div>
@@ -1263,7 +1265,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
       {/* A newer Agent MCR, and a runner of another build (MCR-401) */}
       <UpdateBar home={status?.home} ready={!!status && !gate} onStarted={id => { void refresh().then(() => select(id)); }}/>
       {/* An install's own terminal is not a first session: the card goes on to step 2 after it (review 17904 P2-2) */}
-      <Welcome consent={gate ?? (status ? 'allowed' : null)} sessions={listed ? hosted.some(h => !h.meta.install) : null} status={status} starting={starting} onAllowed={connect} onFolder={addFolder} onStart={(p, dir) => void start(p, dir, undefined, 'app', true, quickPlan(p))} installing={installing} installed={installed} onInstall={id => void runInstall(id, null)}/>
+      <Welcome consent={gate ?? (status ? 'allowed' : null)} sessions={listed ? hosted.some(h => !h.meta.install) : null} status={status} starting={starting} onAllowed={connect} onFolder={addFolder} onStart={(p, dir) => void start(p, dir, undefined, 'app', true, quickPlan(p))} installing={installing} installed={installed} onInstall={id => void runInstall(id, null)} onChecked={lookForAgents}/>
       {status && <EarlierOffer refused={resumableRefused} granted={sessionAccess} error={earlierError}/>}
       {/* Memory is a service's: no card while the background is not allowed or the service cannot be asked */}
       {!gate && status && <MemoryCard/>}

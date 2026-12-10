@@ -4486,6 +4486,27 @@ thread_local! {
 }
 
 /// What a restart starts in place of a session, recorded before it ends.
+/// Whether `agent`'s program is found where a session of it would start
+/// (`agent_check::ready`, one login shell at most). No test runs the
+/// person's login shell: there `AGENTS_MISSING` answers
+fn agent_found(agent: &str, folder: &Path) -> bool {
+    #[cfg(test)]
+    {
+        let _ = folder;
+        !AGENTS_MISSING.with(|m| m.borrow().iter().any(|a| a == agent))
+    }
+    #[cfg(not(test))]
+    {
+        crate::agent_check::ready(agent, Some(folder), false).0
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The agents a test says are not installed (`agent_found`)
+    static AGENTS_MISSING: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 pub struct Resume {
     id: String,
     req: Value,
@@ -5056,6 +5077,16 @@ impl Harness {
         self.not_while_runner_restarts()?;
         let _lifecycle = lock(&self.worktree_lifecycle);
         let plan = self.restart_plan(id, force, refresh)?;
+        // A bare Supervisor of an earlier build restarts as its role, perhaps
+        // on another agent (MCR-406): that agent is looked for in the folder
+        // before the running one is stopped (review r2, 1)
+        if let Some(l) = plan.launch.as_ref().filter(|l| plan.supervisor && plan.req["profile"].as_str().is_some_and(|old| old != l.profile.adapter)) {
+            let cwd = plan.req["cwd"].as_str().unwrap_or("");
+            if !agent_found(&l.profile.adapter, Path::new(cwd)) {
+                let (now, was) = (adapter(&l.profile.adapter).envelope().label, adapter(plan.req["profile"].as_str().unwrap_or("")).envelope().label);
+                return Err(format!("Not restarted: the Supervisor's role runs on {now}, which is not found in {cwd}. The Supervisor on {was} keeps running; install {now} (Settings → Agents) and restart again"));
+            }
+        }
         if !self.update(|s| s.restarting.insert(id.to_string())) {
             return Err("That session is already being restarted".into());
         }
@@ -12471,6 +12502,80 @@ mod tests {
         let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
         writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
         server.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// MCR-406: the Supervisor starts from its role, pinned; a bare one of an
+    /// earlier build (on Pi) restarts as the role, and only once the role's
+    /// agent is found in its folder: until then it keeps running (review r2, 1)
+    #[test]
+    #[cfg(unix)]
+    fn the_supervisor_is_its_roles_and_a_bare_one_moves_to_it() {
+        let dir = socket_test_dir("mcr-406-sup-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dunce::canonicalize(&dir).unwrap().display().to_string();
+        let listener = Listener::bind(dir.join("runner.sock")).unwrap();
+        let spawned: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let signalled: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (seen, hung) = (spawned.clone(), signalled.clone());
+        let folder = cwd.clone();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let out = match req["op"].as_str().unwrap() {
+                    "stop-test" => break,
+                    "hello" => json!({"protocol": runner::PROTOCOL}),
+                    "spawn" => {
+                        seen.lock().unwrap().push(req.clone());
+                        json!({})
+                    }
+                    "write" | "forget" => json!({}),
+                    "signal" => {
+                        hung.lock().unwrap().push(req["id"].as_str().unwrap().to_string());
+                        json!({})
+                    }
+                    "snapshot" => json!({"ok": true, "len": 0}),
+                    "list" => {
+                        let gone = hung.lock().unwrap().clone();
+                        let mut pi = json!({"id": "pi-sup", "cwd": folder, "meta": {"profile": "pi", "role": "supervisor"}});
+                        if gone.iter().any(|g| g == "pi-sup") {
+                            pi["exit"] = json!(0);
+                        }
+                        let mut sessions = vec![pi];
+                        sessions.extend(seen.lock().unwrap().iter().map(|r| json!({"id": r["id"], "cwd": r["cwd"], "meta": r["meta"]})));
+                        json!({ "sessions": sessions })
+                    }
+                    other => panic!("unexpected runner call {other}"),
+                };
+                writeln!(stream, "{out}").unwrap();
+            }
+        });
+        let h = Harness::open(&dir);
+        h.update(|s| {
+            s.sessions.insert("pi-sup".into(), Tracked { profile: "pi".into(), state: "idle".into(), cwd: cwd.clone(), ..Tracked::default() });
+        });
+        // Claude Code is not installed: nothing is stopped, and the error says what to do
+        AGENTS_MISSING.with(|m| *m.borrow_mut() = vec!["claude".into()]);
+        let refused = h.tool("session_restart", &json!({"session": "pi-sup", "force": true})).unwrap_err();
+        assert!(refused.contains("Claude Code, which is not found") && refused.contains("on Pi keeps running"), "{refused}");
+        assert!(lock(&signalled).is_empty() && lock(&spawned).is_empty());
+        assert!(!lock(&h.store).restarting.contains("pi-sup"));
+        // Found: the role is started, pinned, on Claude Code, with a new conversation
+        AGENTS_MISSING.with(|m| m.borrow_mut().clear());
+        let out = h.tool("session_restart", &json!({"session": "pi-sup", "force": true})).unwrap();
+        let new = out["id"].as_str().unwrap().to_string();
+        assert_eq!(lock(&signalled).as_slice(), ["pi-sup"]);
+        let record = lock(&h.store).sessions[&new].clone();
+        assert_eq!(record.profile, "claude");
+        assert_eq!(record.agent_profile.as_ref().map(|r| r.id.as_str()), Some("supervisor@supervisor"));
+        let spawn = lock(&spawned).last().cloned().unwrap();
+        assert_eq!(spawn["meta"]["role"], "supervisor");
+        assert!(spawn["meta"]["resume"].is_null(), "{spawn}");
+
+        stop_test_runner(&dir, server);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

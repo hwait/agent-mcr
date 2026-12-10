@@ -124,6 +124,14 @@ describe('the card', () => {
     expect(card()!.querySelector('strong')!.textContent).not.toContain('found');
   });
 
+  it('tells the start menus when a check answered (MCR-406 review r2)', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(true, false));
+    const onChecked = vi.fn();
+    await act(async () => root.render(<Welcome consent="new" sessions={null} status={null} starting={false} onAllowed={calls.allowed} onFolder={calls.folder} onStart={calls.start} onChecked={onChecked}/>));
+    await flush();
+    expect(onChecked).toHaveBeenCalledTimes(1);
+  });
+
   it('links the install guide of an agent it has no command for', async () => {
     vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(false, false));
     await show('new');

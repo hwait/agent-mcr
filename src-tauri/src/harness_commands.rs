@@ -312,15 +312,21 @@ struct LaunchChoices {
 /// speaks N−1). Its `settings` still name its switches, `profiles` (the agents
 /// turned on) and `supervisorProfile` (the agent it starts bare): those are
 /// what it launches and refuses, so the page offers them, not this build's
-/// every agent and its role's Supervisor
+/// every agent and its role's Supervisor. Of those, only an agent it starts
+/// with this build's line: not Antigravity in `auto`, which this build starts
+/// in `accept-edits` (review r2, 2); it is offered again once the service is
+/// this build's
 fn launch_choices(settings: &Value, role_agent: Option<String>, picker: Vec<Value>) -> LaunchChoices {
     let Some(supervisor) = settings.get("supervisorProfile") else {
         return LaunchChoices { profiles: json!(crate::agents::profiles()), supervisor_agent: json!(role_agent), agent_profiles: picker, legacy: false };
     };
-    let enabled = settings["profiles"].as_array().cloned().unwrap_or_default();
+    let now = crate::agents::profiles();
+    let same_line = |p: &Value| now.iter().any(|n| p["id"] == n.id && p["command"] == n.command);
+    let enabled: Vec<Value> = settings["profiles"].as_array().into_iter().flatten().filter(|p| same_line(p)).cloned().collect();
     let on = |a: &str| enabled.iter().any(|p| p["id"] == a);
     let agent_profiles = picker.into_iter().filter(|p| p["adapter"].as_str().is_some_and(on)).collect();
-    LaunchChoices { profiles: Value::Array(enabled.clone()), supervisor_agent: supervisor.clone(), agent_profiles, legacy: true }
+    let supervisor_agent = supervisor.as_str().filter(|s| on(s)).map_or(Value::Null, |s| json!(s));
+    LaunchChoices { profiles: Value::Array(enabled), supervisor_agent, agent_profiles, legacy: true }
 }
 
 /// The service's settings when it runs: what decides which features are in
@@ -1765,13 +1771,17 @@ mod tests {
         assert_eq!(now.supervisor_agent, "claude");
         assert_eq!(now.profiles.as_array().unwrap().len(), crate::agents::profiles().len());
         assert_eq!(now.agent_profiles.len(), 2);
-        // An older service: Pi its Supervisor, Codex off
-        let old = json!({"codexHooks": false, "profiles": [{"id": "claude"}, {"id": "pi"}, {"id": "shell"}], "supervisorProfile": "pi"});
+        // An older service: Pi its Supervisor, Codex off, Antigravity on in auto
+        let line = |id: &str| json!({"id": id, "command": crate::agents::Facts::profile(crate::agents::adapter(id)).command});
+        let old = json!({"codexHooks": false, "profiles": [line("claude"), line("pi"), line("shell"), {"id": "antigravity", "command": "agy --mode auto"}], "supervisorProfile": "pi"});
         let then = launch_choices(&old, Some("claude".into()), picker.clone());
         assert!(then.legacy);
         assert_eq!(then.supervisor_agent, "pi", "the agent that service starts, never this build's role");
+        // Antigravity in auto is not offered: this build starts it in accept-edits
         assert_eq!(then.profiles.as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect::<Vec<_>>(), ["claude", "pi", "shell"]);
         assert_eq!(then.agent_profiles, vec![picker[0].clone()], "no role on an agent that service refuses");
+        let agy = json!({"profiles": [line("claude"), {"id": "antigravity", "command": "agy --mode auto"}], "supervisorProfile": "antigravity"});
+        assert!(launch_choices(&agy, None, Vec::new()).supervisor_agent.is_null(), "no Supervisor on a line this build would not start");
         // ... and with no Supervisor chosen there, none is offered
         let none = launch_choices(&json!({"profiles": [], "supervisorProfile": null}), Some("claude".into()), picker);
         assert!(none.legacy && none.supervisor_agent.is_null() && none.agent_profiles.is_empty());

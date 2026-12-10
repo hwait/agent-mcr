@@ -87,6 +87,9 @@ describe('harness helpers', () => {
     // A bare Supervisor of an earlier build on Pi: Restart reaches its move to the role
     expect(canRestart(on('pi', 'supervisor'))).toBe(true);
     expect(canRestart({ ...on('pi', 'supervisor'), exit: { code: 0, signal: null, at: 1 } })).toBe(false);
+    // ... not under an older service, whose restart refuses it (review r2)
+    expect(canRestart(on('pi', 'supervisor'), true)).toBe(false);
+    expect(canRestart(on('claude', 'supervisor'), true)).toBe(true);
   });
   it('escapes pasted paths the way Terminal does for dropped files', () => {
     expect(shellQuote('/Users/me/Library/Caches/agent-mcr/a.png')).toBe('/Users/me/Library/Caches/agent-mcr/a.png');

@@ -494,11 +494,19 @@ describe('Live workspace', () => {
       pluginRegistry.register(createPlugin({ id: 'mcr-406-dialog', name: 'Dialog', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
       try {
         await withAgents();
-        vi.mocked(harnessApi.installedAgents).mockResolvedValue(['codex']);
+        // The check answers after the dialog is open (review r2): two renders
+        let answer: (ids: string[]) => void = () => {};
+        vi.mocked(harnessApi.installedAgents).mockReturnValue(new Promise(r => { answer = r; }));
         vi.mocked(harnessApi.resumable).mockResolvedValue([{ agent: 'claude', id: 'c-1', cwd: '/Users/me/new', modified: 5, title: 'Claude talk' }, { agent: 'codex', id: 'x-1', cwd: '/Users/me/new', modified: 4, title: 'Codex talk' }]);
         await act(async () => root.render(<LiveWorkspace active recentDirectories={['/Users/me/new']}/>)); await flush();
         await act(async () => controller!.sidebarState!.openNewAgentInDir('/Users/me/new')); await flush();
-        const start = [...document.querySelectorAll('button')].find(b => b.textContent?.trim().startsWith('Start ')) as HTMLButtonElement;
+        // While it looks: no conversation to pick, and Terminal is not taken as the choice
+        expect([...document.querySelectorAll('.hs-session-pick')].some(b => b.textContent?.includes('talk'))).toBe(false);
+        expect(document.body.textContent).not.toContain('No past sessions recorded');
+        const startButton = () => [...document.querySelectorAll('button')].find(b => b.textContent?.trim().startsWith('Start ')) as HTMLButtonElement;
+        expect(startButton().textContent?.trim()).not.toBe('Start Terminal');
+        await act(async () => answer(['codex'])); await flush();
+        const start = startButton();
         expect(start.textContent?.trim()).toBe('Start Codex');
         expect(start.disabled).toBe(false);
         const picks = [...document.querySelectorAll('.hs-session-pick')].map(b => b.textContent ?? '');
@@ -602,7 +610,7 @@ describe('Live workspace', () => {
     expect(host.querySelector('[role="menu"]')).toBeNull();
     const item = (text: string) => [...host.querySelectorAll('[role="menuitem"]')].find(b => b.textContent?.includes(text)) as HTMLButtonElement;
     await act(async () => button('Actions for Fixing tests').click());
-    expect([...host.querySelectorAll('[role="menuitem"]')].map(b => b.textContent?.trim())).toEqual(['New executor (Claude Code) · Beta', 'New executor (Codex) · Beta', 'New executor (Qwen Code) · Beta', 'Connect to supervisor…', 'Colour…', 'Copy reference', 'Restart (reload settings)', 'Close session']);
+    expect([...host.querySelectorAll('[role="menuitem"]')].map(b => b.textContent?.trim())).toEqual(['New executor (Claude Code) · Beta', 'New executor (Codex) · Beta', 'Connect to supervisor…', 'Colour…', 'Copy reference', 'Restart (reload settings)', 'Close session']);
     await act(async () => item('Copy reference').click()); await flush();
     // A pointer, not a paragraph: the id the mcr tools take, and the name for the reader
     expect(copy.mock.calls[0][0]).toBe("mcr:r1 'Fixing tests'");

@@ -461,6 +461,9 @@ pub fn windows_check(path: &str, pathext: &str, places: impl Fn(&str) -> Vec<Pat
 #[cfg(any(windows, test))]
 pub fn windows_check_in(path: &str, pathext: &str, folder: Option<&Path>, places: impl Fn(&str) -> Vec<PathBuf>, is_file: impl Fn(&Path) -> bool + Copy) -> Check {
     let mut answer = Check::unchecked(Checked::Done, "cmd".to_owned(), true);
+    // An entry that is not a whole path (`node_modules\.bin`) is read from
+    // the folder the line runs in (review r2, 3)
+    answer.by_folder = path.split(';').map(|e| e.trim().trim_matches('"')).filter(|e| !e.is_empty()).any(|e| !windows_absolute(e));
     for found in &mut answer.agents {
         found.path = windows_search_in(path, pathext, program(found.id), folder, is_file).map(|p| p.display().to_string());
     }
@@ -741,6 +744,10 @@ mod tests {
         assert_eq!(offer("claude-windows"), Some((true, true)));
         assert_eq!(offer("codex-windows-script"), Some((true, false)));
         assert_eq!(offer("claude-native"), None);
+        // A relative entry is read from the folder the line runs in: the folder-free answer cannot tell (review r2, 3)
+        assert!(!windows_check("C:\\Tools;\\\\srv\\bin", ".EXE", |_| Vec::new(), |_: &Path| false).by_folder);
+        let project = windows_check("C:\\Tools;node_modules\\.bin", ".EXE", |_| Vec::new(), |_: &Path| false);
+        assert!(project.by_folder && offered_from(&project).is_none());
         let none = windows_check("", "", |_| Vec::new(), |_: &Path| false);
         assert_eq!(none.installs.iter().find(|o| o.install.id == "codex-npm-windows").map(|o| o.ready), Some(false));
         assert_eq!(windows_places("codex", None, Some(Path::new("C:\\A")), Some(Path::new("C:\\L"))), [Path::new("C:\\A").join("npm").join("codex.cmd"), Path::new("C:\\L").join("Programs").join("OpenAI").join("Codex").join("bin").join("codex.exe")]);

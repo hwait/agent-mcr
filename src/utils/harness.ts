@@ -1077,9 +1077,11 @@ export function sessionReference(h: Hosted, titles: Record<string, string> = {})
 /** A session whose agent can be ended and started again on the same conversation. */
 /**
  * Restart is for an agent, and for the Supervisor whatever it runs on: a bare
- * Supervisor of an earlier build (on Pi, say) restarts as its role (MCR-406)
+ * Supervisor of an earlier build (on Pi, say) restarts as its role (MCR-406).
+ * Not under an older service that outlived the update (`legacyService`): its
+ * restart refuses what is not an agent (review r2)
  */
-export const canRestart = (h: Hosted) => !h.exit && (h.meta.role === 'supervisor' || !!agentInfo(h.harness?.profile || h.meta.profile || '')?.isAgent);
+export const canRestart = (h: Hosted, legacyService = false) => !h.exit && ((h.meta.role === 'supervisor' && !legacyService) || !!agentInfo(h.harness?.profile || h.meta.profile || '')?.isAgent);
 
 /** How long something has been running, short: 40s, 12m, 3h 5m. */
 export function runningFor(started: number, now: number): string {
