@@ -194,6 +194,30 @@ describe('the card', () => {
     expect(button('Check again')).toBeDefined();
   });
 
+  // Review r25, 1: Windows with no answer of the card's own gets each vendor's guide, never macOS's commands
+  it('gives Windows the vendor guides when its own check gave nothing', async () => {
+    platform.value = 'windows';
+    vi.mocked(harnessApi.agentCheck).mockRejectedValue(new Error('gone'));
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, welcome: 'shown' } });
+    await act(async () => root.render(<Welcome consent="allowed" sessions={false} status={status} starting={false} onAllowed={calls.allowed} onFolder={calls.folder} onStart={calls.start} offered={[]}/>));
+    await flush();
+    expect(card()!.textContent).not.toContain('brew');
+    expect(card()!.textContent).not.toContain('curl');
+    expect(card()!.querySelectorAll('.hs-welcome-install a').length).toBeGreaterThan(0);
+  });
+
+  // Review r25, 2: Live's list came first, the card's own check is still out: the starts show from Live's
+  it('shows the starts from Live\'s list before its own check answers', async () => {
+    vi.mocked(harnessApi.agentCheck).mockReturnValue(new Promise(() => {}));
+    vi.mocked(pickDirectory).mockResolvedValue('/Users/me/work/app');
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, welcome: 'shown' } });
+    await act(async () => root.render(<Welcome consent="allowed" sessions={false} status={status} starting={false} onAllowed={calls.allowed} onFolder={calls.folder} onStart={calls.start} offered={['codex']}/>));
+    await flush();
+    await act(async () => button('Choose folder…')!.click()); await flush();
+    expect(labels()).toEqual(['Change…', 'Start Codex', 'Open a terminal']);
+    expect(card()!.textContent).not.toContain('Looking for');
+  });
+
   // Review r24, 2: a failed retry shows "could not check" but keeps the highest order: the oldest answer never returns
   it('keeps question order across a failed retry', async () => {
     let first: (c: AgentCheck) => void = () => {};

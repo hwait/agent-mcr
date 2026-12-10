@@ -305,6 +305,14 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
             })}
           </ul>
         </>
+        // The commands below are macOS's: with no answer of the check to give Windows' own, Windows gets each
+        // vendor's guide (review r25, 1)
+        : PLATFORM === 'windows' ? <>
+          <p>Agent MCR runs the coding agents you install yourself. Install one with its guide, then click Check again:</p>
+          <ul className="hs-welcome-install">
+            {checked.map(a => <li key={a.id}>{a.label}: <GuideLink docs={a.installDocs}/></li>)}
+          </ul>
+        </>
         : <>
           <p>Agent MCR runs the coding agents you install yourself. Install one in Terminal, then click Check again:</p>
           <ul className="hs-welcome-install">
@@ -334,9 +342,10 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
       </>
       : <>
         <p className="hs-welcome-folder"><b title={folder}>{tildePath(folder, status?.home ?? '')}</b> <Button variant="ghost" size="xs" onClick={() => void pick()}>Change…</Button></p>
-        {!check && <p>Looking for {nameList(names)}…</p>}
+        {/* Either answer shows the starts: Live's list may come before the card's own check (review r25, 2) */}
+        {!check && !offered && <p>Looking for {nameList(names)}…</p>}
         <div className="hs-welcome-go">
-          {check && startable.map((p, i) => <Button key={p.id} variant={i === 0 ? 'primary' : 'secondary'} size="sm" disabled={starting} onClick={() => onStart(p.id, folder)}>Start {p.label}<ChannelBadge channel={status?.agentChannels?.[p.id]}/></Button>)}
+          {(check || offered) && startable.map((p, i) => <Button key={p.id} variant={i === 0 ? 'primary' : 'secondary'} size="sm" disabled={starting} onClick={() => onStart(p.id, folder)}>Start {p.label}<ChannelBadge channel={status?.agentChannels?.[p.id]}/></Button>)}
           {terminal && <Button variant="secondary" size="sm" disabled={starting} onClick={() => onStart(terminal.id, folder)}>Open a terminal</Button>}
         </div>
         {unfinished && <p>Agent MCR could not check which agents are installed. If the one you start is missing, its terminal says so.</p>}
