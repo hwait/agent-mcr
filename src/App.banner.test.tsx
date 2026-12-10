@@ -70,7 +70,7 @@ vi.mock('@xterm/xterm/css/xterm.css', () => ({}));
 type Term = Headless & { textarea?: HTMLTextAreaElement; element?: HTMLElement; focus(): void; key(data: string): void };
 type Channel = { onmessage: (data: ArrayBuffer) => void };
 
-const STATUS = { runner: { protocol: 1, pid: 7, version: '0.1.0', exe: '/x' }, profiles: [{ id: 'claude', label: 'Claude Code', command: 'claude', optional: false, canSupervise: true, taskTracking: true }], supervisorProfile: 'claude', home: '/Users/me' };
+const STATUS = { runner: { protocol: 1, pid: 7, version: '0.1.0', exe: '/x' }, profiles: [{ id: 'claude', label: 'Claude Code', command: 'claude', canSupervise: true, taskTracking: true }], supervisorAgent: 'claude', home: '/Users/me' };
 const session = (id: string, name: string, extra: Partial<Hosted> = {}): Hosted => ({
   id, pid: 42, argv: ['/bin/zsh', '-l', '-i', '-c', 'exec claude'], cwd: '/work/repo', started: id === 'r1' ? 1 : 2, cols: 120, rows: 32, title: '', lastOutput: 1, exit: null,
   meta: { label: 'Claude Code', profile: 'claude', name },
