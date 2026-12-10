@@ -884,10 +884,12 @@ pub fn screen_text(bytes: &[u8], rows: u16, cols: u16, lines: usize) -> String {
     screen_text_with(bytes, rows, cols, lines, false)
 }
 
-/// `screen_text` with every faint (SGR 2) cell left blank (MCR-355): what
-/// an agent draws faint in its input box is a placeholder or a suggestion,
-/// never the operator's text, so an empty box reads as the prompt mark
-/// alone. Only for proving an empty box (`Signals::faint_placeholder`)
+/// The visible screen as `screen_text` reads it, with every faint (SGR 2)
+/// cell left blank (MCR-355): what an agent draws faint in its input box is
+/// a placeholder or a suggestion, never the operator's text, so an empty
+/// box reads as the prompt mark alone. No history above the screen: a
+/// cleared screen is blank, not the frame it once showed. Only for proving
+/// an empty box (`Signals::faint_placeholder`)
 pub fn screen_text_unfaint(bytes: &[u8], rows: u16, cols: u16, lines: usize) -> String {
     screen_text_with(bytes, rows, cols, lines, true)
 }
@@ -913,10 +915,14 @@ fn screen_text_with(bytes: &[u8], rows: u16, cols: u16, lines: usize, unfaint: b
     let mut parser = vt100::Parser::new(size(rows), size(cols), 5000);
     parser.process(bytes);
     let screen = parser.screen_mut();
-    screen.set_scrollback(usize::MAX);
-    let top = screen.scrollback();
-    let height = rows.max(1) as usize;
     let mut text: Vec<String> = Vec::new();
+    // A proof reads what is on screen now, never history: an empty frame
+    // scrolled away proves nothing about the box (MCR-355 review r1, P2)
+    let top = if unfaint { 0 } else {
+        screen.set_scrollback(usize::MAX);
+        screen.scrollback()
+    };
+    let height = rows.max(1) as usize;
     let mut offset = top;
     loop {
         screen.set_scrollback(offset);
@@ -14484,11 +14490,14 @@ mod tests {
         let faint = "\x1b[1m\u{203a}\x1b[22m \x1b[2mAsk Codex\x1b[22m x\r\n\x1b[2mtip\x1b[0m \u{4e2d}\x1b[2m\u{4e2d}\x1b[0m!\r\n\x1b[38;5;6m[Pasted]\x1b[0m\r\n\x1b[2monly faint";
         assert_eq!(screen_text(faint.as_bytes(), 10, 40, 60), "\u{203a} Ask Codex x\ntip \u{4e2d}\u{4e2d}!\n[Pasted]\nonly faint");
         assert_eq!(screen_text_unfaint(faint.as_bytes(), 10, 40, 60), "\u{203a}           x\n    \u{4e2d}  !\n[Pasted]");
-        // History above the screen is read the same way
+        // Only the visible screen: never the history above it, and a cleared screen is blank
+        // even where an empty frame was scrolled away (review r1, P2)
         let long: String = (1..=25).map(|i| format!("\x1b[2mfaint {i}\x1b[0m kept {i}\r\n")).collect();
         let all = screen_text_unfaint(long.as_bytes(), 10, 40, 2000);
-        assert_eq!(all.lines().count(), 25);
-        assert!(all.lines().enumerate().all(|(i, l)| l.trim() == format!("kept {}", i + 1)), "{all}");
+        assert_eq!(all.lines().map(str::trim).collect::<Vec<_>>(), (17..=25).map(|i| format!("kept {i}")).collect::<Vec<_>>(), "{all}");
+        assert_eq!(screen_text(long.as_bytes(), 10, 40, 2000).lines().count(), 25);
+        let cleared = format!("{long}\x1b[2J\x1b[H");
+        assert_eq!(screen_text_unfaint(cleared.as_bytes(), 10, 40, 2000), "");
         assert!(!wants_bracketed_paste(b"bash-3.2$ "));
         // Enter is a write of its own after the text, never glued to it
         assert_eq!(submit_writes("hi", true), ["\x1b[200~hi\x1b[201~", "\r"]);

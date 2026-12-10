@@ -1488,26 +1488,34 @@ fn qwen_box_text(screen: &str) -> Option<String> {
     Some(prompt[1..].trim().to_string())
 }
 
-/// The text in Codex's input box, read from the screen with faint cells
-/// blank (`harness::screen_text_unfaint`, MCR-355), when the box's frame is
-/// whole. As codex-cli 0.172–0.174 draw it (recorded 2026-12-10): the last
-/// `›` line, under it only blank lines and `─` rules, at most one status
-/// line (model and folder), and last the hint line naming `for shortcuts`,
-/// which Codex hides while the box holds text. The `›` is bold, the
-/// placeholder or suggestion after it faint, typed or recalled text and a
-/// `[Pasted Content …]` element neither. None when unsure: a menu, an
-/// overlay, a draft whose first line is empty, a frame cut short
+/// The text in Codex's input box, read from the visible screen with faint
+/// cells blank (`harness::screen_text_unfaint`, MCR-355), when the box's
+/// frame is whole. As codex-cli 0.172–0.174 draw it (recorded 2026-12-10),
+/// from the bottom: the hint line, which starts `? for shortcuts` or
+/// `← for agents · ? for shortcuts` and which Codex hides while the box
+/// holds text; right above it the status line (model `·` folder, and a
+/// title); above that one or two blank lines or `─` rules; and above those
+/// the `›` line. The `›` is bold, the placeholder or suggestion after it
+/// faint, typed or recalled text and a `[Pasted Content …]` element
+/// neither. The hint is matched from its start and the status line by its
+/// place, so a folder or a title cannot stand in for either, and a draft's
+/// second line has nowhere to stand (review r1, P1). None when unsure: a
+/// menu, an overlay, a frame cut short or drawn otherwise
 fn codex_box_text(screen: &str) -> Option<&str> {
     let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
-    let last = lines.iter().rposition(|l| !l.is_empty())?;
-    if !lines[last].contains("for shortcuts") {
+    let hint = lines.iter().rposition(|l| !l.is_empty())?;
+    let h = lines[hint].trim_start();
+    if !(h.starts_with("? for shortcuts") || h.starts_with("\u{2190} for agents \u{b7} ? for shortcuts")) {
         return None;
     }
-    let at = lines[..last].iter().rposition(|l| l.starts_with('\u{203a}'))?;
+    let status = hint.checked_sub(1)?;
+    if !lines[status].contains(" \u{b7} ") || lines[status].starts_with('\u{203a}') {
+        return None;
+    }
     let rule = |l: &str| l.chars().count() >= 20 && l.chars().all(|c| c == '\u{2500}');
-    let below = &lines[at + 1..last];
-    let status = below.iter().filter(|l| !l.trim().is_empty() && !rule(l.trim())).count();
-    (below.len() <= 4 && status <= 1).then(|| lines[at]['\u{203a}'.len_utf8()..].trim())
+    let gap = lines[..status].iter().rev().take_while(|l| l.trim().is_empty() || rule(l.trim())).count();
+    let at = status.checked_sub(gap + 1)?;
+    ((1..=2).contains(&gap) && lines[at].starts_with('\u{203a}')).then(|| lines[at]['\u{203a}'.len_utf8()..].trim())
 }
 
 /// Qwen Code's empty input box: the frame of `qwen_box_text`, the prompt
@@ -2292,6 +2300,20 @@ mod tests {
         assert!(!codex.empty_input_box("\u{203a}\n") && !codex.empty_input_box("  ? for shortcuts\n") && !codex.empty_input_box(""));
         // Too much between the box and the hint: not the box's own frame
         assert!(!codex.empty_input_box("\u{203a}\n\n\n\n\n\n  ? for shortcuts\n"));
+        // Review r1, P1: a folder or a title that says "for shortcuts" is no hint, and a draft's
+        // second line is no status line (the hint hidden, as Codex hides it while the box holds text)
+        let r = "\u{2500}".repeat(40);
+        for title in ["~/work/for shortcuts", "~/work/repo \u{b7} ? for shortcuts", "~/work/repo \u{b7} \u{2190} for agents \u{b7} ? for shortcuts"] {
+            assert!(!codex.empty_input_box(&format!("\u{203a}\n  second line\n{r}\n  GPT-6.2 high \u{b7} {title}\n")), "{title}");
+            assert!(!codex.empty_input_box(&format!("\u{203a}\n{r}\n  GPT-6.2 high \u{b7} {title}\n")), "{title}");
+        }
+        // A draft's second line where the status line would stand, or right under the mark
+        assert!(!codex.empty_input_box(&format!("\u{203a}\n{r}\n  second line\n  ? for shortcuts\n")));
+        assert!(!codex.empty_input_box("\u{203a}\n  GPT-6.2 high \u{b7} ~/work/repo\n  ? for shortcuts\n"));
+        // The frame at the very top of the screen, and one line short of it: no panic, no proof
+        assert!(codex.empty_input_box(&format!("\u{203a}\n{r}\n  GPT-6.2 high \u{b7} ~/work/repo\n  ? for shortcuts\n")));
+        assert!(!codex.empty_input_box(&format!("{r}\n  GPT-6.2 high \u{b7} ~/work/repo\n  ? for shortcuts\n")));
+        assert!(!codex.empty_input_box("  GPT-6.2 high \u{b7} ~/work/repo\n  ? for shortcuts\n"));
     }
 
     #[test]
