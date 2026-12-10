@@ -327,6 +327,13 @@ export interface AgentCheck {
   installs?: InstallOffer[];
   /** PATH has an entry read from the working folder: a check for no folder cannot say what a folder lacks (MCR-406) */
   byFolder?: boolean;
+  /** The order of the question this answers, strictly increasing in the app; the highest wins, whenever it arrives (review r23) */
+  order?: number;
+}
+
+/** Whether `next` is an answer to a question asked no earlier than `held`'s, so it may replace it (MCR-406 review r23) */
+export function laterAnswer(next: AgentCheck, held: AgentCheck | null): boolean {
+  return !held || (next.order ?? 0) >= (held.order ?? 0);
 }
 /** The backend's answer while the background processes are not allowed (`runner::NOT_ALLOWED`). */
 export const notAllowed = (e: unknown) => String(e instanceof Error ? e.message : e).includes('Background processes are not allowed');

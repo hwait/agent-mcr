@@ -139,8 +139,16 @@ describe('the card', () => {
     let late: (c: AgentCheck) => void = () => {};
     vi.mocked(harnessApi.agentCheck).mockReturnValue(new Promise(r => { late = r; }));
     await show('new');
-    await act(async () => { window.dispatchEvent(new CustomEvent(AGENTS_CHECKED, { detail: checked(true, true) })); }); await flush();
-    await act(async () => late(checked(true, false))); await flush();
+    await act(async () => { window.dispatchEvent(new CustomEvent(AGENTS_CHECKED, { detail: checked(true, true, { order: 2 }) })); }); await flush();
+    await act(async () => late(checked(true, false, { order: 1 }))); await flush();
+    expect(card()!.querySelector('.hs-welcome-here')!.textContent).toContain('✓ Codex 0.172.0');
+  });
+
+  // Review r23, 2: Settings' answer to an earlier question, arriving after the card's later one, is not taken
+  it('keeps its later answer over Settings\' earlier one that arrives after it', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(true, true, { order: 5 }));
+    await show('new');
+    await act(async () => { window.dispatchEvent(new CustomEvent(AGENTS_CHECKED, { detail: checked(true, false, { order: 4 }) })); }); await flush();
     expect(card()!.querySelector('.hs-welcome-here')!.textContent).toContain('✓ Codex 0.172.0');
   });
 
@@ -164,6 +172,16 @@ describe('the card', () => {
     expect(card()!.textContent).not.toContain('found');
     await act(async () => button('Choose folder…')!.click()); await flush();
     expect(labels()).toEqual(['Change…', 'Start Codex', 'Open a terminal']);
+  });
+
+  // Review r23, 1: the card found Codex, Live's newer list has none: the install help shows, not a terminal alone
+  it('shows the install help when Live no longer finds the agent the card found', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(false, true));
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, welcome: 'shown' } });
+    await act(async () => root.render(<Welcome consent="allowed" sessions={false} status={status} starting={false} onAllowed={calls.allowed} onFolder={calls.folder} onStart={calls.start} offered={[]}/>));
+    await flush();
+    expect(card()!.querySelector('strong')!.textContent).toContain('found');
+    expect(button('Check again')).toBeDefined();
   });
 
   // Review r21: Live's list, kept current on focus, after an install and after Settings' check, decides the starts

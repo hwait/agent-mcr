@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act } from 'react';
+import { StrictMode, act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentsSettings, GAP_TEXT, agentFacts } from './AgentsSettings';
@@ -85,6 +85,21 @@ describe('Settings → Agents (MCR-406)', () => {
     await act(async () => answerLate(answer([found('claude')]))); await flush();
     window.removeEventListener('agents-checked', heard);
     expect(heard).not.toHaveBeenCalled();
+  });
+
+  it('under StrictMode only the second run speaks, even when the first answers last (review r23, 3)', async () => {
+    const heard = vi.fn();
+    window.addEventListener('agents-checked', heard);
+    let first: (c: AgentCheck) => void = () => {};
+    vi.mocked(harnessApi.agentCheck)
+      .mockReturnValueOnce(new Promise(r => { first = r; }))
+      .mockResolvedValueOnce(answer([found('claude'), found('codex')]));
+    await act(async () => root.render(<StrictMode><AgentsSettings/></StrictMode>)); await flush();
+    await act(async () => first(answer([found('claude')]))); await flush();
+    window.removeEventListener('agents-checked', heard);
+    expect(heard).toHaveBeenCalledTimes(1);
+    expect((heard.mock.calls[0][0] as CustomEvent<AgentCheck>).detail.agents.map(a => a.id)).toContain('codex');
+    expect(host.textContent!.match(/Installed/g)).toHaveLength(2);
   });
 
   it('says where to set a PATH the check does not see', async () => {

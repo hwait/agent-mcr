@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { SettingRow } from '@lambda-house/ui';
 import { SettingsSection } from '@lambda-house/workbench';
 import { harnessApi, type AgentCheck, AGENTS_CHECKED } from '../utils/harness';
@@ -57,15 +57,14 @@ export const AgentsSettings: React.FC = () => {
   const agents = useAgents();
   const [check, setCheck] = useState<AgentCheck | null>(null);
   const [checking, setChecking] = useState(true);
-  const mounted = useRef(true);
   useEffect(() => {
-    mounted.current = true;
+    // Only this effect's own run speaks: a tab closed meanwhile, or StrictMode's first run, says nothing (review r22, 4; r23, 3)
+    let live = true;
     Promise.resolve().then(() => harnessApi.agentCheck())
-      // Only the tab that is open speaks: a check of a tab closed meanwhile is older than the open one's (review r22, 4)
-      .then(c => { if (mounted.current) setCheck(c ?? null); if (c?.checked === 'done' && mounted.current) window.dispatchEvent(new CustomEvent(AGENTS_CHECKED, { detail: c })); })
+      .then(c => { if (live) setCheck(c ?? null); if (c?.checked === 'done' && live) window.dispatchEvent(new CustomEvent(AGENTS_CHECKED, { detail: c })); })
       .catch(() => {})
-      .finally(() => { if (mounted.current) setChecking(false); });
-    return () => { mounted.current = false; };
+      .finally(() => { if (live) setChecking(false); });
+    return () => { live = false; };
   }, []);
   const done = check?.checked === 'done';
   const state = (a: AgentInfo) => {

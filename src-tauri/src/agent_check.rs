@@ -38,6 +38,7 @@ use crate::agents::Facts;
 use crate::agent_install::{Install, Needs, System};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -169,11 +170,15 @@ pub struct Check {
     /// it stops no start, in a folder or not (review r9); `by_folder` is set too
     #[serde(skip)]
     pub cut: bool,
+    /// The order of the question this answers, strictly increasing in this
+    /// process (0: never kept). The cache and the page keep the answer with
+    /// the highest order, whatever order the answers arrive in (review r23)
+    pub order: u64,
 }
 
 impl Check {
     fn unchecked(checked: Checked, shell: String, posix: bool) -> Check {
-        Check { checked, shell, posix, agents: AGENTS.iter().map(|&id| Found::none(id)).collect(), profile: String::new(), installs: offers(System::here(), |_| false), by_folder: false, ended: false, cut: false }
+        Check { checked, shell, posix, agents: AGENTS.iter().map(|&id| Found::none(id)).collect(), profile: String::new(), installs: offers(System::here(), |_| false), by_folder: false, ended: false, cut: false, order: 0 }
     }
     /// Whether a session of `agent` should start: not when the check ran
     /// and found it nowhere a session's line looks. A check that did not
@@ -562,22 +567,29 @@ fn windows_absolute(dir: &str) -> bool {
 type Kept = (Instant, Option<PathBuf>, Check);
 static LAST: Mutex<Option<Kept>> = Mutex::new(None);
 
-/// Ask the shell now and keep the answer, timed from when it was asked. An answer to an earlier
-/// question that finishes after a later one (a version read that stalled) is returned to its
-/// caller but never replaces the later one: the kept answer is always the newest asked (review r22)
+/// The order of the last question asked; each question takes the next (review r23)
+static ASKED: AtomicU64 = AtomicU64::new(0);
+
+/// Ask the shell now and keep the answer, numbered in the order the questions
+/// were asked and timed from then. An answer to an earlier question that
+/// finishes after a later one (a version read that stalled) is returned to
+/// its caller but never replaces the later one: the kept answer is always the
+/// newest asked (review r22). The order is strictly increasing, so two
+/// questions asked in the same instant are still told apart (review r23)
 fn ask_and_keep(versions: bool, folder: Option<&Path>) -> Check {
+    let order = ASKED.fetch_add(1, Ordering::Relaxed) + 1;
     let asked = Instant::now();
-    remember(folder, asked, fresh(versions, folder))
+    remember(folder, asked, Check { order, ..fresh(versions, folder) })
 }
 
-/// Whether an answer asked at `asked` replaces the kept one, asked at `kept`: only a newer question does
-fn replaces(kept: Option<Instant>, asked: Instant) -> bool {
-    kept.is_none_or(|at| at <= asked)
+/// Whether an answer to question `asked` replaces the kept one, to question `kept`: only a later question's does
+fn replaces(kept: Option<u64>, asked: u64) -> bool {
+    kept.is_none_or(|kept| kept < asked)
 }
 
 fn remember(folder: Option<&Path>, asked: Instant, check: Check) -> Check {
     if let Ok(mut last) = LAST.lock() {
-        if replaces(last.as_ref().map(|(at, _, _)| *at), asked) {
+        if replaces(last.as_ref().map(|(_, _, kept)| kept.order), check.order) {
             *last = Some((asked, folder.map(Path::to_path_buf), check.clone()));
         }
     }
@@ -699,12 +711,11 @@ mod tests {
     /// Review r22: an earlier question that finishes last never replaces a later one's answer
     #[test]
     fn only_a_newer_question_replaces_the_kept_answer() {
-        let first = Instant::now();
-        let later = first + Duration::from_millis(5);
-        assert!(replaces(None, first));
-        assert!(replaces(Some(first), later));
-        assert!(replaces(Some(first), first));
-        assert!(!replaces(Some(later), first), "the stalled earlier check finishes last and is not kept");
+        assert!(replaces(None, 1));
+        assert!(replaces(Some(1), 2));
+        assert!(!replaces(Some(2), 1), "the stalled earlier check finishes last and is not kept");
+        // Review r23: questions asked in the same instant still have distinct orders; the same one never replaces itself
+        assert!(!replaces(Some(2), 2));
     }
 
     use super::*;

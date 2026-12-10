@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Button } from '@lambda-house/ui';
 import { PLATFORM } from '../utils/platform';
-import { AGENTS_CHECKED, harnessApi, tildePath, type AgentCheck, type HarnessStatus, type LiveListPrefs } from '../utils/harness';
+import { AGENTS_CHECKED, harnessApi, laterAnswer, tildePath, type AgentCheck, type HarnessStatus, type LiveListPrefs } from '../utils/harness';
 import { openExternal, pickDirectory } from '../utils/tauri';
 import { sessionApi } from '../utils/sessions';
 import { journal } from '../journal';
@@ -165,17 +165,22 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
   useEffect(() => () => { mounted.current = false; }, []);
   // Check again keeps what the last check said on screen, busy, until the new answer (review 17763 P3.2)
   const [checking, setChecking] = useState(false);
-  // A newer answer (Settings' check) is never overwritten by an older request that finishes after it (review r21)
-  const answers = useRef(0);
-  const runCheck = useCallback((again = false) => {
-    if (again) setChecking(true); else setCheck(null);
-    const mine = ++answers.current;
-    Promise.resolve().then(() => harnessApi.agentCheck())
-      .then(c => { if (mounted.current && mine === answers.current) { setCheck(c ?? UNCHECKED); onCheckedRef.current?.(); } })
-      // A failure or the end of a request a newer answer replaced changes nothing (review r22, 5)
-      .catch(() => { if (mounted.current && mine === answers.current) setCheck(UNCHECKED); })
-      .finally(() => { if (mounted.current && mine === answers.current) setChecking(false); });
+  // Every answer, the card's own or Settings', carries the order of its question: the card keeps the latest asked,
+  // whatever order they arrive in (review r21–r23). A failure changes only the answer held when its request began.
+  const held = useRef<AgentCheck | null>(null);
+  const take = useCallback((next: AgentCheck) => {
+    setCheck(prev => { const kept = prev && prev !== UNCHECKED && !laterAnswer(next, prev) ? prev : next; held.current = kept; return kept; });
   }, []);
+  const pending = useRef(0);
+  const runCheck = useCallback((again = false) => {
+    if (again) setChecking(true); else { setCheck(null); held.current = null; }
+    const before = held.current;
+    pending.current++;
+    Promise.resolve().then(() => harnessApi.agentCheck())
+      .then(c => { if (mounted.current) { take(c ?? UNCHECKED); onCheckedRef.current?.(); } })
+      .catch(() => { if (mounted.current && held.current === before) { setCheck(UNCHECKED); held.current = UNCHECKED; } })
+      .finally(() => { if (--pending.current === 0 && mounted.current) setChecking(false); });
+  }, [take]);
   // Asked once while the card shows, and again on Check again; never later
   const asked = useRef(false);
   const showing = step === 'consent' || step === 'features' || step === 'start';
@@ -186,10 +191,10 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
   useEffect(() => { if (installed > 0 && asked.current) runCheck(true); }, [installed, runCheck]);
   // A check Settings → Agents completed is the card's answer too, so its starts match Live's menus (review r20, 2)
   useEffect(() => {
-    const took = (e: Event) => { const c = (e as CustomEvent<AgentCheck>).detail; if (c?.checked === 'done' && asked.current) { answers.current++; setCheck(c); setChecking(false); } };
+    const took = (e: Event) => { const c = (e as CustomEvent<AgentCheck>).detail; if (c?.checked === 'done' && asked.current) take(c); };
     window.addEventListener(AGENTS_CHECKED, took);
     return () => window.removeEventListener(AGENTS_CHECKED, took);
-  }, []);
+  }, [take]);
 
   const [error, setError] = useState('');
   const [asking, setAsking] = useState(false);
@@ -268,8 +273,10 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
     ? <p className="hs-welcome-note" role="status">Next, macOS asks whether Agent MCR may send notifications. It sends one when a session needs you or reports that it finished.</p>
     : null;
 
-  // Nothing found shows the install help, unless Live's newer list has an agent: then the starts show (review r22, 1)
-  if (result && !found.length && !(offered && offered.some(id => checked.some(a => a.id === id)))) {
+  // Nothing found shows the install help. Live's list, when sure, decides it both ways, as it decides the starts: an
+  // agent it found shows the starts, and none shows the help, whatever the card's own earlier check said (review r22, 1; r23, 1)
+  const none = offered ? !offered.some(id => checked.some(a => a.id === id)) : !found.length;
+  if (result && none) {
     const shell = result.shell || 'not POSIX';
     const terminalInstead = async () => { const dir = await pick(); if (dir && terminal) onStart(terminal.id, dir); };
     return <div className="hs-gate hs-welcome" role="region" aria-label="Welcome" aria-busy={checking}>
