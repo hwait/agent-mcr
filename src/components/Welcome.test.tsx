@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act } from 'react';
+import { StrictMode, act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EarlierOffer, INSTALL, Welcome, earlierOfferShown, nextWelcome, welcomeStep, type Consent } from './Welcome';
@@ -182,6 +182,36 @@ describe('the card', () => {
     await flush();
     expect(card()!.querySelector('strong')!.textContent).toContain('found');
     expect(button('Check again')).toBeDefined();
+  });
+
+  // Review r24, 1: the card's own check timed out, Live's sure list is empty: the install help shows all the same
+  it('shows the install help on Live\'s empty list when its own check timed out', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue({ checked: 'timeout', shell: 'zsh', posix: true, agents: [] });
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, welcome: 'shown' } });
+    await act(async () => root.render(<Welcome consent="allowed" sessions={false} status={status} starting={false} onAllowed={calls.allowed} onFolder={calls.folder} onStart={calls.start} offered={[]}/>));
+    await flush();
+    expect(card()!.querySelector('strong')!.textContent).toContain('found');
+    expect(button('Check again')).toBeDefined();
+  });
+
+  // Review r24, 2: a failed retry shows "could not check" but keeps the highest order: the oldest answer never returns
+  it('keeps question order across a failed retry', async () => {
+    let first: (c: AgentCheck) => void = () => {};
+    vi.mocked(harnessApi.agentCheck).mockReturnValueOnce(new Promise(r => { first = r; })).mockRejectedValueOnce(new Error('gone'));
+    const render = (installed: number) => act(async () => root.render(<Welcome consent="new" sessions={null} status={null} starting={false} onAllowed={calls.allowed} onFolder={calls.folder} onStart={calls.start} installed={installed}/>));
+    await render(0); await flush();
+    await act(async () => { window.dispatchEvent(new CustomEvent(AGENTS_CHECKED, { detail: checked(true, false, { order: 2 }) })); }); await flush();
+    await render(1); await flush();
+    await act(async () => first(checked(true, true, { order: 1 }))); await flush();
+    expect(card()!.textContent).not.toContain('✓ Codex');
+  });
+
+  // Review r24, 3: StrictMode's replay runs the cleanup first; the card still takes its own answers
+  it('takes its own answers under StrictMode', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(true, true));
+    await act(async () => root.render(<StrictMode><Welcome consent="new" sessions={null} status={null} starting={false} onAllowed={calls.allowed} onFolder={calls.folder} onStart={calls.start}/></StrictMode>));
+    await flush();
+    expect(card()!.querySelector('.hs-welcome-here')!.textContent).toContain('✓ Codex 0.172.0');
   });
 
   // Review r21: Live's list, kept current on focus, after an install and after Settings' check, decides the starts
