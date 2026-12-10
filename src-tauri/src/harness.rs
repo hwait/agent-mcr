@@ -5970,6 +5970,7 @@ impl Harness {
         if mark.is_some_and(|m| lock(&self.moved_marks).contains(&m)) {
             return Err(runner::INPUT_MOVED.to_string());
         }
+        #[cfg(test)]
         if mark.is_some_and(|m| lock(&self.timed_out_marks).contains(&m)) {
             return Err("Timed out waiting for the runner".to_string());
         }
