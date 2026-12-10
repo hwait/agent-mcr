@@ -107,7 +107,7 @@ function OnThisMac({ check, checked }: { check: AgentCheck | null; checked: Agen
  * Install for me (MCR-281) runs a command of the fixed table in a terminal
  * pane on the person's click; the others are copied.
  */
-export function Welcome({ consent, sessions, status, starting, onAllowed, onFolder, onStart, installing = false, installed = 0, onInstall, onChecked }: {
+export function Welcome({ consent, sessions, status, starting, onAllowed, onFolder, onStart, installing = false, installed = 0, onInstall, onChecked, offered }: {
   consent: Consent;
   /** Whether the last list read shows any hosted session; null before the first read */
   sessions: boolean | null;
@@ -125,6 +125,8 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
   onInstall?: (id: string) => void;
   /** A check of the card answered: the start menus ask again which agents are installed (MCR-406 review r2) */
   onChecked?: () => void;
+  /** The installed agents Live's menus offer, when its check is sure (an array); otherwise the card's own check decides */
+  offered?: string[] | null;
 }) {
   const progress = useStore(s => s.liveList.welcome);
   const setLiveList = useStore(s => s.setLiveList);
@@ -163,10 +165,13 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
   useEffect(() => () => { mounted.current = false; }, []);
   // Check again keeps what the last check said on screen, busy, until the new answer (review 17763 P3.2)
   const [checking, setChecking] = useState(false);
+  // A newer answer (Settings' check) is never overwritten by an older request that finishes after it (review r21)
+  const answers = useRef(0);
   const runCheck = useCallback((again = false) => {
     if (again) setChecking(true); else setCheck(null);
+    const mine = ++answers.current;
     Promise.resolve().then(() => harnessApi.agentCheck())
-      .then(c => { if (mounted.current) { setCheck(c ?? UNCHECKED); onCheckedRef.current?.(); } })
+      .then(c => { if (mounted.current && mine === answers.current) { setCheck(c ?? UNCHECKED); onCheckedRef.current?.(); } })
       .catch(() => { if (mounted.current) setCheck(UNCHECKED); })
       .finally(() => { if (mounted.current) setChecking(false); });
   }, []);
@@ -180,7 +185,7 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
   useEffect(() => { if (installed > 0 && asked.current) runCheck(true); }, [installed, runCheck]);
   // A check Settings → Agents completed is the card's answer too, so its starts match Live's menus (review r20, 2)
   useEffect(() => {
-    const took = (e: Event) => { const c = (e as CustomEvent<AgentCheck>).detail; if (c?.checked === 'done' && asked.current) setCheck(c); };
+    const took = (e: Event) => { const c = (e as CustomEvent<AgentCheck>).detail; if (c?.checked === 'done' && asked.current) { answers.current++; setCheck(c); } };
     window.addEventListener(AGENTS_CHECKED, took);
     return () => window.removeEventListener(AGENTS_CHECKED, took);
   }, []);
@@ -254,7 +259,9 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
   // start checks in its folder, as the menus do (review r6, 4)
   const result = check?.checked === 'done' && !check.byFolder ? check : null;
   const found = result ? foundIds(result, checked) : [];
-  const startable = result ? agents.filter(p => found.includes(p.id)) : agents;
+  // Live's own list, when it has one, decides the starts, as it decides its menus: asked again on focus, after an
+  // install and after a check in Settings, so the card never offers other agents than the + menu (review r21)
+  const startable = offered ? agents.filter(p => offered.includes(p.id)) : result ? agents.filter(p => found.includes(p.id)) : agents;
   const unfinished = check?.checked === 'timeout' || check?.checked === 'no_answer';
   const notifications = allowedNow && PLATFORM === 'macos'
     ? <p className="hs-welcome-note" role="status">Next, macOS asks whether Agent MCR may send notifications. It sends one when a session needs you or reports that it finished.</p>

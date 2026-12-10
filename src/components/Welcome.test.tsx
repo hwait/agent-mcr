@@ -134,6 +134,27 @@ describe('the card', () => {
     expect(harnessApi.agentCheck).toHaveBeenCalledTimes(1);
   });
 
+  // Review r21: an older request of the card's own never overwrites a newer answer from Settings
+  it('keeps a newer answer over an older request that finishes after it', async () => {
+    let late: (c: AgentCheck) => void = () => {};
+    vi.mocked(harnessApi.agentCheck).mockReturnValue(new Promise(r => { late = r; }));
+    await show('new');
+    await act(async () => { window.dispatchEvent(new CustomEvent(AGENTS_CHECKED, { detail: checked(true, true) })); }); await flush();
+    await act(async () => late(checked(true, false))); await flush();
+    expect(card()!.querySelector('.hs-welcome-here')!.textContent).toContain('✓ Codex 0.172.0');
+  });
+
+  // Review r21: Live's list, kept current on focus, after an install and after Settings' check, decides the starts
+  it('starts what Live offers', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(true, true));
+    vi.mocked(pickDirectory).mockResolvedValue('/Users/me/work/app');
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, welcome: 'shown' } });
+    await act(async () => root.render(<Welcome consent="allowed" sessions={false} status={status} starting={false} onAllowed={calls.allowed} onFolder={calls.folder} onStart={calls.start} offered={['claude']}/>));
+    await flush();
+    await act(async () => button('Choose folder…')!.click()); await flush();
+    expect(labels()).toEqual(['Change…', 'Start Claude Code', 'Open a terminal']);
+  });
+
   it('tells the start menus when a check answered (MCR-406 review r2)', async () => {
     vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(true, false));
     const onChecked = vi.fn();
