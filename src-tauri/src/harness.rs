@@ -7207,7 +7207,16 @@ impl Harness {
                 if !adapter(asked.as_ref().map_or(profile.as_str(), |a| a.profile.adapter.as_str())).is_agent() {
                     return Err("An executor is an agent session: a profile id (see whoami and the guide), claude, codex or qwen".into());
                 }
+                // The root Supervisor is pinned to its role (MCR-406), but its
+                // executors were never lowered to it: the role limits how many
+                // it starts, and an executor that works for the root keeps
+                // delivery (MCR-136), as below an unpinned root
+                let root = mine["meta"]["role"] == "supervisor";
                 let (launch, lowered) = match (asked, &own) {
+                    (Some(a), Some(_)) if root => {
+                        let (l, notes) = crate::profiles::below(a, true)?;
+                        if crate::profiles::is_profile_id(&profile) { (Some(l), notes) } else { (None, notes) }
+                    }
                     (Some(a), Some(own)) => {
                         let (mut l, notes) = crate::profiles::lower_of(&a, own)?;
                         // Recorded whether or not it was lowered, for a refresh (16771 M2)
@@ -12412,6 +12421,18 @@ mod tests {
         let out = h.agent_tool("root", "executor_create", &json!({"profile": "lead@claude-opus"})).unwrap();
         let delivering = out["id"].as_str().unwrap().to_string();
         assert!(launched(&delivering).delivers() && !record(&delivering).lowered);
+        // ... also once the root is pinned to its role (MCR-406 review r1, P1):
+        // the role is no ceiling for the root's executors, and a bare request stays bare
+        let role = crate::profiles::supervisor(&dir).unwrap();
+        crate::profiles::pin(&dir, &role).unwrap();
+        h.update(|s| s.sessions.get_mut("root").unwrap().agent_profile = Some(role.reference()));
+        let out = h.agent_tool("root", "executor_create", &json!({"profile": "lead@lead"})).unwrap();
+        let pinned_root = out["id"].as_str().unwrap().to_string();
+        assert!(launched(&pinned_root).delivers() && !record(&pinned_root).lowered, "{out}");
+        assert!(out["lowered"].as_array().is_none_or(|n| n.is_empty()), "{out}");
+        let out = h.agent_tool("root", "executor_create", &json!({"profile": "claude"})).unwrap();
+        assert!(lock(&h.store).sessions[out["id"].as_str().unwrap()].agent_profile.is_none(), "{out}");
+        h.update(|s| s.sessions.get_mut("root").unwrap().agent_profile = None);
 
         // session_create for another session: below a non-root session no delivery, below the root or nobody it keeps it
         let out = h.tool("session_create", &json!({"profile": "lead@claude-opus", "cwd": cwd, "supervisor": "bare"})).unwrap();

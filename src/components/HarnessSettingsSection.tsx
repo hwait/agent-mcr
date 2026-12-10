@@ -41,6 +41,8 @@ export default function HarnessSettingsSection() {
   const [ended, setEnded] = useState<string[]>([]);
   const [forgetting, setForgetting] = useState(false);
   const [error, setError] = useState('');
+  // The first answer came: after that the card stays, also once Stop background processes clears the status (MCR-406 review r1)
+  const [loaded, setLoaded] = useState(false);
   const hideNoise = useStore(s => s.liveList.hideNoise);
   const setLiveList = useStore(s => s.setLiveList);
   useEffect(() => {
@@ -48,9 +50,10 @@ export default function HarnessSettingsSection() {
     harnessApi.status().then(async s => {
       if (!active) return;
       setStatus(s);
+      setLoaded(true);
       const ids = await endedWithoutReports();
       if (active) setEnded(ids);
-    }).catch(e => { if (active) setError(String(e)); });
+    }).catch(e => { if (active) { setError(String(e)); setLoaded(true); } });
     return () => { active = false; };
   }, []);
 
@@ -76,8 +79,8 @@ export default function HarnessSettingsSection() {
       <p className="settings-section-description">How Agent MCR runs your sessions. Every installed agent is offered in the new-session menus; Settings → Agents lists them. The Supervisor's agent is its role's, in Settings → Roles.</p>
     </div>
     {error && <p role="alert">{error}</p>}
-    {!status && !error && <p role="status">Loading harnesses…</p>}
-    {(status || error) && <div className="settings-card">
+    {!loaded && <p role="status">Loading harnesses…</p>}
+    {loaded && <div className="settings-card">
       {status && (outsideOn || status.outsideSupervisors) && <SettingRow label="Outside agents" description="Allow connected agents outside Agent MCR to use supervisor tools." control={<input type="checkbox" aria-label="Allow outside agents" checked={!!status.outsideSupervisors} onChange={e => { void harnessApi.outsideSupervisors(e.target.checked).then(on => setStatus({ ...status, outsideSupervisors: on })).catch(e => setError(String(e))); }}/>}/>}
       {status && (codexHooksOn || status.codexHooks) && <SettingRow label="Use Codex hooks" description={codexHooksDescription(status)} control={
         <label className="settings-toggle">

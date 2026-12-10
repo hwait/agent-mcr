@@ -219,6 +219,8 @@ export interface HarnessStatus {
   agentChannels?: Record<string, 'stable' | 'beta' | 'alpha'>;
   /** The agent of the roles file's supervisor role (MCR-406); null when it has no usable one */
   supervisorAgent?: string | null;
+  /** An older service that outlived the update: `profiles` and `supervisorAgent` are its own switches (MCR-406) */
+  legacyService?: boolean;
   /** Run once in a terminal to give an outside agent the supervisor tools */
   supervisorCommand?: string;
   /** The operator lets agents outside the harness use the supervisor tools */
@@ -1073,7 +1075,11 @@ export function sessionReference(h: Hosted, titles: Record<string, string> = {})
 }
 
 /** A session whose agent can be ended and started again on the same conversation. */
-export const canRestart = (h: Hosted) => !h.exit && !!agentInfo(h.harness?.profile || h.meta.profile || '')?.isAgent;
+/**
+ * Restart is for an agent, and for the Supervisor whatever it runs on: a bare
+ * Supervisor of an earlier build (on Pi, say) restarts as its role (MCR-406)
+ */
+export const canRestart = (h: Hosted) => !h.exit && (h.meta.role === 'supervisor' || !!agentInfo(h.harness?.profile || h.meta.profile || '')?.isAgent);
 
 /** How long something has been running, short: 40s, 12m, 3h 5m. */
 export function runningFor(started: number, now: number): string {

@@ -283,7 +283,7 @@ pub async fn harness_status() -> Result<Value, String> {
         // Offered while the feature channel has supervision on (features.rs; previews.json can still turn it off, MCR-251),
         // and delivering roles only while delivering leads are on: what is offered, not what the service allows
         let dir = config_dir()?;
-        let agent_profiles = if crate::features::on(&dir, Some(&settings), crate::features::SUPERVISION) {
+        let picker = if crate::features::on(&dir, Some(&settings), crate::features::SUPERVISION) {
             let delivering = crate::features::on(&dir, Some(&settings), crate::features::DELIVERING_LEAD);
             crate::profiles::picker(&dir).into_iter().filter(|p| delivering || p["deliversWithoutAsking"] != json!(true)).collect()
         } else {
@@ -291,10 +291,36 @@ pub async fn harness_status() -> Result<Value, String> {
         };
         let agent_channels: serde_json::Map<String, Value> =
             crate::agents::profiles().iter().map(|p| (p.id.to_string(), json!(crate::features::agent_channel(p.id)))).collect();
-        // Every agent is on (MCR-406): `profiles` is every adapter's, `agents` what the page needs of each
-        Ok(json!({ "runner": hello, "service": service_info, "profiles": crate::agents::profiles(), "agents": crate::agents::for_page(), "agentProfiles": agent_profiles, "agentChannels": agent_channels, "supervisorAgent": crate::profiles::supervisor(&dir).ok().map(|l| l.profile.adapter), "home": home, "supervisorCommand": supervisor, "outsideSupervisors": settings["outsideSupervisors"], "codexHooks": settings["codexHooks"], "codexHooksReporting": settings["codexHooksReporting"], "programQuery": settings["programQuery"], "turnWaitSeconds": settings["turnWaitSeconds"], "storeNotice": settings["storeNotice"] }))
+        // Every agent is on (MCR-406): `profiles` is every adapter's, `agents` what the page needs of each;
+        // an older service that outlived the update still decides by its own switches
+        let choices = launch_choices(&settings, crate::profiles::supervisor(&dir).ok().map(|l| l.profile.adapter), picker);
+        Ok(json!({ "runner": hello, "service": service_info, "profiles": choices.profiles, "agents": crate::agents::for_page(), "agentProfiles": choices.agent_profiles, "agentChannels": agent_channels, "supervisorAgent": choices.supervisor_agent, "legacyService": choices.legacy, "home": home, "supervisorCommand": supervisor, "outsideSupervisors": settings["outsideSupervisors"], "codexHooks": settings["codexHooks"], "codexHooksReporting": settings["codexHooksReporting"], "programQuery": settings["programQuery"], "turnWaitSeconds": settings["turnWaitSeconds"], "storeNotice": settings["storeNotice"] }))
     })
     .await
+}
+
+/// What the start menus and Open supervisor may offer: what the running
+/// service will launch (MCR-406 review r1, P1)
+struct LaunchChoices {
+    profiles: Value,
+    supervisor_agent: Value,
+    agent_profiles: Vec<Value>,
+    legacy: bool,
+}
+
+/// An older service outlives an app update while it keeps sessions (the app
+/// speaks N−1). Its `settings` still name its switches, `profiles` (the agents
+/// turned on) and `supervisorProfile` (the agent it starts bare): those are
+/// what it launches and refuses, so the page offers them, not this build's
+/// every agent and its role's Supervisor
+fn launch_choices(settings: &Value, role_agent: Option<String>, picker: Vec<Value>) -> LaunchChoices {
+    let Some(supervisor) = settings.get("supervisorProfile") else {
+        return LaunchChoices { profiles: json!(crate::agents::profiles()), supervisor_agent: json!(role_agent), agent_profiles: picker, legacy: false };
+    };
+    let enabled = settings["profiles"].as_array().cloned().unwrap_or_default();
+    let on = |a: &str| enabled.iter().any(|p| p["id"] == a);
+    let agent_profiles = picker.into_iter().filter(|p| p["adapter"].as_str().is_some_and(on)).collect();
+    LaunchChoices { profiles: Value::Array(enabled.clone()), supervisor_agent: supervisor.clone(), agent_profiles, legacy: true }
 }
 
 /// The service's settings when it runs: what decides which features are in
@@ -1726,6 +1752,29 @@ mod tests {
         assert!(memory_address(&json!({"on": false, "address": "https://kept.example.com/mcp"}), None).unwrap_err().contains("turned off"));
         let earlier = json!({"state": "disconnected", "endpoint": "https://memory.example.com/mcp"});
         assert_eq!(memory_address(&earlier, Some("https://new.example.com/mcp".into())).unwrap_err(), EARLIER_MEMORY);
+    }
+
+    /// MCR-406 review r1, P1: a service of this build offers every agent and
+    /// the role's Supervisor; an older one that outlived the update offers
+    /// what it launches: its own switches and its own Supervisor
+    #[test]
+    fn the_page_offers_what_the_running_service_launches() {
+        let picker = vec![json!({"id": "implementer@implementer", "adapter": "claude"}), json!({"id": "implementer@implementer-codex", "adapter": "codex"})];
+        let now = launch_choices(&json!({"codexHooks": false}), Some("claude".into()), picker.clone());
+        assert!(!now.legacy);
+        assert_eq!(now.supervisor_agent, "claude");
+        assert_eq!(now.profiles.as_array().unwrap().len(), crate::agents::profiles().len());
+        assert_eq!(now.agent_profiles.len(), 2);
+        // An older service: Pi its Supervisor, Codex off
+        let old = json!({"codexHooks": false, "profiles": [{"id": "claude"}, {"id": "pi"}, {"id": "shell"}], "supervisorProfile": "pi"});
+        let then = launch_choices(&old, Some("claude".into()), picker.clone());
+        assert!(then.legacy);
+        assert_eq!(then.supervisor_agent, "pi", "the agent that service starts, never this build's role");
+        assert_eq!(then.profiles.as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect::<Vec<_>>(), ["claude", "pi", "shell"]);
+        assert_eq!(then.agent_profiles, vec![picker[0].clone()], "no role on an agent that service refuses");
+        // ... and with no Supervisor chosen there, none is offered
+        let none = launch_choices(&json!({"profiles": [], "supervisorProfile": null}), Some("claude".into()), picker);
+        assert!(none.legacy && none.supervisor_agent.is_null() && none.agent_profiles.is_empty());
     }
 
     /// MCR-271: the runner restart's answer gives the page each resumed

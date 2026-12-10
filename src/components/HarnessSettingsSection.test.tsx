@@ -176,6 +176,9 @@ it('shows background processes and stops all of them from Settings', async () =>
   await act(async () => stop.click()); await flush();
   expect(harnessApi.stopBackground).toHaveBeenCalledWith(false);
   expect(host.querySelector('.hs-background')).toBeNull();
+  // The card stays, Manage with it, though the status is gone (MCR-406 review r1)
+  expect(host.textContent).not.toContain('Loading harnesses…');
+  expect([...host.querySelectorAll('button')].some(b => b.textContent === 'Manage…')).toBe(true);
 });
 
 it('keeps an experimental row while its setting is on, though the feature is off', async () => {

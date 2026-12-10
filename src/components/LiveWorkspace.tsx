@@ -350,6 +350,17 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   }, [status, foundAgents]);
   /** Still asking the login shell which agents are installed */
   const lookingForAgents = !!status?.agents && foundAgents === null;
+  // Which agents are installed, for the start menus: kept for minutes, so a focus asks no shell
+  // again; asked again when an install here ended well, which checked afresh (MCR-406 review r1)
+  const lookForAgents = useCallback(() => {
+    Promise.resolve().then(() => harnessApi.installedAgents())
+      .then(ids => { if (mounted.current) setFoundAgents(held => ids && held && ids.join() === held.join() ? held : ids ?? undefined); })
+      .catch(() => { if (mounted.current) setFoundAgents(undefined); });
+  }, []);
+  // New agent starts on an agent it offers, never on one that is not installed (MCR-406 review r1)
+  useEffect(() => {
+    if (startable.length && !startable.some(p => p.id === profile)) setProfile((startable.find(p => p.id !== 'shell') ?? startable[0]).id);
+  }, [startable, profile]);
   const resumable = useMemo(() => pastSessions.filter(r => status?.profiles.some(p => p.id === r.agent)), [pastSessions, status]);
   const [resume, setResume] = useState('');
   /** New agent dialog: start in plan mode, where the harness can (MCR-318). On unless the person turns it off */
@@ -436,12 +447,9 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
         setCwd(c => c || s.home);
         setProfile(p => s.profiles.some(next => next.id === p) ? p : s.profiles[0]?.id ?? '');
       }
-      // Which agents are installed, for the start menus: kept for minutes, so a focus asks no shell again
-      Promise.resolve().then(() => harnessApi.installedAgents())
-        .then(ids => { if (mounted.current) setFoundAgents(held => ids && held && ids.join() === held.join() ? held : ids ?? undefined); })
-        .catch(() => { if (mounted.current) setFoundAgents(undefined); });
+      lookForAgents();
     }).catch(e => { if (!mounted.current) return; if (notAllowed(e)) closed(); else setError(err(e)); });
-  }, [closed]);
+  }, [closed, lookForAgents]);
   const refresh = useCallback(async function refreshList() {
     const request = ++listRequest.current;
     const stamp = listStamp.current;
@@ -1028,7 +1036,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     setLiveList(p => { const colours = hosted.reduce(adoptColour, p.colours); return colours === p.colours ? p : { ...p, colours }; });
   }, [hosted, liveList.colours, setLiveList]);
 
-  const projectResumables = useMemo(() => resumable.filter(r => r.cwd === cwd), [resumable, cwd]);
+  // A conversation of an agent that is no longer installed is not offered to resume here (MCR-406 review r1)
+  const projectResumables = useMemo(() => resumable.filter(r => r.cwd === cwd && (!Array.isArray(foundAgents) || foundAgents.includes(r.agent))), [resumable, cwd, foundAgents]);
   const selectedResume = useMemo(() => projectResumables.find(r => r.id === resume) ?? null, [projectResumables, resume]);
   const selectProjectCwd = (dir: string) => { setCwd(dir); setResume(''); };
 
@@ -1534,7 +1543,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                 const installStrip = !parked && isUpdateInstall(h.meta.install)
                   ? <UpdateRun session={h}/>
                   : !parked && h.meta.install
-                  ? <InstallRun session={h} onStart={target ? () => startAgain(target) : undefined} onInstalled={() => setInstalled(n => n + 1)}/>
+                  ? <InstallRun session={h} onStart={target ? () => startAgain(target) : undefined} onInstalled={() => { setInstalled(n => n + 1); lookForAgents(); }}/>
                   : null;
                 // The backstop: an agent that ended at once because its program was not found. The start after it is
                 // in plan mode or not as that one was (`planning`: it ended before it could report another mode)

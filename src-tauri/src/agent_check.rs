@@ -153,11 +153,17 @@ pub struct Check {
     pub profile: String,
     /// This system's install commands, in the table's order
     pub installs: Vec<Offer>,
+    /// The login shell's PATH has an entry that is not absolute (a project's
+    /// `node_modules/.bin`, or empty: the working folder): what it finds
+    /// depends on the folder, so a check for no folder cannot say what a
+    /// folder lacks (MCR-406 review r1)
+    #[serde(skip)]
+    pub by_folder: bool,
 }
 
 impl Check {
     fn unchecked(checked: Checked, shell: String, posix: bool) -> Check {
-        Check { checked, shell, posix, agents: AGENTS.iter().map(|&id| Found::none(id)).collect(), profile: String::new(), installs: offers(System::here(), |_| false) }
+        Check { checked, shell, posix, agents: AGENTS.iter().map(|&id| Found::none(id)).collect(), profile: String::new(), installs: offers(System::here(), |_| false), by_folder: false }
     }
     /// Whether a session of `agent` should start: not when the check ran
     /// and found it nowhere a session's line looks. A check that did not
@@ -377,6 +383,8 @@ pub fn check_in(argv: &[String], nonce: &str, shell: &str, home: Option<&Path>, 
     // Known places are looked at with the real HOME; PATH's `~` only where bash reads it
     let real_home = home;
     let home = home.filter(|_| line_shell == "bash");
+    // Read from the folder the line runs in: an entry that is not absolute (or empty), and `~` but in bash
+    answer.by_folder = path.split(':').any(|entry| !entry.starts_with('/') && !(line_shell == "bash" && entry.starts_with('~')));
     answer.profile = profile_file(line_shell).to_owned();
     answer.installs = offers(System::Unix, |needs| search(&path, needs.program(), home).is_some());
     let functions = &functions;
@@ -570,29 +578,35 @@ pub fn ready(agent: &str, folder: Option<&Path>, fresh_one: bool) -> (bool, Chec
 /// The programs of `AGENTS` the login shell finds, from the kept answer
 /// while it is younger than `READY_FOR`, else from a check without versions
 /// (one login shell, at most `SHELL_DEADLINE`). None: the shell did not answer
+/// None also when the PATH depends on the folder (`Check::by_folder`):
+/// then every agent is offered, and the start's own check in its folder decides
 pub fn installed() -> Option<Vec<&'static str>> {
     // No test runs the person's login shell
-    if cfg!(test) {
-        return kept();
-    }
-    kept().or_else(|| {
-        let check = remember(None, fresh(false, None));
-        (check.checked == Checked::Done).then(|| here(&check))
-    })
+    let check = if cfg!(test) {
+        kept()?
+    } else {
+        kept().or_else(|| Some(remember(None, fresh(false, None))).filter(|c| c.checked == Checked::Done))?
+    };
+    offered_from(&check)
+}
+
+/// What a check for no folder says every folder's menu may offer
+fn offered_from(check: &Check) -> Option<Vec<&'static str>> {
+    (!check.by_folder).then(|| here(check))
 }
 
 /// What the kept answer (asked for no folder, younger than `READY_FOR`)
 /// says is installed, with each version it read; never asks the shell
 pub fn kept_versions() -> Option<Vec<(&'static str, Option<String>)>> {
-    let kept = LAST.lock().ok().and_then(|last| last.clone());
-    match kept {
-        Some((at, None, check)) if at.elapsed() < READY_FOR && check.checked == Checked::Done => Some(check.agents.iter().filter(|f| f.here()).map(|f| (f.id, f.version.clone())).collect()),
-        _ => None,
-    }
+    kept().map(|check| check.agents.iter().filter(|f| f.here()).map(|f| (f.id, f.version.clone())).collect())
 }
 
-fn kept() -> Option<Vec<&'static str>> {
-    kept_versions().map(|found| found.into_iter().map(|(id, _)| id).collect())
+fn kept() -> Option<Check> {
+    let kept = LAST.lock().ok().and_then(|last| last.clone());
+    match kept {
+        Some((at, None, check)) if at.elapsed() < READY_FOR && check.checked == Checked::Done => Some(check),
+        _ => None,
+    }
 }
 
 fn here(check: &Check) -> Vec<&'static str> {
@@ -983,10 +997,14 @@ mod tests {
             let bash = fake_shell_named(dir.path(), "bash", path, "", "");
             let check = check_with(&bash, "n0nce", "/bin/bash", Some(&home), Duration::from_secs(4), Some(Duration::from_secs(3)));
             assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", true, Some("0.172.0")), ("qwen", false, None), ("antigravity", false, None), ("pi", false, None), ("opencode", false, None)]);
+            // Every entry is absolute where bash reads it: the menus offer what it found
+            assert_eq!(offered_from(&check), Some(vec!["claude", "codex"]));
             // zsh's exec reads "~" in PATH as a folder named "~": nothing is found there
             let zsh = fake_shell_named(dir.path(), "zsh", path, "", "");
             let check = check_with(&zsh, "n0nce", "/bin/zsh", Some(&home), Duration::from_secs(4), Some(Duration::from_secs(3)));
             assert_eq!(ids(&check), [("claude", false, None), ("codex", false, None), ("qwen", false, None), ("antigravity", false, None), ("pi", false, None), ("opencode", false, None)]);
+            // ... a folder below the one the line runs in, so the menus cannot tell
+            assert!(offered_from(&check).is_none());
         }
 
         #[test]
@@ -1064,6 +1082,8 @@ mod tests {
             let card = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_secs(4), None);
             assert_eq!(card.checked, Checked::Done);
             assert!(!card.ready("claude"));
+            // ... so the menus' check, for no folder, does not say Claude Code is missing: it cannot tell (MCR-406 review r1)
+            assert!(card.by_folder && offered_from(&card).is_none());
             assert_eq!(std::fs::read_to_string(format!("{}.cwd", argv[0])).unwrap().trim(), "/");
             let here = check_in(&argv, "n0nce", "/bin/zsh", None, Some(&project), Duration::from_secs(4), None);
             assert!(here.ready("claude"), "{here:?}");

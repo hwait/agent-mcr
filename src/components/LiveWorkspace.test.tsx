@@ -489,6 +489,25 @@ describe('Live workspace', () => {
       await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
       expect(await plus()).toEqual([{ text: 'Terminal', disabled: false }, { text: 'Looking for agents…', disabled: true }]);
     });
+    it('New agent starts on an installed agent and offers no conversation of a missing one (review r1)', async () => {
+      let controller: LiveControllerContext | undefined;
+      pluginRegistry.register(createPlugin({ id: 'mcr-406-dialog', name: 'Dialog', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
+      try {
+        await withAgents();
+        vi.mocked(harnessApi.installedAgents).mockResolvedValue(['codex']);
+        vi.mocked(harnessApi.resumable).mockResolvedValue([{ agent: 'claude', id: 'c-1', cwd: '/Users/me/new', modified: 5, title: 'Claude talk' }, { agent: 'codex', id: 'x-1', cwd: '/Users/me/new', modified: 4, title: 'Codex talk' }]);
+        await act(async () => root.render(<LiveWorkspace active recentDirectories={['/Users/me/new']}/>)); await flush();
+        await act(async () => controller!.sidebarState!.openNewAgentInDir('/Users/me/new')); await flush();
+        const start = [...document.querySelectorAll('button')].find(b => b.textContent?.trim().startsWith('Start ')) as HTMLButtonElement;
+        expect(start.textContent?.trim()).toBe('Start Codex');
+        expect(start.disabled).toBe(false);
+        const picks = [...document.querySelectorAll('.hs-session-pick')].map(b => b.textContent ?? '');
+        expect(picks.some(t => t.includes('Codex talk'))).toBe(true);
+        expect(picks.some(t => t.includes('Claude talk'))).toBe(false);
+      } finally {
+        pluginRegistry.unregister('mcr-406-dialog');
+      }
+    });
     it('offers every agent when the shell could not tell, and the start checks its own', async () => {
       await withAgents();
       vi.mocked(harnessApi.installedAgents).mockResolvedValue(null);
@@ -1691,9 +1710,12 @@ describe('a missing agent (MCR-281)', () => {
     // The install ends with 0: the check runs again and offers the start it was for
     vi.mocked(harnessApi.agentCheck).mockResolvedValue(withClaude);
     vi.mocked(harnessApi.list).mockResolvedValue([ended, running, { ...installer, exit: { code: 0, signal: null, at: 9 } }]);
+    vi.mocked(harnessApi.installedAgents).mockClear();
     await focus();
     expect(harnessApi.agentCheck).toHaveBeenCalledTimes(1);
     expect(panel()!.textContent).toContain('Claude Code 2.1.326 is installed.');
+    // ... and the start menus ask again which agents are installed, besides the focus's own ask (MCR-406 review r1)
+    expect(vi.mocked(harnessApi.installedAgents).mock.calls.length).toBeGreaterThanOrEqual(2);
     vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: true, check: withClaude });
     vi.mocked(harnessApi.spawn).mockResolvedValue(running);
     await act(async () => byText('Start Claude Code here').click()); await flush();
