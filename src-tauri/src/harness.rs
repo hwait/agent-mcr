@@ -3624,9 +3624,13 @@ fn keep_behind_prompt(tracked: &mut Tracked, open: &Option<String>) {
 /// a line the operator typed ahead just before the prompt keeps its hold. For
 /// the others, a draft that began after the prompt was marked, or at most
 /// `ANSWER_LEAD_MS` before (the key can come just before the hook that marks
-/// the prompt), was that answer and goes. Call it before the mark is taken.
+/// the prompt), was that answer and goes. Codex counts as the others: its
+/// proof needs a runner that marks input (`marked_box_screen`, MCR-355),
+/// and without one nothing else would end that hold. Call it before the
+/// mark is taken.
 fn answered(tracked: &mut Tracked, now: u64) {
-    if adapter(&tracked.profile).shows_empty_input_box() {
+    let agent = adapter(&tracked.profile);
+    if agent.shows_empty_input_box() && !agent.faint_placeholder() {
         return;
     }
     // A subagent's dialog was not answered in the foreground's box (MCR-285 review 18027, 2)
@@ -7723,24 +7727,28 @@ impl Harness {
     }
 
     /// The screen with faint cells marked (`screen_text_marked`), only when
-    /// the runner shows that the program drew it after the last input it was
-    /// given (MCR-355 review r4): `lastOutput` later than `lastInput`, and no
-    /// input while the snapshot was taken (`lastInput` the same in the list
-    /// before it and after it). A program that stalled while keys were typed
-    /// still shows the box from before them, which proves nothing. `None`
-    /// when not shown so: a runner of an earlier build sends no `lastInput`,
-    /// and a session with no input since its start has no hold to end
+    /// the runner shows that the program drew output after the last input
+    /// it was given (MCR-355 reviews r4, r5): no write under way
+    /// (`inputPending` 0), more output (`outputBytes`) than when the last
+    /// input went in (`inputMark`), and in the list after the snapshot the
+    /// same mark, nothing under way and the same size. Counted in bytes,
+    /// not time. A program that stalled while keys were typed still shows
+    /// the box from before them, which proves nothing. `None` when not
+    /// shown so: a runner of an earlier build sends no mark, and a session
+    /// with no input since its start has no hold to end
     fn marked_box_screen(&self, id: &str) -> Result<Option<String>, String> {
         let listed = |s: &Harness| s.runner_sessions()?.into_iter().find(|s| s["id"] == id).ok_or_else(|| format!("No session {id}"));
+        let mark = |row: &Value| row["inputMark"].as_u64().filter(|_| row["inputPending"].as_u64() == Some(0));
+        let size = |row: &Value| row["rows"].as_u64().zip(row["cols"].as_u64());
         let before = listed(self)?;
         let bytes = self.snapshot(id)?;
         let after = listed(self)?;
-        let Some(input) = before["lastInput"].as_u64().filter(|at| *at > 0) else { return Ok(None) };
-        if !before["lastOutput"].as_u64().is_some_and(|at| at > input) || after["lastInput"].as_u64() != Some(input) {
+        let (Some(input), Some((rows, cols))) = (mark(&before), size(&before)) else { return Ok(None) };
+        let drawn = before["outputBytes"].as_u64().is_some_and(|out| out > input);
+        if !drawn || mark(&after) != Some(input) || size(&after) != Some((rows, cols)) {
             return Ok(None);
         }
-        let size = |key: &str, or: u64| before[key].as_u64().unwrap_or(or) as u16;
-        Ok(Some(screen_text_marked(&bytes, size("rows", 32), size("cols", 120), LOOK_LINES)))
+        Ok(Some(screen_text_marked(&bytes, rows as u16, cols as u16, LOOK_LINES)))
     }
 
     /// Positive proof on the screen that the session's terminal shows a new
@@ -15047,7 +15055,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("agent-mcr-answered-{}", runner::random_id()));
         let harness = Harness::open(&dir);
         harness.update(|s| {
-            for (id, profile) in [("qwen", "qwen"), ("qwen-line", "qwen"), ("claude", "claude"), ("claude-line", "claude"), ("guessed", "qwen")] {
+            for (id, profile) in [("codex", "codex"), ("codex-line", "codex"), ("claude", "claude"), ("claude-line", "claude"), ("guessed", "codex")] {
                 s.sessions.insert(id.into(), Tracked { profile: profile.into(), state: "working".into(), hooked: true, precise: true, ..Tracked::default() });
             }
         });
@@ -15059,22 +15067,22 @@ mod tests {
             (t.draft, t.typed) = (true, at);
         };
         let now = now_ms();
-        // Where the screen cannot tell (Qwen Code; Codex until MCR-355): a draft begun just before the mark was the answer
-        assert_eq!(word("qwen", true)["draft"], true);
+        // Where the screen cannot tell (Codex): a draft begun just before the mark was the answer
+        assert_eq!(word("codex", true)["draft"], true);
         harness.update(|s| {
-            ask(s, "qwen", now_ms() + 1_000);
-            apply_hook(s, "qwen", "PostToolUse", &json!({}));
+            ask(s, "codex", now_ms() + 1_000);
+            apply_hook(s, "codex", "PostToolUse", &json!({}));
         });
-        assert!(!tracked("qwen").draft, "the key was the answer");
-        assert!(held(&tracked("qwen"), now_ms()), "for the quiet time, so a key told just now lands first");
+        assert!(!tracked("codex").draft, "the key was the answer");
+        assert!(held(&tracked("codex"), now_ms()), "for the quiet time, so a key told just now lands first");
         // A line typed ahead 10 s before the question is a line: it keeps its hold through the answer
         harness.update(|s| {
-            begun(s, "qwen-line", now - 10_000);
-            ask(s, "qwen-line", now);
-            apply_hook(s, "qwen-line", "PostToolUse", &json!({}));
+            begun(s, "codex-line", now - 10_000);
+            ask(s, "codex-line", now);
+            apply_hook(s, "codex-line", "PostToolUse", &json!({}));
         });
-        assert!(tracked("qwen-line").draft);
-        // Where the screen can (Claude Code, Codex), the answer changes nothing: the screen ends a digit's hold
+        assert!(tracked("codex-line").draft);
+        // Where the screen can (Claude Code), the answer changes nothing: the screen ends a digit's hold
         // (`an_empty_input_box_on_screen_ends_a_hold`), and a line typed ahead stays held
         harness.update(|s| {
             begun(s, "claude", now);
@@ -15086,8 +15094,8 @@ mod tests {
         });
         assert!(tracked("claude").draft && tracked("claude-line").draft);
         // A key at a question the service knows of: no draft, and the app is told so
-        harness.update(|s| ask(s, "qwen", now_ms()));
-        assert_eq!(word("qwen", true)["draft"], false);
+        harness.update(|s| ask(s, "codex", now_ms()));
+        assert_eq!(word("codex", true)["draft"], false);
         // A plan's mark set at the tool's start, ahead of the dialog (MCR-318;
         // review of a4a325a, 1): the session is at a prompt for D6, and a
         // key is still a line the operator began, until the agent says it
@@ -19217,11 +19225,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// MCR-355 review r4: a marked screen proves an empty box only when the
-    /// runner shows output read after the last input it wrote. Input after
-    /// output (a program that stalled before it read the keys), the same
-    /// millisecond, no input since the start, and a runner of an earlier
-    /// build that sends no `lastInput`: no screen, the hold stays.
+    /// MCR-355 reviews r4, r5: a marked screen proves an empty box only when
+    /// the runner shows output read after the last input it wrote. No output
+    /// since the input (a program that stalled before it read the keys), a
+    /// write under way, no input since the start, a runner of an earlier
+    /// build that sends no mark, no output count, no size: no screen, the
+    /// hold stays. (The list after the snapshot is the same here; a mark that
+    /// moves between the two lists is the same `None`.)
     #[cfg(unix)]
     #[test]
     fn marked_box_screen_needs_output_after_the_last_input() {
@@ -19234,18 +19244,19 @@ mod tests {
             r
         };
         let rows = Arc::new(Mutex::new(vec![
-            row("drawn", json!({"lastInput": 100, "lastOutput": 200})),
-            row("stalled", json!({"lastInput": 200, "lastOutput": 100})),
-            row("same", json!({"lastInput": 150, "lastOutput": 150})),
-            row("none", json!({"lastInput": 0, "lastOutput": 100})),
+            row("drawn", json!({"inputMark": 100, "inputPending": 0, "outputBytes": 200})),
+            row("stalled", json!({"inputMark": 200, "inputPending": 0, "outputBytes": 200})),
+            row("typing", json!({"inputMark": 100, "inputPending": 1, "outputBytes": 200})),
+            row("none", json!({"inputPending": 0, "outputBytes": 200})),
             row("old", json!({"lastOutput": 100})),
-            row("silent", json!({"lastInput": 100})),
+            row("uncounted", json!({"inputMark": 100, "inputPending": 0})),
+            row("unsized", json!({"inputMark": 100, "inputPending": 0, "outputBytes": 200, "rows": null})),
         ]));
         let (_asked, server) = list_runner(&dir, rows, SCREEN);
         let h = Harness::open(&dir);
         let marked = format!("\u{203a} {}", FAINT_CELL.to_string().repeat(3));
         assert_eq!(h.marked_box_screen("drawn").unwrap(), Some(marked.clone()));
-        for id in ["stalled", "same", "none", "old", "silent"] {
+        for id in ["stalled", "typing", "none", "old", "uncounted", "unsized"] {
             assert_eq!(h.marked_box_screen(id).unwrap(), None, "{id}");
         }
         assert_eq!(h.marked_box_screen("x"), Err("No session x".to_string()));

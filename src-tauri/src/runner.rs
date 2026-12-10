@@ -82,12 +82,21 @@ pub struct Info {
     pub rows: u16,
     pub title: String,
     pub last_output: u64,
-    /// When input was last written into the terminal whole (ms), whoever
-    /// typed it: the app's view or a `write` (MCR-355). Output read later
-    /// than this was drawn after the program could read that input. 0: none
-    /// since the session started. A runner of an earlier build sends none
+    /// The output so far, in bytes, when the last input was written into
+    /// the terminal, whoever typed it: the app's view, a `write`, a signal
+    /// typed as a key (MCR-355). Output beyond it was read after the program
+    /// could read that input. Counted in bytes, not time: no clock step can
+    /// reorder them. None: no input since the session started, or a runner
+    /// of an earlier build
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_mark: Option<u64>,
+    /// Writes into the terminal under way as the row was taken: their bytes
+    /// may be partly in, after `input_mark`
     #[serde(default)]
-    pub last_input: u64,
+    pub input_pending: u32,
+    /// All the output so far, in bytes, as the row was taken (`list`)
+    #[serde(default)]
+    pub output_bytes: u64,
     pub exit: Option<Exit>,
     /// Opaque labels from the caller (profile, group); the runner doesn't interpret them.
     #[serde(default)]
@@ -388,11 +397,17 @@ impl Session {
     /// cannot hold the writer's lock, and with it the end of the session
     /// (review 17215).
     fn type_in(&self, bytes: &[u8]) -> std::io::Result<()> {
-        let wrote = self.write_in(bytes);
-        // After the write, not before: output read since then was drawn after the input was there
-        if wrote.is_ok() && !bytes.is_empty() {
-            lock(&self.info).last_input = now_ms();
+        if bytes.is_empty() {
+            return self.write_in(bytes);
         }
+        // Under way from before the first byte; the mark after the last, even
+        // of a write cut short, whose first bytes may be in (MCR-355)
+        lock(&self.info).input_pending += 1;
+        let wrote = self.write_in(bytes);
+        let mark = lock(&self.output).total;
+        let mut info = lock(&self.info);
+        info.input_pending = info.input_pending.saturating_sub(1);
+        info.input_mark = Some(mark);
         wrote
     }
 
@@ -694,7 +709,9 @@ impl Runner {
             rows,
             title: String::new(),
             last_output: 0,
-            last_input: 0,
+            input_mark: None,
+            input_pending: 0,
+            output_bytes: 0,
             exit: None,
             meta: req.meta,
             program: Program::default(),
@@ -933,7 +950,15 @@ impl Runner {
                 serde_json::to_value(self.spawn(spawn)?).map_err(|e| e.to_string())
             }
             "list" => {
-                let sessions: Vec<Info> = lock(&self.sessions).values().map(|s| lock(&s.info).clone()).collect();
+                // The row first, then the output count: output read after a mark was taken counts beyond it
+                let sessions: Vec<Info> = lock(&self.sessions)
+                    .values()
+                    .map(|s| {
+                        let mut info = lock(&s.info).clone();
+                        info.output_bytes = lock(&s.output).total;
+                        info
+                    })
+                    .collect();
                 Ok(json!({ "sessions": sessions }))
             }
             "resize" => {
@@ -2225,7 +2250,9 @@ mod tests {
                 rows: 24,
                 title: String::new(),
                 last_output: 0,
-                last_input: 0,
+                input_mark: None,
+            input_pending: 0,
+            output_bytes: 0,
                 exit: None,
                 meta: BTreeMap::new(),
                 program: Program::default(),
@@ -2279,20 +2306,27 @@ mod tests {
         };
 
         let session = Arc::new(bare_session(master));
-        // A whole write is stamped after it is in (MCR-355); an empty one is no input
-        assert_eq!(lock(&session.info).last_input, 0);
+        let marked = |s: &Session| {
+            let info = lock(&s.info);
+            (info.input_mark, info.input_pending)
+        };
+        // A write is marked with the output count after it is in (MCR-355); an empty one is no input
+        assert_eq!(lock(&session.info).input_mark, None);
         session.type_in(b"").unwrap();
-        assert_eq!(lock(&session.info).last_input, 0);
+        assert_eq!(lock(&session.info).input_mark, None);
+        lock(&session.output).total = 7;
         session.type_in(b"a").unwrap();
-        let typed = lock(&session.info).last_input;
-        assert!(typed > 0 && typed <= now_ms());
+        assert_eq!(marked(&session), (Some(7), 0));
         drain(&mut slave);
+        lock(&session.output).total = 9;
         let typing = {
             let session = session.clone();
             std::thread::spawn(move || session.type_in(&vec![b'x'; 1 << 20]))
         };
         std::thread::sleep(Duration::from_millis(300));
         assert!(!typing.is_finished(), "the terminal's input did not fill up");
+        // Under way: the row says so, and the mark is still the last one's
+        assert_eq!(marked(&session), (Some(7), 1));
         // The end is published while the write waits in poll; then room comes
         *lock(&session.ended) = Some(Instant::now());
         assert!(drain(&mut slave) > 0, "nothing was queued before the end");
@@ -2306,8 +2340,8 @@ mod tests {
         assert_eq!(drain(&mut slave), 0, "bytes were typed after the end was published");
         // And a write that starts after the end types nothing at all
         assert!(session.type_in(b"late").is_err());
-        // Neither a write cut short nor one refused is stamped
-        assert_eq!(lock(&session.info).last_input, typed);
+        // A write cut short is marked after it ended (its first bytes went in), none under way
+        assert_eq!(marked(&session), (Some(9), 0));
         assert_eq!(drain(&mut slave), 0);
     }
 
