@@ -11,7 +11,13 @@ use serde_json::json;
 use std::io::Read;
 use std::path::Path;
 
+pub mod envelope;
 mod plugins;
+pub use envelope::{Envelope, Facts};
+use envelope::{Conversation, History, Intake, Kind, Mcp, Note, Prompt, Signals, State, Store, Surface, UnderRoot};
+// The golden record is macOS's launches (golden.rs)
+#[cfg(all(test, target_os = "macos"))]
+mod golden;
 
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -417,9 +423,13 @@ impl Launch<'_> {
     /// `plan_first` in plan with the root's allow rules and folder trust
     /// already in place for the mode the operator chooses after the plan
     pub fn claude_uses_auto(&self) -> bool {
-        self.profile == "claude"
-            && self.auto_root.is_some()
-            && CLAUDE_AUTO_FROM_MODES.contains(&self.profile_mode().unwrap_or("acceptEdits"))
+        let surface = adapter(self.profile).envelope().surface;
+        matches!(surface.under_root, UnderRoot::Auto { from } if self.auto_root.is_some() && from.contains(&self.profile_mode().or(surface.bare_mode).unwrap_or_default()))
+    }
+
+    /// A root gives this agent's sandbox Unix sockets (`UnderRoot::Sockets`)
+    fn takes_sockets(&self) -> bool {
+        adapter(self.profile).envelope().surface.under_root == UnderRoot::Sockets
     }
 
     /// A Codex session in workspace-write that a root would give Unix
@@ -427,13 +437,13 @@ impl Launch<'_> {
     /// auto-mode.json for Codex only then (review 17269 P3). Read-only, the
     /// root Supervisor and other systems keep their line.
     pub fn codex_could_take_sockets(&self, os: &str) -> bool {
-        self.profile == "codex" && !self.supervisor && os == CODEX_SOCKETS_OS && self.codex_mode() == "workspace-write"
+        self.takes_sockets() && !self.supervisor && os == CODEX_SOCKETS_OS && self.codex_mode() == "workspace-write"
     }
 
     /// A Codex session under a root in workspace-write gets Unix sockets
     /// (MCR-162) unless the launch check refused them; read-only keeps its mode
     pub fn codex_sockets(&self) -> bool {
-        self.profile == "codex" && self.auto_root.is_some() && self.sockets_refused.is_none() && self.codex_mode() == "workspace-write"
+        self.takes_sockets() && self.auto_root.is_some() && self.sockets_refused.is_none() && self.codex_mode() == "workspace-write"
     }
 
     fn codex_mode(&self) -> &str {
@@ -454,21 +464,25 @@ impl Launch<'_> {
     }
 
     fn effective_mode_on(&self, notes: &[String], os: &str) -> Option<String> {
-        let mode = match self.profile {
-            "claude" => self.claude_mode(),
-            "codex" if self.codex_sockets_on(os) && self.codex_ports => "workspace-write + unix sockets + ports",
-            "codex" if self.codex_sockets_on(os) => "workspace-write + unix sockets",
-            "codex" => self.profile_mode().unwrap_or("workspace-write"),
-            "qwen" => self.profile_mode().unwrap_or(QWEN_MODE),
-            "antigravity" => "auto",
-            _ => return None,
+        // What the envelope says it starts in: its profile's mode, else its
+        // bare line's; under a root what the root makes of it
+        let surface = adapter(self.profile).envelope().surface;
+        let mode = match surface.under_root {
+            UnderRoot::Auto { .. } => self.claude_mode(),
+            UnderRoot::Sockets if self.codex_sockets_on(os) && self.codex_ports => "workspace-write + unix sockets + ports",
+            UnderRoot::Sockets if self.codex_sockets_on(os) => "workspace-write + unix sockets",
+            _ => match (self.profile_mode(), surface.bare_mode) {
+                (_, None) => return None,
+                (Some(mode), _) => mode,
+                (None, Some(bare)) => bare,
+            },
         };
         let mut reason = match self.auto_root {
             Some(root) if self.codex_sockets_on(os) && self.codex_ports => format!("root {root}, macOS firewall on at launch"),
             Some(root) if self.codex_sockets_on(os) => format!("root {root}, no ports: {}", self.ports_refused.unwrap_or("not checked")),
             Some(root) if self.claude_uses_auto() => format!("root {root}"),
             Some(root) if self.codex_sockets() => format!("root {root}, unix sockets are passed on {CODEX_SOCKETS_OS} only"),
-            Some(root) if self.profile == "codex" && self.codex_mode() == "workspace-write" && self.sockets_refused.is_some() => {
+            Some(root) if self.takes_sockets() && self.codex_mode() == "workspace-write" && self.sockets_refused.is_some() => {
                 let network = if self.network_off_checked { CODEX_OFF_CHECKED } else { CODEX_OFF_UNCHECKED };
                 format!("root {root}, {network}, unix sockets refused: {}", self.sockets_refused.unwrap_or(""))
             }
@@ -491,7 +505,7 @@ impl Launch<'_> {
 /// What an agent profile may set for a program (MCR-126). Each of these is
 /// passed by one fixed flag of the adapter in a later slice; a profile that
 /// sets anything the adapter cannot pass is refused, never dropped.
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Debug)]
 pub struct Expresses {
     pub model: bool,
     pub fallback_model: bool,
@@ -507,7 +521,13 @@ pub struct Expresses {
     pub plan_first: bool,
 }
 
+impl Expresses {
+    /// Nothing: a profile may set no field for it
+    pub const NONE: Expresses = Expresses { model: false, fallback_model: false, efforts: &[], modes: &[], tools: false, plan_first: false };
+}
+
 /// How the current turn of an agent is stopped.
+#[derive(Clone, Copy, Debug)]
 pub enum Interrupt {
     /// Typed into the terminal
     Key(&'static str),
@@ -515,9 +535,17 @@ pub enum Interrupt {
     Signal(&'static str),
 }
 
+/// The behaviour of one agent program the harness needs code for. Every fact
+/// it decides by is in its `Envelope` and answered by `Facts` (MCR-405)
 pub trait Adapter: Sync {
-    fn profile(&self) -> Profile;
-    fn id(&self) -> &'static str { self.profile().id }
+    /// Its contract: what the harness may rely on (`envelope.rs`)
+    fn envelope(&self) -> &'static Envelope;
+    fn id(&self) -> &'static str { self.envelope().id }
+    /// The argument vector of a Windows launch, after `windows_args` made its
+    /// checks: no `exec`, no shell line and no free-text task (`task` is the
+    /// trimmed task, for an agent that must refuse one)
+    #[cfg(any(windows, test))]
+    fn windows_line(&self, l: &Launch, task: Option<&str>) -> Result<Vec<String>, String>;
     /// The command run in the login shell; `base` is the profile's command (D7)
     #[cfg(any(unix, test))]
     fn command_line(&self, base: &str, l: &Launch) -> Result<String, String>;
@@ -538,54 +566,6 @@ pub trait Adapter: Sync {
     /// a variable in
     fn env(&self, _l: &Launch) -> Vec<(&'static str, String)> {
         Vec::new()
-    }
-    /// A variable the agent sets for the commands it runs itself, when its
-    /// hooks reach it through the environment (Qwen Code): a second copy of
-    /// the agent started by such a command inherits the hooks, and what it
-    /// reports is not the session's (MCR-285). `--harness-hook` says nothing
-    /// while that variable is set
-    fn nested_marker(&self) -> Option<&'static str> {
-        None
-    }
-    /// What it puts before the folder's name in a terminal title that names
-    /// nothing else (`Qwen - folder`): `title_name` takes it away
-    fn title_prefix(&self) -> Option<&'static str> {
-        None
-    }
-    /// How the service's numbers-only parser reads its transcripts for the
-    /// context figures (MCR-149). None: no figures, the file is not read
-    fn records(&self) -> Option<Records> {
-        None
-    }
-    /// Takes prompts and ends turns (a shell does neither)
-    fn is_agent(&self) -> bool {
-        self.profile().task_tracking
-    }
-    /// A plain terminal: the program that reads its input is whatever the
-    /// person runs in it, not an agent's screen. Not the same as `!is_agent`:
-    /// an agent without state tracking (Antigravity, OpenCode, Pi) is a screen
-    /// with an input box all the same (MCR-115)
-    fn is_plain_terminal(&self) -> bool {
-        false
-    }
-    /// The harness chooses the conversation id at launch; otherwise the agent reports it
-    fn names_conversation(&self) -> bool {
-        false
-    }
-    /// Reports through hooks from its first moment: its state is exact, its
-    /// terminal notifications only repeat the hooks, and one that went quiet
-    /// without a single hook is asking a start-up question
-    fn reports_from_start(&self) -> bool {
-        false
-    }
-    /// Reports nothing until its first turn ends; until then only the screen
-    /// tells whether it is at its prompt (`at_prompt`)
-    fn silent_until_first_turn(&self) -> bool {
-        false
-    }
-    /// Whether `at_prompt` reliably detects the input box (for queued first-task delivery)
-    fn detects_prompt(&self) -> bool {
-        self.silent_until_first_turn()
     }
     /// The input box is on screen (the markers depend on the agent's version).
     /// False when unsure: text typed into a menu would answer it
@@ -612,37 +592,11 @@ pub trait Adapter: Sync {
     fn input_box_with_text(&self, _screen: &str) -> bool {
         false
     }
-    /// Whether `empty_input_box` can ever be true; where not, no screen is read for it
-    fn shows_empty_input_box(&self) -> bool {
-        false
-    }
-    /// Whether `at_prompt` knows this program's input box at all. Where it
-    /// doesn't, the answer is always no and the screen is not read to ask
-    fn sees_prompt(&self) -> bool {
-        false
-    }
-    /// Whether a subagent's permission dialog can stay open while the
-    /// session's own next turn runs (MCR-285 review 18040). Where not, as on
-    /// main, that turn start ends every subagent's dialog and its mark, and
-    /// a subagent that ended with no further hook (a denied dialog, MCR-310)
-    /// holds nothing past it. Where it can, only that subagent's own later
-    /// hook or a new process ends it (fails closed: D6 and the hold stay).
-    /// Default: no, main's rule for every agent whose hooks carry `agent_id`
-    fn child_dialogs_outlive_turn(&self) -> bool {
-        false
-    }
     /// Positive proof from the screen that the input box belongs to a new,
     /// empty conversation in `folder` (as the agent shows it), for an agent
     /// that does not name its conversation, before it has reported one
     /// (MCR-179): the harness types into it only then. Default: no proof
     fn fresh_conversation(&self, _screen: &str, _folder: &str) -> bool {
-        false
-    }
-    /// Launched as Supervisor so that `terminal_write` is the one tool left to
-    /// its own permission prompt: the operator approves each call (Claude:
-    /// `claude_settings` pre-approves every other supervisor tool). Only such
-    /// a Supervisor is listed that tool and may call it
-    fn asks_before_terminal_write(&self) -> bool {
         false
     }
     /// Whether a launch from this agent profile pushes branches and merges
@@ -669,27 +623,9 @@ pub trait Adapter: Sync {
     fn announces_approval(&self, body: &str) -> bool {
         body.to_lowercase().contains("approv")
     }
-    fn interrupt(&self) -> Interrupt {
-        Interrupt::Signal("INT")
-    }
-    /// The same for a session in `state`, where the way to stop depends on
-    /// whether a turn runs
-    fn interrupt_in(&self, _state: &str) -> Interrupt {
-        self.interrupt()
-    }
     /// Whether the peers note can be passed without displacing the operator's own instructions
     fn takes_note(&self, _home: &Path) -> bool {
         true
-    }
-    /// Whether a session gets a temporary folder of its own as `TMPDIR` on
-    /// macOS (MCR-243): an agent whose OS sandbox may write its `TMPDIR`
-    /// must not be given the per-user one, where xcrun's cache is
-    fn private_tmpdir(&self) -> bool {
-        false
-    }
-    /// Where its transcripts are under the home folder, and how deep
-    fn transcripts(&self) -> Option<(&'static str, usize)> {
-        None
     }
     /// A transcript the agent can continue: id, folder and time only
     fn resumable(&self, _path: &Path) -> Option<Resumable> {
@@ -700,10 +636,6 @@ pub trait Adapter: Sync {
     /// its id. Activity seen in files, not verified liveness.
     fn subagents(&self, _home: &Path, _transcript: Option<&str>, _conversation: Option<&str>, _since: u64) -> Vec<Subagent> {
         Vec::new()
-    }
-    /// What an agent profile may set for it (MCR-126): nothing by default
-    fn expresses(&self) -> Expresses {
-        Expresses::default()
     }
     /// The words a profile puts on the command line, through a fixed mapping
     /// of validated fields only (16647 M1): no field passes words through.
@@ -716,17 +648,6 @@ pub trait Adapter: Sync {
             return Err(format!("{} takes no model, effort, mode or tool list from a profile", self.id()));
         }
         Ok(Vec::new())
-    }
-    /// It is started with the `mcr` MCP server; otherwise it reaches the
-    /// harness tools through the command form (`--harness-tool`) only
-    fn takes_mcp(&self) -> bool {
-        false
-    }
-    /// The one hook event by which an agent without turn hooks tells which
-    /// conversation it started (OpenCode's plugin, `OPENCODE_HOOK`):
-    /// it binds the session's conversation and changes nothing else
-    fn conversation_hook(&self) -> Option<&'static str> {
-        None
     }
 }
 
@@ -757,6 +678,105 @@ pub const CODEX_HOOKS: [&str; 4] = ["SessionStart", "UserPromptSubmit", "Permiss
 /// Said with Codex's folder question when its second answer is "Back to Agent
 /// Command Center" (codex-cli 0.172, MCR-179).
 pub const COMMAND_CENTER_NOTE: &str = "Codex asks to trust this folder: 1 starts this session's task. 2 opens Codex's Agent command center, where Enter opens another task here instead.";
+
+/// Claude Code: hooks from its first moment, its conversation named at
+/// launch, the one agent that asks before `terminal_write` (MCR-76).
+/// Profiles: `--model`, `--fallback-model`, `--effort`, `--permission-mode`,
+/// `--tools` and `--disallowedTools` (Claude Code 2.1.330). Profile authors
+/// cannot supply `--allowedTools`: it skips the operator's prompt. The
+/// launcher supplies allow rules for the harness tools on every launch
+/// (MCR-414), delivery leads (MCR-143) and auto-mode roots (MCR-152).
+pub static CLAUDE_ENVELOPE: Envelope = Envelope {
+    id: "claude",
+    label: "Claude Code",
+    command: "claude --permission-mode acceptEdits",
+    kind: Kind::Agent,
+    optional: false,
+    seat: true,
+    signals: Signals { state: State::HooksFromStart, prompt: Prompt::Hooks, conversation: Conversation::AtLaunch, empty_box: true, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
+    intake: Intake { mcp: Mcp::File, note: Note::SystemPrompt },
+    surface: Surface {
+        expresses: Expresses { model: true, fallback_model: true, efforts: &["low", "medium", "high", "xhigh", "max"], modes: &["plan", "manual", "acceptEdits", "auto"], tools: true, plan_first: true },
+        bare_mode: Some("acceptEdits"),
+        under_root: UnderRoot::Auto { from: CLAUDE_AUTO_FROM_MODES },
+        private_tmp: false,
+        supervision: true,
+    },
+    history: History { store: Store::Jsonl { root: ".claude/projects", depth: 1, records: Records::Claude }, resume: true },
+    stop: Envelope::stop_with(Interrupt::Key("\x1b")),
+};
+
+/// Codex: its `notify` ends each turn from the first turn's end on, and only
+/// the screen tells before that; its own hooks make a session C3 once the
+/// person trusted them (MCR-74). Profiles: `-m`, `-c model_reasoning_effort`
+/// and `-s` with `-a on-request` (codex-cli 0.170; `xhigh` is in 0.173). No
+/// fallback model and no tool lists: Codex has no flag for them. Its
+/// workspace-write sandbox writes `TMPDIR` (MCR-243, `session_tmp`)
+pub static CODEX_ENVELOPE: Envelope = Envelope {
+    id: "codex",
+    label: "Codex",
+    command: "codex --sandbox workspace-write --ask-for-approval on-request",
+    kind: Kind::Agent,
+    optional: false,
+    seat: true,
+    signals: Signals { state: State::AfterFirstTurn, prompt: Prompt::Screen, conversation: Conversation::Reported, empty_box: false, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
+    intake: Intake { mcp: Mcp::Flags, note: Note::Developer },
+    surface: Surface {
+        expresses: Expresses { model: true, fallback_model: false, efforts: &["low", "medium", "high", "xhigh"], modes: &["read-only", "workspace-write"], tools: false, plan_first: false },
+        bare_mode: Some("workspace-write"),
+        under_root: UnderRoot::Sockets,
+        private_tmp: true,
+        supervision: false,
+    },
+    history: History { store: Store::Jsonl { root: ".codex/sessions", depth: 3, records: Records::Codex }, resume: true },
+    stop: Envelope::stop_with(Interrupt::Signal("INT")),
+};
+
+/// Qwen Code (MCR-285): hooks from its first moment through the
+/// environment, so a copy its own commands start is marked (`QWEN_CODE`). A
+/// background agent's approval waits in its own view, resolved by its owner
+/// and call id, while the operator submits in the main view (0.29.2; review
+/// 18040). Escape stops a turn only while the input box is empty; Ctrl+C
+/// stops a running turn, and at an idle prompt would empty the operator's
+/// line. Transcripts: `~/.qwen/projects/<folder>/chats/<id>.jsonl`.
+/// Profiles: `--model`, `--fallback-model` and `--approval-mode` (0.29.2);
+/// `auto`, where its classifier approves commands, and `yolo` are in no
+/// profile. No tool lists: its tool names are not Claude Code's, and a deny
+/// rule copied over would deny nothing
+pub static QWEN_ENVELOPE: Envelope = Envelope {
+    id: "qwen",
+    label: "Qwen Code",
+    command: "qwen --approval-mode auto-edit",
+    kind: Kind::Agent,
+    optional: false,
+    seat: false,
+    signals: Signals { state: State::HooksFromStart, prompt: Prompt::Hooks, conversation: Conversation::AtLaunch, empty_box: false, child_dialogs_outlive_turn: true, nested: Some(QWEN_NESTED), title_prefix: Some("Qwen - ") },
+    intake: Intake { mcp: Mcp::File, note: Note::SystemPrompt },
+    surface: Surface {
+        expresses: Expresses { model: true, fallback_model: true, efforts: &[], modes: &["plan", "default", QWEN_MODE], tools: false, plan_first: false },
+        bare_mode: Some(QWEN_MODE),
+        under_root: UnderRoot::Nothing,
+        private_tmp: false,
+        supervision: false,
+    },
+    history: History { store: Store::Jsonl { root: ".qwen/projects", depth: 2, records: Records::Qwen }, resume: true },
+    stop: envelope::Stop { idle: Interrupt::Key("\x1b"), working: Interrupt::Key("\x03") },
+};
+
+/// A plain terminal: whatever the person runs in it
+pub static SHELL_ENVELOPE: Envelope = Envelope {
+    id: "shell",
+    label: "Terminal",
+    command: "",
+    kind: Kind::Terminal,
+    optional: false,
+    seat: false,
+    signals: Signals { state: State::None, prompt: Prompt::None, conversation: Conversation::None, empty_box: false, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
+    intake: Intake { mcp: Mcp::None, note: Note::Prompt },
+    surface: Surface { expresses: Expresses::NONE, bare_mode: None, under_root: UnderRoot::Nothing, private_tmp: false, supervision: false },
+    history: History { store: Store::None, resume: false },
+    stop: Envelope::stop_with(Interrupt::Signal("INT")),
+};
 
 pub struct Claude;
 pub struct Codex;
@@ -802,8 +822,31 @@ fn claude_input_box_with_text(screen: &str) -> bool {
 }
 
 impl Adapter for Claude {
-    fn profile(&self) -> Profile {
-        Profile { id: "claude", label: "Claude Code", command: "claude --permission-mode acceptEdits", optional: false, can_supervise: true, task_tracking: true, plan_first: true }
+    fn envelope(&self) -> &'static Envelope {
+        &CLAUDE_ENVELOPE
+    }
+    /// The arguments of a Windows launch (`windows_args`)
+    #[cfg(any(windows, test))]
+    fn windows_line(&self, l: &Launch, _task: Option<&str>) -> Result<Vec<String>, String> {
+        let mut args: Vec<String> = Vec::new();
+        args.push("claude".into());
+        args.extend(self.launch_words(l, true));
+        if !l.mcp.is_empty() {
+            args.extend(["--mcp-config".into(), l.mcp.to_owned()]);
+        }
+        args.extend(["--settings".into(), l.settings.to_owned()]);
+        if !l.plugin.is_empty() {
+            args.extend(["--plugin-dir".into(), l.plugin.to_owned()]);
+        }
+        if l.note {
+            args.extend(["--append-system-prompt".into(), PEER_NOTE.to_owned()]);
+        }
+        match (l.resume, l.agent_session) {
+            (Some(id), _) => args.extend(["--resume".into(), id.to_owned()]),
+            (None, Some(id)) if is_uuid(id) => args.extend(["--session-id".into(), id.to_owned()]),
+            _ => {}
+        }
+        Ok(args)
     }
     fn input_box(&self, screen: &str) -> bool {
         claude_input_box(screen)
@@ -811,9 +854,6 @@ impl Adapter for Claude {
     /// The prompt mark alone between the rules is an empty box
     fn empty_input_box(&self, screen: &str) -> bool {
         claude_input_box(screen)
-    }
-    fn shows_empty_input_box(&self) -> bool {
-        true
     }
     fn input_box_with_text(&self, screen: &str) -> bool {
         claude_input_box_with_text(screen)
@@ -854,17 +894,8 @@ impl Adapter for Claude {
         files.extend(claude_plugin().into_iter().map(|(name, content)| (format!("claude-plugin/{name}"), content)));
         files
     }
-    fn names_conversation(&self) -> bool {
-        true
-    }
-    fn asks_before_terminal_write(&self) -> bool {
-        true
-    }
     fn delivers_unasked(&self, p: &crate::profiles::AgentProfile) -> bool {
         p.delivers()
-    }
-    fn reports_from_start(&self) -> bool {
-        true
     }
     fn question(&self, screen: &str) -> Option<String> {
         const TRUST: &str = "Is this a project you created or one you trust?";
@@ -873,17 +904,8 @@ impl Adapter for Claude {
             (screen.contains(TRUST) && screen.contains("Yes, I trust this folder")).then(|| TRUST.to_string())
         })
     }
-    fn interrupt(&self) -> Interrupt {
-        Interrupt::Key("\x1b")
-    }
     fn file_names(&self, supervisor: bool, memory: bool) -> (&'static str, &'static str) {
         claude_file_names(supervisor, memory)
-    }
-    fn records(&self) -> Option<Records> {
-        Some(Records::Claude)
-    }
-    fn transcripts(&self) -> Option<(&'static str, usize)> {
-        Some((".claude/projects", 1))
     }
     fn resumable(&self, path: &Path) -> Option<Resumable> {
         let id = path.file_stem()?.to_str()?.to_string();
@@ -905,26 +927,8 @@ impl Adapter for Claude {
     fn subagents(&self, home: &Path, transcript: Option<&str>, _conversation: Option<&str>, since: u64) -> Vec<Subagent> {
         transcript.map(|t| crate::harness::subagents(home, t, since)).unwrap_or_default()
     }
-    /// `--model`, `--fallback-model`, `--effort`, `--permission-mode`,
-    /// `--tools` and `--disallowedTools` (Claude Code 2.1.330). Profile
-    /// authors cannot supply `--allowedTools`: it skips the operator's prompt.
-    /// The launcher supplies allow rules for the harness tools on every
-    /// launch (MCR-414), delivery leads (MCR-143) and auto-mode roots (MCR-152).
-    fn expresses(&self) -> Expresses {
-        Expresses {
-            model: true,
-            fallback_model: true,
-            efforts: &["low", "medium", "high", "xhigh", "max"],
-            modes: &["plan", "manual", "acceptEdits", "auto"],
-            tools: true,
-            plan_first: true,
-        }
-    }
     fn profile_words(&self, p: &crate::profiles::AgentProfile) -> Result<Vec<String>, String> {
         Ok(self.profile_launch_words(p, p.permissions.mode.as_deref().unwrap_or("acceptEdits"), false, &[]))
-    }
-    fn takes_mcp(&self) -> bool {
-        true
     }
 }
 
@@ -1055,8 +1059,42 @@ impl Claude {
 }
 
 impl Adapter for Codex {
-    fn profile(&self) -> Profile {
-        Profile { id: "codex", label: "Codex", command: "codex --sandbox workspace-write --ask-for-approval on-request", optional: false, can_supervise: true, task_tracking: true, plan_first: false }
+    fn envelope(&self) -> &'static Envelope {
+        &CODEX_ENVELOPE
+    }
+    /// The arguments of a Windows launch (`windows_args`)
+    #[cfg(any(windows, test))]
+    fn windows_line(&self, l: &Launch, _task: Option<&str>) -> Result<Vec<String>, String> {
+        let mut args: Vec<String> = Vec::new();
+        args.push("codex".into());
+        if l.resume.is_some() {
+            args.push("resume".into());
+        }
+        // The Windows sandbox is not Seatbelt and its managed network is
+        // not verified: under a root it keeps plain workspace-write (MCR-162)
+        args.extend(self.sandbox_words(l, "windows")?);
+        let exe_lit = toml_literal(l.exe)?;
+        args.extend(["-c".into(), format!("notify=[{exe_lit},'--harness-hook','codex-notify']")]);
+        args.extend(["-c".into(), "tui.notifications=true".into()]);
+        args.extend(["-c".into(), format!("mcp_servers.{AGENT_SERVER}.command={exe_lit}")]);
+        args.extend(["-c".into(), format!("mcp_servers.{AGENT_SERVER}.args=['--harness-mcp']")]);
+        // The memory server while memory is on, as on the other systems: a program and one flag, no credential
+        if l.memory {
+            let memory = crate::memory::SERVER;
+            args.extend(["-c".into(), format!("mcp_servers.{memory}.command={exe_lit}")]);
+            args.extend(["-c".into(), format!("mcp_servers.{memory}.args=['--memory-mcp']")]);
+        }
+        if l.supervisor {
+            args.extend(["-c".into(), format!("mcp_servers.supervisor.command={exe_lit}")]);
+            args.extend(["-c".into(), "mcp_servers.supervisor.args=['--supervise']".into()]);
+        }
+        if l.note {
+            args.extend(["-c".into(), format!("developer_instructions={}", toml_literal(PEER_NOTE)?)]);
+        }
+        if let Some(id) = l.resume {
+            args.push(id.to_owned());
+        }
+        Ok(args)
     }
     #[cfg(any(unix, test))]
     fn command_line(&self, base: &str, l: &Launch) -> Result<String, String> {
@@ -1106,9 +1144,6 @@ impl Adapter for Codex {
         }
         Ok(cmd)
     }
-    fn silent_until_first_turn(&self) -> bool {
-        true
-    }
     fn at_prompt(&self, screen: &str) -> bool {
         screen.contains("for shortcuts") && screen.lines().any(|l| l.starts_with('\u{203a}'))
     }
@@ -1116,9 +1151,6 @@ impl Adapter for Codex {
     /// after the mark proves nothing about emptiness: that is the app's witness
     fn input_box(&self, screen: &str) -> bool {
         self.at_prompt(screen)
-    }
-    fn sees_prompt(&self) -> bool {
-        true
     }
     /// A new conversation, as codex-cli 0.172 draws it (recorded 2026-11-26):
     /// its banner, nothing said yet, and the line under the input box naming
@@ -1163,16 +1195,6 @@ impl Adapter for Codex {
     fn takes_note(&self, home: &Path) -> bool {
         !std::fs::read_to_string(home.join(".codex/config.toml")).is_ok_and(|c| c.lines().any(|l| l.trim_start().starts_with("developer_instructions")))
     }
-    /// Its workspace-write sandbox writes `TMPDIR` (MCR-243, `session_tmp`)
-    fn private_tmpdir(&self) -> bool {
-        true
-    }
-    fn records(&self) -> Option<Records> {
-        Some(Records::Codex)
-    }
-    fn transcripts(&self) -> Option<(&'static str, usize)> {
-        Some((".codex/sessions", 3))
-    }
     fn resumable(&self, path: &Path) -> Option<Resumable> {
         let stem = path.file_stem()?.to_str()?;
         let id = stem.get(stem.len().checked_sub(36)?..)?.to_string();
@@ -1198,13 +1220,6 @@ impl Adapter for Codex {
     fn subagents(&self, home: &Path, _transcript: Option<&str>, conversation: Option<&str>, since: u64) -> Vec<Subagent> {
         conversation.map(|c| crate::harness::codex_subagents(home, c, since)).unwrap_or_default()
     }
-    /// `-m`, `-c model_reasoning_effort` and `-s` with `-a on-request`
-    /// (codex-cli 0.170; the effort key is still to verify live; `xhigh`
-    /// is in codex-cli 0.173). No fallback model and no tool lists: Codex
-    /// has no flag for them
-    fn expresses(&self) -> Expresses {
-        Expresses { model: true, fallback_model: false, efforts: &["low", "medium", "high", "xhigh"], modes: &["read-only", "workspace-write"], tools: false, plan_first: false }
-    }
     /// The sandbox with `on-request` in place of the bare pair, then `-m` and
     /// the effort as a TOML literal (`model_reasoning_effort` is a config key
     /// of codex-cli 0.170, and the operator's own config.toml sets it): one
@@ -1227,9 +1242,6 @@ impl Adapter for Codex {
             w.extend(["-c".into(), format!("model_reasoning_effort='{e}'")]);
         }
         Ok(w)
-    }
-    fn takes_mcp(&self) -> bool {
-        true
     }
 }
 
@@ -1584,8 +1596,17 @@ fn qwen_subagents_in(tail: &str, since: u64) -> Vec<Subagent> {
 /// the hooks come by environment (`QWEN_DEFAULTS`), and its transcripts lie
 /// one folder deeper.
 impl Adapter for Qwen {
-    fn profile(&self) -> Profile {
-        Profile { id: "qwen", label: "Qwen Code", command: "qwen --approval-mode auto-edit", optional: false, can_supervise: false, task_tracking: true, plan_first: false }
+    fn envelope(&self) -> &'static Envelope {
+        &QWEN_ENVELOPE
+    }
+    /// The arguments of a Windows launch (`windows_args`)
+    #[cfg(any(windows, test))]
+    fn windows_line(&self, l: &Launch, _task: Option<&str>) -> Result<Vec<String>, String> {
+        let mut args: Vec<String> = Vec::new();
+        // The hooks file comes through `Adapter::env`: there is no shell line here
+        args.push("qwen".into());
+        args.extend(self.words(l)?);
+        Ok(args)
     }
     /// The two variables are set in the line, after the login shell read its
     /// startup files: an `export` there cannot take the hooks file away, and
@@ -1618,24 +1639,6 @@ impl Adapter for Qwen {
     fn env(&self, l: &Launch) -> Vec<(&'static str, String)> {
         vec![(QWEN_DEFAULTS, l.settings.to_owned()), (QWEN_NESTED, String::new())]
     }
-    fn nested_marker(&self) -> Option<&'static str> {
-        Some(QWEN_NESTED)
-    }
-    fn title_prefix(&self) -> Option<&'static str> {
-        Some("Qwen - ")
-    }
-    fn names_conversation(&self) -> bool {
-        true
-    }
-    fn reports_from_start(&self) -> bool {
-        true
-    }
-    /// A background agent's approval waits in its own view, resolved by its
-    /// owner and call id, while the operator submits in the main view
-    /// (0.29.2's scheduler and approval UI; review 18040)
-    fn child_dialogs_outlive_turn(&self) -> bool {
-        true
-    }
     /// The box is on screen (MCR-288). Its hooks report from the start, as
     /// Claude Code's, so the harness reads no screen for tasks or notices
     /// (`sees_prompt` stays false); this answers for any caller that asks
@@ -1658,22 +1661,6 @@ impl Adapter for Qwen {
     // false, `answered` clears that draft; a hold ends at Enter or Ctrl+C only
     fn input_box_with_text(&self, screen: &str) -> bool {
         qwen_input_box_with_text(screen)
-    }
-    /// Escape stops a turn only while the input box is empty, and with a
-    /// line in it does nothing. Ctrl+C stops a running turn; at an idle
-    /// prompt it would empty the operator's line, so there it is Escape
-    fn interrupt(&self) -> Interrupt {
-        Interrupt::Key("\x1b")
-    }
-    fn interrupt_in(&self, state: &str) -> Interrupt {
-        if state == "working" { Interrupt::Key("\x03") } else { self.interrupt() }
-    }
-    /// `~/.qwen/projects/<folder>/chats/<id>.jsonl`; a session's subagents lie below that
-    fn transcripts(&self) -> Option<(&'static str, usize)> {
-        Some((".qwen/projects", 2))
-    }
-    fn records(&self) -> Option<Records> {
-        Some(Records::Qwen)
     }
     /// The subagents its chat's telemetry names (MCR-287 slice 4): a bounded
     /// tail of the session's own chat, no state between lookups. Only a path
@@ -1719,13 +1706,6 @@ impl Adapter for Qwen {
         let summary = transcript_summary(path, Records::Qwen);
         Some(Resumable { agent: self.id(), id, cwd, modified: modified_ms(path), title: summary.title, role: summary.role, tags: summary.tags })
     }
-    /// `--model`, `--fallback-model` and `--approval-mode` (Qwen Code
-    /// 0.29.2). `auto`, where its classifier approves commands, and `yolo`
-    /// are in no profile. No tool lists: its tool names are not Claude
-    /// Code's, and a deny rule copied over would deny nothing
-    fn expresses(&self) -> Expresses {
-        Expresses { model: true, fallback_model: true, efforts: &[], modes: &["plan", "default", QWEN_MODE], tools: false, plan_first: false }
-    }
     /// The model and the fallback are one word with their flag: the flags
     /// take lists, and a value is never read as an option
     fn profile_words(&self, p: &crate::profiles::AgentProfile) -> Result<Vec<String>, String> {
@@ -1742,17 +1722,19 @@ impl Adapter for Qwen {
         }
         Ok(w)
     }
-    fn takes_mcp(&self) -> bool {
-        true
-    }
 }
 
 impl Adapter for Shell {
-    fn profile(&self) -> Profile {
-        Profile { id: "shell", label: "Terminal", command: "", optional: false, can_supervise: false, task_tracking: false, plan_first: false }
+    fn envelope(&self) -> &'static Envelope {
+        &SHELL_ENVELOPE
     }
-    fn is_plain_terminal(&self) -> bool {
-        true
+    /// The arguments of a Windows launch (`windows_args`)
+    #[cfg(any(windows, test))]
+    fn windows_line(&self, l: &Launch, task: Option<&str>) -> Result<Vec<String>, String> {
+        if l.resume.is_some() || task.is_some() {
+            return Err("A shell has no session to resume and takes no task".into());
+        }
+        Ok(vec!["powershell.exe".into(), "-NoLogo".into()])
     }
     #[cfg(any(unix, test))]
     fn command_line(&self, _base: &str, l: &Launch) -> Result<String, String> {
@@ -1873,89 +1855,7 @@ pub fn windows_args(l: &Launch) -> Result<Vec<String>, String> {
     }
     profile_fits(agent, l)?;
     let task = l.task.map(str::trim).filter(|t| !t.is_empty());
-    let mut args: Vec<String> = Vec::new();
-    match l.profile {
-        "shell" => {
-            if l.resume.is_some() || task.is_some() {
-                return Err("A shell has no session to resume and takes no task".into());
-            }
-            return Ok(vec!["powershell.exe".into(), "-NoLogo".into()]);
-        }
-        "claude" => {
-            args.push("claude".into());
-            args.extend(Claude.launch_words(l, true));
-            if !l.mcp.is_empty() {
-                args.extend(["--mcp-config".into(), l.mcp.to_owned()]);
-            }
-            args.extend(["--settings".into(), l.settings.to_owned()]);
-            if !l.plugin.is_empty() {
-                args.extend(["--plugin-dir".into(), l.plugin.to_owned()]);
-            }
-            if l.note {
-                args.extend(["--append-system-prompt".into(), PEER_NOTE.to_owned()]);
-            }
-            match (l.resume, l.agent_session) {
-                (Some(id), _) => args.extend(["--resume".into(), id.to_owned()]),
-                (None, Some(id)) if is_uuid(id) => args.extend(["--session-id".into(), id.to_owned()]),
-                _ => {}
-            }
-        }
-        "codex" => {
-            args.push("codex".into());
-            if l.resume.is_some() {
-                args.push("resume".into());
-            }
-            // The Windows sandbox is not Seatbelt and its managed network is
-            // not verified: under a root it keeps plain workspace-write (MCR-162)
-            args.extend(Codex.sandbox_words(l, "windows")?);
-            let exe_lit = toml_literal(l.exe)?;
-            args.extend(["-c".into(), format!("notify=[{exe_lit},'--harness-hook','codex-notify']")]);
-            args.extend(["-c".into(), "tui.notifications=true".into()]);
-            args.extend(["-c".into(), format!("mcp_servers.{AGENT_SERVER}.command={exe_lit}")]);
-            args.extend(["-c".into(), format!("mcp_servers.{AGENT_SERVER}.args=['--harness-mcp']")]);
-            // The memory server while memory is on, as on the other systems: a program and one flag, no credential
-            if l.memory {
-                let memory = crate::memory::SERVER;
-                args.extend(["-c".into(), format!("mcp_servers.{memory}.command={exe_lit}")]);
-                args.extend(["-c".into(), format!("mcp_servers.{memory}.args=['--memory-mcp']")]);
-            }
-            if l.supervisor {
-                args.extend(["-c".into(), format!("mcp_servers.supervisor.command={exe_lit}")]);
-                args.extend(["-c".into(), "mcp_servers.supervisor.args=['--supervise']".into()]);
-            }
-            if l.note {
-                args.extend(["-c".into(), format!("developer_instructions={}", toml_literal(PEER_NOTE)?)]);
-            }
-            if let Some(id) = l.resume {
-                args.push(id.to_owned());
-            }
-        }
-        "qwen" => {
-            // The hooks file comes through `Adapter::env`: there is no shell line here
-            args.push("qwen".into());
-            args.extend(Qwen.words(l)?);
-        }
-        "antigravity" => {
-            args.extend(["agy", "--mode", "auto"].into_iter().map(str::to_owned));
-            if let Some(id) = l.resume {
-                args.extend(["--conversation".into(), id.to_owned()]);
-            }
-        }
-        "opencode" => {
-            args.extend(["opencode", "--standalone"].into_iter().map(str::to_owned));
-            if let Some(id) = l.resume {
-                args.extend(["--session".into(), id.to_owned()]);
-            }
-        }
-        "pi" => {
-            args.push("pi".into());
-            if let Some(id) = l.resume {
-                args.extend(["--session".into(), id.to_owned()]);
-            }
-        }
-        other => return Err(format!("Unknown profile {other}")),
-    }
-    Ok(args)
+    agent.windows_line(l, task)
 }
 
 #[cfg(test)]
@@ -2293,8 +2193,8 @@ mod tests {
         assert!(adapter("codex").silent_until_first_turn() && !adapter("codex").reports_from_start());
         assert!(adapter("codex").at_prompt("\u{203a} Explain this codebase\n\n  ? for shortcuts"));
         assert!(!adapter("codex").at_prompt("Do you trust the files in this folder?"));
-        assert!(matches!(adapter("claude").interrupt(), Interrupt::Key("\x1b")));
-        assert!(matches!(adapter("codex").interrupt(), Interrupt::Signal("INT")));
+        assert!(matches!(adapter("claude").interrupt_in("idle"), Interrupt::Key("\x1b")));
+        assert!(matches!(adapter("codex").interrupt_in("idle"), Interrupt::Signal("INT")));
     }
 
     #[test]
@@ -2384,7 +2284,7 @@ mod tests {
         assert_eq!(claude.question("Quick safety check: Is this a project you created or one you trust?\n\n  No, exit\n\u{276f} Yes, I trust this folder\n").as_deref(), Some("Is this a project you created or one you trust?"));
         assert_eq!(claude.question("\u{23fa} I asked: Is this a project you created or one you trust?\n"), None);
         assert_eq!(adapter("shell").question(screen), None);
-        assert!(matches!(adapter("antigravity").interrupt(), Interrupt::Key("\x1b")));
+        assert!(matches!(adapter("antigravity").interrupt_in("idle"), Interrupt::Key("\x1b")));
         let agy_cmd = command_line(&Launch { profile: "antigravity", task: Some("hi"), ..Default::default() }).unwrap();
         assert!(agy_cmd.starts_with("exec agy ") && agy_cmd.contains("--prompt-interactive 'hi'"));
     }

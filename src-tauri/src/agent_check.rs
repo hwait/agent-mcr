@@ -34,6 +34,7 @@
 
 #![cfg_attr(not(unix), allow(dead_code))]
 
+use crate::agents::Facts;
 use crate::agent_install::{Install, Needs, System};
 use serde::Serialize;
 use std::path::{Path, PathBuf};

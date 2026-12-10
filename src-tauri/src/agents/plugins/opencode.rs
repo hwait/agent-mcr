@@ -4,10 +4,33 @@ use super::cli_prompt;
 use super::super::sh;
 #[cfg(any(unix, test))]
 use super::super::Launch;
-use super::super::{Adapter, Profile};
+use super::super::{Adapter, Interrupt};
+use super::super::envelope::{Conversation, Envelope, History, Intake, Kind, Mcp, Note, Prompt, Signals, State, Store, Surface, UnderRoot};
+use super::super::Expresses;
+#[cfg(test)]
+use crate::agents::Facts;
 use serde_json::{json, Value};
 
 pub struct OpenCode;
+
+/// OpenCode: the `mcr` server and its conversation through its own plugin
+/// (`OPENCODE_HOOK`), its config in the environment. OpenCode sets
+/// `OPENCODE_SESSION_ID` for the commands its shell tool runs: an `opencode`
+/// such a command starts inherits the config, plugin and all, and its
+/// conversation is not the session's
+pub static ENVELOPE: Envelope = Envelope {
+    id: "opencode",
+    label: "OpenCode",
+    command: "opencode",
+    kind: Kind::Agent,
+    optional: true,
+    seat: true,
+    signals: Signals { state: State::None, prompt: Prompt::None, conversation: Conversation::Hook(crate::agents::OPENCODE_HOOK), empty_box: false, child_dialogs_outlive_turn: false, nested: Some(NESTED), title_prefix: None },
+    intake: Intake { mcp: Mcp::Env, note: Note::Prompt },
+    surface: Surface { expresses: Expresses::NONE, bare_mode: None, under_root: UnderRoot::Nothing, private_tmp: false, supervision: false },
+    history: History { store: Store::Database, resume: true },
+    stop: Envelope::stop_with(Interrupt::Signal("INT")),
+};
 
 /// The configuration OpenCode reads from the environment, merged over the
 /// person's own global and project files, which stay as they are. Only a
@@ -19,11 +42,19 @@ pub const CONFIG_VAR: &str = "OPENCODE_CONFIG_CONTENT";
 pub const PROVIDER: &str = "mcr-local";
 
 impl Adapter for OpenCode {
+    fn envelope(&self) -> &'static Envelope {
+        &ENVELOPE
+    }
+    #[cfg(any(windows, test))]
+    fn windows_line(&self, l: &super::super::Launch, _task: Option<&str>) -> Result<Vec<String>, String> {
+        let mut args: Vec<String> = ["opencode", "--standalone"].into_iter().map(str::to_owned).collect();
+        if let Some(id) = l.resume {
+            args.extend(["--session".into(), id.to_owned()]);
+        }
+        Ok(args)
+    }
     // shortcut: task tracking stays off until this adapter reports turn-end hooks.
     // at_prompt keeps the default (false): its menus are not known yet, so no inbox notice is typed.
-    fn profile(&self) -> Profile {
-        Profile { id: "opencode", label: "OpenCode", command: "opencode", optional: true, can_supervise: true, task_tracking: false, plan_first: false }
-    }
     #[cfg(any(unix, test))]
     fn command_line(&self, base: &str, l: &Launch) -> Result<String, String> {
         // A private server keeps CLI-tool process ancestry inside this hosted
@@ -38,9 +69,6 @@ impl Adapter for OpenCode {
     fn env(&self, l: &super::super::Launch) -> Vec<(&'static str, String)> {
         vec![(CONFIG_VAR, config(l).to_string())]
     }
-    fn takes_mcp(&self) -> bool {
-        true
-    }
     /// The plugin that tells the harness which conversation the session
     /// started (`PLUGIN`), written before every launch like Claude's hooks
     fn files(&self, exe: &str, _supervisor: bool, _memory: bool) -> Vec<(String, String)> {
@@ -52,15 +80,6 @@ impl Adapter for OpenCode {
     /// The plugin's file, as `Launch::settings`: `config` names its folder
     fn file_names(&self, _supervisor: bool, _memory: bool) -> (&'static str, &'static str) {
         (PLUGIN, "")
-    }
-    /// OpenCode sets it for the commands its shell tool runs: an `opencode`
-    /// such a command starts inherits the config, plugin and all, and its
-    /// conversation is not the session's
-    fn nested_marker(&self) -> Option<&'static str> {
-        Some(NESTED)
-    }
-    fn conversation_hook(&self) -> Option<&'static str> {
-        Some(crate::agents::OPENCODE_HOOK)
     }
 }
 

@@ -21,6 +21,7 @@
 //! program of the owner's user can change a role, and `check` with
 //! `lower_of` is what bounds it.
 
+use crate::agents::Facts;
 use crate::agents::{adapters, Adapter};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};

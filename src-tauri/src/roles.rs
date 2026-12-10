@@ -12,6 +12,7 @@
 //! what bounds it. Any program of the owner's user can write the file; no
 //! agent or supervisor tool does.
 
+use crate::agents::Facts;
 use crate::profiles::{self, AgentProfile, Context, Contract, DoneField, Inference, Limits, Mcp, Permissions, Push, Role, Tools, Worktree};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
