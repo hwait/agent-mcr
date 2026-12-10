@@ -587,11 +587,12 @@ pub trait Adapter: Sync {
     fn empty_input_box(&self, _screen: &str) -> bool {
         false
     }
-    /// What the input box holds on a screen with faint cells marked
-    /// (`faint_placeholder`, MCR-355), faint cells included: a box the agent
-    /// drew after the last input differs from the box at that input (review
-    /// r6). None: no box seen, or an agent that does not say
-    fn marked_box_line(&self, _screen: &str) -> Option<String> {
+    /// The line of the screen the input box's mark is on, counted from the
+    /// top, and what the box holds, on a screen with faint cells marked
+    /// (`faint_placeholder`, MCR-355): a box the agent drew after the last
+    /// input is on the line it was on at that input and differs (reviews
+    /// r6, r7). None: no box seen, or an agent that does not say
+    fn marked_box_line(&self, _screen: &str) -> Option<(usize, String)> {
         None
     }
     /// The agent's input box is on screen with text in it (MCR-154): an
@@ -1168,8 +1169,8 @@ impl Adapter for Codex {
     fn empty_input_box(&self, screen: &str) -> bool {
         codex_box_text(screen).is_some_and(|t| t.contains(crate::harness::FAINT_CELL) && t.chars().all(|c| c == crate::harness::FAINT_CELL || c == ' '))
     }
-    fn marked_box_line(&self, screen: &str) -> Option<String> {
-        codex_box_text(screen).map(str::to_string)
+    fn marked_box_line(&self, screen: &str) -> Option<(usize, String)> {
+        codex_box_at(screen).map(|(at, text)| (at, text.to_string()))
     }
     /// A new conversation, as codex-cli 0.172 draws it (recorded 2026-11-26):
     /// its banner, nothing said yet, and the line under the input box naming
@@ -1516,6 +1517,11 @@ fn qwen_box_text(screen: &str) -> Option<String> {
 /// nothing, `empty_input_box` also asks for the faint placeholder. None
 /// when unsure: a menu, an overlay, a frame cut short or drawn otherwise
 fn codex_box_text(screen: &str) -> Option<&str> {
+    codex_box_at(screen).map(|(_, text)| text)
+}
+
+/// `codex_box_text` and the line of the screen its mark is on, counted from the top
+fn codex_box_at(screen: &str) -> Option<(usize, &str)> {
     let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
     let hint = lines.iter().rposition(|l| !l.is_empty())?;
     let h = lines[hint].trim_start();
@@ -1529,7 +1535,7 @@ fn codex_box_text(screen: &str) -> Option<&str> {
     let rule = |l: &str| l.chars().count() >= 20 && l.chars().all(|c| c == '\u{2500}');
     let gap = lines[..status].iter().rev().take_while(|l| l.trim().is_empty() || rule(l.trim())).count();
     let at = status.checked_sub(gap + 1)?;
-    ((1..=2).contains(&gap) && lines[at].starts_with('\u{203a}')).then(|| lines[at]['\u{203a}'.len_utf8()..].trim())
+    ((1..=2).contains(&gap) && lines[at].starts_with('\u{203a}')).then(|| (at, lines[at]['\u{203a}'.len_utf8()..].trim()))
 }
 
 /// Qwen Code's empty input box: the frame of `qwen_box_text`, the prompt

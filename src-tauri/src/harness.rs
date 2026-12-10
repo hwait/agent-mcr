@@ -899,14 +899,18 @@ pub fn screen_text_marked(bytes: &[u8], rows: u16, cols: u16, lines: usize) -> S
     screen_text_with(bytes, rows, cols, lines, true)
 }
 
-/// `now`, the marked screen, when the agent's input box on it differs from
-/// the box on `then`, the screen as the last input went in (MCR-355 review
-/// r6): the agent drew the box after that input. None when `now` shows no
-/// box, or the box is as it was; a box `then` did not show differs
+/// `now`, the marked screen, when the agent's input box on it is on the
+/// line it was on in `then`, the screen as the last input went in, and
+/// holds something else (MCR-355 reviews r6, r7): cells of that line were
+/// drawn after the input. Both are whole screens, so a line counted from
+/// the top is the same row on both. None when either shows no box (a frame
+/// finished after the input, around a line it did not touch, proves
+/// nothing), the box moved, or it is as it was
 fn redrawn_box(profile: &str, then: &str, now: String) -> Option<String> {
     let agent = adapter(profile);
-    let box_now = agent.marked_box_line(&now)?;
-    (agent.marked_box_line(then).as_ref() != Some(&box_now)).then_some(now)
+    let (row, box_now) = agent.marked_box_line(&now)?;
+    let (row_then, box_then) = agent.marked_box_line(then)?;
+    (row == row_then && box_then != box_now).then_some(now)
 }
 
 /// One row of the visible screen as `Screen::rows` writes it, each faint cell as `FAINT_CELL`
@@ -7744,7 +7748,8 @@ impl Harness {
     /// same `inputMark`, the same output count (`outputBytes`, beyond the
     /// mark: so the snapshot ends there) and the same size. The snapshot cut
     /// at the mark is the screen as the last input went in; the box on it
-    /// must differ from the box now (`Adapter::marked_box_line`). A program
+    /// must be on the same row and differ from the box now
+    /// (`Adapter::marked_box_line`, `redrawn_box`). A program
     /// that stalled before it read the keys still shows the box from before
     /// them, and output that is not a redraw of the box (a title, a spinner)
     /// leaves it as it was: neither proves anything. `None` when not shown
@@ -7764,9 +7769,10 @@ impl Harness {
         }
         // The snapshot ends at `total`: no output came while it was taken
         let Some(cut) = total.checked_sub(bytes.len() as u64).and_then(|start| input.checked_sub(start)) else { return Ok(None) };
+        // Whole screens, each line its row (`redrawn_box`)
         let (rows, cols) = (rows as u16, cols as u16);
-        let then = screen_text_marked(&bytes[..cut as usize], rows, cols, LOOK_LINES);
-        let now = screen_text_marked(&bytes, rows, cols, LOOK_LINES);
+        let then = screen_text_marked(&bytes[..cut as usize], rows, cols, rows as usize);
+        let now = screen_text_marked(&bytes, rows, cols, rows as usize);
         Ok(redrawn_box(profile, &then, now))
     }
 
@@ -19283,6 +19289,26 @@ mod tests {
             row("evicted", json!({"inputMark": 999, "inputPending": 0, "outputBytes": total})),
         ]));
         let (_asked, server) = list_runner(&dir, rows, SCREEN);
+        // Review r7: a frame only finished after the input (the hint drawn last, the box line
+        // untouched) shows no box as the input went in; it proves nothing
+        let footer = |at_hint: bool| {
+            let mut b = b"\x1b[H\x1b[1m\xe2\x80\xba\x1b[22m \x1b[2mAsk\x1b[0m\r\n\r\ngpt \xc2\xb7 ~/w\r\n".to_vec();
+            let cut = b.len();
+            b.extend_from_slice(b"? for shortcuts");
+            let cut = if at_hint { cut } else { b.len() };
+            (screen_text_marked(&b[..cut], 4, 20, 4), screen_text_marked(&b, 4, 20, 4))
+        };
+        let (then, now) = footer(true);
+        assert!(adapter("codex").empty_input_box(&now));
+        assert_eq!(redrawn_box("codex", &then, now), None);
+        let (then, now) = footer(false);
+        assert_eq!(redrawn_box("codex", &then, now), None, "nothing after the input");
+        // A box on another line than at the input: moved, not proved redrawn
+        let moved = screen_text_marked(b"\x1b[H\r\n\x1b[1m\xe2\x80\xba\x1b[22m abc\r\n\r\ngpt \xc2\xb7 ~/w\r\n? for shortcuts", 5, 20, 5);
+        let empty = screen_text_marked(b"\x1b[H\x1b[1m\xe2\x80\xba\x1b[22m \x1b[2mAsk\x1b[0m\r\n\r\ngpt \xc2\xb7 ~/w\r\n? for shortcuts", 5, 20, 5);
+        assert_eq!(redrawn_box("codex", &moved, empty.clone()), None);
+        let same_line = screen_text_marked(b"\x1b[H\x1b[1m\xe2\x80\xba\x1b[22m abc\r\n\r\ngpt \xc2\xb7 ~/w\r\n? for shortcuts", 5, 20, 5);
+        assert_eq!(redrawn_box("codex", &same_line, empty.clone()), Some(empty));
         let h = Harness::open(&dir);
         let marked = format!("\u{203a} {}\n\ngpt \u{b7} ~/w\n? for shortcuts", FAINT_CELL.to_string().repeat(3));
         let drawn = h.marked_box_screen("drawn", "codex").unwrap().unwrap();
