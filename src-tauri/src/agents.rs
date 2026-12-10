@@ -582,7 +582,7 @@ pub trait Adapter: Sync {
     /// Positive proof that the agent's input box is on screen and empty
     /// (MCR-122): a hold for an unsent line that is not there ends. False
     /// when unsure; an agent whose empty box shows suggestions cannot say,
-    /// unless it draws them faint and is asked with faint cells blank
+    /// unless it draws them faint and is asked with faint cells marked
     /// (`Signals::faint_placeholder`, MCR-355)
     fn empty_input_box(&self, _screen: &str) -> bool {
         false
@@ -1154,10 +1154,12 @@ impl Adapter for Codex {
     fn input_box(&self, screen: &str) -> bool {
         self.at_prompt(screen)
     }
-    /// Asked of the screen with faint cells blank (`faint_placeholder`,
-    /// MCR-355): the mark alone in the box's frame
+    /// Asked of the screen with faint cells marked (`faint_placeholder`,
+    /// MCR-355): in the box's frame, the mark and its faint placeholder and
+    /// nothing else. Positive proof: Codex draws the placeholder only in an
+    /// empty box, and a line of the operator's is never faint (review r2)
     fn empty_input_box(&self, screen: &str) -> bool {
-        codex_box_text(screen).is_some_and(str::is_empty)
+        codex_box_text(screen).is_some_and(|t| t.contains(crate::harness::FAINT_CELL) && t.chars().all(|c| c == crate::harness::FAINT_CELL || c == ' '))
     }
     /// A new conversation, as codex-cli 0.172 draws it (recorded 2026-11-26):
     /// its banner, nothing said yet, and the line under the input box naming
@@ -1489,7 +1491,7 @@ fn qwen_box_text(screen: &str) -> Option<String> {
 }
 
 /// The text in Codex's input box, read from the visible screen with faint
-/// cells blank (`harness::screen_text_unfaint`, MCR-355), when the box's
+/// cells marked (`harness::screen_text_marked`, MCR-355), when the box's
 /// frame is whole. As codex-cli 0.172–0.174 draw it (recorded 2026-12-10),
 /// from the bottom: the hint line, which starts `? for shortcuts` or
 /// `← for agents · ? for shortcuts` and which Codex hides while the box
@@ -1498,9 +1500,11 @@ fn qwen_box_text(screen: &str) -> Option<String> {
 /// the `›` line. The `›` is bold, the placeholder or suggestion after it
 /// faint, typed or recalled text and a `[Pasted Content …]` element
 /// neither. The hint is matched from its start and the status line by its
-/// place, so a folder or a title cannot stand in for either, and a draft's
-/// second line has nowhere to stand (review r1, P1). None when unsure: a
-/// menu, an overlay, a frame cut short or drawn otherwise
+/// place, so a folder or a title cannot stand in for either (review r1,
+/// P1). A draft that fills the box can push the footer off the screen and
+/// draw rows of its own in its place (review r2): the frame alone proves
+/// nothing, `empty_input_box` also asks for the faint placeholder. None
+/// when unsure: a menu, an overlay, a frame cut short or drawn otherwise
 fn codex_box_text(screen: &str) -> Option<&str> {
     let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
     let hint = lines.iter().rposition(|l| !l.is_empty())?;
@@ -2259,7 +2263,7 @@ mod tests {
     }
 
     #[test]
-    fn codexs_empty_input_box_is_proved_with_its_faint_placeholder_left_blank() {
+    fn codexs_empty_input_box_is_proved_by_its_faint_placeholder_on_the_marked_screen() {
         // MCR-355: codex-cli 0.174 as recorded on 10 Dec, rows 4-8 of a 10x100 screen.
         // The mark bold, the placeholder faint (SGR 2), the model and folder in colour
         let codex = adapter("codex");
@@ -2271,24 +2275,34 @@ mod tests {
             let bytes = format!(
                 "\x1b[2J\x1b[1;1H\x1b[1m\u{2022}\x1b[22m Done.\x1b[4;1H\x1b[38;2;128;128;128;49m{rule}\x1b[5;1H\x1b[1m\x1b[39;49m\u{203a}\x1b[22m {boxed}\x1b[0m\x1b[6;1H\x1b[38;2;128;128;128;49m{rule}\x1b[7;1H\x1b[39;49m  \x1b[38;2;246;226;183;49mGPT-6.2-Astra high\x1b[39;49m \u{b7} \x1b[38;2;171;223;167;49m~/work/repo\x1b[0m{hint}\x1b[0m"
             );
-            (crate::harness::screen_text(bytes.as_bytes(), 10, 100, 60), crate::harness::screen_text_unfaint(bytes.as_bytes(), 10, 100, 60))
+            (crate::harness::screen_text(bytes.as_bytes(), 10, 100, 60), crate::harness::screen_text_marked(bytes.as_bytes(), 10, 100, 60))
         };
-        // The placeholder (or another suggestion) alone: empty, but only once the faint text is blank
+        let faint = |n: usize| crate::harness::FAINT_CELL.to_string().repeat(n);
+        // The placeholder (or another suggestion) alone: empty, read on the marked screen only
         for suggestion in ["Ask Codex to do anything", "Explain this codebase"] {
-            let (plain, blank) = frame(&format!("\x1b[2m{suggestion}"), hint);
-            assert!(plain.contains(suggestion) && !blank.contains(suggestion), "{blank}");
-            assert!(codex.input_box(&blank) && codex.empty_input_box(&blank), "{blank}");
+            let (plain, marked) = frame(&format!("\x1b[2m{suggestion}"), hint);
+            assert!(plain.contains(suggestion) && marked.contains(&format!("\u{203a} {}\n", faint(suggestion.len()))), "{marked}");
+            assert!(codex.input_box(&marked) && codex.empty_input_box(&marked), "{marked}");
             assert!(!codex.empty_input_box(&plain));
         }
         // The older layout (0.172): a blank line where the rule is
-        let older = "\u{203a}\n\n  GPT-6.2-Sol high \u{b7} ~/work/repo\n  \u{2190} for agents \u{b7} ? for shortcuts\n";
-        assert!(codex.empty_input_box(older));
+        let older = format!("\u{203a} {}\n\n  GPT-6.2-Sol high \u{b7} ~/work/repo\n  \u{2190} for agents \u{b7} ? for shortcuts\n", faint(24));
+        assert!(codex.empty_input_box(&older));
+        // Review r2: the frame alone proves nothing. Without the placeholder, a draft that fills the box
+        // and pushes the footer off the screen can draw its own rows where the frame stands
+        assert!(!codex.empty_input_box(&older.replace(&faint(24), "")));
+        assert!(!codex.empty_input_box("\u{203a}\n\n  a \u{b7} b\n  ? for shortcuts\n"));
+        // Text of the operator's beside a faint suggestion, or the mark that only a faint cell may make
+        let (_, marked) = frame("\x1b[0mfix \x1b[2mthe tests", hint);
+        assert!(marked.contains(&faint(9)) && !codex.empty_input_box(&marked), "{marked}");
+        let (_, marked) = frame("\x1b[0m\u{e000}\u{e000}", hint);
+        assert!(!marked.contains(crate::harness::FAINT_CELL) && !codex.empty_input_box(&marked), "{marked}");
         // Text that is the operator's is never faint: typed, recalled, a pasted block
         for text in ["\x1b[0mhello", "\x1b[0mreview slice 2", "\x1b[38;5;6;49m[Pasted Content 3000 chars]"] {
             // Codex hides the hint while the box holds text; with it or without, no proof
             for h in [hint, ""] {
-                let (_, blank) = frame(text, h);
-                assert!(!codex.empty_input_box(&blank), "{blank}");
+                let (_, marked) = frame(text, h);
+                assert!(!codex.empty_input_box(&marked), "{marked}");
             }
         }
         // A draft whose first line is empty: its second line sits above the status line
@@ -2311,7 +2325,7 @@ mod tests {
         assert!(!codex.empty_input_box(&format!("\u{203a}\n{r}\n  second line\n  ? for shortcuts\n")));
         assert!(!codex.empty_input_box("\u{203a}\n  GPT-6.2 high \u{b7} ~/work/repo\n  ? for shortcuts\n"));
         // The frame at the very top of the screen, and one line short of it: no panic, no proof
-        assert!(codex.empty_input_box(&format!("\u{203a}\n{r}\n  GPT-6.2 high \u{b7} ~/work/repo\n  ? for shortcuts\n")));
+        assert!(codex.empty_input_box(&format!("\u{203a} {}\n{r}\n  GPT-6.2 high \u{b7} ~/work/repo\n  ? for shortcuts\n", faint(3))));
         assert!(!codex.empty_input_box(&format!("{r}\n  GPT-6.2 high \u{b7} ~/work/repo\n  ? for shortcuts\n")));
         assert!(!codex.empty_input_box("  GPT-6.2 high \u{b7} ~/work/repo\n  ? for shortcuts\n"));
     }

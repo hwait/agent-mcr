@@ -884,33 +884,42 @@ pub fn screen_text(bytes: &[u8], rows: u16, cols: u16, lines: usize) -> String {
     screen_text_with(bytes, rows, cols, lines, false)
 }
 
+/// What `screen_text_marked` writes for each faint cell (MCR-355): a
+/// private-use character no agent draws. The operator's own text never
+/// shows it: a cell that is not faint and holds it is written `?`
+pub const FAINT_CELL: char = '\u{e000}';
+
 /// The visible screen as `screen_text` reads it, with every faint (SGR 2)
-/// cell left blank (MCR-355): what an agent draws faint in its input box is
-/// a placeholder or a suggestion, never the operator's text, so an empty
-/// box reads as the prompt mark alone. No history above the screen: a
-/// cleared screen is blank, not the frame it once showed. Only for proving
-/// an empty box (`Signals::faint_placeholder`)
-pub fn screen_text_unfaint(bytes: &[u8], rows: u16, cols: u16, lines: usize) -> String {
+/// cell written as `FAINT_CELL` (MCR-355): what an agent draws faint in its
+/// input box is a placeholder or a suggestion, never the operator's text,
+/// so an empty box reads as the prompt mark and faint cells alone. No
+/// history above the screen: a cleared screen is blank, not the frame it
+/// once showed. Only for proving an empty box (`Signals::faint_placeholder`)
+pub fn screen_text_marked(bytes: &[u8], rows: u16, cols: u16, lines: usize) -> String {
     screen_text_with(bytes, rows, cols, lines, true)
 }
 
-/// One row of the visible screen as `Screen::rows` writes it, with faint cells left out
-fn row_unfaint(screen: &vt100::Screen, row: u16, cols: u16) -> String {
+/// One row of the visible screen as `Screen::rows` writes it, each faint cell as `FAINT_CELL`
+fn row_marked(screen: &vt100::Screen, row: u16, cols: u16) -> String {
     let mut text = String::new();
     let mut at = 0u16;
     for col in 0..cols {
         let Some(cell) = screen.cell(row, col) else { break };
-        if cell.is_wide_continuation() || !cell.has_contents() || cell.dim() {
+        if cell.is_wide_continuation() || !cell.has_contents() {
             continue;
         }
         text.extend(std::iter::repeat_n(' ', usize::from(col - at)));
-        text.push_str(cell.contents());
+        if cell.dim() {
+            text.push(FAINT_CELL);
+        } else {
+            text.extend(cell.contents().chars().map(|c| if c == FAINT_CELL { '?' } else { c }));
+        }
         at = col + if cell.is_wide() { 2 } else { 1 };
     }
     text
 }
 
-fn screen_text_with(bytes: &[u8], rows: u16, cols: u16, lines: usize, unfaint: bool) -> String {
+fn screen_text_with(bytes: &[u8], rows: u16, cols: u16, lines: usize, marked: bool) -> String {
     let size = |n: u16| core::num::NonZeroU16::new(n.max(1)).unwrap_or(core::num::NonZeroU16::MIN);
     let mut parser = vt100::Parser::new(size(rows), size(cols), 5000);
     parser.process(bytes);
@@ -918,7 +927,7 @@ fn screen_text_with(bytes: &[u8], rows: u16, cols: u16, lines: usize, unfaint: b
     let mut text: Vec<String> = Vec::new();
     // A proof reads what is on screen now, never history: an empty frame
     // scrolled away proves nothing about the box (MCR-355 review r1, P2)
-    let top = if unfaint { 0 } else {
+    let top = if marked { 0 } else {
         screen.set_scrollback(usize::MAX);
         screen.scrollback()
     };
@@ -926,7 +935,7 @@ fn screen_text_with(bytes: &[u8], rows: u16, cols: u16, lines: usize, unfaint: b
     let mut offset = top;
     loop {
         screen.set_scrollback(offset);
-        let page: Vec<String> = if unfaint { (0..rows.max(1)).map(|r| row_unfaint(screen, r, cols)).collect() } else { screen.rows(0, cols).collect() };
+        let page: Vec<String> = if marked { (0..rows.max(1)).map(|r| row_marked(screen, r, cols)).collect() } else { screen.rows(0, cols).collect() };
         // The last page overlaps the one before it unless the history is a whole number of screens
         let skip = if offset == 0 && top > 0 { height - (top - 1) % height - 1 } else { 0 };
         text.extend(page.into_iter().skip(skip));
@@ -7679,14 +7688,14 @@ impl Harness {
     }
 
     /// The screen an empty input box is proved on (`Adapter::empty_input_box`):
-    /// with faint cells blank for an agent that draws its placeholder faint
-    /// (`Signals::faint_placeholder`, MCR-355), else as `screen`. A test's
-    /// screen is taken as it is: it is written as the blanked text
+    /// with faint cells marked for an agent that draws its placeholder faint
+    /// (`screen_text_marked`, `Signals::faint_placeholder`, MCR-355), else as
+    /// `screen`. A test's screen is taken as it is: it is written marked
     fn box_screen(&self, id: &str, profile: &str) -> Option<String> {
         self.screen_read_as(id, LOOK_LINES, adapter(profile).faint_placeholder()).ok()
     }
 
-    fn screen_read_as(&self, id: &str, lines: usize, unfaint: bool) -> Result<String, String> {
+    fn screen_read_as(&self, id: &str, lines: usize, marked: bool) -> Result<String, String> {
         #[cfg(test)]
         {
             let during = lock(&self.on_screen).take();
@@ -7698,7 +7707,7 @@ impl Harness {
         if let Some(text) = lock(&self.shown).get(id) {
             return Ok(text.clone());
         }
-        self.read_terminal_as(id, lines, unfaint)
+        self.read_terminal_as(id, lines, marked)
     }
 
     /// Positive proof on the screen that the session's terminal shows a new
@@ -7943,13 +7952,13 @@ impl Harness {
         self.read_terminal_as(id, lines, false)
     }
 
-    fn read_terminal_as(&self, id: &str, lines: usize, unfaint: bool) -> Result<String, String> {
+    fn read_terminal_as(&self, id: &str, lines: usize, marked: bool) -> Result<String, String> {
         // The size is the runner's, which the full row copies unchanged: a
         // screen read builds no session list (MCR-333)
         let info = self.runner_sessions()?.into_iter().find(|s| s["id"] == id).ok_or_else(|| format!("No session {id}"))?;
         let bytes = self.snapshot(id)?;
         let (rows, cols, lines) = (info["rows"].as_u64().unwrap_or(32) as u16, info["cols"].as_u64().unwrap_or(120) as u16, lines.clamp(1, 2000));
-        Ok(if unfaint { screen_text_unfaint(&bytes, rows, cols, lines) } else { screen_text(&bytes, rows, cols, lines) })
+        Ok(if marked { screen_text_marked(&bytes, rows, cols, lines) } else { screen_text(&bytes, rows, cols, lines) })
     }
 
     /// Requests from the app and from hooks.
@@ -14486,18 +14495,20 @@ mod tests {
         assert_eq!((lines[0], lines[24], lines[25]), ("line 1", "line 25", "red prompt>"));
         assert_eq!(screen_text(&bytes, 10, 40, 2), "line 25\nred prompt>");
         assert_eq!(screen_text(b"one\r\ntwo", 10, 40, 60), "one\ntwo");
-        // MCR-355: faint cells blank, the rest where it stood; bold, colour and wide characters kept
-        let faint = "\x1b[1m\u{203a}\x1b[22m \x1b[2mAsk Codex\x1b[22m x\r\n\x1b[2mtip\x1b[0m \u{4e2d}\x1b[2m\u{4e2d}\x1b[0m!\r\n\x1b[38;5;6m[Pasted]\x1b[0m\r\n\x1b[2monly faint";
-        assert_eq!(screen_text(faint.as_bytes(), 10, 40, 60), "\u{203a} Ask Codex x\ntip \u{4e2d}\u{4e2d}!\n[Pasted]\nonly faint");
-        assert_eq!(screen_text_unfaint(faint.as_bytes(), 10, 40, 60), "\u{203a}           x\n    \u{4e2d}  !\n[Pasted]");
+        // MCR-355: each faint cell marked, the rest where it stood; bold, colour and wide characters
+        // kept, and the mark itself never comes from a cell that is not faint
+        let faint = "\x1b[1m\u{203a}\x1b[22m \x1b[2mAsk Codex\x1b[22m x\r\n\x1b[2mtip\x1b[0m \u{4e2d}\x1b[2m\u{4e2d}\x1b[0m!\r\n\x1b[38;5;6m[Pasted]\x1b[0m \u{e000}\r\n\x1b[2mfaint";
+        assert_eq!(screen_text(faint.as_bytes(), 10, 40, 60), "\u{203a} Ask Codex x\ntip \u{4e2d}\u{4e2d}!\n[Pasted] \u{e000}\nfaint");
+        let m = |n: usize| FAINT_CELL.to_string().repeat(n);
+        assert_eq!(screen_text_marked(faint.as_bytes(), 10, 40, 60), format!("\u{203a} {} x\n{} \u{4e2d}{}!\n[Pasted] ?\n{}", m(9), m(3), m(1), m(5)));
         // Only the visible screen: never the history above it, and a cleared screen is blank
         // even where an empty frame was scrolled away (review r1, P2)
         let long: String = (1..=25).map(|i| format!("\x1b[2mfaint {i}\x1b[0m kept {i}\r\n")).collect();
-        let all = screen_text_unfaint(long.as_bytes(), 10, 40, 2000);
-        assert_eq!(all.lines().map(str::trim).collect::<Vec<_>>(), (17..=25).map(|i| format!("kept {i}")).collect::<Vec<_>>(), "{all}");
+        let all = screen_text_marked(long.as_bytes(), 10, 40, 2000);
+        assert_eq!(all.lines().map(|l| l.trim_start_matches(FAINT_CELL).trim()).collect::<Vec<_>>(), (17..=25).map(|i| format!("kept {i}")).collect::<Vec<_>>(), "{all}");
         assert_eq!(screen_text(long.as_bytes(), 10, 40, 2000).lines().count(), 25);
         let cleared = format!("{long}\x1b[2J\x1b[H");
-        assert_eq!(screen_text_unfaint(cleared.as_bytes(), 10, 40, 2000), "");
+        assert_eq!(screen_text_marked(cleared.as_bytes(), 10, 40, 2000), "");
         assert!(!wants_bracketed_paste(b"bash-3.2$ "));
         // Enter is a write of its own after the text, never glued to it
         assert_eq!(submit_writes("hi", true), ["\x1b[200~hi\x1b[201~", "\r"]);
@@ -15087,13 +15098,13 @@ mod tests {
             s.post(Message { to: "empty".into(), text: "hello".into(), ..Message::default() });
         });
         let menu = "(text)\n Do you want to proceed?\n \u{276f} 1. Yes\n   2. Yes, and switch to auto mode\n   3. No\n".to_string();
-        for (id, screen) in [("empty", claude_idle_screen()), ("text", claude_idle_screen().replace("\u{276f}\n", "\u{276f} half a line\n")), ("menu", menu), ("fresh", claude_idle_screen()), ("codex", claude_idle_screen()), ("codex_empty", codex_blank_screen("")), ("codex_text", codex_blank_screen(" half a line")), ("shell", claude_idle_screen())] {
+        for (id, screen) in [("empty", claude_idle_screen()), ("text", claude_idle_screen().replace("\u{276f}\n", "\u{276f} half a line\n")), ("menu", menu), ("fresh", claude_idle_screen()), ("codex", claude_idle_screen()), ("codex_empty", codex_marked_screen(&codex_placeholder())), ("codex_text", codex_marked_screen(" half a line")), ("shell", claude_idle_screen())] {
             lock(&harness.shown).insert(id.into(), screen);
         }
         let draft = |id: &str| lock(&harness.store).sessions[id].draft;
         harness.check_drafts();
         // Only an empty box ends its hold: text, a menu, a key just typed, and screens that prove nothing keep theirs.
-        // Codex's box proves itself empty once its faint placeholder is blank (MCR-355)
+        // Codex's box proves itself empty by its faint placeholder alone after the mark (MCR-355)
         assert_eq!(["empty", "text", "menu", "fresh", "codex", "codex_empty", "codex_text", "shell"].map(draft), [false, true, true, true, true, false, true, true]);
         // Read at most once per check time: a line typed in the meantime is not looked for again at once
         assert!(lock(&harness.drafts_checked).contains_key("text") && !lock(&harness.drafts_checked).contains_key("fresh"));
@@ -15116,9 +15127,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Codex's idle screen as `screen_text_unfaint` reads it (codex-cli 0.174,
-    /// recorded on 2026-12-10): its faint placeholder blank, `text` in the box.
-    fn codex_blank_screen(text: &str) -> String {
+    /// The faint placeholder of Codex's empty box as `screen_text_marked`
+    /// reads it: "Ask Codex to do anything", one `FAINT_CELL` a cell.
+    fn codex_placeholder() -> String {
+        format!(" {}", FAINT_CELL.to_string().repeat(24))
+    }
+
+    /// Codex's idle screen as `screen_text_marked` reads it (codex-cli 0.174,
+    /// recorded on 2026-12-10), with `text` after the mark: an empty box is
+    /// `codex_placeholder()`.
+    fn codex_marked_screen(text: &str) -> String {
         let rule = "\u{2500}".repeat(80);
         format!("\u{2022} Done.\n{rule}\n\u{203a}{text}\n{rule}\n  GPT-6.2-Astra high \u{b7} ~/work/repo\n  \u{2190} for agents \u{b7} ? for shortcuts\n")
     }
@@ -15300,11 +15318,11 @@ mod tests {
         assert!(err.contains("a line was just cleared"), "{err}");
         harness.update(stale);
         // A screen that proves nothing for the agent keeps the hold: Claude Code's box under
-        // Codex, and Codex's box with text in it once its faint placeholder is blank (MCR-355)
+        // Codex, and Codex's box with text in it when its faint cells are marked (MCR-355)
         lock(&harness.draft_words).insert("ex".into(), now_ms() - DRAFT_QUIET_MS - 1_000);
         harness.update(|s| s.sessions.get_mut("ex").unwrap().profile = "codex".into());
         unsent(click().unwrap_err());
-        lock(&harness.shown).insert("ex".into(), codex_blank_screen(" half a line"));
+        lock(&harness.shown).insert("ex".into(), codex_marked_screen(" half a line"));
         unsent(click().unwrap_err());
         lock(&harness.shown).insert("ex".into(), claude_idle_screen());
         harness.update(|s| s.sessions.get_mut("ex").unwrap().profile = "claude".into());
@@ -15319,14 +15337,14 @@ mod tests {
         // The placed line is the operator's now: a second click is refused while it stands
         assert!(click().unwrap_err().contains("an earlier click placed there"));
         let _ = std::fs::remove_dir_all(&dir);
-        // Codex the same, on its box proved empty with the faint placeholder blank (MCR-355)
+        // Codex the same, on its box proved empty by its faint placeholder alone (MCR-355)
         let (dir, harness, stamp) = clickable("stale-codex");
         harness.update(|s| {
             stale(s);
             s.sessions.get_mut("ex").unwrap().profile = "codex".into();
         });
         lock(&harness.draft_words).insert("ex".into(), now_ms() - DRAFT_QUIET_MS - 1_000);
-        lock(&harness.shown).insert("ex".into(), codex_blank_screen(""));
+        lock(&harness.shown).insert("ex".into(), codex_marked_screen(&codex_placeholder()));
         assert_eq!(harness.cockpit_act(None, "lead", "word", stamp, cockpit::Act::Place).unwrap(), json!({"placed": "ex"}));
         assert_eq!(typed_so_far(&harness), [("ex".to_string(), "\x1b[200~merge MCR-97\x1b[201~".to_string())]);
         let _ = std::fs::remove_dir_all(&dir);

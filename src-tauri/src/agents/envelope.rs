@@ -77,7 +77,7 @@ pub struct Signals {
     pub empty_box: bool,
     /// Its input box draws a placeholder or a suggestion faint (SGR 2) and
     /// the operator's text never faint: `empty_input_box` is asked of the
-    /// screen with faint cells blank (MCR-355)
+    /// screen with faint cells marked (`screen_text_marked`, MCR-355)
     pub faint_placeholder: bool,
     /// A subagent's permission dialog can stay open while the session's own
     /// next turn runs (MCR-285 review 18040)
