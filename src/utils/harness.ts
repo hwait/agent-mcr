@@ -13,6 +13,8 @@ export interface Profile {
 }
 /** Something the start menus depend on changed (features, roles, the background processes): status is asked again */
 export const HARNESS_PREFERENCES_CHANGED = 'harness-preferences-changed';
+/** A completed install check outside Live (Settings → Agents): Live asks again which agents are installed (MCR-406 review r19, 3) */
+export const AGENTS_CHECKED = 'agents-checked';
 /**
  * The local OpenAI-compatible model server (`local_model.rs`), and the agents (`agents`: today only
  * `opencode`, as the provider `mcr-local`) whose new sessions get it. Keyless: there is no key field,
@@ -193,6 +195,13 @@ export interface AgentProfileChoice {
 }
 
 /** What the tooltip says of a profile that pushes and merges without the operator's prompt (MCR-251, owner's decision 17755) */
+/**
+ * What to do about a harness service of an earlier build (MCR-406 review r19). The app restarts one of its
+ * own once when it opens; Background processes says why it did not (another copy of the app, a failed
+ * restart). No button there restarts the service alone, and the runner's restart would end sessions
+ */
+export const LEGACY_SERVICE_HINT = 'Settings → Harnesses → Background processes says why it was not updated; quitting Agent MCR and opening it again tries once more.';
+
 export const DELIVERS_WITHOUT_ASKING = 'Pushes branches and merges pull requests without asking.';
 
 /** A profile's name in a start menu: its label from roles.yaml, else its id */

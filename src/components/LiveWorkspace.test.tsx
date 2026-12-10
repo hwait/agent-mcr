@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { agents } from '../utils/agents';
 import LiveWorkspace, { EARLIER_RETRY_MS } from './LiveWorkspace';
-import { HARNESS_PREFERENCES_CHANGED, SESSIONS_MOVED, harnessApi, memoryApi, type AgentCheck, type Cockpit, type Hosted } from '../utils/harness';
+import { AGENTS_CHECKED, HARNESS_PREFERENCES_CHANGED, SESSIONS_MOVED, harnessApi, memoryApi, type AgentCheck, type Cockpit, type Hosted } from '../utils/harness';
 import { resetMemoryConnection } from '../memoryConnection';
 import { pickDirectory } from '../utils/tauri';
 import { createPlugin, pluginRegistry, type LiveControllerContext } from '../plugins';
@@ -544,16 +544,20 @@ describe('Live workspace', () => {
       }
     });
     // Review r18: an older service that starts none of them with this build's line says what to do in the dialog
-    it('says to restart an older service that starts none of the agents', async () => {
+    it.each([
+      [['antigravity'], 'Background processes says why it was not updated'],
+      [[], 'No agent is installed: Settings → Agents links each install guide.'],
+    ])('says what to do when an older service starts none of the agents (installed: %j)', async (installed, says) => {
       let controller: LiveControllerContext | undefined;
       pluginRegistry.register(createPlugin({ id: 'mcr-406-legacy-empty', name: 'Dialog', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
       try {
         const status = await harnessApi.status();
         vi.mocked(harnessApi.status).mockResolvedValue({ ...status, agents: agents(), agentProfiles: [], legacyService: true, profiles: [] });
-        vi.mocked(harnessApi.installedAgents).mockResolvedValue(['antigravity']);
+        vi.mocked(harnessApi.installedAgents).mockResolvedValue(installed);
         await act(async () => root.render(<LiveWorkspace active recentDirectories={['/Users/me/new']}/>)); await flush();
         await act(async () => controller!.sidebarState!.openNewAgentInDir('/Users/me/new')); await flush();
-        expect(document.body.textContent).toContain('The running harness service starts none of your agents with this build.');
+        // It points where the reason is, not at a restart button that is not there; nothing installed is said as such (review r19, 1)
+        expect(document.body.textContent).toContain(says);
       } finally {
         pluginRegistry.unregister('mcr-406-legacy-empty');
       }
@@ -592,6 +596,15 @@ describe('Live workspace', () => {
       } finally {
         pluginRegistry.unregister('mcr-406-role');
       }
+    });
+    // Review r19, 3: a check Settings → Agents completed updates this page's menus at once
+    it('offers an agent a check in Settings found, without waiting for the next focus', async () => {
+      await withAgents();
+      vi.mocked(harnessApi.installedAgents).mockResolvedValue(['claude']);
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+      vi.mocked(harnessApi.installedAgents).mockResolvedValue(['claude', 'codex']);
+      await act(async () => { window.dispatchEvent(new Event(AGENTS_CHECKED)); }); await flush();
+      expect((await plus()).map(i => i.text)).toEqual(['Claude Code', 'Codex', 'Terminal']);
     });
     it('offers every agent when the shell could not tell, and the start checks its own', async () => {
       await withAgents();

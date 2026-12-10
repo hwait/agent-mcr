@@ -19,7 +19,7 @@ import { cacheClass, indexedSession, useSessionMetrics } from './SessionMetrics'
 import { EarlierRow, HostedRow, hostedDetail, needsYou, ProgramLine } from './SessionRow';
 import UpdateBar from './UpdateBar';
 import { UpdateRun } from './UpdateRun';
-import { isUpdateInstall, sessionResolver, agentProfileLabel, agentProfileTitle, canRestart, directorySections, ENDED_ROW_GRACE_MS, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, harnessApi, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
+import { isUpdateInstall, sessionResolver, agentProfileLabel, agentProfileTitle, canRestart, directorySections, ENDED_ROW_GRACE_MS, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, AGENTS_CHECKED, harnessApi, LEGACY_SERVICE_HINT, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
 import { useStore } from '../store';
 import { adoptColour, colourSession, ownColour, shownColour, TILE_COLOUR_LABEL, TILE_COLOURS, type TileColour } from '../utils/tileColours';
 import { EMPTY_HISTORY, renamed, step, visit } from '../utils/liveHistory';
@@ -359,6 +359,11 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
       .then(ids => { if (mounted.current) setFoundAgents(held => ids && held && ids.join() === held.join() ? held : ids ?? undefined); })
       .catch(() => { if (mounted.current) setFoundAgents(undefined); });
   }, []);
+  // A check that Settings → Agents completed is this page's too: an agent found there is offered at once (review r19, 3)
+  useEffect(() => {
+    window.addEventListener(AGENTS_CHECKED, lookForAgents);
+    return () => window.removeEventListener(AGENTS_CHECKED, lookForAgents);
+  }, [lookForAgents]);
   // New agent starts on an agent it offers, never on one that is not installed (MCR-406 review r1)
   // Not while it looks: Terminal, offered alone then, would stay chosen once agents are found (review r2)
   useEffect(() => {
@@ -787,7 +792,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     if (res) { const of = agent ?? resumable.find(r => r.id === res)?.agent; return !!of && bare(of); }
     return bare(p);
   };
-  const notOffered = (what: string) => `${agentShort(what)} is not started by the running harness service. Restart it from Settings → Harnesses → Background processes, then start again.`;
+  const notOffered = (what: string) => `${agentShort(what)} is not started by the running harness service, which is from an earlier build. ${LEGACY_SERVICE_HINT}`;
   const start = async (overrideProfile?: string, overrideCwd?: string, overrideResume?: string, from: 'app' | 'plugin' = 'app', check = true, plan?: boolean, resumeAgent?: string, expectAgent?: string) => {
     const p = overrideProfile ?? profile;
     const dir = overrideCwd ?? cwd;
@@ -933,7 +938,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     // Nor before the install check answered: a missing agent would start and end at once (review r12, 3)
     else if (lookingForAgents) { setError('Still looking for installed agents. Try again in a moment.'); return; }
     else if (supervisorMissing) { setError(`${agentLabel(status.supervisorAgent!)} is not installed, so no Supervisor can start. Install it (Settings → Agents), then open the Supervisor again.`); return; }
-    if (status.legacyService && !status.supervisorAgent) { setError('The running harness service starts no Supervisor with this build. Restart it from Settings → Harnesses → Background processes.'); return; }
+    if (status.legacyService && !status.supervisorAgent) { setError(`The running harness service is from an earlier build and starts no Supervisor with this one. ${LEGACY_SERVICE_HINT}`); return; }
     openingSupervisor.current = true;
     setStarting(true); setError('');
     try { const h = await harnessApi.supervisor(120, 32); await refresh(); select(h.id); }
@@ -1256,7 +1261,10 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
           <div className="hs-pills" role="radiogroup" aria-label="Launch profile">
             {lookingForAgents && <p className="hs-modal-hint">Looking for agents…</p>}
             {/* An older service that outlived the update may start none of them with this build's line (review r18) */}
-            {!lookingForAgents && status?.legacyService && !startable.some(p => p.id !== 'shell') && <p className="hs-modal-hint">The running harness service starts none of your agents with this build. Restart it from Settings → Harnesses → Background processes.</p>}
+            {/* Restarting the service cannot help when nothing is installed: then it says so (review r19, 1) */}
+            {!lookingForAgents && status?.legacyService && !startable.some(p => p.id !== 'shell') && <p className="hs-modal-hint">{Array.isArray(foundAgents) && !foundAgents.some(id => id !== 'shell')
+              ? 'No agent is installed: Settings → Agents links each install guide.'
+              : `The running harness service is from an earlier build and starts none of your agents with this one. ${LEGACY_SERVICE_HINT}`}</p>}
             {startable.map(p => (
               <button key={p.id} type="button" role="radio" aria-checked={profile === p.id} className={`hs-pill${profile === p.id ? ' active' : ''}`} onClick={() => setProfile(p.id)}
                 // The line as the start will be: in plan mode while the box below is checked (MCR-318)

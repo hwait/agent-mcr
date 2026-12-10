@@ -11,7 +11,7 @@ import '../styles/sessions.css';
 import { ShellViews, useViews, type WorkbenchView } from '@lambda-house/workbench';
 import { HostedByConversation, JournalRow, useHostedByConversation } from './SessionRow';
 import { agentLabel } from '../utils/agents';
-import { harnessApi, slackApi, type Hosted } from '../utils/harness';
+import { LEGACY_SERVICE_HINT, harnessApi, slackApi, type Hosted } from '../utils/harness';
 import { SESSIONS_VIEWS, useSessionsView } from '../sessionsView';
 import LiveWorkspace from './LiveWorkspace';
 import PanesView from './PanesView';
@@ -122,7 +122,7 @@ export default function SessionWorkspace({ active = true }: { active?: boolean }
       // outlived the update starts only the agents it lists, so a continue never reaches it with another
       const status = await harnessApi.status();
       if (status.legacyService && !status.profiles.some(p => p.id === s.provider)) {
-        throw new Error(`${agentLabel(s.provider)} is not started by the running harness service. Restart it from Settings → Harnesses → Background processes, then continue again.`);
+        throw new Error(`${agentLabel(s.provider)} is not started by the running harness service, which is from an earlier build. ${LEGACY_SERVICE_HINT}`);
       }
       // A check that cannot be asked never stops a continue
       const asked = await Promise.resolve().then(() => harnessApi.agentReady(s.provider, s.cwd)).catch(() => null);

@@ -66,11 +66,32 @@ describe('Settings → Agents (MCR-406)', () => {
   });
 
   // Review r18: the check runs without a terminal, so a PATH set only inside one is missed; the tab says where to set it
+  it('tells Live when its check is done, so a found agent is offered there at once (review r19, 3)', async () => {
+    const heard = vi.fn();
+    window.addEventListener('agents-checked', heard);
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(answer([found('claude')]));
+    await act(async () => root.render(<AgentsSettings/>)); await flush();
+    window.removeEventListener('agents-checked', heard);
+    expect(heard).toHaveBeenCalledTimes(1);
+  });
+
   it('says where to set a PATH the check does not see', async () => {
     vi.mocked(harnessApi.agentCheck).mockResolvedValue(answer([found('claude'), missing('opencode')]));
     await act(async () => root.render(<AgentsSettings/>)); await flush();
     expect(host.textContent).toContain('without a terminal attached');
     expect(host.textContent).toContain('~/.zprofile or ~/.zshenv');
+  });
+
+  // Review r19, 2: the files are the shell's own, and Windows, whose check reads PATH itself, gets no such advice
+  it.each([
+    ['bash', '~/.bash_profile, outside any test for a terminal'],
+    ['cmd', null],
+  ])('gives the PATH advice for the shell the check ran (%s)', async (shell, says) => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue({ ...answer([found('claude'), missing('opencode')]), shell });
+    await act(async () => root.render(<AgentsSettings/>)); await flush();
+    if (says) expect(host.textContent).toContain(says);
+    else expect(host.textContent).not.toContain('without a terminal attached');
+    expect(host.textContent).not.toContain('~/.zprofile');
   });
 
   it('says where an agent off PATH is, and links no installer for it (review r4)', async () => {
