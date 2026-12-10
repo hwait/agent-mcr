@@ -1941,7 +1941,8 @@ describe('a missing agent (MCR-281)', () => {
     await act(async () => byText('Start anyway').click()); await flush();
     expect(harnessApi.spawn).toHaveBeenCalledWith('', '', 120, 32, 'old-1');    // Start asks the install check for the Journal's agent, in its folder, though Live's list does not hold it (review r6, 3)
     vi.mocked(harnessApi.spawn).mockClear();
-    // Check again found it; then it was removed before Start
+    // Check again found it; then it was removed, and the kept answer (5 minutes) ran out before Start: the
+    // backend asks the shell again (review r7, 4). Within those minutes the 127 backstop catches a removal
     await act(async () => useSessionsView.getState().openMissing({ agent: 'claude', cwd: '/work/repo', resume: 'old-2', check: withClaude })); await flush();
     vi.mocked(harnessApi.agentReady).mockClear().mockResolvedValue({ ready: false, check: without });
     await act(async () => byText('Start Claude Code here').click()); await flush();

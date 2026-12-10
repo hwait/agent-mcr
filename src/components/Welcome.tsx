@@ -91,6 +91,8 @@ function OnThisMac({ check, checked }: { check: AgentCheck | null; checked: Agen
   else line = checked.map(({ id, label: name }, i) => {
     const found = check.agents.find(a => a.id === id);
     const sep = i > 0 ? ' · ' : '';
+    // PATH reads the working folder: a miss here says nothing of a project's own (review r7, 3)
+    if ((!found || !(found.path || found.function)) && check.byFolder) return <span key={id} className="hs-welcome-unknown" title="Your PATH looks in the project folder: it is checked when a session starts there">{sep}? {name}: per project</span>;
     if (!found || !(found.path || found.function)) return <span key={id} className="hs-welcome-missing">{sep}✗ {name} not found</span>;
     return <span key={id} className="hs-welcome-found" title={found.path ?? 'a zsh function'}>{sep}✓ {name}{found.version ? ` ${found.version}` : ''}</span>;
   });

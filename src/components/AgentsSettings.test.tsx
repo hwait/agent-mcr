@@ -78,6 +78,14 @@ describe('Settings → Agents (MCR-406)', () => {
     expect([...host.querySelectorAll('span')].find(x => x.textContent?.startsWith('Not on PATH'))!.getAttribute('title')).toBe('Run this once in PowerShell: setx PATH x');
   });
 
+  it('says per project, with no installer, where PATH reads the project folder (review r7, 3)', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue({ ...answer([found('claude'), missing('opencode')]), byFolder: true });
+    await act(async () => root.render(<AgentsSettings/>)); await flush();
+    expect(host.textContent).toContain('Per project');
+    expect(host.textContent).not.toContain('Not installed');
+    expect([...host.querySelectorAll('a')].some(a => a.textContent === 'Install guide')).toBe(false);
+  });
+
   it('says it is checking, and could not check, rather than not installed', async () => {
     let resolve: (c: AgentCheck) => void = () => {};
     vi.mocked(harnessApi.agentCheck).mockReturnValue(new Promise(r => { resolve = r; }));

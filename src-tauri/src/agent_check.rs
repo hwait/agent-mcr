@@ -630,8 +630,12 @@ fn offered_from(check: &Check) -> Option<Vec<&'static str>> {
 
 /// What the kept answer (asked for no folder, younger than `READY_FOR`)
 /// says is installed, with each version it read; never asks the shell
-pub fn kept_versions() -> Option<Vec<(&'static str, Option<String>)>> {
-    kept().map(|check| check.agents.iter().filter(|f| f.here()).map(|f| (f.id, f.version.clone())).collect())
+/// The agents the kept check found, each with its version, and whether its
+/// PATH reads the working folder (`Check::by_folder`): then a miss is unknown
+pub type KeptFound = (Vec<(&'static str, Option<String>)>, bool);
+
+pub fn kept_versions() -> Option<KeptFound> {
+    kept().map(|check| (check.agents.iter().filter(|f| f.here()).map(|f| (f.id, f.version.clone())).collect(), check.by_folder))
 }
 
 fn kept() -> Option<Check> {

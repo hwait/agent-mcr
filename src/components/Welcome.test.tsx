@@ -155,6 +155,9 @@ describe('the card', () => {
     vi.mocked(harnessApi.agentCheck).mockResolvedValue({ ...checked(false, false), byFolder: true });
     vi.mocked(pickDirectory).mockResolvedValue('/Users/me/work/app');
     await show('new');
+    // The consent card says per project, not "not found" (review r7, 3)
+    expect(card()!.querySelector('.hs-welcome-here')!.textContent).toContain('? OpenCode: per project');
+    expect(card()!.querySelector('.hs-welcome-here')!.textContent).not.toContain('not found');
     await show('allowed', false);
     expect(card()!.querySelector('strong')!.textContent).not.toContain('found');
     await act(async () => button('Choose folder…')!.click()); await flush();

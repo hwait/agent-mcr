@@ -62,6 +62,8 @@ export const AgentsSettings: React.FC = () => {
     if (found?.elsewhere) return <span title={check?.profile ? `Add this line to ${check.profile}: ${found.elsewhere.line}` : `Run this once in PowerShell: ${found.elsewhere.line}`}>Not on PATH: {found.elsewhere.path}</span>;
     if (checking) return <span role="status">Checking…</span>;
     if (!done) return <span>Could not check</span>;
+    // PATH reads the working folder: not found here may be found in a project (review r7, 3)
+    if (check?.byFolder) return <span title="Your PATH looks in the project folder: it is checked when a session starts there">Per project</span>;
     return <span>Not installed{a.installDocs && <> · <a href={a.installDocs} onClick={e => { e.preventDefault(); void openExternal(a.installDocs!).catch(() => {}); }}>Install guide</a></>}</span>;
   };
   return (
