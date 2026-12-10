@@ -16,6 +16,8 @@ import { documentWindowPath } from './utils/documentWindow';
 import { useTitleBar } from './utils/windowChrome';
 import { NO_DOCUMENT, documentsPlugin, zoomOf } from './documents';
 import { installBannerHold } from './utils/bannerHold';
+import { FeatureGate } from './components/FeaturesSettings';
+import { FEATURE } from './utils/features';
 
 // ============================================================
 // Agent MCR's window: the Workbench of its plugins (shared UI spec §3.3), the
@@ -36,7 +38,7 @@ registry.register(readerPlugin(reader, {
 }));
 // Its view is a view of Sessions (SessionWorkspace); here its tabs, with the TEOB connection above the memories,
 // and reading agent documents under session access: the grant's off switch (AgentDocumentsAccess.tsx)
-registry.register(withSettingsSection(journalPlugin(journal, { memories: <MemoryConnection /> }), AGENT_DOCUMENTS_TAB, () => <AgentDocumentsAccess />));
+registry.register(withSettingsSection(journalPlugin(journal, { memories: <FeatureGate id={FEATURE.memory}><MemoryConnection /></FeatureGate> }), AGENT_DOCUMENTS_TAB, () => <AgentDocumentsAccess />));
 // Agent documents are watched while a session's Documents pane lists them (a memory window has none)
 registry.register(agentsPlugin(agents, { useWatched: () => useAgentsShown((s) => s.shown > 0) }));
 registry.register(documentsPlugin);

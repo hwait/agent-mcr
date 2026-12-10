@@ -8,6 +8,9 @@ import { journal } from '../journal';
 import { useStore } from '../store';
 import { BackgroundGate } from './Background';
 import { primaryInstall } from './AgentInstall';
+import { ChannelBadge } from './ChannelBadge';
+import { PresetChoice } from './FeaturesSettings';
+import { featuresApi, holdStableUntilAsked, keepEarlierInstall, useFeatures, type Channel } from '../utils/features';
 
 const err = (e: unknown) => e instanceof Error ? e.message : String(e);
 
@@ -49,11 +52,14 @@ export function nextWelcome(progress: Progress, consent: Consent, sessions: bool
  * What the card shows: the background question while it is unanswered
  * (`consent`), the stopped gate after the person's own stop, and step 2
  * (`start`) after the question was answered from the card, until a first
- * session runs. An install that is not new gets the question only.
+ * session runs. An install that is not new gets the question only. Between
+ * the two, a new install that has not chosen which features to offer
+ * (`chosen` false) chooses them (`features`, features.rs).
  */
-export function welcomeStep(consent: Consent, progress: Progress, sessions: boolean | null): 'consent' | 'start' | 'stopped' | null {
+export function welcomeStep(consent: Consent, progress: Progress, sessions: boolean | null, chosen: boolean | null = true): 'consent' | 'features' | 'start' | 'stopped' | null {
   if (consent === 'stopped') return 'stopped';
   if (consent === 'new') return 'consent';
+  if (consent === 'allowed' && progress === 'shown' && chosen === false) return 'features';
   if (consent === 'allowed' && progress === 'shown' && sessions === false) return 'start';
   return null;
 }
@@ -114,7 +120,26 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
     const next = nextWelcome(progress, consent, sessions);
     if (next) setLiveList(prefs => ({ ...prefs, welcome: next }));
   }, [progress, consent, sessions, setLiveList]);
-  const step = welcomeStep(consent, progress, sessions);
+  const features = useFeatures(s => s.status);
+  useEffect(() => { void useFeatures.getState().refresh(); }, []);
+  // Only an install whose card was finished before this window opened can be an earlier one: a card finished
+  // now (a first session started from the list) belongs to a new install
+  const doneAtStart = useRef(progress === 'done');
+  const newInstall = useStore(s => s.liveList.newInstall === true);
+  // Kept with the card's own progress before anything else: a card shown while features are unchosen is a new install's
+  useEffect(() => {
+    if (progress === 'shown' && features && !features.chosen && !newInstall) setLiveList(prefs => ({ ...prefs, newInstall: true }));
+  }, [progress, features, newInstall, setLiveList]);
+  // An install that finished this card before channels existed keeps what it had (written once)
+  useEffect(() => {
+    if (features && doneAtStart.current && !newInstall) void keepEarlierInstall(features, 'done').catch(() => {});
+  }, [features, newInstall]);
+  // A new install holds Stable until the card asks; tried again, also after the card, should the write at Allow have failed
+  useEffect(() => {
+    if (consent === 'allowed' && (progress === 'shown' || newInstall) && features && !features.chosen && !features.pending) void holdStableUntilAsked(features).catch(() => {});
+  }, [consent, progress, newInstall, features]);
+  const step = welcomeStep(consent, progress, sessions, features ? features.chosen : null);
+  const [preset, setPreset] = useState<Channel>('stable');
 
   const [check, setCheck] = useState<AgentCheck | null>(null);
   const mounted = useRef(true);
@@ -130,7 +155,7 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
   }, []);
   // Asked once while the card shows, and again on Check again; never later
   const asked = useRef(false);
-  const showing = step === 'consent' || step === 'start';
+  const showing = step === 'consent' || step === 'features' || step === 'start';
   useEffect(() => {
     if (showing && !asked.current) { asked.current = true; runCheck(); }
   }, [showing, runCheck]);
@@ -149,9 +174,12 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
 
   const allow = () => {
     setAsking(true); setError('');
-    harnessApi.allowBackground().then(ok => {
+    harnessApi.allowBackground().then(async ok => {
       if (!ok || !mounted.current) return;
       setAllowedNow(true);
+      // Kept before the card moves on, so no first session can come before it; a failure is said, and tried again
+      if (progress === 'shown') setLiveList(prefs => ({ ...prefs, newInstall: true }));
+      if (progress === 'shown') await holdStableUntilAsked(useFeatures.getState().status).catch(e => setError(err(e)));
       // macOS asks once per app; a later call gets the stored answer
       if (PLATFORM === 'macos') Promise.resolve().then(() => harnessApi.askNotifications()).catch(() => {});
       onAllowed();
@@ -174,6 +202,24 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
       <div className="hs-welcome-go">
         <Button variant="primary" size="sm" className="hs-gate-go" disabled={asking} onClick={allow}>Allow and continue…</Button>
         <small>You can change this later in Settings → Harnesses → Background processes.</small>
+      </div>
+      {error && <div className="hs-error" role="alert">{error}</div>}
+    </div>;
+  }
+
+  if (step === 'features') {
+    const choose = () => {
+      setAsking(true); setError('');
+      featuresApi.set({ preset }).catch(e => setError(err(e))).finally(() => { if (mounted.current) setAsking(false); });
+    };
+    return <div className="hs-gate hs-welcome" role="region" aria-label="Welcome">
+      {allowedNow && PLATFORM === 'macos' && <p className="hs-welcome-note" role="status">Next, macOS asks whether Agent MCR may send notifications. It sends one when a session needs you or reports that it finished.</p>}
+      <strong>What should Agent MCR offer?</strong>
+      <p>Some of Agent MCR is ready for everyone; some is still being checked. Choose how much you want to see. Every agent you have installed is offered either way.</p>
+      <PresetChoice value={preset} disabled={asking} onChange={setPreset}/>
+      <div className="hs-welcome-go">
+        <Button variant="primary" size="sm" className="hs-gate-go" disabled={asking} onClick={choose}>Continue</Button>
+        <small>You can change this, and each feature, in Settings → Features.</small>
       </div>
       {error && <div className="hs-error" role="alert">{error}</div>}
     </div>;
@@ -240,7 +286,7 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
         <p className="hs-welcome-folder"><b title={folder}>{tildePath(folder, status?.home ?? '')}</b> <Button variant="ghost" size="xs" onClick={() => void pick()}>Change…</Button></p>
         {!check && <p>Looking for Claude Code, Codex and Qwen Code…</p>}
         <div className="hs-welcome-go">
-          {check && startable.map((p, i) => <Button key={p.id} variant={i === 0 ? 'primary' : 'secondary'} size="sm" disabled={starting} onClick={() => onStart(p.id, folder)}>Start {p.label}</Button>)}
+          {check && startable.map((p, i) => <Button key={p.id} variant={i === 0 ? 'primary' : 'secondary'} size="sm" disabled={starting} onClick={() => onStart(p.id, folder)}>Start {p.label}<ChannelBadge channel={status?.agentChannels?.[p.id]}/></Button>)}
           {terminal && <Button variant="secondary" size="sm" disabled={starting} onClick={() => onStart(terminal.id, folder)}>Open a terminal</Button>}
         </div>
         {unfinished && <p>Agent MCR could not check which agents are installed. If the one you start is missing, its terminal says so.</p>}

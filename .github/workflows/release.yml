@@ -429,8 +429,14 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           version=${TAG#v}
+          # This version's section of the changelog leads the notes; a tag without one fails here
+          src/packaging/release/changelog-section.sh "$version" src/CHANGELOG.md > section.md
           cat > notes.md <<EOF
           Agent MCR $version is a preview for Macs with Apple silicon and macOS 26 or later, and for 64-bit Windows 10 (1903 or later) and Windows 11.
+
+          ## What changed in $version
+
+          $(cat section.md)
 
           ## macOS
 
@@ -480,7 +486,7 @@ jobs:
           git clone -q git@github.com:lambda-house/homebrew-tap.git tap
           src/packaging/homebrew/update-tap.sh "$version" "$sha" tap
           cd tap || exit 1
-          git add Casks/agent-mcr.rb
+          git add Casks/agent-mcr.rb Notes/agent-mcr.md
           if git diff --cached --quiet; then
             echo "::notice::Casks/agent-mcr.rb already says $version"
             exit 0

@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button } from '@lambda-house/ui';
 import { SESSIONS_MOVED, harnessApi, type UpdateCheck } from '../utils/harness';
-import { RUNNER_ASKED, UPDATE_FOUND, UPDATE_LAST, UPDATE_LOOK, asksRunner, buildKey, dueForCheck, releaseUrl, startUpdate, updateCommand } from '../utils/update';
+import { LAST_VERSION, RUNNER_ASKED, UPDATE_FOUND, UPDATE_LAST, UPDATE_LOOK, asksRunner, buildKey, dueForCheck, notesFor, releaseUrl, startUpdate, updateCommand, whatsNewSince } from '../utils/update';
 import { runnerLine } from './Background';
-import { openExternal } from '../utils/tauri';
+import { getAppVersion, openExternal } from '../utils/tauri';
+import { between, history } from '../utils/changelog';
+import { useStore } from '../store';
+import { UpdateHistory } from './UpdateHistory';
 
 const err = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -25,6 +28,24 @@ export default function UpdateBar({ home, ready, onStarted }: { home: string | u
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const began = useRef(false);
+  // After an update: what changed since the version that last opened this window (`since`, '' for this version's own)
+  const welcome = useStore(s => s.liveList.welcome);
+  const [updated, setUpdated] = useState<{ running: string; since: string } | null>(null);
+  const [notesOpen, setNotesOpen] = useState(false);
+  const [offerNotesOpen, setOfferNotesOpen] = useState(false);
+  const told = useRef(false);
+  useEffect(() => {
+    if (told.current) return;
+    told.current = true;
+    getAppVersion().then(running => {
+      if (!running) return;
+      const since = whatsNewSince(localStorage.getItem(LAST_VERSION), running, welcome);
+      if (since === null) localStorage.setItem(LAST_VERSION, running);
+      else setUpdated({ running, since });
+    }).catch(() => {});
+  }, [welcome]);
+  const seen = () => { if (updated) localStorage.setItem(LAST_VERSION, updated.running); setUpdated(null); setNotesOpen(false); };
+  const changed = updated ? (updated.since ? between(history, updated.since, updated.running) : history.filter(r => r.version === updated.running)) : [];
 
   const readRunner = useCallback(async () => {
     const bg = await harnessApi.background();
@@ -81,12 +102,20 @@ export default function UpdateBar({ home, ready, onStarted }: { home: string | u
     finally { setBusy(false); }
   };
 
-  if (!offer && !runner && !error) return null;
+  const offerNotes = offer ? notesFor(offer) : [];
+  if (!offer && !runner && !error && !(updated && changed.length)) return null;
   return <div className="hs-update-bars">
+    {updated && changed.length > 0 && <div className="hs-update" role="status" aria-label="Updated">
+      <span>Agent MCR is now {updated.running}. <a href="#" aria-expanded={notesOpen} onClick={e => { e.preventDefault(); setNotesOpen(v => !v); }}>{notesOpen ? 'Hide what changed' : "What's new"}</a></span>
+      <span className="hs-update-go"><Button size="sm" onClick={seen}>Dismiss</Button></span>
+      {notesOpen && <UpdateHistory releases={changed} running={updated.running} label={`What changed in Agent MCR ${updated.running}`}/>}
+    </div>}
     {offer && <div className="hs-update" role="status" aria-label="Update">
       {confirming
         ? <span>Homebrew runs <code>{updateCommand(offer)}</code> in a terminal here; answer it there if it asks. When it has installed the new version, Agent MCR starts again. Sessions keep running.</span>
-        : <span>Agent MCR {offer.latest} is out; this is {offer.running}. <a href={releaseUrl(offer.latest)} onClick={e => { e.preventDefault(); void openExternal(releaseUrl(offer.latest)).catch(() => {}); }}>What's new</a></span>}
+        : <span>Agent MCR {offer.latest} is out; this is {offer.running}. {offerNotes.length
+            ? <a href="#" aria-expanded={offerNotesOpen} onClick={e => { e.preventDefault(); setOfferNotesOpen(v => !v); }}>{offerNotesOpen ? 'Hide what is new' : "What's new"}</a>
+            : <a href={releaseUrl(offer.latest)} onClick={e => { e.preventDefault(); void openExternal(releaseUrl(offer.latest)).catch(() => {}); }}>What's new</a>}</span>}
       <span className="hs-update-go">
         {confirming
           ? <><Button variant="primary" size="sm" disabled={busy} onClick={() => void update()}>{busy ? 'Starting…' : 'Update now'}</Button>
@@ -94,6 +123,7 @@ export default function UpdateBar({ home, ready, onStarted }: { home: string | u
           : <><Button variant="primary" size="sm" onClick={() => setConfirming(true)}>Update…</Button>
               <Button size="sm" onClick={() => setLater(true)}>Later</Button></>}
       </span>
+      {(offerNotesOpen || confirming) && offerNotes.length > 0 && <UpdateHistory releases={offerNotes} label={`What Agent MCR ${offer.latest} brings`}/>}
     </div>}
     {runner && <div className="hs-update" role="status" aria-label="Runner">
       <span>{runner.text}</span>

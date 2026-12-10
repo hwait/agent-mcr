@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import HarnessSettingsSection, { turnWaitDescription } from './HarnessSettingsSection';
 import { harnessApi, type HarnessPreferences, type Hosted } from '../utils/harness';
+import { useFeatures } from '../utils/features';
 
 vi.mock('../utils/harness', async importOriginal => ({
   ...await importOriginal<object>(),
@@ -17,6 +18,8 @@ let root: Root; let host: HTMLDivElement;
 const flush = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); }); };
 const toggle = (id: string) => host.querySelector(`input[aria-label="Enable ${id}"]`) as HTMLInputElement;
 beforeEach(() => {
+  // Every feature on, as with the Experimental preset: the experimental rows are offered (features.rs)
+  useFeatures.setState({ status: { preset: 'alpha', chosen: true, features: [] } });
   vi.resetAllMocks();
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   host = document.createElement('div'); document.body.append(host); root = createRoot(host);
@@ -204,4 +207,17 @@ it('shows background processes and stops all of them from Settings', async () =>
   await act(async () => stop.click()); await flush();
   expect(harnessApi.stopBackground).toHaveBeenCalledWith(false);
   expect(host.querySelector('.hs-background')).toBeNull();
+});
+
+it('keeps an experimental row while its setting is on, though the feature is off', async () => {
+  useFeatures.setState({ status: { preset: 'stable', chosen: true, features: [
+    { id: 'codex-hooks', channel: 'alpha', label: 'Codex hooks', summary: '', on: false, inUse: false, own: null },
+    { id: 'program-status', channel: 'alpha', label: 'Program status queries', summary: '', on: false, inUse: false, own: null },
+    { id: 'outside-agents', channel: 'alpha', label: 'Outside supervisors', summary: '', on: false, inUse: false, own: null },
+  ] } });
+  vi.mocked(harnessApi.status).mockResolvedValue({ runner: { protocol: 1, pid: 7, version: '0.1.0', exe: '/x' }, profiles: prefs.profiles, home: '/Users/me', codexHooks: true, programQuery: false, outsideSupervisors: false });
+  await act(async () => root.render(<HarnessSettingsSection/>)); await flush();
+  expect(host.querySelector('input[aria-label="Use Codex hooks"]')).not.toBeNull();
+  expect(host.querySelector('input[aria-label="Answer program status queries"]')).toBeNull();
+  expect(host.querySelector('input[aria-label="Allow outside agents"]')).toBeNull();
 });

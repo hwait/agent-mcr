@@ -4,6 +4,7 @@ import { canUnlockStore, MEMORY_ADDRESS_EXAMPLE, memoryAddressOk, memoryStateLin
 import { PLATFORM } from '../utils/platform';
 import { connectMemory, disconnectMemory, switchMemory, useMemoryStatus } from '../memoryConnection';
 import '../styles/harness.css';
+import { ChannelBadge } from './ChannelBadge';
 
 /** What the name field says of the name: the memory service cleans it, so it is not repeated here. */
 export const NAME_HINT = 'Registered as “Agent MCR (your name)”. The memory service records it as the author of what your agents write and the holder of the work they claim. It is a label you choose, not a proof of who you are.';
@@ -66,7 +67,7 @@ export default function MemoryConnection() {
   const shownError = error || unlockError;
   return <div className="settings-section">
     <div className="settings-section-head">
-      <h3>Memory for agents <small className="hs-preview">Preview</small></h3>
+      <h3>Memory for agents <ChannelBadge channel="alpha"/></h3>
       <p className="settings-section-description">One shared memory for every agent session Agent MCR starts, kept by a memory service you choose. While this is off, sessions get no memory server and Agent MCR connects to nothing. You sign in once; the sign-in stays in {secretStoreName(PLATFORM)} and Agent MCR gives it to no agent.</p>
     </div>
     {shownError && <p role="alert">{shownError}</p>}

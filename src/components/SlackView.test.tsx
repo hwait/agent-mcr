@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SlackConnectionPanel, SlackPostsPanel, SlackReceivedPanel, SlackWaitingPanel, useSlack } from './SlackView';
 import { harnessApi, slackApi, vaultApi, type Hosted, type SlackStatus } from '../utils/harness';
+import { useFeatures } from '../utils/features';
 
 vi.mock('../utils/harness', async importOriginal => ({
   ...await importOriginal<object>(),
@@ -45,6 +46,8 @@ const renderSlack = () => root.render(<><SlackWaitingPanel/><SlackPostsPanel/><S
 const waiting = () => useSlack.getState().waiting;
 
 beforeEach(() => {
+  // Slack on, as with the Experimental preset (features.rs)
+  useFeatures.setState({ status: { preset: 'alpha', chosen: true, features: [] } });
   vi.resetAllMocks();
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   host = document.createElement('div'); document.body.appendChild(host); root = createRoot(host);
@@ -57,6 +60,17 @@ beforeEach(() => {
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
 
 describe('Slack view', () => {
+  it('keeps each pane and its title while Slack is off, with the off note in place of its body', async () => {
+    useFeatures.setState({ status: { preset: 'stable', chosen: true, features: [{ id: 'slack', channel: 'alpha', label: 'Slack', summary: '', on: false, inUse: false, own: null }] } });
+    await act(async () => renderSlack()); await flush();
+    expect(host.querySelectorAll('section.hs-slack').length).toBe(4);
+    expect(host.querySelectorAll('.hs-feature-off').length).toBe(4);
+    expect(host.querySelector('.hs-slack-waiting textarea')).toBeNull();
+    expect(host.querySelector('form[aria-label="Connect Slack"]')).toBeNull();
+    // A pane that shows the off note asks nothing
+    expect(slackApi.status).not.toHaveBeenCalled();
+  });
+
   it('shows the post that waits with its exact text and approves it unchanged', async () => {
     await act(async () => renderSlack()); await flush();
     expect(waiting()).toBe(1);

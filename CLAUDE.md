@@ -70,3 +70,4 @@ scripts/release-version.sh 0.2.0  # set the version in all five files before a r
 - `utils/commands.ts`: `buildMenu` is the one list of commands; a new command or shortcut goes there. A command's `run` is safe when `enabled` is false (shortcuts don't check it).
 - `packages/`: a squashed `git subtree` of `lambda-house/mdviewer-mj`: change it there first (`packages/README.md`). Shared code imports nothing from the app; harness features stay in `src/`; app CSS never targets `ui-*` classes.
 - Zustand actions that can fail return `{ success, error? }`; colours and sizes are `@lambda-house/tokens` variables.
+- A feature not yet stable: a flag in `features.rs`, a row in `docs/FEATURES.md`.

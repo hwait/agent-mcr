@@ -15,6 +15,9 @@ import { SESSIONS_VIEWS, useSessionsView } from '../sessionsView';
 import LiveWorkspace from './LiveWorkspace';
 import PanesView from './PanesView';
 import { setSlackWaiting, useSlack } from './SlackView';
+import { ChannelBadge } from './ChannelBadge';
+import { FeatureGate } from './FeaturesSettings';
+import { FEATURE } from '../utils/features';
 
 /** How often the snapshot of the index is read while Live is shown: it names earlier sessions there, nothing more (MCR-139) */
 export const LIVE_SNAPSHOT_MS = 60_000;
@@ -60,7 +63,7 @@ function JournalViewBody() {
 /** Slack posts that wait for the person's approval, on the Integrations tab from every view (Slack is its only integration for now). */
 function IntegrationsLabel() {
   const slackWaiting = useSlack(s => s.waiting);
-  return <>Integrations <small className="hs-preview">Preview</small>{slackWaiting > 0 && <span className="hs-slack-badge" aria-label={`${slackWaiting} Slack posts waiting for your approval`}>{slackWaiting}</span>}</>;
+  return <>Integrations <ChannelBadge channel="alpha"/>{slackWaiting > 0 && <span className="hs-slack-badge" aria-label={`${slackWaiting} Slack posts waiting for your approval`}>{slackWaiting}</span>}</>;
 }
 
 /**
@@ -75,7 +78,7 @@ export const sessionViews: WorkbenchView[] = [
   { surface: 'sessions', id: 'history', order: SESSIONS_VIEWS.history, label: 'Past', icon: <History size={13}/>, title: 'Past sessions: find one by text, folder, agent or time', keepMounted: 'always',
     render: () => <JournalViewBody/> },
   { surface: 'sessions', id: 'slack', order: SESSIONS_VIEWS.slack, label: <IntegrationsLabel/>, icon: <Plug size={13}/>, title: 'Integrations. Slack: what is listened to, what sessions may post, and posts that wait for your approval',
-    render: () => <PanesView view="slack"/> },
+    render: () => <FeatureGate id={FEATURE.slack}><PanesView view="slack"/></FeatureGate> },
 ];
 
 /**

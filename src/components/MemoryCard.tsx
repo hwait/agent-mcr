@@ -3,6 +3,7 @@ import { useStore } from '../store';
 import { connectMemory, disconnectMemory, useMemoryStatus } from '../memoryConnection';
 import { ADDRESS_BAD, ADDRESS_HINT, NAME_HINT, useAddressField, useNameField } from './MemoryConnection';
 import { MEMORY_ADDRESS_EXAMPLE, type MemoryStatus } from '../utils/harness';
+import { ChannelBadge } from './ChannelBadge';
 
 /**
  * Whether the card speaks: to a person who signed in before and whose sign-in
@@ -33,7 +34,7 @@ export function MemoryCard() {
   const connecting = status.state === 'connecting';
   const signedOut = status.state === 'signed_out';
   return <div className="hs-gate hs-memory-card" role="region" aria-label="Memory">
-    <strong>{signedOut ? 'Sign in to memory again' : 'Connect memory'} <small className="hs-preview">Preview</small></strong>
+    <strong>{signedOut ? 'Sign in to memory again' : 'Connect memory'} <ChannelBadge channel="alpha"/></strong>
     <p>{signedOut
       ? 'The sign-in to the memory your agents share is no longer valid. Until you sign in again, sessions are told that memory is not available.'
       : 'Your agent sessions can share one memory kept by a memory service: what they learn, decide and claim. Enter the address it gave you and sign in in your browser.'}</p>

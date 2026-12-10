@@ -11,6 +11,8 @@ import { sharedPoll } from '../utils/sharedPoll';
 import { useSessionsView } from '../sessionsView';
 import { PANEL_MIN } from './BoardView';
 import '../styles/harness.css';
+import { FEATURE, useFeature } from '../utils/features';
+import { FeatureGate } from './FeaturesSettings';
 
 // The Slack connector as four panes of Sessions' layouts: posts that wait for
 // the person, the posts sessions asked for, what was received, and the
@@ -72,9 +74,11 @@ export const setSlackWaiting = (waiting: number) => useSlack.setState({ waiting 
 const useSlackPoll = sharedPoll(refreshSlack, 3000);
 
 /** The Slack state while this pane is on screen. */
-function useSlackFeed(): SlackFeed {
+function useSlackFeed(on: boolean): SlackFeed {
   const pane = usePane();
-  const shown = useSurfaceShown() && (pane?.visible ?? true);
+  // A pane that shows the off note asks nothing
+  const surface = useSurfaceShown();
+  const shown = on && surface && (pane?.visible ?? true);
   useEffect(() => { if (!isTauri()) useSlack.setState({ error: 'Open the desktop app to use Slack.' }); }, []);
   useSlackPoll(shown && isTauri());
   return useSlack();
@@ -82,7 +86,12 @@ function useSlackFeed(): SlackFeed {
 
 /** A Slack pane: its line under the title, the error, and what it shows once the state is read. */
 function SlackPane({ label, title, about, children }: { label: string; title: string; about: React.ReactNode; children: (status: SlackStatus) => React.ReactNode }) {
-  const { status, error } = useSlackFeed();
+  // Wherever a pane picker or a kept layout puts it: the pane's frame and controls stay, its body only while Slack is on (features.rs)
+  const slackOn = useFeature(FEATURE.slack);
+  const { status, error } = useSlackFeed(slackOn);
+  if (!slackOn) return <Pane as="section" className="hs-board hs-slack" aria-label={label} title={title}>
+    <div className="hs-panel-body"><FeatureGate id={FEATURE.slack}>{null}</FeatureGate></div>
+  </Pane>;
   return <Pane as="section" className="hs-board hs-slack" aria-label={label} title={title}>
     <div className="hs-panel-body">
       <header className="hs-board-head"><small>{about}</small></header>

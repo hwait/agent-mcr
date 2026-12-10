@@ -47,7 +47,7 @@ mod harness_preferences;
 mod local_model;
 mod profiles;
 mod roles;
-mod previews;
+mod features;
 mod harness_commands;
 mod app_counters;
 mod session_analysis;
@@ -1377,6 +1377,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             harness_commands::harness_status,
+            harness_commands::features_status,
+            harness_commands::features_set,
             harness_commands::harness_preferences,
             harness_commands::harness_local_model_server,
             harness_commands::roles_read,

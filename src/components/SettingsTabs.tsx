@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { Info, Server, Terminal, Users } from 'lucide-react';
+import { FlaskConical, Info, Server, Terminal, Users } from 'lucide-react';
 import { Button, SettingRow } from '@lambda-house/ui';
 import { SettingsSection, pluginsTab, type SettingsTab } from '@lambda-house/workbench';
 import { getAppVersion } from '../utils/tauri';
 import { harnessApi, type UpdateCheck } from '../utils/harness';
-import { UPDATE_FOUND, UPDATE_LAST, UPDATE_LOOK, releaseUrl, startUpdate, updateCommand } from '../utils/update';
+import { UPDATE_FOUND, UPDATE_LAST, UPDATE_LOOK, notesFor, releaseUrl, startUpdate, updateCommand } from '../utils/update';
+import { history } from '../utils/changelog';
+import { UpdateHistory } from './UpdateHistory';
 import { openExternal } from '../utils/tauri';
 import { useStore } from '../store';
 import { useSessionsView } from '../sessionsView';
@@ -12,6 +14,8 @@ import { pluginRegistry } from '../plugins';
 import HarnessSettingsSection from './HarnessSettingsSection';
 import LocalModelServerSettings from './LocalModelServer';
 import RolesSettings from './RolesSettings';
+import FeaturesSettings, { FeatureGate } from './FeaturesSettings';
+import { FEATURE } from '../utils/features';
 
 // Agent MCR's own tabs in the workbench's Settings dialog: about, the
 // harnesses, the roles, the local model server, the plugins to switch. The reader, the journal, the workbench
@@ -24,6 +28,7 @@ const About: React.FC = () => {
   const [said, setSaid] = useState('');
   const [offer, setOffer] = useState<UpdateCheck | null>(null);
   const [starting, setStarting] = useState(false);
+  const [historyShown, setHistoryShown] = useState(false);
   // Started here: the terminal is shown in Live, where the window starts again when Homebrew is done
   const update = () => {
     if (offer?.via !== 'brew') return;
@@ -54,13 +59,19 @@ const About: React.FC = () => {
         <SettingRow
           label="Look for updates"
           description={<>Once a day Agent MCR asks Homebrew whether a newer version is out, and offers it at the top of the Live list. Homebrew makes the request; the app sends nothing itself. Updating runs <code>brew upgrade --cask agent-mcr</code> on your click, and only for a copy Homebrew installed.{said ? <><br/>{said}</> : null}
-            {offer?.via === 'brew' && <><br/><strong>Agent MCR {offer.latest} is out</strong>; this is {offer.running}. <a href={releaseUrl(offer.latest)} onClick={e => { e.preventDefault(); void openExternal(releaseUrl(offer.latest)).catch(() => {}); }}>What's new</a><br/>Update now runs <code>{updateCommand(offer)}</code> in a terminal in Live; answer it there if it asks. When the new version is installed, Agent MCR starts again. Sessions keep running.</>}</>}
+            {offer?.via === 'brew' && <><br/><strong>Agent MCR {offer.latest} is out</strong>; this is {offer.running}. {notesFor(offer).length ? null : <a href={releaseUrl(offer.latest)} onClick={e => { e.preventDefault(); void openExternal(releaseUrl(offer.latest)).catch(() => {}); }}>What's new</a>}<br/>{notesFor(offer).length > 0 && <UpdateHistory releases={notesFor(offer)} label={`What Agent MCR ${offer.latest} brings`}/>}Update now runs <code>{updateCommand(offer)}</code> in a terminal in Live; answer it there if it asks. When the new version is installed, Agent MCR starts again. Sessions keep running.</>}</>}
           control={<span style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
             {offer?.via === 'brew' && <Button variant="primary" size="sm" disabled={starting} onClick={update}>{starting ? 'Starting…' : 'Update now'}</Button>}
             <Button size="sm" disabled={checking} onClick={check}>{checking ? 'Checking…' : 'Check now'}</Button>
             <input type="checkbox" aria-label="Look for updates" checked={look} onChange={e => { setLook(e.target.checked); localStorage.setItem(UPDATE_LOOK, e.target.checked ? 'on' : 'off'); }}/>
           </span>}
         />
+        <SettingRow
+          label="Update history"
+          description="What changed in each version of Agent MCR, newest first, as this version knows it."
+          control={<Button size="sm" aria-expanded={historyShown} onClick={() => setHistoryShown(v => !v)}>{historyShown ? 'Hide' : 'Show'}</Button>}
+        />
+        {historyShown && <UpdateHistory releases={history} running={version}/>}
       </div>
     </SettingsSection>
   );
@@ -70,8 +81,9 @@ export function appSettingsTabs(): SettingsTab[] {
   return [
     { id: 'about', label: 'About', icon: <Info size={15} />, group: 'Application', order: 90, render: () => <About /> },
     { id: 'harnesses', label: 'Harnesses', icon: <Terminal size={15} />, group: 'Workspace & Agent', order: 70, render: () => <HarnessSettingsSection /> },
-    { id: 'roles', label: 'Roles', icon: <Users size={15} />, group: 'Workspace & Agent', order: 71, render: () => <RolesSettings /> },
-    { id: 'local-model', label: 'Local model server', icon: <Server size={15} />, group: 'Workspace & Agent', order: 72, render: () => <LocalModelServerSettings /> },
+    { id: 'roles', label: 'Roles', icon: <Users size={15} />, group: 'Workspace & Agent', order: 71, render: () => <FeatureGate id={FEATURE.supervision}><RolesSettings /></FeatureGate> },
+    { id: 'local-model', label: 'Local model server', icon: <Server size={15} />, group: 'Workspace & Agent', order: 72, render: () => <FeatureGate id={FEATURE.localModel}><LocalModelServerSettings /></FeatureGate> },
+    { id: 'features', label: 'Features', icon: <FlaskConical size={15} />, group: 'Application', order: 80, render: () => <FeaturesSettings /> },
     pluginsTab(pluginRegistry.workbench, <>Plugins are auto-discovered from <code>src/plugins/*/index.ts(x)</code>.</>),
   ];
 }
