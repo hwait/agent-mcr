@@ -516,6 +516,20 @@ describe('Live workspace', () => {
       await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
       expect(await plus()).toEqual([{ text: 'Terminal', disabled: false }, { text: 'Looking for agents…', disabled: true }]);
     });
+    it('New agent starts on an agent before Pi, a terminal app (review r27, 2)', async () => {
+      let controller: LiveControllerContext | undefined;
+      pluginRegistry.register(createPlugin({ id: 'mcr-406-dialog-pi', name: 'Dialog', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
+      try {
+        await withAgents();
+        vi.mocked(harnessApi.installedAgents).mockResolvedValue(['pi', 'opencode']);
+        await act(async () => root.render(<LiveWorkspace active recentDirectories={['/Users/me/new']}/>)); await flush();
+        await act(async () => controller!.sidebarState!.openNewAgentInDir('/Users/me/new')); await flush();
+        const start = [...document.querySelectorAll('button')].find(b => b.textContent?.trim().startsWith('Start ')) as HTMLButtonElement;
+        expect(start.textContent?.trim()).toBe('Start OpenCode');
+      } finally {
+        pluginRegistry.unregister('mcr-406-dialog-pi');
+      }
+    });
     it('New agent starts on an installed agent and offers no conversation of a missing one (review r1)', async () => {
       let controller: LiveControllerContext | undefined;
       pluginRegistry.register(createPlugin({ id: 'mcr-406-dialog', name: 'Dialog', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));

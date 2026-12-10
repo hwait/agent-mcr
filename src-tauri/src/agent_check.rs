@@ -509,7 +509,8 @@ pub fn windows_check_in(path: &str, pathext: &str, folder: Option<&Path>, places
 /// `%APPDATA%\npm` and its standalone installer's
 /// `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe`; Qwen Code's
 /// npm shim in `%APPDATA%\npm`; Antigravity's installers
-/// `%LOCALAPPDATA%\agy\bin\agy.exe`
+/// `%LOCALAPPDATA%\agy\bin\agy.exe`; OpenCode's and Pi's npm shims in
+/// `%APPDATA%\npm` (MCR-406 review r27)
 #[cfg(any(windows, test))]
 pub fn windows_places(agent: &str, profile: Option<&Path>, appdata: Option<&Path>, local: Option<&Path>) -> Vec<PathBuf> {
     let mut places = Vec::new();
@@ -520,6 +521,8 @@ pub fn windows_places(agent: &str, profile: Option<&Path>, appdata: Option<&Path
             places.extend(local.map(|p| p.join("Programs").join("OpenAI").join("Codex").join("bin").join("codex.exe")));
         }
         "qwen" => places.extend(appdata.map(|p| p.join("npm").join("qwen.cmd"))),
+        "opencode" => places.extend(appdata.map(|p| p.join("npm").join("opencode.cmd"))),
+        "pi" => places.extend(appdata.map(|p| p.join("npm").join("pi.cmd"))),
         "antigravity" => places.extend(local.map(|p| p.join("agy").join("bin").join("agy.exe"))),
         _ => {}
     }
@@ -837,6 +840,9 @@ mod tests {
         let none = windows_check("", "", |_| Vec::new(), |_: &Path| false);
         assert_eq!(none.installs.iter().find(|o| o.install.id == "codex-npm-windows").map(|o| o.ready), Some(false));
         assert_eq!(windows_places("codex", None, Some(Path::new("C:\\A")), Some(Path::new("C:\\L"))), [Path::new("C:\\A").join("npm").join("codex.cmd"), Path::new("C:\\L").join("Programs").join("OpenAI").join("Codex").join("bin").join("codex.exe")]);
+        // Review r27: OpenCode's and Pi's npm shims are looked for off PATH too
+        assert_eq!(windows_places("opencode", None, Some(Path::new("C:\\A")), None), [Path::new("C:\\A").join("npm").join("opencode.cmd")]);
+        assert_eq!(windows_places("pi", None, Some(Path::new("C:\\A")), None), [Path::new("C:\\A").join("npm").join("pi.cmd")]);
         // MCR-320: Antigravity is looked up as `agy`, on PATH and in its installer's folder
         let agy = Path::new("C:\\L").join("agy").join("bin").join("agy.exe");
         assert_eq!(windows_places("antigravity", None, Some(Path::new("C:\\A")), Some(Path::new("C:\\L"))), std::slice::from_ref(&agy));

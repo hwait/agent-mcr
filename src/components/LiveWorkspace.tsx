@@ -370,7 +370,9 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   // New agent starts on an agent it offers, never on one that is not installed (MCR-406 review r1)
   // Not while it looks: Terminal, offered alone then, would stay chosen once agents are found (review r2)
   useEffect(() => {
-    if (!lookingForAgents && startable.length && !startable.some(p => p.id === profile)) setProfile((startable.find(p => p.id !== 'shell') ?? startable[0]).id);
+    // An agent first, then a terminal app (Pi), then the shell: Pi is no agent (review r27, 2)
+    const kind = (id: string) => knownAgents().find(a => a.id === id)?.kind;
+    if (!lookingForAgents && startable.length && !startable.some(p => p.id === profile)) setProfile((startable.find(p => kind(p.id) === 'agent') ?? startable.find(p => p.id !== 'shell') ?? startable[0]).id);
   }, [startable, profile, lookingForAgents]);
   const resumable = useMemo(() => pastSessions.filter(r => status?.profiles.some(p => p.id === r.agent)), [pastSessions, status]);
   const [resume, setResume] = useState('');
