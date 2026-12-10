@@ -422,11 +422,24 @@ pub async fn roles_render(file: crate::roles::RolesFile) -> Result<Value, String
 pub async fn roles_save(app: tauri::AppHandle, text: String) -> Result<(), String> {
     blocking(move || {
         let dir = config_dir()?;
-        if let (now, Some(next)) = crate::roles::supervisor_agents(&dir, &text) {
-            if now.as_deref() != Some(next.as_str()) {
-                let label = crate::agents::profiles().into_iter().find(|p| p.id == next).map(|p| p.label).unwrap_or(next.as_str());
+        if let (now, Some(asked)) = crate::roles::supervisor_agents(&dir, &text) {
+            // The question is about the agent that really starts: one that may not hold the seat is refused, and
+            // the compiled Claude Supervisor stands in (review r30, 1)
+            let label = |id: &str| crate::agents::profiles().into_iter().find(|p| p.id == id).map(|p| p.label.to_string()).unwrap_or_else(|| id.to_string());
+            let next = crate::roles::seat_agent(&asked);
+            if next != asked {
                 let message = format!(
-                    "Use {label} for the next Supervisor session?\n\nThe Supervisor session can create, inspect, and manage agent sessions in Agent MCR. Only choose an agent you trust with those tools."
+                    "{} cannot be the Supervisor. The supervisor role will be refused, and the built-in {} Supervisor starts instead.\n\nSave anyway?",
+                    label(&asked), label(next)
+                );
+                if !confirmed(&app, "The Supervisor cannot use this agent", message, "Save anyway", false) {
+                    return Err(format!("Not saved: {} cannot be the Supervisor", label(&asked)));
+                }
+            }
+            if now.as_deref().map(crate::roles::seat_agent) != Some(next) {
+                let message = format!(
+                    "Use {} for the next Supervisor session?\n\nThe Supervisor session can create, inspect, and manage agent sessions in Agent MCR. Only choose an agent you trust with those tools.",
+                    label(next)
                 );
                 if !confirmed(&app, "Change the Supervisor's agent?", message, "Change Supervisor", true) {
                     return Err(format!("Not saved: the Supervisor stays on {}", now.as_deref().unwrap_or("its agent")));

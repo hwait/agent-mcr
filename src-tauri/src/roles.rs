@@ -412,6 +412,15 @@ pub fn supervisor_agents(config_dir: &Path, next: &str) -> (Option<String>, Opti
     (now, parse(next).ok().as_ref().and_then(agent))
 }
 
+/// The agent a Supervisor role on `agent` really starts: its own when that
+/// agent may hold the seat (`can_supervise`, the rule `profiles::check`
+/// applies), else the compiled Claude Supervisor that stands in for a
+/// refused role (MCR-406 review r30)
+pub fn seat_agent(agent: &str) -> &str {
+    use crate::agents::envelope::Facts;
+    if crate::agents::adapter(agent).can_supervise() { agent } else { "claude" }
+}
+
 /// The role an old built-in id became, if the file has it
 pub fn renamed(old_id: &str) -> Option<&'static str> {
     OLD_IDS.iter().find(|(id, _)| *id == old_id).map(|(_, name)| *name)
@@ -459,6 +468,15 @@ pub fn view(file: &RolesFile) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
+    /// Review r30: the save asks about the agent that really starts; one that may not hold the seat gives way to Claude
+    #[test]
+    fn a_supervisor_role_starts_its_agent_only_where_it_may_hold_the_seat() {
+        assert_eq!(seat_agent("claude"), "claude");
+        for refused in ["codex", "qwen", "antigravity", "opencode", "pi", "shell", "unknown"] {
+            assert_eq!(seat_agent(refused), "claude", "{refused}");
+        }
+    }
+
     use super::*;
 
     #[test]

@@ -195,7 +195,8 @@ pub fn offers(system: System, found: impl Fn(Needs) -> bool) -> Vec<Offer> {
 
 /// The known places an agent's installers put it (sources in `agent_install`):
 /// Claude Code's native installer `~/.local/bin`, Homebrew's `bin` folders,
-/// and Codex's and Antigravity's standalone installers `~/.local/bin`. The
+/// Codex's and Antigravity's standalone installers `~/.local/bin`, and
+/// OpenCode's install script `~/.opencode/bin` (MCR-406 review r31). The
 /// file there is the agent's program (`program`). Unix only, like the
 /// two below: they build a POSIX shell profile line, which Windows never
 /// shows (its line is PowerShell's, from `windows_check_in`), and their
@@ -205,6 +206,9 @@ pub fn known_places(agent: &str, home: Option<&Path>) -> Vec<PathBuf> {
     let mut places: Vec<PathBuf> = Vec::new();
     if let Some(home) = home.filter(|h| h.is_absolute()) {
         places.push(home.join(".local/bin"));
+        if agent == "opencode" {
+            places.push(home.join(".opencode/bin"));
+        }
     }
     places.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
     places.into_iter().map(|dir| dir.join(program(agent))).collect()
@@ -941,6 +945,9 @@ mod tests {
         assert_eq!(known_places("codex", None), [PathBuf::from("/opt/homebrew/bin/codex"), PathBuf::from("/usr/local/bin/codex")]);
         // MCR-320: Antigravity's file in those folders is `agy`
         assert_eq!(known_places("antigravity", Some(home)), [home.join(".local/bin/agy"), PathBuf::from("/opt/homebrew/bin/agy"), PathBuf::from("/usr/local/bin/agy")]);
+        // Review r31: OpenCode's install script puts it in ~/.opencode/bin
+        assert!(known_places("opencode", Some(home)).contains(&home.join(".opencode/bin/opencode")));
+        assert!(!known_places("claude", Some(home)).iter().any(|p| p.starts_with(home.join(".opencode"))));
     }
 
     #[cfg(unix)]
