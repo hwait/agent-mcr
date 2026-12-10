@@ -13,7 +13,7 @@ export interface Profile {
 }
 /** Something the start menus depend on changed (features, roles, the background processes): status is asked again */
 export const HARNESS_PREFERENCES_CHANGED = 'harness-preferences-changed';
-/** A completed install check outside Live (Settings → Agents): Live asks again which agents are installed (MCR-406 review r19, 3) */
+/** A completed install check in Settings → Agents, its answer as `detail`: Live asks again which agents are installed (MCR-406 review r19, 3), and the welcome card takes it (review r20, 2) */
 export const AGENTS_CHECKED = 'agents-checked';
 /**
  * The local OpenAI-compatible model server (`local_model.rs`), and the agents (`agents`: today only

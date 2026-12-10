@@ -76,22 +76,24 @@ describe('Settings → Agents (MCR-406)', () => {
   });
 
   it('says where to set a PATH the check does not see', async () => {
-    vi.mocked(harnessApi.agentCheck).mockResolvedValue(answer([found('claude'), missing('opencode')]));
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue({ ...answer([found('claude'), missing('opencode')]), profile: '~/.zshrc' });
     await act(async () => root.render(<AgentsSettings/>)); await flush();
     expect(host.textContent).toContain('without a terminal attached');
     expect(host.textContent).toContain('~/.zprofile or ~/.zshenv');
   });
 
   // Review r19, 2: the files are the shell's own, and Windows, whose check reads PATH itself, gets no such advice
+  // ... by the shell the line ran, not the account's: a fish account's line runs zsh (review r20, 1)
   it.each([
-    ['bash', '~/.bash_profile, outside any test for a terminal'],
-    ['cmd', null],
-  ])('gives the PATH advice for the shell the check ran (%s)', async (shell, says) => {
-    vi.mocked(harnessApi.agentCheck).mockResolvedValue({ ...answer([found('claude'), missing('opencode')]), shell });
+    ['bash', '~/.bash_profile', '~/.bash_profile, outside any test for a terminal'],
+    ['fish', '~/.zshrc', '~/.zprofile or ~/.zshenv'],
+    ['cmd', undefined, null],
+  ])('gives the PATH advice for the shell the check ran (account %s)', async (shell, profile, says) => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue({ ...answer([found('claude'), missing('opencode')]), shell, profile });
     await act(async () => root.render(<AgentsSettings/>)); await flush();
     if (says) expect(host.textContent).toContain(says);
     else expect(host.textContent).not.toContain('without a terminal attached');
-    expect(host.textContent).not.toContain('~/.zprofile');
+    expect(host.textContent).not.toContain('config.fish');
   });
 
   it('says where an agent off PATH is, and links no installer for it (review r4)', async () => {

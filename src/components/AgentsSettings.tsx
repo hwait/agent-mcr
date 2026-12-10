@@ -35,16 +35,16 @@ export function agentFacts(a: AgentInfo): string {
 }
 
 /**
- * Where a PATH goes that the check (a login shell without a terminal) reads, by the shell it ran
- * (review r19, 2). None on Windows: cmd.exe reads no profile, and the check reads PATH itself
+ * Where a PATH goes that the check (a login shell without a terminal) reads, by the shell its line ran
+ * (review r19, 2), which `profile` names: a fish or other account runs zsh or sh there, as sessions do
+ * (review r20, 1). None on Windows: cmd.exe reads no profile, and the check reads PATH itself
  */
-function pathWhere(shell: string): string | null {
-  switch (shell) {
-    case 'cmd': return null;
-    case 'zsh': return '~/.zprofile or ~/.zshenv';
-    case 'bash': return '~/.bash_profile, outside any test for a terminal';
-    case 'fish': return '~/.config/fish/config.fish, outside `status is-interactive`';
-    default: return 'your shell\'s login profile, outside any test for a terminal';
+function pathWhere(profile: string | undefined): { shell: string; where: string } | null {
+  switch (profile) {
+    case '~/.zshrc': return { shell: 'zsh', where: '~/.zprofile or ~/.zshenv' };
+    case '~/.bash_profile': return { shell: 'bash', where: '~/.bash_profile, outside any test for a terminal' };
+    case '~/.profile': return { shell: 'sh', where: '~/.profile, outside any test for a terminal' };
+    default: return null;
   }
 }
 
@@ -61,7 +61,7 @@ export const AgentsSettings: React.FC = () => {
   useEffect(() => {
     mounted.current = true;
     Promise.resolve().then(() => harnessApi.agentCheck())
-      .then(c => { if (mounted.current) setCheck(c ?? null); if (c?.checked === 'done') window.dispatchEvent(new Event(AGENTS_CHECKED)); })
+      .then(c => { if (mounted.current) setCheck(c ?? null); if (c?.checked === 'done') window.dispatchEvent(new CustomEvent(AGENTS_CHECKED, { detail: c })); })
       .catch(() => {})
       .finally(() => { if (mounted.current) setChecking(false); });
     return () => { mounted.current = false; };
@@ -96,9 +96,9 @@ export const AgentsSettings: React.FC = () => {
       </div>}
       {/* The check asks your login shell as a session's line does, but with no terminal attached: PATH set only for
           a terminal (`[[ -t 0 ]]`) is not seen, and the agent is hidden from the menus (review r18) */}
-      {done && check && pathWhere(check.shell) && agents.some(a => a.program && !check.agents.some(f => f.id === a.id && (f.path || f.function || f.elsewhere))) && <p className="settings-section-description">
-        Installed, but shown as not installed? Agent MCR looks for agents with your login shell ({check.shell}), without a terminal attached. A PATH that your shell profile sets only inside a terminal is not seen: set it in {pathWhere(check.shell)} instead, then open this tab again.
-      </p>}
+      {done && check && (where => where && agents.some(a => a.program && !check.agents.some(f => f.id === a.id && (f.path || f.function || f.elsewhere))) && <p className="settings-section-description">
+        Installed, but shown as not installed? Agent MCR looks for agents with a login shell ({where.shell}, as sessions start), without a terminal attached. A PATH that a profile sets only inside a terminal is not seen: set it in {where.where} instead, then open this tab again.
+      </p>)(pathWhere(check.profile))}
     </SettingsSection>
   );
 };

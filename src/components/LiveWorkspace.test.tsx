@@ -546,7 +546,7 @@ describe('Live workspace', () => {
     // Review r18: an older service that starts none of them with this build's line says what to do in the dialog
     it.each([
       [['antigravity'], 'Background processes says why it was not updated'],
-      [[], 'No agent is installed: Settings → Agents links each install guide.'],
+      [[], 'No agent was found on your PATH. Settings → Agents shows what it found, and the install guides.'],
     ])('says what to do when an older service starts none of the agents (installed: %j)', async (installed, says) => {
       let controller: LiveControllerContext | undefined;
       pluginRegistry.register(createPlugin({ id: 'mcr-406-legacy-empty', name: 'Dialog', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));

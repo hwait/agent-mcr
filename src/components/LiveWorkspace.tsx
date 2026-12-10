@@ -1263,7 +1263,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
             {/* An older service that outlived the update may start none of them with this build's line (review r18) */}
             {/* Restarting the service cannot help when nothing is installed: then it says so (review r19, 1) */}
             {!lookingForAgents && status?.legacyService && !startable.some(p => p.id !== 'shell') && <p className="hs-modal-hint">{Array.isArray(foundAgents) && !foundAgents.some(id => id !== 'shell')
-              ? 'No agent is installed: Settings → Agents links each install guide.'
+              // A copy off PATH is not on this list either: Settings → Agents shows it and its PATH line (review r20, 3)
+              ? 'No agent was found on your PATH. Settings → Agents shows what it found, and the install guides.'
               : `The running harness service is from an earlier build and starts none of your agents with this one. ${LEGACY_SERVICE_HINT}`}</p>}
             {startable.map(p => (
               <button key={p.id} type="button" role="radio" aria-checked={profile === p.id} className={`hs-pill${profile === p.id ? ' active' : ''}`} onClick={() => setProfile(p.id)}

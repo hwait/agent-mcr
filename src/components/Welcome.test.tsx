@@ -3,7 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EarlierOffer, INSTALL, Welcome, earlierOfferShown, nextWelcome, welcomeStep, type Consent } from './Welcome';
-import { DEFAULT_LIVE_LIST, harnessApi, type AgentCheck, type HarnessStatus } from '../utils/harness';
+import { AGENTS_CHECKED, DEFAULT_LIVE_LIST, harnessApi, type AgentCheck, type HarnessStatus } from '../utils/harness';
 import { pickDirectory } from '../utils/tauri';
 import { sessionApi } from '../utils/sessions';
 import { journal } from '../journal';
@@ -122,6 +122,16 @@ describe('the card', () => {
     expect(card()!.querySelector('.hs-welcome-here')!.textContent).toBe('On this Mac: ✗ Claude Code not found · ✗ Codex not found · ✗ Qwen Code not found · ✓ Antigravity 1.5.25 · ✗ OpenCode not found');
     await show('allowed', false);
     expect(card()!.querySelector('strong')!.textContent).not.toContain('found');
+  });
+
+  // Review r20, 2: a check Settings → Agents completed is the card's answer too, as it is Live's menus'
+  it('takes the answer of a check Settings completed', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(true, false));
+    await show('new');
+    expect(card()!.querySelector('.hs-welcome-here')!.textContent).toContain('✗ Codex not found');
+    await act(async () => { window.dispatchEvent(new CustomEvent(AGENTS_CHECKED, { detail: checked(true, true) })); }); await flush();
+    expect(card()!.querySelector('.hs-welcome-here')!.textContent).toContain('✓ Codex 0.172.0');
+    expect(harnessApi.agentCheck).toHaveBeenCalledTimes(1);
   });
 
   it('tells the start menus when a check answered (MCR-406 review r2)', async () => {

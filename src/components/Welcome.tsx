@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Button } from '@lambda-house/ui';
 import { PLATFORM } from '../utils/platform';
-import { harnessApi, tildePath, type AgentCheck, type HarnessStatus, type LiveListPrefs } from '../utils/harness';
+import { AGENTS_CHECKED, harnessApi, tildePath, type AgentCheck, type HarnessStatus, type LiveListPrefs } from '../utils/harness';
 import { openExternal, pickDirectory } from '../utils/tauri';
 import { sessionApi } from '../utils/sessions';
 import { journal } from '../journal';
@@ -178,6 +178,12 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
   }, [showing, runCheck]);
   // An install from here ended with its agent found: check again
   useEffect(() => { if (installed > 0 && asked.current) runCheck(true); }, [installed, runCheck]);
+  // A check Settings → Agents completed is the card's answer too, so its starts match Live's menus (review r20, 2)
+  useEffect(() => {
+    const took = (e: Event) => { const c = (e as CustomEvent<AgentCheck>).detail; if (c?.checked === 'done' && asked.current) setCheck(c); };
+    window.addEventListener(AGENTS_CHECKED, took);
+    return () => window.removeEventListener(AGENTS_CHECKED, took);
+  }, []);
 
   const [error, setError] = useState('');
   const [asking, setAsking] = useState(false);
