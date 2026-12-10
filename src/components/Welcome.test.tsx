@@ -95,7 +95,7 @@ describe('the card', () => {
     vi.mocked(harnessApi.agentCheck).mockReturnValue(new Promise(() => {}));
     await show('new');
     expect(card()!.querySelector('strong')!.textContent).toBe('Run your coding agents here');
-    expect(card()!.textContent).toContain('On this Mac: looking for Claude Code, Codex and Qwen Code…');
+    expect(card()!.textContent).toContain('On this Mac: looking for Claude Code, Codex, Qwen Code, Antigravity and OpenCode…');
     expect(card()!.textContent).toContain('They keep working when you close this window, and the list shows which one waits for you.');
     expect(card()!.textContent).toContain('To keep them running, Agent MCR starts two helper processes of its own. They start only when you allow it and stop by themselves ten minutes after your last session ends. macOS will show a "Background Items Added" notice for them.');
     expect(card()!.textContent).not.toContain('network');
@@ -109,27 +109,35 @@ describe('the card', () => {
     vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(true, true));
     await show('new');
     const line = card()!.querySelector('.hs-welcome-here') as HTMLElement;
-    expect(line.textContent).toBe('On this Mac: ✓ Claude Code 2.1.326 · ✓ Codex 0.172.0 · ✗ Qwen Code not found');
+    expect(line.textContent).toBe('On this Mac: ✓ Claude Code 2.1.326 · ✓ Codex 0.172.0 · ✗ Qwen Code not found · ✗ Antigravity not found · ✗ OpenCode not found');
     expect((line.querySelector('.hs-welcome-found') as HTMLElement).title).toBe('/Users/me/.local/bin/claude');
   });
 
-  // MCR-320: the check also knows Antigravity, an optional harness the card does not name
-  it('an agy alone is none of the card\'s agents: the install help stays', async () => {
+  // Owner, 10 Dec 2026 (MCR-406): the card checks every agent, so an agy alone is an agent found
+  it('an agy alone is an agent found: no install help', async () => {
     const onlyAgy = checked(false, false);
     onlyAgy.agents.push({ id: 'qwen', path: null, function: false, version: null }, { id: 'antigravity', path: '/opt/homebrew/bin/agy', function: false, version: '1.5.25' });
     vi.mocked(harnessApi.agentCheck).mockResolvedValue(onlyAgy);
     await show('new');
-    expect(card()!.querySelector('.hs-welcome-here')!.textContent).toBe('On this Mac: ✗ Claude Code not found · ✗ Codex not found · ✗ Qwen Code not found');
+    expect(card()!.querySelector('.hs-welcome-here')!.textContent).toBe('On this Mac: ✗ Claude Code not found · ✗ Codex not found · ✗ Qwen Code not found · ✓ Antigravity 1.5.25 · ✗ OpenCode not found');
     await show('allowed', false);
-    expect(card()!.querySelector('strong')!.textContent).toBe('No Claude Code, Codex or Qwen Code found');
+    expect(card()!.querySelector('strong')!.textContent).not.toContain('found');
+  });
+
+  it('links the install guide of an agent it has no command for', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(false, false));
+    await show('new');
+    await show('allowed', false);
+    const guide = [...card()!.querySelectorAll('a')].find(a => a.getAttribute('href') === 'https://opencode.ai/docs/');
+    expect(guide).toBeTruthy();
   });
 
   it('consent new, none found: two crosses, and step 2 after consent is the install help', async () => {
     vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(false, false));
     await show('new');
-    expect(card()!.querySelector('.hs-welcome-here')!.textContent).toBe('On this Mac: ✗ Claude Code not found · ✗ Codex not found · ✗ Qwen Code not found');
+    expect(card()!.querySelector('.hs-welcome-here')!.textContent).toBe('On this Mac: ✗ Claude Code not found · ✗ Codex not found · ✗ Qwen Code not found · ✗ Antigravity not found · ✗ OpenCode not found');
     await show('allowed', false);
-    expect(card()!.querySelector('strong')!.textContent).toBe('No Claude Code, Codex or Qwen Code found');
+    expect(card()!.querySelector('strong')!.textContent).toBe('No Claude Code, Codex, Qwen Code, Antigravity or OpenCode found');
     // The check is not asked again for step 2
     expect(harnessApi.agentCheck).toHaveBeenCalledTimes(1);
   });
@@ -253,7 +261,7 @@ describe('the card', () => {
     vi.mocked(harnessApi.agentCheck).mockReturnValue(new Promise(resolve => { answer = resolve; }));
     await act(async () => button('Check again')!.click()); await flush();
     expect(harnessApi.agentCheck).toHaveBeenCalledTimes(2);
-    expect(card()!.querySelector('strong')!.textContent).toBe('No Claude Code, Codex or Qwen Code found');
+    expect(card()!.querySelector('strong')!.textContent).toBe('No Claude Code, Codex, Qwen Code, Antigravity or OpenCode found');
     expect(card()!.getAttribute('aria-busy')).toBe('true');
     expect(button('Checking…')!.disabled).toBe(true);
     expect(button('Check again')).toBeUndefined();

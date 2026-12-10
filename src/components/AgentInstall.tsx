@@ -3,7 +3,7 @@ import { Button } from '@lambda-house/ui';
 import { PLATFORM } from '../utils/platform';
 import { harnessApi, type AgentCheck, type AgentFound, type Hosted, type InstallOffer, type Resumable } from '../utils/harness';
 import { openExternal } from '../utils/tauri';
-import { agentLabel, agentProgram, isCheckedProgram } from '../utils/agents';
+import { agentInfo, agentLabel, agentProgram, isCheckedProgram } from '../utils/agents';
 
 // MCR-281: a session of an agent program (Claude Code, Codex, Qwen Code, Antigravity, OpenCode, Pi) whose program is missing. The
 // panel says so, offers the install command of the fixed table in Rust
@@ -138,7 +138,8 @@ export function AgentInstall({ agent, why, code, folder, cwd, initial, installin
   const ok = check?.checked === 'done' && here(found);
   const primary = primaryInstall(check, agent);
   const offers = (check?.installs ?? []).filter(o => o.agent === agent);
-  const docs = offers[0]?.docs;
+  // An agent with no line Agent MCR offers (Pi, OpenCode) still links its maker's guide (MCR-406)
+  const docs = offers[0]?.docs ?? agentInfo(agent)?.installDocs ?? undefined;
   const command = <code>{agentProgram(agent)}</code>;
   const title = ok ? `${name} is installed` : found?.elsewhere ? `${name} is not on your PATH` : `${name} is not installed`;
   const where = folder ? <> in <b title={folder}>{folder}</b></> : null;

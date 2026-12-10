@@ -1321,7 +1321,7 @@ describe('Live workspace', () => {
     vi.mocked(harnessApi.list).mockResolvedValue([]);
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
     const card = () => host.querySelector('[aria-label="Welcome"]') as HTMLElement | null;
-    expect(card()!.querySelector('.hs-welcome-here')!.textContent).toMatch(/^On this (Mac|computer): ✓ Claude Code 2\.1\.326 · ✗ Codex not found · ✗ Qwen Code not found$/);
+    expect(card()!.querySelector('.hs-welcome-here')!.textContent).toMatch(/^On this (Mac|computer): ✓ Claude Code 2\.1\.326 · ✗ Codex not found · ✗ Qwen Code not found · ✗ Antigravity not found · ✗ OpenCode not found$/);
     expect(harnessApi.list).not.toHaveBeenCalled();
     expect(host.querySelector('[role="alert"]')).toBeNull();
     // The Supervisor's line waits for the service: there is no status yet
@@ -1889,7 +1889,7 @@ describe('a missing agent (MCR-281)', () => {
     vi.mocked(harnessApi.status).mockResolvedValue(status);
     await act(async () => byText('Allow and continue…').click()); await flush();
     const card = () => host.querySelector('[aria-label="Welcome"]') as HTMLElement | null;
-    expect(card()!.querySelector('strong')!.textContent).toBe('No Claude Code, Codex or Qwen Code found');
+    expect(card()!.querySelector('strong')!.textContent).toBe('No Claude Code, Codex, Qwen Code, Antigravity or OpenCode found');
     vi.mocked(harnessApi.install).mockResolvedValue(installer);
     vi.mocked(harnessApi.list).mockResolvedValue([installer]);
     await act(async () => byText('Install for me').click()); await flush();

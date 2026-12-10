@@ -40,7 +40,7 @@ beforeEach(() => {
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
 
 describe('what is checked and offered', () => {
-  it('checks the agent a start would run, and only Claude Code, Codex, Qwen Code and Antigravity', () => {
+  it('checks the program a start would run, every agent and Pi (MCR-406)', () => {
     const resumable = [{ agent: 'codex', id: 'r-1', cwd: '/w', modified: 0 } as Resumable];
     const profiles = [{ id: 'implementer@claude-opus', adapter: 'claude' }, { id: 'x@pi', adapter: 'pi' }];
     expect(agentToCheck('claude', '', profiles, resumable)).toBe('claude');
@@ -49,7 +49,10 @@ describe('what is checked and offered', () => {
     expect(agentToCheck('', 'r-2', profiles, [...resumable, { agent: 'qwen', id: 'r-2', cwd: '/w', modified: 0 } as Resumable])).toBe('qwen');
     expect(agentToCheck('implementer@claude-opus', '', profiles, resumable)).toBe('claude');
     expect(agentToCheck('', 'r-1', profiles, resumable)).toBe('codex');
-    for (const p of ['shell', 'pi', 'x@pi', 'unknown@nothing']) expect(agentToCheck(p, '', profiles, resumable)).toBeNull();
+    // Every program the harness runs is checked before a start, Pi too (MCR-406); never the shell or what it does not know
+    expect(agentToCheck('pi', '', profiles, resumable)).toBe('pi');
+    expect(agentToCheck('x@pi', '', profiles, resumable)).toBe('pi');
+    for (const p of ['shell', 'unknown@nothing']) expect(agentToCheck(p, '', profiles, resumable)).toBeNull();
     expect(agentToCheck('', 'r-unknown', profiles, resumable)).toBeNull();
     expect(installAgent('codex-npm-windows')).toBe('codex');
     expect(installAgent('qwen-brew')).toBe('qwen');
