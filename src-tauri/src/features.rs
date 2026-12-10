@@ -26,8 +26,10 @@ use std::path::Path;
 const FILE: &str = "features.json";
 /// The earlier override file (MCR-251): only its `supervision` is read
 const PREVIEWS: &str = "previews.json";
-/// A larger file is not read: it is no choice the app wrote
+/// A larger `features.json` or `previews.json` is not read: no choice the app wrote
 const MAX_BYTES: u64 = 64 * 1024;
+/// A feature's own state file (Slack keeps its history in it) is read up to this
+const STATE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -136,11 +138,13 @@ pub fn agent_channel(adapter: &str) -> Channel {
 }
 
 /// What the person chose, as kept in `features.json`. `preset` None: never
-/// chosen (an install from before this file, or the welcome card not yet
-/// answered)
+/// chosen, an install from before this file. `pending`: a new install whose
+/// welcome card has not asked yet; its preset (Stable) holds meanwhile, and
+/// holds if the card is left without an answer
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Choice {
     pub preset: Option<Channel>,
+    pub pending: bool,
     pub on: BTreeMap<String, bool>,
 }
 
@@ -149,29 +153,74 @@ pub struct Choice {
 /// installs keep what they have)
 const LEGACY: Channel = Channel::Beta;
 
-fn read_value(path: &Path) -> Option<Value> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_BYTES {
-        return None;
+/// Reads a regular file of at most `max` bytes, never through a link: the
+/// path is refused when it is a link, the opened handle is checked again
+/// (on Unix opened with `O_NOFOLLOW`, on Windows the reparse point itself),
+/// and at most `max + 1` bytes are read from it, so a file that grows or is
+/// replaced between the looks is still bounded. `Ok(None)`: no file there
+pub(crate) fn read_capped(path: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
+    use std::io::Read;
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+        Ok(m) if !m.is_file() => return Err("it is not a regular file".into()),
+        Ok(_) => {}
     }
-    serde_json::from_slice::<Value>(&std::fs::read(path).ok()?).ok().filter(Value::is_object)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: a link is opened as itself, and refused below
+        opts.custom_flags(0x0020_0000);
+    }
+    let file = opts.open(path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err("it is not a regular file".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(max + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > max {
+        return Err(format!("it is larger than {max} bytes"));
+    }
+    Ok(Some(bytes))
+}
+
+/// A JSON object file: `Ok(None)` when there is none, an error when there is
+/// one this build cannot read as an object
+fn read_object(path: &Path, max: u64) -> Result<Option<Value>, String> {
+    let Some(bytes) = read_capped(path, max)? else { return Ok(None) };
+    let v: Value = serde_json::from_slice(&bytes).map_err(|e| format!("it is not JSON: {e}"))?;
+    if v.is_object() { Ok(Some(v)) } else { Err("it is not a JSON object".into()) }
+}
+
+/// A file read for one fact only: anything unreadable says nothing
+fn read_value(path: &Path, max: u64) -> Option<Value> {
+    read_object(path, max).ok().flatten()
 }
 
 /// The kept choice. A missing or unreadable file, or one whose parts are not
 /// what this build writes, is no choice: only the parts it can read count.
 pub fn read(dir: &Path) -> Choice {
-    let Some(v) = read_value(&dir.join(FILE)) else { return Choice::default() };
+    let Some(v) = read_value(&dir.join(FILE), MAX_BYTES) else { return Choice::default() };
     let preset = v["preset"].as_str().and_then(Channel::parse);
+    let pending = preset.is_some() && v["pending"].as_bool() == Some(true);
     let on = v["on"]
         .as_object()
         .map(|m| m.iter().filter(|(k, _)| FEATURES.iter().any(|f| f.id == k.as_str())).filter_map(|(k, b)| b.as_bool().map(|b| (k.clone(), b))).collect())
         .unwrap_or_default();
-    Choice { preset, on }
+    Choice { preset, pending, on }
 }
 
 /// Whether `previews.json` turns supervision off (MCR-251): only a readable `false`
 fn previews_supervision_off(dir: &Path) -> bool {
-    read_value(&dir.join(PREVIEWS)).is_some_and(|v| v["supervision"].as_bool() == Some(false))
+    read_value(&dir.join(PREVIEWS), MAX_BYTES).is_some_and(|v| v["supervision"].as_bool() == Some(false))
 }
 
 /// Whether a feature is on, from the choice and what is in use. In order:
@@ -194,12 +243,12 @@ pub fn resolve(choice: &Choice, in_use: &[&str], id: &str) -> bool {
 pub fn in_use(dir: &Path, settings: Option<&Value>) -> Vec<&'static str> {
     let mut used = Vec::new();
     // Memory: on, or a file of 0.2.0 that has no switch and counts as on
-    if let Some(m) = read_value(&dir.join("memory-state.json")) {
+    if let Some(m) = read_value(&dir.join("memory-state.json"), STATE_MAX_BYTES) {
         if m["on"].as_bool().unwrap_or(m.get("on").is_none()) {
             used.push(MEMORY);
         }
     }
-    if read_value(&dir.join("slack-state.json")).is_some_and(|s| s["enabled"].as_bool() == Some(true)) {
+    if read_value(&dir.join("slack-state.json"), STATE_MAX_BYTES).is_some_and(|s| s["enabled"].as_bool() == Some(true)) {
         used.push(SLACK);
     }
     if dir.join(crate::local_model::FILE).exists() {
@@ -235,15 +284,19 @@ pub fn status(dir: &Path, settings: Option<&Value>) -> Value {
             json!({ "id": f.id, "channel": f.channel, "label": f.label, "summary": f.summary, "on": on, "inUse": used.contains(&f.id), "own": choice.on.get(f.id) })
         })
         .collect();
-    json!({ "preset": choice.preset.unwrap_or(LEGACY), "chosen": choice.preset.is_some(), "features": features, "previewsSupervisionOff": previews_off })
+    json!({ "preset": choice.preset.unwrap_or(LEGACY), "chosen": choice.preset.is_some() && !choice.pending, "pending": choice.pending, "features": features, "previewsSupervisionOff": previews_off })
 }
 
-/// A change the page asks for: a preset, one feature's switch, or `clear`
-/// to drop every switch of the person's own
+/// A change the page asks for, written at once: a preset, one feature's
+/// switch, or `clear` to drop every switch of the person's own. A preset is
+/// the person's answer unless `pending` says it only holds until the
+/// welcome card asks
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Change {
     pub preset: Option<Channel>,
+    #[serde(default)]
+    pub pending: bool,
     pub id: Option<String>,
     pub on: Option<bool>,
     #[serde(default)]
@@ -255,9 +308,13 @@ pub struct Change {
 /// turned off in its own settings.
 pub fn set(dir: &Path, change: &Change, settings: Option<&Value>) -> Result<(), String> {
     let path = dir.join(FILE);
-    let mut v = read_value(&path).unwrap_or_else(|| json!({}));
+    // A file that is there but cannot be read is not written over: its switches and a later build's parts would go
+    let mut v = read_object(&path, MAX_BYTES)
+        .map_err(|e| format!("{FILE} in Agent MCR's config folder cannot be read ({e}): correct it or remove it, then try again"))?
+        .unwrap_or_else(|| json!({}));
     if let Some(preset) = change.preset {
         v["preset"] = json!(preset);
+        v["pending"] = json!(change.pending);
     }
     if change.clear {
         v["on"] = json!({});
@@ -285,7 +342,7 @@ mod tests {
     use super::*;
 
     fn choice(preset: Option<Channel>, on: &[(&str, bool)]) -> Choice {
-        Choice { preset, on: on.iter().map(|(k, b)| (k.to_string(), *b)).collect() }
+        Choice { preset, pending: false, on: on.iter().map(|(k, b)| (k.to_string(), *b)).collect() }
     }
 
     #[test]
@@ -398,6 +455,66 @@ mod tests {
         assert!(on(dir.path(), None, MEMORY));
         std::fs::write(dir.path().join("memory-state.json"), r#"{"on": false}"#).unwrap();
         assert!(!on(dir.path(), None, MEMORY));
+    }
+
+    #[test]
+    fn a_pending_preset_holds_but_is_not_chosen_and_an_answer_clears_it() {
+        let dir = tempfile::tempdir().unwrap();
+        set(dir.path(), &Change { preset: Some(Channel::Stable), pending: true, ..Default::default() }, None).unwrap();
+        let s = status(dir.path(), None);
+        assert_eq!((s["chosen"].as_bool(), s["pending"].as_bool(), s["preset"].as_str()), (Some(false), Some(true), Some("stable")));
+        assert!(!on(dir.path(), None, SUPERVISION), "Stable holds meanwhile, not the legacy Beta");
+        // Turning one feature on is no answer to the card
+        set(dir.path(), &Change { id: Some(MEMORY.into()), on: Some(true), ..Default::default() }, None).unwrap();
+        assert_eq!(status(dir.path(), None)["pending"], true);
+        set(dir.path(), &Change { preset: Some(Channel::Beta), ..Default::default() }, None).unwrap();
+        let s = status(dir.path(), None);
+        assert_eq!((s["chosen"].as_bool(), s["pending"].as_bool()), (Some(true), Some(false)));
+        assert!(on(dir.path(), None, SUPERVISION));
+    }
+
+    #[test]
+    fn a_preset_and_a_switch_are_written_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        set(dir.path(), &Change { preset: Some(Channel::Beta), id: Some(DELIVERING_LEAD.into()), on: Some(true), ..Default::default() }, None).unwrap();
+        assert_eq!(read(dir.path()), Choice { preset: Some(Channel::Beta), pending: false, on: [(DELIVERING_LEAD.to_string(), true)].into() });
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_never_written_over() {
+        let dir = tempfile::tempdir().unwrap();
+        for text in ["not json", "[1]"] {
+            std::fs::write(dir.path().join(FILE), text).unwrap();
+            assert!(set(dir.path(), &Change { preset: Some(Channel::Alpha), ..Default::default() }, None).unwrap_err().contains("cannot be read"));
+            assert_eq!(std::fs::read_to_string(dir.path().join(FILE)).unwrap(), text);
+        }
+        std::fs::write(dir.path().join(FILE), vec![b' '; MAX_BYTES as usize + 1]).unwrap();
+        assert!(set(dir.path(), &Change { preset: Some(Channel::Alpha), ..Default::default() }, None).is_err());
+    }
+
+    #[test]
+    fn a_large_slack_history_still_counts_as_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = "x".repeat(200 * 1024);
+        std::fs::write(dir.path().join("slack-state.json"), json!({"enabled": true, "history": history}).to_string()).unwrap();
+        assert!(in_use(dir.path(), None).contains(&SLACK));
+    }
+
+    #[test]
+    fn read_capped_refuses_links_and_what_is_too_large() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.json");
+        assert_eq!(read_capped(&file, 10).unwrap(), None);
+        std::fs::write(&file, "0123456789").unwrap();
+        assert_eq!(read_capped(&file, 10).unwrap().unwrap().len(), 10);
+        assert!(read_capped(&file, 9).is_err());
+        assert!(read_capped(dir.path(), 10).is_err(), "a folder");
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.json");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert!(read_capped(&link, 10).is_err());
+        }
     }
 
     #[test]

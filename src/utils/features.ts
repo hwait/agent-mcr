@@ -31,13 +31,15 @@ export interface FeatureState {
 }
 export interface FeaturesStatus {
   preset: Channel;
-  /** False: never chosen (an earlier install keeps what it had, or the welcome card is not answered yet) */
+  /** False: never chosen (an install from before this file), or the welcome card not yet answered */
   chosen: boolean;
+  /** A new install whose welcome card has not asked yet: its preset (Stable) holds meanwhile */
+  pending?: boolean;
   features: FeatureState[];
   /** previews.json (MCR-251) says supervision is off */
   previewsSupervisionOff?: boolean;
 }
-export interface FeaturesChange { preset?: Channel; id?: FeatureId; on?: boolean; clear?: boolean }
+export interface FeaturesChange { preset?: Channel; pending?: boolean; id?: FeatureId; on?: boolean; clear?: boolean }
 
 export const FEATURES_CHANGED = 'features-changed';
 
@@ -102,7 +104,17 @@ export function useFeature(id: FeatureId): boolean {
  * features in use stay on by themselves; delivering leads were offered.
  */
 export async function keepEarlierInstall(status: FeaturesStatus, welcome: 'shown' | 'done' | undefined): Promise<FeaturesStatus | null> {
-  if (status.chosen || welcome !== 'done') return null;
-  await featuresApi.set({ preset: 'beta' });
-  return featuresApi.set({ id: FEATURE.deliveringLead, on: true });
+  if (status.chosen || status.pending || welcome !== 'done') return null;
+  // One write: a stop between two would leave the install chosen without its delivering leads
+  return featuresApi.set({ preset: 'beta', id: FEATURE.deliveringLead, on: true });
+}
+
+/**
+ * A new install answered the background question: Stable holds from then
+ * on until the card asks, so a card left without an answer (a first session
+ * started from the list) never makes it look like an earlier install
+ */
+export async function holdStableUntilAsked(status: FeaturesStatus | null): Promise<void> {
+  if (status?.chosen || status?.pending) return;
+  await featuresApi.set({ preset: 'stable', pending: true });
 }

@@ -64,7 +64,7 @@ export const FeaturesSettings: React.FC = () => {
             {status.features.filter(f => f.channel === channel).map(f => (
               <SettingRow key={f.id} label={<>{f.label} <ChannelBadge channel={f.channel}/></>} description={<>{f.summary} <em>{why(f)}</em>{f.id === 'supervision' && status.previewsSupervisionOff ? <> <b>previews.json in Agent MCR's config folder turns it off.</b></> : null}</>} control={
                 <label className="settings-toggle">
-                  <input type="checkbox" aria-label={f.label} checked={f.on} disabled={busy || (f.inUse && f.on)} onChange={e => change({ id: f.id, on: e.target.checked })}/>
+                  <input type="checkbox" aria-label={f.label} checked={f.on} disabled={busy || (f.inUse && f.on) || (f.id === 'supervision' && !!status.previewsSupervisionOff)} onChange={e => change({ id: f.id, on: e.target.checked })}/>
                   <span className="settings-toggle-slider"/>
                 </label>
               }/>
@@ -87,12 +87,14 @@ export function FeatureGate({ id, children }: { id: FeatureId; children: ReactNo
   // Not known yet: nothing, rather than an off note that may be wrong
   if (!status) return null;
   const f = status?.features.find(x => x.id === id);
+  // previews.json (MCR-251) wins over any switch here: say so instead of offering one that does nothing
+  const byFile = id === 'supervision' && status?.previewsSupervisionOff;
   return <div className="hs-feature-off" role="note">
     <p><strong>{f?.label ?? 'This feature'}</strong> <ChannelBadge channel={f?.channel}/> is off. {f?.summary}</p>
-    <p>
+    {byFile ? <p><code>previews.json</code> in Agent MCR's config folder turns it off. Remove the file, or its <code>"supervision": false</code>, to turn it on.</p> : <p>
       <Button size="sm" onClick={() => { setError(''); featuresApi.set({ id, on: true }).catch(e => setError(err(e))); }}>Turn it on</Button>
       {' '}<small>Settings → Features has every feature that is not stable yet.</small>
-    </p>
+    </p>}
     {error && <p role="alert">{error}</p>}
   </div>;
 }

@@ -75,7 +75,7 @@ export default function HarnessSettingsSection() {
     finally { setForgetting(false); }
   };
 
-  // Experimental rows are offered while their feature is on, and always while they are on (features.rs)
+  // Experimental rows are offered while their feature is on, and always while the setting itself is on as this status says (features.rs)
   const outsideOn = useFeature(FEATURE.outsideAgents);
   const codexHooksOn = useFeature(FEATURE.codexHooks);
   const programStatusOn = useFeature(FEATURE.programStatus);
@@ -97,14 +97,14 @@ export default function HarnessSettingsSection() {
           <span className="settings-toggle-slider"/>
         </label>
       }/>)}
-      {status && outsideOn && <SettingRow label="Outside agents" description="Allow connected agents outside Agent MCR to use supervisor tools." control={<input type="checkbox" aria-label="Allow outside agents" checked={!!status.outsideSupervisors} onChange={e => { void harnessApi.outsideSupervisors(e.target.checked).then(on => setStatus({ ...status, outsideSupervisors: on })).catch(e => setError(String(e))); }}/>}/>}
-      {status && codexHooksOn && <SettingRow label="Use Codex hooks" description={codexHooksDescription(status)} control={
+      {status && (outsideOn || status.outsideSupervisors) && <SettingRow label="Outside agents" description="Allow connected agents outside Agent MCR to use supervisor tools." control={<input type="checkbox" aria-label="Allow outside agents" checked={!!status.outsideSupervisors} onChange={e => { void harnessApi.outsideSupervisors(e.target.checked).then(on => setStatus({ ...status, outsideSupervisors: on })).catch(e => setError(String(e))); }}/>}/>}
+      {status && (codexHooksOn || status.codexHooks) && <SettingRow label="Use Codex hooks" description={codexHooksDescription(status)} control={
         <label className="settings-toggle">
           <input type="checkbox" aria-label="Use Codex hooks" checked={!!status.codexHooks} onChange={e => { void harnessApi.codexHooks(e.target.checked).then(on => setStatus({ ...status, codexHooks: on })).catch(e => setError(String(e))); }}/>
           <span className="settings-toggle-slider"/>
         </label>
       }/>}
-      {status && programStatusOn && <SettingRow label="Answer program status queries" description={programQueryDescription(!!status.programQuery)} control={
+      {status && (programStatusOn || status.programQuery) && <SettingRow label="Answer program status queries" description={programQueryDescription(!!status.programQuery)} control={
         <label className="settings-toggle">
           <input type="checkbox" aria-label="Answer program status queries" checked={!!status.programQuery} onChange={e => { void harnessApi.programQuery(e.target.checked).then(on => setStatus({ ...status, programQuery: on })).catch(e => setError(String(e))); }}/>
           <span className="settings-toggle-slider"/>

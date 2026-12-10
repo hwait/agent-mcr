@@ -222,8 +222,10 @@ Feature channels (owner's decisions of 10 Dec 2026). `docs/FEATURES.md` gives ea
 **The model.** `features.rs` lists every feature that is not stable (`FEATURES`: id, `Channel` Beta or Alpha, label, summary).
 - A stable feature has no entry and is always on.
 - The person's choice is kept in `features.json` in the config dir: `{"preset": "stable"|"beta"|"alpha", "on": {"<id>": bool}}`.
-- The reader is lenient: a file that is not an object, a part it cannot read, or an unknown id counts as no choice. It reads at most 64 KiB and never follows a link.
-- `features::set` merges into what is there, so a later build's keys stay, and writes with `atomic_write`.
+- The reader is lenient: a file that is not an object, a part it cannot read, or an unknown id counts as no choice.
+- Reads go through `read_capped`: never through a link, the opened handle checked again, at most the cap read from it. `features.json` is capped at 64 KiB, the features' own state files at 64 MiB, since Slack keeps its history there.
+- `features::set` merges into what is there in one write, so a later build's keys stay, and writes with `atomic_write`. A file that is there but cannot be read is never written over: `set` refuses and says so.
+- `pending: true` beside a preset: a new install whose card has not asked yet. Its preset holds, but `chosen` stays false.
 
 **How a feature resolves** (`resolve`, pure):
 1. A feature in use is on.
@@ -261,9 +263,11 @@ Feature channels (owner's decisions of 10 Dec 2026). `docs/FEATURES.md` gives ea
 
 **The welcome card.** `welcomeStep` gets `chosen`, and shows `features` between `consent` and `start` for a new install only: progress `shown` and the file unchosen. It defaults to Stable.
 
-An install that finished the card before channels existed (progress `done`, unchosen) is written down once by `keepEarlierInstall`: preset Beta, with `delivering-lead` on, because the built-in Lead delivered before.
+A new install's Allow writes Stable as `pending` (`holdStableUntilAsked`). A card left without an answer, for example when the first session is started from the list, keeps Stable, and the install is never taken for an earlier one.
 
-**Gate points** are in `docs/FEATURES.md`. Running sessions keep their surfaces: a Supervisor that runs keeps its tile and Cockpit, and a session's board shows whatever was published.
+An install that finished the card before channels existed (progress `done`, no preset, not pending) is written down once, in one write, by `keepEarlierInstall`: preset Beta, with `delivering-lead` on, because the built-in Lead delivered before.
+
+**Gate points** are in `docs/FEATURES.md`. Running sessions keep their surfaces: a Supervisor that runs keeps its tile and Cockpit, **Detach from supervisor** stays, and a session's board shows whatever was published. Settings → Harnesses keeps an experimental row while its setting is on, as `harness_status` says, whatever the cached feature status. Slack's panes are gated wherever they are mounted (`documents.tsx`), not only in Integrations. While `previews.json` turns supervision off, its gate names the file and offers no switch.
 
 #### Update history
 
@@ -273,7 +277,7 @@ The update history (owner's decision of 10 Dec 2026).
 - `CHANGELOG.md` is bundled into the app (`utils/changelog.ts`, a `?raw` import, about 36 KB).
 - `parseChangelog` splits it on `## Agent MCR x.y.z (date)`. Any other level-2 heading, such as `## Unreleased`, ends a section and is not shown.
 - `between(releases, from, to)` and `compareVersions` (numeric) select releases.
-- `UpdateHistory.tsx` renders each release through the reader's `renderMarkdown`, with html off and URLs sanitised. A click on an http(s) link opens the browser, never this window.
+- `UpdateHistory.tsx` renders each release through the reader's `renderMarkdown`, with html off and URLs sanitised. `withoutMedia` then removes images and anything else that loads by itself: the renderer holds back only http(s) images for consent, and a scheme-relative one would load on Windows' http(s) app origin. A click on an http(s) link opens the browser, never this window.
 - Settings → About → **Update history** shows every release, newest first, with this version marked.
 
 **After an update.** `UpdateBar` keeps `mcr-last-version` in localStorage (`whatsNewSince`).
@@ -285,7 +289,7 @@ The update history (owner's decision of 10 Dec 2026).
 **Before an update.**
 - `packaging/homebrew/update-tap.sh` copies the tag's `CHANGELOG.md` to `Notes/agent-mcr.md` in the tap, under the same never-back guard as the cask, and the release workflow commits it.
 - After `brew update`, `update::check` (only when a newer version is out) asks `brew --repository <tap>` for the tap that `brew info` names. A tap must be a plain `user/repo`.
-- `read_notes` reads the file: a regular file, not a link, at most 512 KiB, in UTF-8. `UpdateCheck.notes` carries it.
+- `read_notes` reads the file through `features::read_capped`: a regular file, not a link, in a `Notes` folder that is not a link, at most 512 KiB, in UTF-8. `UpdateCheck.notes` carries it.
 - The page shows `notesFor` (the releases after the running version, up to the latest) in the Live bar's offer and in About, and falls back to the GitHub release link when the tap has none.
 - The app makes no request of its own: Homebrew fetched the tap (MCR-401's rule).
 

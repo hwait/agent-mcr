@@ -10,7 +10,7 @@ import { BackgroundGate } from './Background';
 import { primaryInstall } from './AgentInstall';
 import { ChannelBadge } from './ChannelBadge';
 import { PresetChoice } from './FeaturesSettings';
-import { featuresApi, keepEarlierInstall, useFeatures, type Channel } from '../utils/features';
+import { featuresApi, holdStableUntilAsked, keepEarlierInstall, useFeatures, type Channel } from '../utils/features';
 
 const err = (e: unknown) => e instanceof Error ? e.message : String(e);
 
@@ -163,6 +163,7 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
     harnessApi.allowBackground().then(ok => {
       if (!ok || !mounted.current) return;
       setAllowedNow(true);
+      if (progress === 'shown') void holdStableUntilAsked(useFeatures.getState().status).catch(() => {});
       // macOS asks once per app; a later call gets the stored answer
       if (PLATFORM === 'macos') Promise.resolve().then(() => harnessApi.askNotifications()).catch(() => {});
       onAllowed();

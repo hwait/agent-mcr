@@ -57,7 +57,7 @@ Some features change what the service does: memory, Slack, Codex hooks, program 
 
 | Feature (flag) | What it covers | Why beta | Gate points |
 |---|---|---|---|
-| Roles and supervision (`supervision`) | Roles in a folder's + menu, Settings → Roles, Open supervisor, New executor and managed worktrees | D18 (roles.yaml) is unsigned; R2 and R3 are not built; executors were labelled Preview (D15) | `harness_status` (agent profiles), `SettingsTabs` (Roles tab), `LiveWorkspace` (Supervisor tile, New executor). A running Supervisor keeps its tile and Cockpit. |
+| Roles and supervision (`supervision`) | Roles in a folder's + menu, Settings → Roles, Open supervisor, New executor, Connect to supervisor, and managed worktrees | D18 (roles.yaml) is unsigned; R2 and R3 are not built; executors were labelled Preview (D15) | `harness_status` (agent profiles), `SettingsTabs` (Roles tab), `LiveWorkspace` (Supervisor tile, New executor, Connect to supervisor). A running Supervisor keeps its tile and Cockpit, and Detach stays. |
 | Plan first by default (`plan-first`) | A Claude Code session you start by hand starts in plan mode | Its live checks are owed (ARCHITECTURE → Plan first) | `LiveWorkspace`: the New agent dialog's default, and the + menu and welcome starts. Leads keep `plan_first` from `roles.yaml`. |
 
 ## Experimental
@@ -65,11 +65,11 @@ Some features change what the service does: memory, Slack, Codex hooks, program 
 | Feature (flag) | Why experimental | Gate points |
 |---|---|---|
 | Memory for agents (`memory`) | D16 is unsigned; no live sign-in run against the real service | Settings → Memories (`App.tsx`). The Live card shows only while memory is on. |
-| Slack (`slack`) | Many paths have not been run live (HD §Slack); gaps MCR-29 to MCR-37 | The Integrations view (`SessionWorkspace`) |
+| Slack (`slack`) | Many paths have not been run live (HD §Slack); gaps MCR-29 to MCR-37 | The Integrations view (`SessionWorkspace`), and Slack's four panes wherever Live mounts them (`documents.tsx`) |
 | Local model server (`local-model`) | New in 0.3.0; to move to the shared inference endpoints (agent contract E4) | Settings → Local model server |
-| Codex hooks (`codex-hooks`) | Off by default; no effect on Windows | Settings → Harnesses row |
-| Program status queries (`program-status`) | Off by default; MCP hint and OSC 133 not built | Settings → Harnesses row |
-| Outside supervisors (`outside-agents`) | Gives an outside agent the supervisor tools | Settings → Harnesses row |
+| Codex hooks (`codex-hooks`) | Off by default; no effect on Windows | Settings → Harnesses row, kept while the setting is on |
+| Program status queries (`program-status`) | Off by default; MCP hint and OSC 133 not built | Settings → Harnesses row, kept while the setting is on |
+| Outside supervisors (`outside-agents`) | Gives an outside agent the supervisor tools | Settings → Harnesses row, kept while the setting is on |
 | Delivering leads (`delivering-lead`) | Pushes and merges without asking; `push.followTags` not covered; Windows enforcement not verified | `harness_status`: roles with `deliversWithoutAsking` leave the + menu |
 
 ## Labels only, not flags

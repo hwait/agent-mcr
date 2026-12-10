@@ -103,12 +103,12 @@ const NOTES_MAX: u64 = 512 * 1024;
 /// link, at most `NOTES_MAX`, in UTF-8. The page renders it as Markdown
 /// without HTML, as text another may have written
 pub fn read_notes(tap_dir: &Path) -> Option<String> {
-    let path = tap_dir.join(NOTES);
-    let meta = std::fs::symlink_metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() > NOTES_MAX {
+    // `Notes` is a folder of the tap itself, not a link to one elsewhere
+    let notes_dir = tap_dir.join(Path::new(NOTES).parent()?);
+    if !std::fs::symlink_metadata(&notes_dir).ok()?.is_dir() {
         return None;
     }
-    String::from_utf8(std::fs::read(&path).ok()?).ok()
+    String::from_utf8(crate::features::read_capped(&tap_dir.join(NOTES), NOTES_MAX).ok()??).ok()
 }
 
 /// What the page shows: `{"via": null}` when Homebrew did not install the
@@ -189,6 +189,13 @@ mod tests {
             std::fs::remove_file(dir.path().join(NOTES)).unwrap();
             std::os::unix::fs::symlink(&other, dir.path().join(NOTES)).unwrap();
             assert_eq!(read_notes(dir.path()), None, "a link");
+            // A Notes folder that is a link to another folder
+            let elsewhere = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(elsewhere.path().join("Notes")).unwrap();
+            std::fs::write(elsewhere.path().join(NOTES), "x").unwrap();
+            let tap = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(elsewhere.path().join("Notes"), tap.path().join("Notes")).unwrap();
+            assert_eq!(read_notes(tap.path()), None, "a linked Notes folder");
         }
     }
 
