@@ -1,0 +1,413 @@
+//! Feature channels: what the app offers of a feature that is not stable yet
+//! (owner's decision of 10 Dec 2026; docs/FEATURES.md has every feature's
+//! stage and channel). The person picks a preset on the welcome card (Stable,
+//! Beta or Experimental) and may switch a feature on or off by itself in
+//! Settings → Features. Takes over `previews.json` (MCR-251), whose
+//! `{"supervision": false}` still turns supervision off.
+//!
+//! A flag decides what the app *offers*: menus, tabs, rows and defaults. It
+//! never decides what the service *allows*: a profile id the service gets is
+//! checked by the service as before, and a feature that changes what the
+//! service does (memory, Slack, Codex hooks, program status, outside agents)
+//! keeps its own native confirmation. Any program of the person can write
+//! `features.json`, agents included; that is fine while it only shapes what
+//! the app shows.
+//!
+//! Agents are never flags (owner's agent-contract decision of 10 Dec 2026:
+//! every installed agent is offered). They carry a channel for their badge
+//! only: `agent_channel`.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// Where the choice is kept, next to the app's other files in the config dir
+const FILE: &str = "features.json";
+/// The earlier override file (MCR-251): only its `supervision` is read
+const PREVIEWS: &str = "previews.json";
+/// A larger file is not read: it is no choice the app wrote
+const MAX_BYTES: u64 = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Channel {
+    Stable,
+    Beta,
+    Alpha,
+}
+
+impl Channel {
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "stable" => Some(Self::Stable),
+            "beta" => Some(Self::Beta),
+            "alpha" => Some(Self::Alpha),
+            _ => None,
+        }
+    }
+}
+
+pub struct Feature {
+    pub id: &'static str,
+    pub channel: Channel,
+    pub label: &'static str,
+    pub summary: &'static str,
+}
+
+pub const SUPERVISION: &str = "supervision";
+pub const PLAN_FIRST: &str = "plan-first";
+pub const MEMORY: &str = "memory";
+pub const SLACK: &str = "slack";
+pub const LOCAL_MODEL: &str = "local-model";
+pub const CODEX_HOOKS: &str = "codex-hooks";
+pub const PROGRAM_STATUS: &str = "program-status";
+pub const OUTSIDE_AGENTS: &str = "outside-agents";
+pub const DELIVERING_LEAD: &str = "delivering-lead";
+
+/// Every feature that is not offered to everyone. A stable feature has no
+/// entry: it is always on. Keep docs/FEATURES.md in step.
+pub const FEATURES: &[Feature] = &[
+    Feature {
+        id: SUPERVISION,
+        channel: Channel::Beta,
+        label: "Roles and supervision",
+        summary: "Agent roles in a folder's + menu and Settings → Roles, the Supervisor's Cockpit, executors with their worktrees, and each session's board.",
+    },
+    Feature {
+        id: PLAN_FIRST,
+        channel: Channel::Beta,
+        label: "Plan first by default",
+        summary: "A Claude Code session you start by hand starts in plan mode: it shows you its plan before it changes anything.",
+    },
+    Feature {
+        id: MEMORY,
+        channel: Channel::Alpha,
+        label: "Memory for agents",
+        summary: "Sessions get the mcr-memory tools of a memory service you connect in Settings → Memories.",
+    },
+    Feature {
+        id: SLACK,
+        channel: Channel::Alpha,
+        label: "Slack",
+        summary: "Messages from senders you allow reach a session's inbox; a post goes out only once it is approved.",
+    },
+    Feature {
+        id: LOCAL_MODEL,
+        channel: Channel::Alpha,
+        label: "Local model server",
+        summary: "An OpenAI-compatible model server (Ollama, LM Studio, llama.cpp, vLLM) for OpenCode sessions.",
+    },
+    Feature {
+        id: CODEX_HOOKS,
+        channel: Channel::Alpha,
+        label: "Codex hooks",
+        summary: "Codex sessions report their state through Codex's own hooks.",
+    },
+    Feature {
+        id: PROGRAM_STATUS,
+        channel: Channel::Alpha,
+        label: "Program status queries",
+        summary: "Programs in a terminal may ask Agent MCR for the status of their session.",
+    },
+    Feature {
+        id: OUTSIDE_AGENTS,
+        channel: Channel::Alpha,
+        label: "Outside supervisors",
+        summary: "An agent outside Agent MCR may use the supervisor tools.",
+    },
+    Feature {
+        id: DELIVERING_LEAD,
+        channel: Channel::Alpha,
+        label: "Delivering leads",
+        summary: "Roles that push to origin and merge pull requests without asking you each time.",
+    },
+];
+
+/// An agent's maturity, for its badge only: every installed agent is offered.
+/// Taken from the adapter's envelope once it says so (MCR-405); an agent not
+/// named here is new, so alpha.
+pub fn agent_channel(adapter: &str) -> Channel {
+    match adapter {
+        "claude" | "codex" | "shell" => Channel::Stable,
+        "qwen" | "opencode" => Channel::Beta,
+        _ => Channel::Alpha,
+    }
+}
+
+/// What the person chose, as kept in `features.json`. `preset` None: never
+/// chosen (an install from before this file, or the welcome card not yet
+/// answered)
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Choice {
+    pub preset: Option<Channel>,
+    pub on: BTreeMap<String, bool>,
+}
+
+/// The preset an install that never chose works with: what every install
+/// had before channels existed (owner's decision of 10 Dec 2026: existing
+/// installs keep what they have)
+const LEGACY: Channel = Channel::Beta;
+
+fn read_value(path: &Path) -> Option<Value> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_BYTES {
+        return None;
+    }
+    serde_json::from_slice::<Value>(&std::fs::read(path).ok()?).ok().filter(Value::is_object)
+}
+
+/// The kept choice. A missing or unreadable file, or one whose parts are not
+/// what this build writes, is no choice: only the parts it can read count.
+pub fn read(dir: &Path) -> Choice {
+    let Some(v) = read_value(&dir.join(FILE)) else { return Choice::default() };
+    let preset = v["preset"].as_str().and_then(Channel::parse);
+    let on = v["on"]
+        .as_object()
+        .map(|m| m.iter().filter(|(k, _)| FEATURES.iter().any(|f| f.id == k.as_str())).filter_map(|(k, b)| b.as_bool().map(|b| (k.clone(), b))).collect())
+        .unwrap_or_default();
+    Choice { preset, on }
+}
+
+/// Whether `previews.json` turns supervision off (MCR-251): only a readable `false`
+fn previews_supervision_off(dir: &Path) -> bool {
+    read_value(&dir.join(PREVIEWS)).is_some_and(|v| v["supervision"].as_bool() == Some(false))
+}
+
+/// Whether a feature is on, from the choice and what is in use. In order:
+/// a feature in use is on, so nothing the person uses disappears; a switch
+/// of the person's own wins; else the preset decides. A stable or unknown id
+/// is on.
+pub fn resolve(choice: &Choice, in_use: &[&str], id: &str) -> bool {
+    let Some(feature) = FEATURES.iter().find(|f| f.id == id) else { return true };
+    if in_use.contains(&id) {
+        return true;
+    }
+    if let Some(&on) = choice.on.get(id) {
+        return on;
+    }
+    feature.channel <= choice.preset.unwrap_or(LEGACY)
+}
+
+/// What is in use now, from the state files of the features that have their
+/// own switch, and the service's settings when they could be asked
+pub fn in_use(dir: &Path, settings: Option<&Value>) -> Vec<&'static str> {
+    let mut used = Vec::new();
+    // Memory: on, or a file of 0.2.0 that has no switch and counts as on
+    if let Some(m) = read_value(&dir.join("memory-state.json")) {
+        if m["on"].as_bool().unwrap_or(m.get("on").is_none()) {
+            used.push(MEMORY);
+        }
+    }
+    if read_value(&dir.join("slack-state.json")).is_some_and(|s| s["enabled"].as_bool() == Some(true)) {
+        used.push(SLACK);
+    }
+    if dir.join(crate::local_model::FILE).exists() {
+        used.push(LOCAL_MODEL);
+    }
+    if let Some(s) = settings {
+        for (key, id) in [("codexHooks", CODEX_HOOKS), ("programQuery", PROGRAM_STATUS), ("outsideSupervisors", OUTSIDE_AGENTS)] {
+            if s[key].as_bool() == Some(true) {
+                used.push(id);
+            }
+        }
+    }
+    used
+}
+
+/// Whether a feature is on for this config dir
+pub fn on(dir: &Path, settings: Option<&Value>, id: &str) -> bool {
+    if id == SUPERVISION && previews_supervision_off(dir) {
+        return false;
+    }
+    resolve(&read(dir), &in_use(dir, settings), id)
+}
+
+/// Every feature as the page shows it
+pub fn status(dir: &Path, settings: Option<&Value>) -> Value {
+    let choice = read(dir);
+    let used = in_use(dir, settings);
+    let previews_off = previews_supervision_off(dir);
+    let features: Vec<Value> = FEATURES
+        .iter()
+        .map(|f| {
+            let on = !(f.id == SUPERVISION && previews_off) && resolve(&choice, &used, f.id);
+            json!({ "id": f.id, "channel": f.channel, "label": f.label, "summary": f.summary, "on": on, "inUse": used.contains(&f.id), "own": choice.on.get(f.id) })
+        })
+        .collect();
+    json!({ "preset": choice.preset.unwrap_or(LEGACY), "chosen": choice.preset.is_some(), "features": features, "previewsSupervisionOff": previews_off })
+}
+
+/// A change the page asks for: a preset, one feature's switch, or `clear`
+/// to drop every switch of the person's own
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Change {
+    pub preset: Option<Channel>,
+    pub id: Option<String>,
+    pub on: Option<bool>,
+    #[serde(default)]
+    pub clear: bool,
+}
+
+/// Applies a change to the kept file. Parts this build does not know are
+/// kept as they were. A feature in use cannot be switched off here: it is
+/// turned off in its own settings.
+pub fn set(dir: &Path, change: &Change, settings: Option<&Value>) -> Result<(), String> {
+    let path = dir.join(FILE);
+    let mut v = read_value(&path).unwrap_or_else(|| json!({}));
+    if let Some(preset) = change.preset {
+        v["preset"] = json!(preset);
+    }
+    if change.clear {
+        v["on"] = json!({});
+    }
+    if let Some(id) = &change.id {
+        if !FEATURES.iter().any(|f| f.id == id) {
+            return Err(format!("There is no feature {id}"));
+        }
+        let on = change.on.ok_or("Say whether the feature is on")?;
+        if !on && in_use(dir, settings).contains(&id.as_str()) {
+            return Err("This feature is in use: turn it off in its own settings first".into());
+        }
+        if !v["on"].is_object() {
+            v["on"] = Value::Object(Map::new());
+        }
+        v["on"][id] = json!(on);
+    }
+    let bytes = serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    crate::atomic_write(&path, &bytes).map_err(|e| format!("Cannot write {FILE}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn choice(preset: Option<Channel>, on: &[(&str, bool)]) -> Choice {
+        Choice { preset, on: on.iter().map(|(k, b)| (k.to_string(), *b)).collect() }
+    }
+
+    #[test]
+    fn a_preset_turns_on_its_channel_and_the_ones_below() {
+        let stable = choice(Some(Channel::Stable), &[]);
+        let beta = choice(Some(Channel::Beta), &[]);
+        let alpha = choice(Some(Channel::Alpha), &[]);
+        assert!(!resolve(&stable, &[], SUPERVISION));
+        assert!(!resolve(&stable, &[], MEMORY));
+        assert!(resolve(&beta, &[], SUPERVISION));
+        assert!(!resolve(&beta, &[], MEMORY));
+        assert!(resolve(&alpha, &[], SUPERVISION));
+        assert!(resolve(&alpha, &[], MEMORY));
+        // Stable and unknown ids are always on
+        assert!(resolve(&stable, &[], "live"));
+    }
+
+    #[test]
+    fn a_switch_of_ones_own_wins_and_use_wins_over_both() {
+        assert!(resolve(&choice(Some(Channel::Stable), &[(MEMORY, true)]), &[], MEMORY));
+        assert!(!resolve(&choice(Some(Channel::Alpha), &[(MEMORY, false)]), &[], MEMORY));
+        assert!(resolve(&choice(Some(Channel::Stable), &[(MEMORY, false)]), &[MEMORY], MEMORY));
+    }
+
+    #[test]
+    fn an_install_that_never_chose_keeps_what_it_had() {
+        let none = Choice::default();
+        assert!(resolve(&none, &[], SUPERVISION));
+        assert!(resolve(&none, &[], PLAN_FIRST));
+        assert!(!resolve(&none, &[], SLACK));
+    }
+
+    #[test]
+    fn a_fresh_dir_has_no_choice_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read(dir.path()), Choice::default());
+        assert!(on(dir.path(), None, SUPERVISION));
+        let s = status(dir.path(), None);
+        assert_eq!((s["chosen"].as_bool(), s["preset"].as_str()), (Some(false), Some("beta")));
+        assert!(!dir.path().join(FILE).exists());
+    }
+
+    #[test]
+    fn previews_json_still_turns_supervision_off() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(PREVIEWS), "{\"supervision\": false}\n").unwrap();
+        assert!(!on(dir.path(), None, SUPERVISION));
+        set(dir.path(), &Change { preset: Some(Channel::Alpha), ..Default::default() }, None).unwrap();
+        assert!(!on(dir.path(), None, SUPERVISION));
+        assert_eq!(std::fs::read_to_string(dir.path().join(PREVIEWS)).unwrap(), "{\"supervision\": false}\n", "left as it was");
+        for text in ["not json", "{}", r#"{"supervision": "no"}"#, r#"{"supervision": true}"#, ""] {
+            std::fs::write(dir.path().join(PREVIEWS), text).unwrap();
+            assert!(on(dir.path(), None, SUPERVISION), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_with_parts_it_cannot_read_counts_only_those_it_can() {
+        let dir = tempfile::tempdir().unwrap();
+        for text in ["not json", "[]", r#"{"preset": "gamma"}"#, r#"{"preset": 3, "on": []}"#] {
+            std::fs::write(dir.path().join(FILE), text).unwrap();
+            assert_eq!(read(dir.path()), Choice::default(), "{text:?}");
+        }
+        std::fs::write(dir.path().join(FILE), r#"{"preset": "stable", "on": {"memory": true, "nope": true, "slack": "yes"}}"#).unwrap();
+        assert_eq!(read(dir.path()), choice(Some(Channel::Stable), &[(MEMORY, true)]));
+    }
+
+    #[test]
+    fn set_keeps_what_it_does_not_know() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(FILE), r#"{"later": {"x": 1}, "on": {"future-thing": true}}"#).unwrap();
+        set(dir.path(), &Change { preset: Some(Channel::Stable), ..Default::default() }, None).unwrap();
+        set(dir.path(), &Change { id: Some(SLACK.into()), on: Some(true), ..Default::default() }, None).unwrap();
+        let v: Value = serde_json::from_slice(&std::fs::read(dir.path().join(FILE)).unwrap()).unwrap();
+        assert_eq!(v["later"]["x"], 1);
+        assert_eq!(v["on"]["future-thing"], true);
+        assert_eq!(v["on"]["slack"], true);
+        assert_eq!(v["preset"], "stable");
+        assert!(on(dir.path(), None, SLACK));
+        assert!(!on(dir.path(), None, SUPERVISION));
+        set(dir.path(), &Change { clear: true, ..Default::default() }, None).unwrap();
+        assert!(!on(dir.path(), None, SLACK));
+    }
+
+    #[test]
+    fn set_refuses_an_unknown_feature_and_switching_off_one_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(set(dir.path(), &Change { id: Some("nope".into()), on: Some(true), ..Default::default() }, None).is_err());
+        std::fs::write(dir.path().join("slack-state.json"), r#"{"enabled": true}"#).unwrap();
+        assert!(set(dir.path(), &Change { id: Some(SLACK.into()), on: Some(false), ..Default::default() }, None).is_err());
+        let settings = json!({"codexHooks": true});
+        assert!(set(dir.path(), &Change { id: Some(CODEX_HOOKS.into()), on: Some(false), ..Default::default() }, Some(&settings)).is_err());
+        assert!(set(dir.path(), &Change { id: Some(CODEX_HOOKS.into()), on: Some(false), ..Default::default() }, None).is_ok());
+    }
+
+    #[test]
+    fn what_is_in_use_stays_on_under_any_preset() {
+        let dir = tempfile::tempdir().unwrap();
+        set(dir.path(), &Change { preset: Some(Channel::Stable), ..Default::default() }, None).unwrap();
+        std::fs::write(dir.path().join("memory-state.json"), r#"{"on": true}"#).unwrap();
+        std::fs::write(dir.path().join(crate::local_model::FILE), "{}").unwrap();
+        let settings = json!({"programQuery": true, "outsideSupervisors": false});
+        assert!(on(dir.path(), Some(&settings), MEMORY));
+        assert!(on(dir.path(), Some(&settings), LOCAL_MODEL));
+        assert!(on(dir.path(), Some(&settings), PROGRAM_STATUS));
+        assert!(!on(dir.path(), Some(&settings), OUTSIDE_AGENTS));
+        assert!(!on(dir.path(), Some(&settings), SLACK));
+        // A memory file of 0.2.0 has no switch and counts as on; an off one does not
+        std::fs::write(dir.path().join("memory-state.json"), r#"{"address": "x"}"#).unwrap();
+        assert!(on(dir.path(), None, MEMORY));
+        std::fs::write(dir.path().join("memory-state.json"), r#"{"on": false}"#).unwrap();
+        assert!(!on(dir.path(), None, MEMORY));
+    }
+
+    #[test]
+    fn every_feature_id_is_listed_once() {
+        for (i, f) in FEATURES.iter().enumerate() {
+            assert!(FEATURES[..i].iter().all(|g| g.id != f.id), "{}", f.id);
+            assert_ne!(f.channel, Channel::Stable, "a stable feature needs no entry: {}", f.id);
+        }
+        assert_eq!(agent_channel("claude"), Channel::Stable);
+        assert_eq!(agent_channel("qwen"), Channel::Beta);
+        assert_eq!(agent_channel("antigravity"), Channel::Alpha);
+    }
+}

@@ -32,6 +32,8 @@ import { isHeldRefusal, useBannerHold, type BannerSnapshot } from '../utils/bann
 import { formatAge } from '../utils/agent';
 import { pluginRegistry, usePluginVersion, type LiveControllerContext } from '../plugins';
 import '../styles/harness.css';
+import { CHANNEL_LABEL, FEATURE, useFeature, type Channel } from '../utils/features';
+import { ChannelBadge } from './ChannelBadge';
 import { formatSessionTitle, sessionApi, type Session } from '../utils/sessions';
 
 /** A plugin's start of an agent that is not installed (MCR-281): the plugin gets the error */
@@ -73,6 +75,8 @@ const rowUsesClock = (h: Hosted, session?: Session) => {
 type SidePane = '' | 'usage' | 'changes' | 'documents';
 
 interface Action { label: string; icon: React.ReactNode; run: () => void; title?: string }
+/** An agent's name in a menu, with its channel when it is not stable (features.rs: a badge, never a switch) */
+const withChannel = (label: string, channel: Channel | undefined) => channel && channel !== 'stable' ? `${label} · ${CHANNEL_LABEL[channel]}` : label;
 
 /** A button whose actions open as a menu: the "…" of a session row, the "+" of a folder. */
 function RowMenu({ label, actions, icon, title = 'Actions', className = 'hs-actions', buttonClassName, disabled = false, wrapItems = false, tool }: { label: string; actions: Action[] | (() => Action[]); icon?: React.ReactNode; title?: string; className?: string; buttonClassName?: string; disabled?: boolean; wrapItems?: boolean;
@@ -337,11 +341,17 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const [resume, setResume] = useState('');
   /** New agent dialog: start in plan mode, where the harness can (MCR-318). On unless the person turns it off */
   const [planFirst, setPlanFirst] = useState(true);
+  // Feature channels (features.rs): what is offered, never what the service allows
+  const supervisionOn = useFeature(FEATURE.supervision);
+  /** Plan first is the default only while its feature is on; the dialog's box still decides for one session */
+  const planFirstOn = useFeature(FEATURE.planFirst);
+  /** The plan answer for a start without the dialog: none (the agent's own default) while plan first is on, else not in plan */
+  const quickPlan = (profile: string) => !planFirstOn && status?.profiles.find(p => p.id === profile)?.planFirst ? false : undefined;
   const [copied, setCopied] = useState(false);
   const [referenced, setReferenced] = useState('');
   const [newAgentOpen, setNewAgentOpen] = useState(false);
   // Each New agent dialog starts with it on: turning it off is for the one session
-  useEffect(() => { if (newAgentOpen) setPlanFirst(true); }, [newAgentOpen]);
+  useEffect(() => { if (newAgentOpen) setPlanFirst(planFirstOn); }, [newAgentOpen, planFirstOn]);
   const [projectFilter, setProjectFilter] = useState('');
   const [pinned, setPinned] = useState<string[]>(() => { try { return JSON.parse(localStorage.getItem(PINNED_KEY) || '[]') as string[]; } catch { return []; } });
   const pin = (next: string[]) => { setPinned(next); try { localStorage.setItem(PINNED_KEY, JSON.stringify(next)); } catch { /* not kept */ } };
@@ -949,7 +959,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const connect_to = (id: string, supervisorId: string | null) => { setBinding(''); act(async () => { await harnessApi.bind(id, supervisorId); }); };
   const actions = (h: Hosted): Action[] => [
     // Any agent session can have executors; the Supervisor sees everything already
-    ...(isAgent(h) && !isSupervisor(h) ? START.map(([profile, what]) => ({ label: `New executor (${what}) · Preview`, icon: <CornerDownRight size={13}/>, run: () => void startExecutor(h.cwd, h.id, profile) })) : []),
+    ...(isAgent(h) && !isSupervisor(h) && supervisionOn ? START.map(([profile, what]) => ({ label: `New executor (${what}) · Beta`, icon: <CornerDownRight size={13}/>, run: () => void startExecutor(h.cwd, h.id, profile) })) : []),
     ...(!h.exit && !isSupervisor(h) && !h.harness?.supervisor ? [{ label: 'Connect to supervisor…', icon: <Link2 size={13}/>, run: () => setBinding(h.id) }] : []),
     ...(!h.exit && h.harness?.supervisor ? [{ label: 'Detach from supervisor', icon: <Unlink size={13}/>, run: () => connect_to(h.id, null) }] : []),
     { label: 'Colour…', icon: <Palette size={13}/>, run: () => setColouring(h.id) },
@@ -1170,6 +1180,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                 title={p.planFirst && planFirst ? p.command.replace(/(--permission-mode )\S+/, '$1plan') : p.command}>
                 <AgentMark profile={p.id} size={13}/>
                 <span>{p.id === 'claude' ? 'Claude' : p.id === 'antigravity' ? 'Antigravity' : p.label}</span>
+                <ChannelBadge channel={status?.agentChannels?.[p.id]}/>
               </button>
             ))}
           </div>
@@ -1208,7 +1219,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
           {section.render(controller)}
         </div>
       ))}
-      <div className={`hs-supervisor${supervisor ? ' running' : ''}${supervisor && supervisor.id === selected ? ' selected' : ''}${supervisor && needsYou(supervisor) ? ' needs-you' : ''}${supervisorColour ? ' tagged' : ''}`} style={tileStyle(supervisorColour)}>
+      {(supervisor || supervisionOn) && <div className={`hs-supervisor${supervisor ? ' running' : ''}${supervisor && supervisor.id === selected ? ' selected' : ''}${supervisor && needsYou(supervisor) ? ' needs-you' : ''}${supervisorColour ? ' tagged' : ''}`} style={tileStyle(supervisorColour)}>
         <button type="button" className="hs-supervisor-open" disabled={!status || starting || (!supervisor && status.supervisorProfile === null)} onClick={() => void openSupervisor()}
           title={`Supervisor harness: ${supervisor?.meta.profile ?? status?.supervisorProfile ?? 'none'}. It sees and directs the other sessions. Only you can answer their permission prompts. Choose its harness in Settings → Harnesses.`}>
           <Radar size={15}/>
@@ -1222,11 +1233,11 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
         </button>
         {supervisor && <RowMenu label="Actions for the supervisor" actions={actions(supervisor)}/>}
         {supervisor && colouring === supervisor.id && <ColourStrip label="the supervisor" value={supervisorColour ?? 'none'} onPick={c => pickColour(supervisor, c)} onClose={() => setColouring('')}/>}
-      </div>
+      </div>}
       {/* A newer Agent MCR, and a runner of another build (MCR-401) */}
       <UpdateBar home={status?.home} ready={!!status && !gate} onStarted={id => { void refresh().then(() => select(id)); }}/>
       {/* An install's own terminal is not a first session: the card goes on to step 2 after it (review 17904 P2-2) */}
-      <Welcome consent={gate ?? (status ? 'allowed' : null)} sessions={listed ? hosted.some(h => !h.meta.install) : null} status={status} starting={starting} onAllowed={connect} onFolder={addFolder} onStart={(p, dir) => void start(p, dir)} installing={installing} installed={installed} onInstall={id => void runInstall(id, null)}/>
+      <Welcome consent={gate ?? (status ? 'allowed' : null)} sessions={listed ? hosted.some(h => !h.meta.install) : null} status={status} starting={starting} onAllowed={connect} onFolder={addFolder} onStart={(p, dir) => void start(p, dir, undefined, 'app', true, quickPlan(p))} installing={installing} installed={installed} onInstall={id => void runInstall(id, null)}/>
       {status && <EarlierOffer refused={resumableRefused} granted={sessionAccess} error={earlierError}/>}
       {/* Memory is a service's: no card while the background is not allowed or the service cannot be asked */}
       {!gate && status && <MemoryCard/>}
@@ -1240,7 +1251,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
               <span className="hs-dir-rule"/>
               <RowMenu className="hs-dir-tools" label={`Start a session in ${d.path}`} title={`Start a session in ${name}`} icon={<Plus size={13}/>} disabled={!status?.profiles.length || starting}
                 actions={[
-                  ...(status?.profiles ?? []).map(p => ({ label: p.id === 'shell' ? 'Terminal' : p.label, icon: <AgentMark profile={p.id} size={13}/>, run: () => void start(p.id, d.path) })),
+                  ...(status?.profiles ?? []).map(p => ({ label: withChannel(p.id === 'shell' ? 'Terminal' : p.label, status?.agentChannels?.[p.id]), icon: <AgentMark profile={p.id} size={13}/>, run: () => void start(p.id, d.path, undefined, 'app', true, quickPlan(p.id)) })),
                   // Agent profiles (MCR-126 P2): the id goes to the service, which starts the session from it
                   ...(status?.agentProfiles ?? []).map(p => ({ label: agentProfileLabel(p), title: agentProfileTitle(p), icon: <AgentMark profile={p.adapter} size={13}/>, run: () => void start(p.id, d.path) })),
                 ]}/>

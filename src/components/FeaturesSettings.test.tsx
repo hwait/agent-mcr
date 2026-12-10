@@ -1,0 +1,81 @@
+// @vitest-environment happy-dom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
+import FeaturesSettings, { FeatureGate } from './FeaturesSettings';
+import { featureOn, keepEarlierInstall, useFeatures, type FeaturesStatus } from '../utils/features';
+
+vi.mock('@tauri-apps/api/core', async importOriginal => ({ ...await importOriginal<object>(), invoke: vi.fn() }));
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const status = (over: Partial<FeaturesStatus> = {}): FeaturesStatus => ({
+  preset: 'stable', chosen: true,
+  features: [
+    { id: 'supervision', channel: 'beta', label: 'Roles and supervision', summary: 'Roles.', on: false, inUse: false, own: null },
+    { id: 'slack', channel: 'alpha', label: 'Slack', summary: 'Slack.', on: true, inUse: true, own: null },
+    { id: 'memory', channel: 'alpha', label: 'Memory for agents', summary: 'Memory.', on: true, inUse: false, own: true },
+  ],
+  ...over,
+});
+
+let host: HTMLDivElement; let root: Root;
+beforeEach(() => {
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+  vi.mocked(invoke).mockReset();
+});
+afterEach(() => { act(() => root.unmount()); host.remove(); useFeatures.setState({ status: null }); });
+
+const show = async (node: React.ReactNode) => { await act(async () => root.render(node)); await act(async () => {}); };
+const toggle = (label: string) => host.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
+
+it('shows the preset and each feature with its switch; one in use cannot be switched off here', async () => {
+  vi.mocked(invoke).mockResolvedValue(status());
+  await show(<FeaturesSettings/>);
+  expect(host.querySelector<HTMLInputElement>('input[value="stable"]')!.checked).toBe(true);
+  expect(toggle('Roles and supervision').checked).toBe(false);
+  expect(toggle('Slack').disabled).toBe(true);
+  expect(host.textContent).toContain('In use: turn it off in its own settings first.');
+  expect(host.textContent).toContain('On by your choice.');
+  expect(host.textContent).toContain('Follow the preset');
+});
+
+it('sends a preset and a switch to the backend, and keeps its answer', async () => {
+  vi.mocked(invoke).mockResolvedValue(status());
+  await show(<FeaturesSettings/>);
+  vi.mocked(invoke).mockResolvedValue(status({ preset: 'beta' }));
+  await act(async () => host.querySelector<HTMLInputElement>('input[value="beta"]')!.click());
+  expect(invoke).toHaveBeenCalledWith('features_set', { change: { preset: 'beta' } });
+  expect(useFeatures.getState().status!.preset).toBe('beta');
+  await act(async () => toggle('Roles and supervision').click());
+  expect(invoke).toHaveBeenCalledWith('features_set', { change: { id: 'supervision', on: true } });
+});
+
+it('shows a surface whose feature is off as a note with Turn it on, and nothing before the answer', async () => {
+  vi.mocked(invoke).mockReturnValue(new Promise(() => {}));
+  await show(<FeatureGate id="memory"><p>memory settings</p></FeatureGate>);
+  expect(host.textContent).toBe('');
+  act(() => useFeatures.setState({ status: status({ features: [{ id: 'memory', channel: 'alpha', label: 'Memory for agents', summary: 'Memory.', on: false, inUse: false, own: null }] }) }));
+  expect(host.textContent).toContain('Memory for agents');
+  expect(host.textContent).toContain('is off');
+  expect(host.textContent).not.toContain('memory settings');
+  act(() => useFeatures.setState({ status: status() }));
+  expect(host.textContent).toBe('memory settings');
+});
+
+it('counts a stable or unknown feature as on, and before an answer what an earlier install had', () => {
+  expect(featureOn(status(), 'plan-first')).toBe(true);
+  expect(featureOn(null, 'supervision')).toBe(true);
+  expect(featureOn(null, 'memory')).toBe(false);
+});
+
+it('writes down an earlier install once: Beta, with delivering leads', async () => {
+  vi.mocked(invoke).mockResolvedValue(status({ preset: 'beta' }));
+  expect(await keepEarlierInstall(status({ chosen: false }), 'shown')).toBeNull();
+  expect(await keepEarlierInstall(status(), 'done')).toBeNull();
+  expect(invoke).not.toHaveBeenCalled();
+  await keepEarlierInstall(status({ chosen: false }), 'done');
+  expect(invoke).toHaveBeenCalledWith('features_set', { change: { preset: 'beta' } });
+  expect(invoke).toHaveBeenCalledWith('features_set', { change: { id: 'delivering-lead', on: true } });
+});

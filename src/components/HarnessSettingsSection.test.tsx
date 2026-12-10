@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import HarnessSettingsSection, { turnWaitDescription } from './HarnessSettingsSection';
 import { harnessApi, type HarnessPreferences, type Hosted } from '../utils/harness';
+import { useFeatures } from '../utils/features';
 
 vi.mock('../utils/harness', async importOriginal => ({
   ...await importOriginal<object>(),
@@ -17,6 +18,8 @@ let root: Root; let host: HTMLDivElement;
 const flush = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); }); };
 const toggle = (id: string) => host.querySelector(`input[aria-label="Enable ${id}"]`) as HTMLInputElement;
 beforeEach(() => {
+  // Every feature on, as with the Experimental preset: the experimental rows are offered (features.rs)
+  useFeatures.setState({ status: { preset: 'alpha', chosen: true, features: [] } });
   vi.resetAllMocks();
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   host = document.createElement('div'); document.body.append(host); root = createRoot(host);

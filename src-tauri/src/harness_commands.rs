@@ -272,7 +272,6 @@ fn service(req: Value) -> Result<Value, String> {
 pub async fn harness_status() -> Result<Value, String> {
     blocking(|| {
         settle_service();
-        let supervision = crate::previews::supervision(&config_dir()?);
         let hello = runner::ensure(&socket()?)?;
         let service_info = harness::ensure(&config_dir()?)?;
         let home = dirs::home_dir().map(|h| h.display().to_string()).unwrap_or_default();
@@ -283,9 +282,46 @@ pub async fn harness_status() -> Result<Value, String> {
         // The service can outlive an app update and return an older settings shape.
         let preferences = crate::harness_preferences::HarnessPreferences::load(&config_dir()?)?;
         // Agent profiles for the start menu (MCR-126 P2): ids only reach the service, which loads and checks them itself.
-        // Supervision is on unless previews.json turns it off (MCR-251, owner's decision of 30 Nov in MCR-246 17750)
-        let agent_profiles = if supervision { crate::profiles::picker(&config_dir()?, &preferences) } else { Vec::new() };
-        Ok(json!({ "runner": hello, "service": service_info, "profiles": preferences.profiles(), "agentProfiles": agent_profiles, "supervisorProfile": preferences.supervisor_profile, "home": home, "supervisorCommand": supervisor, "outsideSupervisors": settings["outsideSupervisors"], "codexHooks": settings["codexHooks"], "codexHooksReporting": settings["codexHooksReporting"], "programQuery": settings["programQuery"], "turnWaitSeconds": settings["turnWaitSeconds"], "storeNotice": settings["storeNotice"] }))
+        // Offered while the feature channel has supervision on (features.rs; previews.json can still turn it off, MCR-251),
+        // and delivering roles only while delivering leads are on: what is offered, not what the service allows
+        let dir = config_dir()?;
+        let agent_profiles = if crate::features::on(&dir, Some(&settings), crate::features::SUPERVISION) {
+            let delivering = crate::features::on(&dir, Some(&settings), crate::features::DELIVERING_LEAD);
+            crate::profiles::picker(&dir, &preferences).into_iter().filter(|p| delivering || p["deliversWithoutAsking"] != json!(true)).collect()
+        } else {
+            Vec::new()
+        };
+        let agent_channels: serde_json::Map<String, Value> =
+            crate::agents::profiles().iter().map(|p| (p.id.to_string(), json!(crate::features::agent_channel(p.id)))).collect();
+        Ok(json!({ "runner": hello, "service": service_info, "profiles": preferences.profiles(), "agentProfiles": agent_profiles, "agentChannels": agent_channels, "supervisorProfile": preferences.supervisor_profile, "home": home, "supervisorCommand": supervisor, "outsideSupervisors": settings["outsideSupervisors"], "codexHooks": settings["codexHooks"], "codexHooksReporting": settings["codexHooksReporting"], "programQuery": settings["programQuery"], "turnWaitSeconds": settings["turnWaitSeconds"], "storeNotice": settings["storeNotice"] }))
+    })
+    .await
+}
+
+/// The service's settings when it runs: what decides which features are in
+/// use. Never starts it: before the background question is answered there is none.
+fn settings_if_running() -> Option<Value> {
+    let dir = config_dir().ok()?;
+    let mut client = Client::connect(&harness::socket(&dir)).ok()?;
+    client.call(json!({"op": "settings"})).ok()
+}
+
+/// Settings → Features and the welcome card: the preset and every feature
+/// that is not stable, with whether it is on and in use (features.rs)
+#[tauri::command]
+pub async fn features_status() -> Result<Value, String> {
+    blocking(|| Ok(crate::features::status(&config_dir()?, settings_if_running().as_ref()))).await
+}
+
+/// A preset, or one feature's switch. What it changes is what the app offers;
+/// a feature that changes what the service does keeps its own confirmation
+#[tauri::command]
+pub async fn features_set(change: crate::features::Change) -> Result<Value, String> {
+    blocking(move || {
+        let dir = config_dir()?;
+        let settings = settings_if_running();
+        crate::features::set(&dir, &change, settings.as_ref())?;
+        Ok(crate::features::status(&dir, settings.as_ref()))
     })
     .await
 }

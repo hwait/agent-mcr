@@ -77,6 +77,16 @@ describe('the steps, from what Live knows', () => {
     expect(welcomeStep('allowed', 'done', false)).toBeNull();
     expect(welcomeStep(null, 'shown', false)).toBeNull();
   });
+
+  it('asks a new install which features to offer between the question and step 2, and nobody else', () => {
+    expect(welcomeStep('allowed', 'shown', false, false)).toBe('features');
+    expect(welcomeStep('allowed', 'shown', true, false)).toBe('features');
+    expect(welcomeStep('allowed', 'shown', false, true)).toBe('start');
+    // Not known yet, or an install that finished the card: never asked here
+    expect(welcomeStep('allowed', 'shown', false, null)).toBe('start');
+    expect(welcomeStep('allowed', 'done', false, false)).toBeNull();
+    expect(welcomeStep('new', 'shown', null, false)).toBe('consent');
+  });
 });
 
 describe('the card', () => {
