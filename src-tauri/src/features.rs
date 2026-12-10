@@ -235,41 +235,43 @@ pub fn resolve(choice: &Choice, in_use: &[&str], id: &str) -> bool {
     if let Some(&on) = choice.on.get(id) {
         return on;
     }
+    // An install that never chose keeps what it had: the built-in Lead delivered without asking
+    if choice.preset.is_none() && id == DELIVERING_LEAD {
+        return true;
+    }
     feature.channel <= choice.preset.unwrap_or(LEGACY)
 }
 
-/// What is in use now, from the state files of the features that have their
-/// own switch, and the service's settings when they could be asked
-pub fn in_use(dir: &Path, settings: Option<&Value>) -> Vec<&'static str> {
-    let mut used = Vec::new();
-    // Memory: on, or a file of 0.2.0 that has no switch and counts as on
-    if let Some(m) = read_value(&dir.join("memory-state.json"), STATE_MAX_BYTES) {
-        if m["on"].as_bool().unwrap_or(m.get("on").is_none()) {
-            used.push(MEMORY);
-        }
+/// Whether one feature is in use now, from its own state file or the
+/// service's settings when they could be asked. Only the features with a
+/// switch of their own have one: the others read nothing
+fn used(dir: &Path, settings: Option<&Value>, id: &str) -> bool {
+    let setting = |key: &str| settings.is_some_and(|s| s[key].as_bool() == Some(true));
+    match id {
+        // On, or a file of 0.2.0 that has no switch and counts as on
+        MEMORY => read_value(&dir.join("memory-state.json"), STATE_MAX_BYTES).is_some_and(|m| m["on"].as_bool().unwrap_or(m.get("on").is_none())),
+        SLACK => read_value(&dir.join("slack-state.json"), STATE_MAX_BYTES).is_some_and(|s| s["enabled"].as_bool() == Some(true)),
+        LOCAL_MODEL => dir.join(crate::local_model::FILE).exists(),
+        CODEX_HOOKS => setting("codexHooks"),
+        PROGRAM_STATUS => setting("programQuery"),
+        OUTSIDE_AGENTS => setting("outsideSupervisors"),
+        _ => false,
     }
-    if read_value(&dir.join("slack-state.json"), STATE_MAX_BYTES).is_some_and(|s| s["enabled"].as_bool() == Some(true)) {
-        used.push(SLACK);
-    }
-    if dir.join(crate::local_model::FILE).exists() {
-        used.push(LOCAL_MODEL);
-    }
-    if let Some(s) = settings {
-        for (key, id) in [("codexHooks", CODEX_HOOKS), ("programQuery", PROGRAM_STATUS), ("outsideSupervisors", OUTSIDE_AGENTS)] {
-            if s[key].as_bool() == Some(true) {
-                used.push(id);
-            }
-        }
-    }
-    used
 }
 
-/// Whether a feature is on for this config dir
+/// Every feature in use now
+pub fn in_use(dir: &Path, settings: Option<&Value>) -> Vec<&'static str> {
+    FEATURES.iter().map(|f| f.id).filter(|id| used(dir, settings, id)).collect()
+}
+
+/// Whether a feature is on for this config dir. Reads only that feature's
+/// own state, so supervision and delivering leads never parse Slack's history
 pub fn on(dir: &Path, settings: Option<&Value>, id: &str) -> bool {
     if id == SUPERVISION && previews_supervision_off(dir) {
         return false;
     }
-    resolve(&read(dir), &in_use(dir, settings), id)
+    let in_use: &[&str] = if used(dir, settings, id) { &[id] } else { &[] };
+    resolve(&read(dir), in_use, id)
 }
 
 /// Every feature as the page shows it
@@ -297,6 +299,11 @@ pub struct Change {
     pub preset: Option<Channel>,
     #[serde(default)]
     pub pending: bool,
+    /// Applied only while the kept file has no preset at all (an earlier
+    /// install written down, a new one held at Stable): checked under the
+    /// lock, so a page that read an older status cannot undo a newer choice
+    #[serde(default)]
+    pub only_if_unset: bool,
     pub id: Option<String>,
     pub on: Option<bool>,
     #[serde(default)]
@@ -307,11 +314,17 @@ pub struct Change {
 /// kept as they were. A feature in use cannot be switched off here: it is
 /// turned off in its own settings.
 pub fn set(dir: &Path, change: &Change, settings: Option<&Value>) -> Result<(), String> {
+    // One read-modify-write at a time: two changes at once would each start from the same file
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let path = dir.join(FILE);
     // A file that is there but cannot be read is not written over: its switches and a later build's parts would go
     let mut v = read_object(&path, MAX_BYTES)
         .map_err(|e| format!("{FILE} in Agent MCR's config folder cannot be read ({e}): correct it or remove it, then try again"))?
         .unwrap_or_else(|| json!({}));
+    if change.only_if_unset && v["preset"].as_str().and_then(Channel::parse).is_some() {
+        return Ok(());
+    }
     if let Some(preset) = change.preset {
         v["preset"] = json!(preset);
         v["pending"] = json!(change.pending);
@@ -333,6 +346,10 @@ pub fn set(dir: &Path, change: &Change, settings: Option<&Value>) -> Result<(), 
         v["on"][id] = json!(on);
     }
     let bytes = serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?;
+    // Never write what the reader would refuse
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(format!("{FILE} would be larger than {MAX_BYTES} bytes: nothing was changed"));
+    }
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     crate::atomic_write(&path, &bytes).map_err(|e| format!("Cannot write {FILE}: {e}"))
 }
@@ -372,7 +389,44 @@ mod tests {
         let none = Choice::default();
         assert!(resolve(&none, &[], SUPERVISION));
         assert!(resolve(&none, &[], PLAN_FIRST));
+        assert!(resolve(&none, &[], DELIVERING_LEAD), "the built-in Lead delivered before");
         assert!(!resolve(&none, &[], SLACK));
+        assert!(!resolve(&choice(Some(Channel::Beta), &[]), &[], DELIVERING_LEAD), "a chosen Beta has it off");
+    }
+
+    #[test]
+    fn only_if_unset_never_undoes_a_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = Change { preset: Some(Channel::Beta), only_if_unset: true, id: Some(DELIVERING_LEAD.into()), on: Some(true), ..Default::default() };
+        set(dir.path(), &Change { preset: Some(Channel::Stable), pending: true, only_if_unset: true, ..Default::default() }, None).unwrap();
+        set(dir.path(), &legacy, None).unwrap();
+        assert_eq!(read(dir.path()), Choice { preset: Some(Channel::Stable), pending: true, on: BTreeMap::new() });
+        let other = tempfile::tempdir().unwrap();
+        set(other.path(), &legacy, None).unwrap();
+        assert_eq!(read(other.path()).preset, Some(Channel::Beta));
+    }
+
+    #[test]
+    fn a_write_the_reader_would_refuse_is_not_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = "x".repeat(MAX_BYTES as usize - 20);
+        std::fs::write(dir.path().join(FILE), json!({"later": big}).to_string()).unwrap();
+        let before = std::fs::read(dir.path().join(FILE)).unwrap();
+        assert!(set(dir.path(), &Change { id: Some(SLACK.into()), on: Some(true), ..Default::default() }, None).unwrap_err().contains("larger"));
+        assert_eq!(std::fs::read(dir.path().join(FILE)).unwrap(), before);
+    }
+
+    #[test]
+    fn concurrent_changes_keep_every_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let ids = [MEMORY, SLACK, LOCAL_MODEL, CODEX_HOOKS, PROGRAM_STATUS, OUTSIDE_AGENTS];
+        std::thread::scope(|s| {
+            for id in ids {
+                let d = dir.path();
+                s.spawn(move || set(d, &Change { id: Some(id.into()), on: Some(true), ..Default::default() }, None).unwrap());
+            }
+        });
+        assert_eq!(read(dir.path()).on.len(), ids.len());
     }
 
     #[test]

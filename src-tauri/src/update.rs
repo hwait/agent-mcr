@@ -95,20 +95,55 @@ fn cask_tap(info: &str) -> Option<String> {
 }
 
 /// The changelog the release puts into the tap (`packaging/homebrew/update-tap.sh`)
+#[cfg_attr(not(unix), allow(dead_code))] // read on Unix only
 pub const NOTES: &str = "Notes/agent-mcr.md";
 /// A larger file is no changelog of ours: not read
+#[cfg_attr(not(unix), allow(dead_code))] // read on Unix only
 const NOTES_MAX: u64 = 512 * 1024;
 
 /// The tap's changelog, as `brew update` fetched it: a regular file, not a
 /// link, at most `NOTES_MAX`, in UTF-8. The page renders it as Markdown
 /// without HTML, as text another may have written
+///
+/// `Notes` is opened once, as a folder and never through a link, and the
+/// file is opened inside that open folder: a `Notes` replaced between the
+/// two steps cannot send the read elsewhere. Homebrew's own path to the tap
+/// is trusted, as Homebrew is. Unix only: the check runs on macOS alone
+#[cfg(unix)]
 pub fn read_notes(tap_dir: &Path) -> Option<String> {
-    // `Notes` is a folder of the tap itself, not a link to one elsewhere
-    let notes_dir = tap_dir.join(Path::new(NOTES).parent()?);
-    if !std::fs::symlink_metadata(&notes_dir).ok()?.is_dir() {
+    use std::ffi::CString;
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let (folder, name) = NOTES.split_once('/')?;
+    let folder = CString::new(tap_dir.join(folder).as_os_str().as_bytes()).ok()?;
+    let name = CString::new(name).ok()?;
+    // SAFETY: a valid C string; the descriptor is owned at once
+    let dir = unsafe { libc::open(folder.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if dir < 0 {
         return None;
     }
-    String::from_utf8(crate::features::read_capped(&tap_dir.join(NOTES), NOTES_MAX).ok()??).ok()
+    let dir = unsafe { OwnedFd::from_raw_fd(dir) };
+    // SAFETY: an open folder and a valid C string; the descriptor is owned at once
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(NOTES_MAX + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > NOTES_MAX {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+#[cfg(not(unix))]
+pub fn read_notes(_tap_dir: &Path) -> Option<String> {
+    None
 }
 
 /// What the page shows: `{"via": null}` when Homebrew did not install the
@@ -171,6 +206,7 @@ mod tests {
         assert_eq!(cask_tap("not json"), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_taps_notes_are_read_only_as_a_small_utf8_file() {
         let dir = tempfile::tempdir().unwrap();

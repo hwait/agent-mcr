@@ -79,6 +79,7 @@ export default function HarnessSettingsSection() {
   const outsideOn = useFeature(FEATURE.outsideAgents);
   const codexHooksOn = useFeature(FEATURE.codexHooks);
   const programStatusOn = useFeature(FEATURE.programStatus);
+  const supervisionOn = useFeature(FEATURE.supervision);
   return <div className="settings-section">
     <div className="settings-section-head">
       <h3>Harnesses</h3>
@@ -115,13 +116,13 @@ export default function HarnessSettingsSection() {
           {[...new Set([...TURN_WAIT_CHOICES, status.turnWaitSeconds])].sort((a, b) => a - b).map(s => <option key={s} value={s}>{minutes(s)}</option>)}
         </select>
       }/>}
-      {status?.supervisorCommand && <SettingRow label="Supervisor setup command" description={status.supervisorCommand} control={<button type="button" onClick={() => { void navigator.clipboard.writeText(status.supervisorCommand!).then(() => setCopied(true)).catch(e => setError(String(e))); }}>{copied ? 'Copied' : 'Copy'}</button>}/>}
-      <SettingRow label="Supervisor" description="Harness for the next supervisor session. Close the current supervisor to switch." control={
+      {status?.supervisorCommand && (outsideOn || status.outsideSupervisors) && <SettingRow label="Supervisor setup command" description={status.supervisorCommand} control={<button type="button" onClick={() => { void navigator.clipboard.writeText(status.supervisorCommand!).then(() => setCopied(true)).catch(e => setError(String(e))); }}>{copied ? 'Copied' : 'Copy'}</button>}/>}
+      {supervisionOn && <SettingRow label="Supervisor" description="Harness for the next supervisor session. Close the current supervisor to switch." control={
         <select aria-label="Supervisor harness" value={prefs.supervisorProfile ?? ''} disabled={saving} onChange={e => void save(prefs.enabledProfiles, e.target.value || null)}>
           <option value="">None</option>
           {prefs.profiles.filter(p => p.canSupervise && prefs.enabledProfiles.includes(p.id)).map(p => <option key={p.id} value={p.id}>{p.label}</option>)}
         </select>
-      }/>
+      }/>}
       <SettingRow label="Leave out temporary and removed folders" description="In the Live list, folders that are no longer on disk (a removed worktree) and agents' temporary folders (scratchpads in the system's temp folder, .claude/live-check test homes) go to Hidden folders by themselves. A folder with a running session always shows. Nothing is deleted." control={
         <label className="settings-toggle">
           <input type="checkbox" aria-label="Leave out temporary and removed folders" checked={hideNoise} onChange={e => { const on = e.target.checked; setLiveList(p => ({ ...p, hideNoise: on })); }}/>

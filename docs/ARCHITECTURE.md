@@ -224,17 +224,18 @@ Feature channels (owner's decisions of 10 Dec 2026). `docs/FEATURES.md` gives ea
 - The person's choice is kept in `features.json` in the config dir: `{"preset": "stable"|"beta"|"alpha", "on": {"<id>": bool}}`.
 - The reader is lenient: a file that is not an object, a part it cannot read, or an unknown id counts as no choice.
 - Reads go through `read_capped`: never through a link, the opened handle checked again, at most the cap read from it. `features.json` is capped at 64 KiB, the features' own state files at 64 MiB, since Slack keeps its history there.
-- `features::set` merges into what is there in one write, so a later build's keys stay, and writes with `atomic_write`. A file that is there but cannot be read is never written over: `set` refuses and says so.
+- `features::set` merges into what is there in one write, so a later build's keys stay, and writes with `atomic_write`. One `set` runs at a time (a lock around the whole read-modify-write). A file that is there but cannot be read is never written over, and a write larger than the reader's cap is not made: `set` refuses and says so.
+- `onlyIfUnset` applies a change only while the kept file has no preset, checked under the lock. The welcome card's writes use it, so a page that read an older status can never undo a newer choice.
 - `pending: true` beside a preset: a new install whose card has not asked yet. Its preset holds, but `chosen` stays false.
 
 **How a feature resolves** (`resolve`, pure):
 1. A feature in use is on.
 2. Otherwise the person's own switch wins.
 3. Otherwise the preset decides (`channel <= preset`).
-4. An install that never chose (`preset` absent) counts as Beta, which is what every install had before channels.
+4. An install that never chose (`preset` absent) counts as Beta, with delivering leads on, which is what every install had before channels.
 5. A readable `{"supervision": false}` in `previews.json` (MCR-251) still turns supervision off. Nothing writes that file.
 
-"In use" (`in_use`) comes from each feature's own state:
+"In use" (`used`, one feature at a time; `on` reads only the asked feature's state, so supervision never parses Slack's history) comes from each feature's own state:
 - `memory-state.json` `on`, or a 0.2.0 file without the switch;
 - `slack-state.json` `enabled`;
 - the local model server's file;
@@ -263,11 +264,13 @@ Feature channels (owner's decisions of 10 Dec 2026). `docs/FEATURES.md` gives ea
 
 **The welcome card.** `welcomeStep` gets `chosen`, and shows `features` between `consent` and `start` for a new install only: progress `shown` and the file unchosen. It defaults to Stable.
 
-A new install's Allow writes Stable as `pending` (`holdStableUntilAsked`). A card left without an answer, for example when the first session is started from the list, keeps Stable, and the install is never taken for an earlier one.
+A new install's Allow writes Stable as `pending` (`holdStableUntilAsked`) before the card moves on. The write is tried again while the card shows, should it have failed. A card left without an answer, for example when the first session is started from the list, keeps Stable.
 
-An install that finished the card before channels existed (progress `done`, no preset, not pending) is written down once, in one write, by `keepEarlierInstall`: preset Beta, with `delivering-lead` on, because the built-in Lead delivered before.
+An install that finished the card before channels existed is written down once, in one write, by `keepEarlierInstall`: preset Beta, with `delivering-lead` on, because the built-in Lead delivered before. It counts as earlier only when its progress was already `done` when the window opened, and the file had no preset.
 
-**Gate points** are in `docs/FEATURES.md`. Running sessions keep their surfaces: a Supervisor that runs keeps its tile and Cockpit, **Detach from supervisor** stays, and a session's board shows whatever was published. Settings → Harnesses keeps an experimental row while its setting is on, as `harness_status` says, whatever the cached feature status. Slack's panes are gated wherever they are mounted (`documents.tsx`), not only in Integrations. While `previews.json` turns supervision off, its gate names the file and offers no switch.
+The store drops a status read that started before a newer write answered (`writes`).
+
+**Gate points** are in `docs/FEATURES.md`. Running sessions keep their surfaces: a Supervisor that runs keeps its tile and Cockpit, **Detach from supervisor** stays, and a session's board shows whatever was published. Settings → Harnesses keeps an experimental row while its setting is on, as `harness_status` says, whatever the cached feature status. Slack's panes are gated wherever they are mounted (`SlackPane`), not only in Integrations: the pane keeps its frame, title and controls, and only its body becomes the off note. The Supervisor harness selector follows supervision, and the outside supervisor's setup command follows outside supervisors. While `previews.json` turns supervision off, its gate names the file and offers no switch.
 
 #### Update history
 
@@ -289,7 +292,7 @@ The update history (owner's decision of 10 Dec 2026).
 **Before an update.**
 - `packaging/homebrew/update-tap.sh` copies the tag's `CHANGELOG.md` to `Notes/agent-mcr.md` in the tap, under the same never-back guard as the cask, and the release workflow commits it.
 - After `brew update`, `update::check` (only when a newer version is out) asks `brew --repository <tap>` for the tap that `brew info` names. A tap must be a plain `user/repo`.
-- `read_notes` reads the file through `features::read_capped`: a regular file, not a link, in a `Notes` folder that is not a link, at most 512 KiB, in UTF-8. `UpdateCheck.notes` carries it.
+- `read_notes` opens `Notes` once as a folder, never through a link (`O_DIRECTORY | O_NOFOLLOW`), then the file inside that open folder (`openat`, `O_NOFOLLOW`). It needs a regular file of at most 512 KiB, read from the handle, in UTF-8. `UpdateCheck.notes` carries it. It runs on Unix only, as the check runs on macOS alone.
 - The page shows `notesFor` (the releases after the running version, up to the latest) in the Live bar's offer and in About, and falls back to the GitHub release link when the tap has none.
 - The app makes no request of its own: Homebrew fetched the tap (MCR-401's rule).
 

@@ -91,7 +91,7 @@ export function FeatureGate({ id, children }: { id: FeatureId; children: ReactNo
   const byFile = id === 'supervision' && status?.previewsSupervisionOff;
   return <div className="hs-feature-off" role="note">
     <p><strong>{f?.label ?? 'This feature'}</strong> <ChannelBadge channel={f?.channel}/> is off. {f?.summary}</p>
-    {byFile ? <p><code>previews.json</code> in Agent MCR's config folder turns it off. Remove the file, or its <code>"supervision": false</code>, to turn it on.</p> : <p>
+    {byFile ? <p><code>previews.json</code> in Agent MCR's config folder turns it off, whatever is chosen here. Remove the file, or its <code>"supervision": false</code>, and the switch in Settings → Features decides again.</p> : <p>
       <Button size="sm" onClick={() => { setError(''); featuresApi.set({ id, on: true }).catch(e => setError(err(e))); }}>Turn it on</Button>
       {' '}<small>Settings → Features has every feature that is not stable yet.</small>
     </p>}

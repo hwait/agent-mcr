@@ -39,7 +39,8 @@ export interface FeaturesStatus {
   /** previews.json (MCR-251) says supervision is off */
   previewsSupervisionOff?: boolean;
 }
-export interface FeaturesChange { preset?: Channel; pending?: boolean; id?: FeatureId; on?: boolean; clear?: boolean }
+/** `onlyIfUnset`: the backend applies it only while the kept file has no preset at all, checked under its lock */
+export interface FeaturesChange { preset?: Channel; pending?: boolean; onlyIfUnset?: boolean; id?: FeatureId; on?: boolean; clear?: boolean }
 
 export const FEATURES_CHANGED = 'features-changed';
 
@@ -64,15 +65,23 @@ export const featuresApi = {
 
 interface FeaturesStore {
   status: FeaturesStatus | null;
+  /** Counts the answers of writes: a read that started before the last one is older than it */
+  writes: number;
   loaded: (s: FeaturesStatus) => void;
   refresh: () => Promise<void>;
 }
 
-export const useFeatures = create<FeaturesStore>((set) => ({
+export const useFeatures = create<FeaturesStore>((set, get) => ({
   status: null,
-  loaded: (status) => set({ status }),
+  writes: 0,
+  loaded: (status) => set(s => ({ status, writes: s.writes + 1 })),
   refresh: async () => {
-    try { set({ status: await featuresApi.status() }); } catch { /* no backend (tests, a page without Tauri): unknown stays unknown */ }
+    const before = get().writes;
+    try {
+      const status = await featuresApi.status();
+      // A write answered meanwhile: its status is newer than this read's
+      if (get().writes === before) set({ status });
+    } catch { /* no backend (tests, a page without Tauri): unknown stays unknown */ }
   },
 }));
 
@@ -105,8 +114,9 @@ export function useFeature(id: FeatureId): boolean {
  */
 export async function keepEarlierInstall(status: FeaturesStatus, welcome: 'shown' | 'done' | undefined): Promise<FeaturesStatus | null> {
   if (status.chosen || status.pending || welcome !== 'done') return null;
-  // One write: a stop between two would leave the install chosen without its delivering leads
-  return featuresApi.set({ preset: 'beta', id: FEATURE.deliveringLead, on: true });
+  // One write, and only while the kept file has no preset: a stop between two writes, or a status read before
+  // a newer write, never turns a chosen or pending install into an earlier one
+  return featuresApi.set({ preset: 'beta', id: FEATURE.deliveringLead, on: true, onlyIfUnset: true });
 }
 
 /**
@@ -116,5 +126,5 @@ export async function keepEarlierInstall(status: FeaturesStatus, welcome: 'shown
  */
 export async function holdStableUntilAsked(status: FeaturesStatus | null): Promise<void> {
   if (status?.chosen || status?.pending) return;
-  await featuresApi.set({ preset: 'stable', pending: true });
+  await featuresApi.set({ preset: 'stable', pending: true, onlyIfUnset: true });
 }

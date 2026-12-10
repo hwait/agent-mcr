@@ -13,14 +13,9 @@ import { shortPath } from './utils/harness';
 import SessionWorkspace, { sessionViews } from './components/SessionWorkspace';
 import { boardPanes } from './components/BoardView';
 import { slackPanes } from './components/SlackView';
-import { FeatureGate } from './components/FeaturesSettings';
-import { FEATURE } from './utils/features';
 import { emptyPane } from './components/PanesView';
 import { PANES_VIEWS } from './sessionsLayout';
 import { appSettingsTabs } from './components/SettingsTabs';
-
-// Slack's panes, wherever a pane picker or a kept layout puts them, show only while Slack is on (features.rs)
-const gatedSlackPanes = slackPanes.map(p => ({ ...p, render: (...args: Parameters<typeof p.render>) => <FeatureGate id={FEATURE.slack}>{p.render(...args)}</FeatureGate> }));
 
 // Agent MCR's own part of the window, as a plugin: the Sessions surface and
 // its views (Live, Past: the journal, Integrations), the panels of Board and
@@ -92,7 +87,7 @@ export const documentsPlugin: Plugin = {
       for (const view of sessionViews) api.contribute('workbench:view', view);
       // Live shows any panel, Board's too; Integrations Slack's. Both have the empty pane that asks for one
       for (const view of PANES_VIEWS) {
-        const panels = view === 'live' ? [...boardPanes, ...gatedSlackPanes] : gatedSlackPanes;
+        const panels = view === 'live' ? [...boardPanes, ...slackPanes] : slackPanes;
         for (const type of [...panels, emptyPane]) api.contribute('workbench:pane-type', { view, type });
       }
     }

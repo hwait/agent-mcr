@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import FeaturesSettings, { FeatureGate } from './FeaturesSettings';
-import { featureOn, holdStableUntilAsked, keepEarlierInstall, useFeatures, type FeaturesStatus } from '../utils/features';
+import { featureOn, featuresApi, holdStableUntilAsked, keepEarlierInstall, useFeatures, type FeaturesStatus } from '../utils/features';
 import { withoutMedia } from './UpdateHistory';
 
 vi.mock('@tauri-apps/api/core', async importOriginal => ({ ...await importOriginal<object>(), invoke: vi.fn() }));
@@ -80,13 +80,13 @@ it('writes down an earlier install once, in one write: Beta, with delivering lea
   expect(invoke).not.toHaveBeenCalled();
   await keepEarlierInstall(status({ chosen: false }), 'done');
   expect(invoke).toHaveBeenCalledTimes(1);
-  expect(invoke).toHaveBeenCalledWith('features_set', { change: { preset: 'beta', id: 'delivering-lead', on: true } });
+  expect(invoke).toHaveBeenCalledWith('features_set', { change: { preset: 'beta', id: 'delivering-lead', on: true, onlyIfUnset: true } });
 });
 
 it('holds Stable for a new install from its background answer until the card asks', async () => {
   vi.mocked(invoke).mockResolvedValue(status({ chosen: false, pending: true }));
   await holdStableUntilAsked(status({ chosen: false }));
-  expect(invoke).toHaveBeenCalledWith('features_set', { change: { preset: 'stable', pending: true } });
+  expect(invoke).toHaveBeenCalledWith('features_set', { change: { preset: 'stable', pending: true, onlyIfUnset: true } });
   vi.mocked(invoke).mockClear();
   await holdStableUntilAsked(status());
   await holdStableUntilAsked(status({ chosen: false, pending: true }));
@@ -105,4 +105,15 @@ it('says previews.json turns supervision off instead of offering a switch that d
 it('keeps pictures out of the update history', () => {
   const html = withoutMedia('<p>a <img src="//example.com/x.png"> b</p><picture><source srcset="//e/x"></picture>');
   expect(html).toBe('<p>a  b</p>');
+});
+
+it('drops a read that started before a newer write answered', async () => {
+  let answer!: (s: FeaturesStatus) => void;
+  vi.mocked(invoke).mockImplementationOnce(() => new Promise(res => { answer = res as (s: FeaturesStatus) => void; }));
+  const reading = useFeatures.getState().refresh();
+  vi.mocked(invoke).mockResolvedValueOnce(status({ preset: 'beta' }));
+  await featuresApi.set({ preset: 'beta' });
+  answer(status({ preset: 'stable', chosen: false }));
+  await reading;
+  expect(useFeatures.getState().status!.preset).toBe('beta');
 });
