@@ -549,6 +549,13 @@ describe('Live workspace', () => {
         vi.mocked(harnessApi.installedAgents).mockResolvedValue(['pi', 'opencode', 'claude']);
         await act(async () => { window.dispatchEvent(new Event(AGENTS_CHECKED)); }); await flush();
         expect(start()).toBe('Start Pi');
+        // Pi goes away: the default stands in; Pi comes back: the person's pick does too (review r29)
+        vi.mocked(harnessApi.installedAgents).mockResolvedValue(['opencode', 'claude']);
+        await act(async () => { window.dispatchEvent(new Event(AGENTS_CHECKED)); }); await flush();
+        expect(start()).not.toBe('Start Pi');
+        vi.mocked(harnessApi.installedAgents).mockResolvedValue(['pi', 'opencode', 'claude']);
+        await act(async () => { window.dispatchEvent(new Event(AGENTS_CHECKED)); }); await flush();
+        expect(start()).toBe('Start Pi');
       } finally {
         pluginRegistry.unregister('mcr-406-dialog-follow');
       }

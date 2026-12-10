@@ -336,8 +336,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   useLayoutEffect(() => () => keep.protect(new Set()), []);
   const focusedItem = itemOf(leaves.find(leaf => leaf.id === focusedPane)?.pane);
   const [profile, setProfile] = useState('claude');
-  /** The person chose New agent's agent themselves: the default no longer follows the offers (review r28) */
-  const picked = useRef(false);
+  /** The agent the person chose in New agent themselves: while offered, the default no longer follows the offers (review r28, r29) */
+  const picked = useRef<string | null>(null);
   const [cwd, setCwd] = useState('');
   const [starting, setStarting] = useState(false);
   const [pastSessions, setResumable] = useState<Resumable[]>([]);
@@ -377,7 +377,9 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     const kind = (id: string) => knownAgents().find(a => a.id === id)?.kind;
     if (lookingForAgents || !startable.length) return;
     const best = (startable.find(p => kind(p.id) === 'agent') ?? startable.find(p => p.id !== 'shell') ?? startable[0]).id;
-    if (!startable.some(p => p.id === profile) || (!picked.current && profile !== best)) setProfile(best);
+    // The person's pick wins while it is offered, and comes back when it is again (review r29)
+    const want = picked.current && startable.some(p => p.id === picked.current) ? picked.current : best;
+    if (profile !== want) setProfile(want);
   }, [startable, profile, lookingForAgents]);
   const resumable = useMemo(() => pastSessions.filter(r => status?.profiles.some(p => p.id === r.agent)), [pastSessions, status]);
   const [resume, setResume] = useState('');
@@ -1277,7 +1279,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
               ? 'No agent was found on your PATH. Settings → Agents shows what it found, and the install guides.'
               : `The running harness service is from an earlier build and starts none of your agents with this one. ${LEGACY_SERVICE_HINT}`}</p>}
             {startable.map(p => (
-              <button key={p.id} type="button" role="radio" aria-checked={profile === p.id} className={`hs-pill${profile === p.id ? ' active' : ''}`} onClick={() => { picked.current = true; setProfile(p.id); }}
+              <button key={p.id} type="button" role="radio" aria-checked={profile === p.id} className={`hs-pill${profile === p.id ? ' active' : ''}`} onClick={() => { picked.current = p.id; setProfile(p.id); }}
                 // The line as the start will be: in plan mode while the box below is checked (MCR-318)
                 title={p.planFirst && planFirst ? p.command.replace(/(--permission-mode )\S+/, '$1plan') : p.command}>
                 <AgentMark profile={p.id} size={13}/>
