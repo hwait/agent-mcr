@@ -159,11 +159,16 @@ pub struct Check {
     /// folder lacks (MCR-406 review r1)
     #[serde(skip)]
     pub by_folder: bool,
+    /// The shell ended by itself after its answer; a PATH line read before a
+    /// deadline (a startup that left a process holding stdout) is `Done` for
+    /// the menus but no proof for a step that stops what runs (review r4)
+    #[serde(skip)]
+    pub ended: bool,
 }
 
 impl Check {
     fn unchecked(checked: Checked, shell: String, posix: bool) -> Check {
-        Check { checked, shell, posix, agents: AGENTS.iter().map(|&id| Found::none(id)).collect(), profile: String::new(), installs: offers(System::here(), |_| false), by_folder: false }
+        Check { checked, shell, posix, agents: AGENTS.iter().map(|&id| Found::none(id)).collect(), profile: String::new(), installs: offers(System::here(), |_| false), by_folder: false, ended: false }
     }
     /// Whether a session of `agent` should start: not when the check ran
     /// and found it nowhere a session's line looks. A check that did not
@@ -276,10 +281,15 @@ pub fn search_in(path: &str, name: &str, home: Option<&Path>, folder: Option<&Pa
         .find(|file| executable(file))
 }
 
+/// A file this account may run: `access(X_OK)` asks as the launching user,
+/// so a program another user keeps to itself (mode 0700) is not found
+/// (review r4); a folder is never a program
 #[cfg(unix)]
 fn executable(file: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(file).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(file.as_os_str().as_bytes()) else { return false };
+    // SAFETY: a NUL-terminated path; access only reads it
+    std::fs::metadata(file).is_ok_and(|m| m.is_file()) && unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0
 }
 
 #[cfg(not(unix))]
@@ -362,7 +372,10 @@ pub fn check_in(argv: &[String], nonce: &str, shell: &str, home: Option<&Path>, 
     let mut answer = Check::unchecked(Checked::NoAnswer, name, posix);
     let env: Vec<(String, String)> = crate::runner::pty_env().into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
     let said = match run(argv, Some(folder.unwrap_or(Path::new("/"))), &env, Instant::now() + shell_deadline, MAX_OUTPUT) {
-        Ok(ran) => parse(&ran.out, nonce),
+        Ok(ran) => {
+            answer.ended = true;
+            parse(&ran.out, nonce)
+        }
         // The PATH line may have come before the deadline, from a shell whose
         // startup left a process holding stdout: a whole line with this nonce counts
         Err(Fault::Timeout { out }) => match parse(&out, nonce) {
@@ -461,6 +474,8 @@ pub fn windows_check(path: &str, pathext: &str, places: impl Fn(&str) -> Vec<Pat
 #[cfg(any(windows, test))]
 pub fn windows_check_in(path: &str, pathext: &str, folder: Option<&Path>, places: impl Fn(&str) -> Vec<PathBuf>, is_file: impl Fn(&Path) -> bool + Copy) -> Check {
     let mut answer = Check::unchecked(Checked::Done, "cmd".to_owned(), true);
+    // No shell runs: the answer is whole
+    answer.ended = true;
     // An entry that is not a whole path (`node_modules\.bin`) is read from
     // the folder the line runs in (review r2, 3)
     answer.by_folder = path.split(';').map(|e| e.trim().trim_matches('"')).filter(|e| !e.is_empty()).any(|e| !windows_absolute(e));
@@ -574,7 +589,7 @@ pub fn found_now(agent: &str, folder: &Path) -> bool {
 }
 
 fn surely_found(check: &Check, agent: &str) -> bool {
-    check.checked == Checked::Done && check.agents.iter().any(|f| f.id == agent && f.here())
+    check.checked == Checked::Done && check.ended && check.agents.iter().any(|f| f.id == agent && f.here())
 }
 
 /// Whether a session of `agent` may start in `folder`, and the answer it
@@ -990,6 +1005,17 @@ mod tests {
         }
 
         #[test]
+        fn a_program_counts_only_where_this_account_may_run_it() {
+            // Review r4: an execute bit for others is not this account's; access(X_OK) asks as the user
+            let dir = tempfile::tempdir().unwrap();
+            let mine = script_file(dir.path(), "claude", "echo 2.1.326");
+            assert!(executable(&mine));
+            std::fs::set_permissions(&mine, std::fs::Permissions::from_mode(0o614)).unwrap();
+            assert!(!executable(&mine), "only the group and others may run it, not its owner");
+            assert!(!executable(dir.path()), "a folder is no program");
+        }
+
+        #[test]
         fn a_path_line_read_before_the_deadline_counts() {
             let dir = tempfile::tempdir().unwrap();
             let bin = dir.path().join("bin");
@@ -1000,6 +1026,8 @@ mod tests {
             let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_millis(600), Some(Duration::from_secs(3)));
             assert_eq!(check.checked, Checked::Done);
             assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", false, None), ("qwen", false, None), ("antigravity", false, None), ("pi", false, None), ("opencode", false, None)]);
+            // Good for the menus, but no proof for stopping a running Supervisor (review r4)
+            assert!(!check.ended && check.ready("claude") && !surely_found(&check, "claude"));
         }
 
         #[test]

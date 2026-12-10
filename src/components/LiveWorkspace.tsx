@@ -770,6 +770,19 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
    * The check runs in the folder the session is for; `check` false (Start
    * anyway) starts without it, and the backstop after the exit stays.
    */
+  /**
+   * Whether the running service starts `p` (or resumes `res`) with this build's line, asked when the
+   * start is sent (MCR-406 review r4). A current service does; an older one that outlived the update
+   * lists only the bare agents it starts so and the roles on them. So no path (a retry whose role
+   * moved to another agent since, a plugin's start, a resume) asks it for Antigravity in `auto`
+   */
+  const offeredNow = (p: string, res = '') => {
+    if (!status?.legacyService) return true;
+    const bare = (id: string) => status.profiles.some(x => x.id === id);
+    if (res) { const agent = resumable.find(r => r.id === res)?.agent; return !!agent && bare(agent); }
+    return bare(p) || (status.agentProfiles ?? []).some(x => x.id === p);
+  };
+  const notOffered = (what: string) => `${agentShort(what)} is not started by the running harness service. Restart it from Settings → Harnesses → Background processes, then start again.`;
   const start = async (overrideProfile?: string, overrideCwd?: string, overrideResume?: string, from: 'app' | 'plugin' = 'app', check = true, plan?: boolean) => {
     const p = overrideProfile ?? profile;
     const dir = overrideCwd ?? cwd;
@@ -777,6 +790,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     if (!status || (!dir && !res) || starting) return;
     setStarting(true); setError('');
     try {
+      if (!offeredNow(p, res)) throw new (from === 'plugin' ? AgentMissing : Error)(notOffered(agentToCheck(p, res, status.agentProfiles ?? [], resumable) ?? p));
       const agent = check ? agentToCheck(p, res, status.agentProfiles ?? [], resumable) : null;
       if (agent) {
         // In the folder the session runs in: a resumed one's own
@@ -841,10 +855,10 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
    * outlived the update lists only agents it starts with this build's line, so a retry never starts
    * Antigravity in `auto`, as the menus never do
    */
-  const launchable = (target: MissingStart) => target.root ? !!status?.supervisorAgent : (status?.profiles ?? []).some(p => p.id === target.agent);
+  const launchable = (target: MissingStart) => target.root ? !!status?.supervisorAgent : (status?.profiles ?? []).some(p => p.id === target.agent) && offeredNow(target.profile, target.resume);
   /** The start the panel was for; `check` false is Start anyway */
   const startAgain = (target: MissingStart, check = true) => {
-    if (!launchable(target)) { setError(`${agentShort(target.agent)} is not started by the running harness service. Restart it from Settings → Harnesses → Background processes, then start again.`); return; }
+    if (!launchable(target)) { setError(notOffered(target.agent)); return; }
     setMissing(null);
     // The Supervisor starts as the Supervisor, in its own folder and seat, never as a plain session there (r2, 4)
     if (target.root) void openSupervisor();
@@ -894,6 +908,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const openSupervisor = async () => {
     if (supervisor) { select(supervisor.id); return; }
     if (openingSupervisor.current) return;
+    if (status?.legacyService && !status.supervisorAgent) { setError('The running harness service starts no Supervisor with this build. Restart it from Settings → Harnesses → Background processes.'); return; }
     openingSupervisor.current = true;
     setStarting(true); setError('');
     try { const h = await harnessApi.supervisor(120, 32); await refresh(); select(h.id); }
@@ -979,6 +994,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const startExecutor = async (dir: string, supervisorId: string, profile: string, check = true) => {
     setStarting(true); setError('');
     try {
+      if (!offeredNow(profile)) throw new Error(notOffered(profile));
       const agent = check && isCheckedProgram(profile) ? profile : null;
       const asked = agent ? await askAgent(agent, dir) : null;
       if (agent && asked && !asked.ready) {

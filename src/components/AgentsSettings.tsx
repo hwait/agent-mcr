@@ -56,6 +56,8 @@ export const AgentsSettings: React.FC = () => {
     if (!a.program) return <span>Always there</span>;
     const found = check?.agents.find(f => f.id === a.id);
     if (found && (found.path || found.function)) return <span title={found.path ?? 'a zsh function'}>Installed{found.version ? ` ${found.version}` : ''}</span>;
+    // Installed, but where no session's line looks (review r4): the fix is a PATH line, not an install
+    if (found?.elsewhere) return <span title={`Add this line to ${check?.profile || 'your shell profile'}: ${found.elsewhere.line}`}>Not on PATH: {found.elsewhere.path}</span>;
     if (checking) return <span role="status">Checking…</span>;
     if (!done) return <span>Could not check</span>;
     return <span>Not installed{a.installDocs && <> · <a href={a.installDocs} onClick={e => { e.preventDefault(); void openExternal(a.installDocs!).catch(() => {}); }}>Install guide</a></>}</span>;

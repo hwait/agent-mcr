@@ -1907,6 +1907,30 @@ describe('a missing agent (MCR-281)', () => {
     } finally { pluginRegistry.unregister('mcr-281-start'); }
   });
 
+  // MCR-406 review r4: asked when the start is sent, so neither a plugin nor a role that moved to another agent reaches
+  // an older service with what it starts in `auto`
+  it('sends no start the running older service does not offer, from a plugin or a role', async () => {
+    const status = await harnessApi.status();
+    vi.mocked(harnessApi.status).mockResolvedValue({ ...status, legacyService: true, profiles: status.profiles.filter(p => p.id !== 'antigravity'),
+      agentProfiles: [{ id: 'dev@dev', label: 'dev', adapter: 'claude', role: 'dev', usable: true } as never] });
+    let controller: LiveControllerContext | undefined;
+    pluginRegistry.register(createPlugin({ id: 'mcr-406-legacy', name: 'Start', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
+    try {
+      vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: true, check: withClaude });
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+      for (const id of ['antigravity', 'ops@ops']) {
+        let failure: unknown;
+        await act(async () => { await controller!.sidebarState!.startSession(id, '/work/repo').catch(e => { failure = e; }); }); await flush();
+        expect((failure as Error).message, id).toContain('is not started by the running harness service');
+      }
+      expect(harnessApi.spawn).not.toHaveBeenCalled();
+      // What it does offer still starts
+      vi.mocked(harnessApi.spawn).mockResolvedValue(running);
+      await act(async () => { await controller!.sidebarState!.startSession('dev@dev', '/work/repo'); }); await flush();
+      expect(harnessApi.spawn).toHaveBeenCalledWith('dev@dev', '/work/repo', 120, 32);
+    } finally { pluginRegistry.unregister('mcr-406-legacy'); }
+  });
+
   it('Install for me on the welcome card keeps the card: its terminal is not a first session (review 17904 P2-2)', async () => {
     const status = await harnessApi.status();
     vi.mocked(harnessApi.status).mockRejectedValueOnce(new Error('Background processes are not allowed'));

@@ -64,6 +64,15 @@ describe('Settings → Agents (MCR-406)', () => {
     expect(openExternal).toHaveBeenCalledWith(agentInfo('opencode')!.installDocs);
   });
 
+  it('says where an agent off PATH is, and links no installer for it (review r4)', async () => {
+    const offPath: AgentFound = { ...missing('claude'), elsewhere: { path: '/Users/me/.local/bin/claude', line: 'export PATH="$HOME/.local/bin:$PATH"' } };
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue({ ...answer([offPath]), profile: '~/.zshrc' });
+    await act(async () => root.render(<AgentsSettings/>)); await flush();
+    const row = [...host.querySelectorAll('span')].find(x => x.textContent === 'Not on PATH: /Users/me/.local/bin/claude')!;
+    expect(row.getAttribute('title')).toBe('Add this line to ~/.zshrc: export PATH="$HOME/.local/bin:$PATH"');
+    expect([...host.querySelectorAll('a')].some(a => a.getAttribute('href') === agentInfo('claude')!.installDocs)).toBe(false);
+  });
+
   it('says it is checking, and could not check, rather than not installed', async () => {
     let resolve: (c: AgentCheck) => void = () => {};
     vi.mocked(harnessApi.agentCheck).mockReturnValue(new Promise(r => { resolve = r; }));
