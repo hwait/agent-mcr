@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Features: Stable, Beta and Experimental
+
+- Agent MCR now says how far along each part of it is. What is ready for everyone is Stable. What works but is still being checked is **Beta**. What is early is **Experimental**. `docs/FEATURES.md` lists every feature with its stage.
+- On a first run, the welcome card asks which to offer, after the background question: Stable (the default), Beta or Experimental. Settings → **Features** changes the choice later, and switches each Beta or Experimental feature on or off by itself. **Follow the preset** drops your own switches.
+- Beta: roles and supervision (roles in a folder's **+** menu, Settings → Roles, Open supervisor, New executor), and plan first as the default for a Claude Code session you start by hand.
+- Experimental: memory, Slack, the local model server, Codex hooks, program status queries, outside supervisors, and roles that push and merge without asking (delivering leads).
+- What the choice changes is what Agent MCR offers you, never what a running session may do. A Supervisor that runs keeps its tile and Cockpit.
+- A feature you use stays on, whatever you choose, and is turned off in its own settings: memory that is on, a connected Slack, a local model server, or Codex hooks, program status or outside supervisors that are on.
+- An install from before this version keeps what it had. It starts on Beta with delivering leads on, and keeps every Experimental feature it uses.
+- Every agent you have installed is offered whatever you choose. Its badge says how far its support is: Qwen Code and OpenCode are Beta, and Antigravity and Pi are Experimental.
+- `previews.json`'s `{"supervision": false}` still turns roles and supervision off.
+
+### Update history
+
+- Settings → About → **Update history** shows what changed in each version, newest first.
+- After an update, the top of the Live list says "Agent MCR is now X", with **What's new** for every version since the one you had, and **Dismiss**. After the update from 0.3.2 or earlier, it shows this version's notes once.
+- Before you update, **What's new** shows what the newer version brings, from the copy of the changelog in the Homebrew tap, which `brew update` already fetched. Agent MCR sends no request of its own. A tap without the copy (releases before this one) still links to the release page.
+- A release's page on GitHub now leads with that version's changelog.
+
 ## Agent MCR 0.3.2 (2026-12-09)
 
 ### Sessions

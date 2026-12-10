@@ -21,7 +21,7 @@ vi.mock('./SessionRow', async importOriginal => {
   const original = await importOriginal<typeof import('./SessionRow')>();
   return { ...original, hostedDetail: vi.fn(original.hostedDetail) };
 });
-vi.mock('../utils/tauri', () => ({ isTauri: () => true, pickDirectory: vi.fn() }));
+vi.mock('../utils/tauri', () => ({ isTauri: () => true, pickDirectory: vi.fn(), getAppVersion: vi.fn(async () => null), openExternal: vi.fn() }));
 // The Sessions grant as `session_access` says it: asked when a read of the earlier sessions fails (MCR-251 S4)
 vi.mock('../utils/sessions', async importOriginal => { const real = await importOriginal<typeof import('../utils/sessions')>(); return { ...real, sessionApi: { ...real.sessionApi, access: vi.fn() } }; });
 // The panes beside a terminal: which session each was shown for (MCR-176)
@@ -528,7 +528,7 @@ describe('Live workspace', () => {
     await act(async () => byText('Cancel').click()); await flush();
     // The tracked one is not offered it
     await act(async () => button('Actions for Fixing tests').click());
-    expect(items()).toContain('New executor (Claude Code) · Preview');
+    expect(items()).toContain('New executor (Claude Code) · Beta');
     await act(async () => ([...host.querySelectorAll('[role="menuitem"]')].find(b => b.textContent?.includes('Connect to supervisor')) as HTMLButtonElement).click()); await flush();
     expect(options('Fixing tests')).toEqual(['No other agent session is running']);
   });
@@ -545,7 +545,7 @@ describe('Live workspace', () => {
     expect(host.querySelector('[role="menu"]')).toBeNull();
     const item = (text: string) => [...host.querySelectorAll('[role="menuitem"]')].find(b => b.textContent?.includes(text)) as HTMLButtonElement;
     await act(async () => button('Actions for Fixing tests').click());
-    expect([...host.querySelectorAll('[role="menuitem"]')].map(b => b.textContent?.trim())).toEqual(['New executor (Claude Code) · Preview', 'New executor (Codex) · Preview', 'New executor (Qwen Code) · Preview', 'Connect to supervisor…', 'Colour…', 'Copy reference', 'Restart (reload settings)', 'Close session']);
+    expect([...host.querySelectorAll('[role="menuitem"]')].map(b => b.textContent?.trim())).toEqual(['New executor (Claude Code) · Beta', 'New executor (Codex) · Beta', 'New executor (Qwen Code) · Beta', 'Connect to supervisor…', 'Colour…', 'Copy reference', 'Restart (reload settings)', 'Close session']);
     await act(async () => item('Copy reference').click()); await flush();
     // A pointer, not a paragraph: the id the mcr tools take, and the name for the reader
     expect(copy.mock.calls[0][0]).toBe("mcr:r1 'Fixing tests'");

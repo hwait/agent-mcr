@@ -54,7 +54,9 @@ export interface RoleAgent {
   model: boolean; fallbackModel: boolean; efforts: string[]; modes: string[]; tools: boolean; planFirst: boolean;
 }
 /** Whether Homebrew has a newer Agent MCR (MCR-401): `via` null when Homebrew did not install this app */
-export type UpdateCheck = { via: null; running: string } | { via: 'brew'; running: string; latest: string; newer: boolean; installed?: string; install?: string; updateFailed?: string | null };
+export type UpdateCheck = { via: null; running: string } | { via: 'brew'; running: string; latest: string; newer: boolean; installed?: string; install?: string; updateFailed?: string | null;
+  /** The changelog the Homebrew tap holds, read from its local checkout (no request of the app's own); absent when the tap has none */
+  notes?: string | null };
 /** The fixed install-table lines that update Agent MCR through Homebrew (`agent_install::UPDATE`, `REINSTALL`) */
 export const UPDATE_INSTALL = 'agent-mcr-update';
 export const isUpdateInstall = (id: string | undefined) => id === UPDATE_INSTALL || id === 'agent-mcr-reinstall';
@@ -209,6 +211,8 @@ export interface HarnessStatus {
   runner: { protocol: number; pid: number; version: string; exe: string }; profiles: Profile[]; home: string;
   /** Agent profiles for the start menu; absent from an older build */
   agentProfiles?: AgentProfileChoice[];
+  /** Each agent's channel, for its badge only: every installed agent is offered (features.rs) */
+  agentChannels?: Record<string, 'stable' | 'beta' | 'alpha'>;
   supervisorProfile?: string | null;
   /** Run once in a terminal to give an outside agent the supervisor tools */
   supervisorCommand?: string;

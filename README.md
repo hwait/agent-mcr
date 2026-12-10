@@ -13,7 +13,7 @@ How it is built: [ARCHITECTURE.md](ARCHITECTURE.md). The design it grows towards
 
 ## Status
 
-Preview (0.x): macOS on Apple silicon and, from 0.2.2 on, a Windows installer for x86_64. Windows support still needs validation on a real Windows machine. The builds are on the [releases page](https://github.com/lambda-house/agent-mcr/releases), and the macOS one is in Homebrew too (below). From 0.2.3 on, the macOS app and its disk image are signed with an Apple Developer ID and notarized by Apple; the earlier previews are not. The Windows installer is not code-signed. The app does not update itself.
+Preview (0.x): macOS on Apple silicon and, from 0.2.2 on, a Windows installer for x86_64. Windows support still needs validation on a real Windows machine. The builds are on the [releases page](https://github.com/lambda-house/agent-mcr/releases), and the macOS one is in Homebrew too (below). From 0.2.3 on, the macOS app and its disk image are signed with an Apple Developer ID and notarized by Apple; the earlier previews are not. The Windows installer is not code-signed. From 0.3.1 on, a copy Homebrew installed offers newer versions in the app. Which features it offers (Stable, Beta or Experimental) is chosen on the first run and in Settings → Features; [docs/FEATURES.md](docs/FEATURES.md) lists each feature's stage.
 
 ## Install
 

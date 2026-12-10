@@ -9,7 +9,7 @@ import { createPlugin, pluginRegistry } from '../plugins';
 import { journal } from '../journal';
 import { savedView, useSessionsView } from '../sessionsView';
 vi.mock('../utils/sessions', async importOriginal => ({ ...await importOriginal<object>(), sessionApi: { access: vi.fn(), enable: vi.fn(), disable: vi.fn(), snapshot: vi.fn(), journalSince: vi.fn(), detail: vi.fn(), control: vi.fn(), context: vi.fn() } }));
-vi.mock('../utils/tauri', () => ({ isTauri: () => true }));
+vi.mock('../utils/tauri', () => ({ isTauri: () => true, getAppVersion: vi.fn(async () => null), openExternal: vi.fn() }));
 vi.mock('../utils/agent', () => ({ formatAge: () => 'just now' }));
 // The Live view connects to the runner; these tests are about History.
 vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(() => new Promise(() => {})), listSince: vi.fn(), spawn: vi.fn(), agentReady: vi.fn() } }));
@@ -196,7 +196,7 @@ describe('Sessions workspace', () => {
     try {
       await act(async () => root.render(<SessionWorkspace />)); await flush();
       const options = [...document.querySelectorAll('[aria-label="Sessions view"] [class*="segmented__option"]')].map(o => o.textContent?.trim());
-      expect(options).toEqual(['Live', 'Notes', 'Past', 'Integrations Preview']);
+      expect(options).toEqual(['Live', 'Notes', 'Past', 'Integrations Experimental']);
       expect(host.querySelector('[data-notes]')).toBeNull();
       await act(async () => button('notes').click()); await flush();
       expect(host.querySelector('[data-notes]')).not.toBeNull();
