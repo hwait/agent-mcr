@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Button } from '@lambda-house/ui';
 import { SettingsSection } from '@lambda-house/workbench';
 import { harnessApi, type RoleAgent, type RoleDef, type RolesFile, type RolesRead, type RolesView } from '../utils/harness';
-import { DONE_FIELDS, RULES, SUPERVISOR, clean, inShort, lineupText, newName, onAgent, parseList, renamed, validName } from '../utils/roles';
+import { DONE_FIELDS, RULES, SUPERVISOR, clean, inShort, lineupText, newName, onAgent, parseList, renamed, roleModes, validName } from '../utils/roles';
 
 export const ROLES_DESCRIPTION = 'Every role the app offers, in one file, roles.yaml, in its config folder. Each role runs on one agent and is checked before a session starts with it. There is always a Supervisor. Saving needs no approval: any program you run can change the file too, so read a role before you start it. A running session keeps the role it was started with until it is restarted.';
 
@@ -190,8 +190,8 @@ function RoleForm({ name, def, info, agents, file, busy, cleared, onChange, onRe
   const [nameError, setNameError] = useState('');
   const supervisor = name === SUPERVISOR;
   const a = agents.find(x => x.id === def.agent);
-  // The Supervisor is never in plan mode (MCR-318; review r12) or auto (MCR-126 M8; review r13): the file check refuses both
-  const modes = (a?.modes ?? []).filter(m => !(supervisor && (m === 'plan' || m === 'auto')));
+  // The Supervisor is never in plan mode or auto: the file check refuses both (review r12, r13)
+  const modes = roleModes(name, a);
   const p = def.permissions ?? {};
   const set = (patch: Partial<RoleDef>) => onChange(clean({ ...def, ...patch }));
   const perm = (patch: Partial<NonNullable<RoleDef['permissions']>>) => set({ permissions: { ...p, ...patch } });

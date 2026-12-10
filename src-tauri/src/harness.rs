@@ -5404,10 +5404,10 @@ impl Harness {
             (None, None) => asked.to_string(),
         };
         let label = profiles().iter().find(|p| p.id == profile).ok_or_else(|| format!("Unknown profile {profile:?}"))?.label;
-        // A terminal (a shell, Pi) takes no task on any path: nothing says when its turn ends, so the
-        // task would stay working for good (MCR-406 review r13, 1)
+        // A terminal (a shell, Pi), or an agent with no turn-end signal (OpenCode, Antigravity), takes no task
+        // on any path: nothing says when its turn ends, so the task would stay working for good (review r13, 1; r14, 3)
         if req["task"].as_str().is_some_and(|t| !t.trim().is_empty()) && !adapter(&profile).is_agent() {
-            return Err(format!("{profile} is a terminal and takes no task: start it without one and work in its terminal"));
+            return Err(format!("{profile} takes no task: the harness can't tell when it finishes a turn. Start it without one and work in its terminal"));
         }
         let worktree = if req["worktree"].is_null() {
             None
@@ -14971,7 +14971,7 @@ mod tests {
         assert!(refused(json!({"profile": "pi", "cwd": "/tmp", "task": "go"})).contains("can't tell when this agent finishes"));
         // The app's start, and any other path through the launch, refuses it too (review r13, 1)
         let e = harness.launch_as(&json!({"profile": "pi", "cwd": "/tmp", "task": "go"}), false, None, None, Origin::Operator).unwrap_err();
-        assert!(e.contains("pi is a terminal and takes no task"), "{e}");
+        assert!(e.contains("pi takes no task: the harness can't tell when it finishes a turn"), "{e}");
         assert!(lock(&harness.store).sessions.is_empty());
         // A resume names no profile: it is not taken for a shell (MCR-76), and an id without a transcript is `create`'s to refuse
         let none = "00000000-0000-4000-8000-000000000000";

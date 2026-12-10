@@ -863,7 +863,10 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
    */
   // A Supervisor's panel starts the Supervisor's current agent only: one that ended on another agent (a bare
   // Codex Supervisor of an earlier build) offers no start there, whose check proves nothing (review r13, 2)
-  const launchable = (target: MissingStart) => target.root ? !!status?.supervisorAgent && target.agent === status.supervisorAgent : (status?.profiles ?? []).some(p => p.id === target.agent) && offeredNow(target.profile, target.resume, target.agent);
+  // A role's start, likewise, only while the role is still on the agent the panel checked: a role moved to another
+  // agent since would start that one (review r14, 1)
+  const roleMoved = (target: MissingStart) => target.profile.includes('@') && status?.agentProfiles?.find(r => r.id === target.profile)?.adapter !== target.agent;
+  const launchable = (target: MissingStart) => target.root ? !!status?.supervisorAgent && target.agent === status.supervisorAgent : (status?.profiles ?? []).some(p => p.id === target.agent) && !roleMoved(target) && offeredNow(target.profile, target.resume, target.agent);
   /** The start the panel was for; `check` false is Start anyway */
   const startAgain = (target: MissingStart, check = true) => {
     if (!launchable(target)) { setError(notOffered(target.agent)); return; }

@@ -1863,8 +1863,8 @@ describe('a missing agent (MCR-281)', () => {
     vi.mocked(harnessApi.list).mockResolvedValue([boss]);
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
     await act(async () => (host.querySelector('.hs-supervisor-open') as HTMLButtonElement).click()); await flush();
-    // It ends at once; the check finds Codex, but the role names Claude
-    vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: true, check: withClaude });
+    // It ends at once; the check finds Codex, but the role names Claude (review r14, 4: Codex found, so Start would show)
+    vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: true, check: { ...without, agents: [{ id: 'claude', path: null, function: false, version: null }, { id: 'codex', path: '/opt/bin/codex', function: false, version: '0.80.0' }] } });
     vi.mocked(harnessApi.list).mockResolvedValue([{ ...boss, exit: { code: 127, signal: null, at: 900 }, missingAgent: 'codex' }]);
     await focus();
     expect(host.querySelector('[aria-label="Install Codex"]')).not.toBeNull();
@@ -2040,6 +2040,30 @@ describe('a missing agent (MCR-281)', () => {
     expect(host.querySelector('[aria-label="Install Antigravity"]')!.textContent).toContain('exit 127');
     expect(byText('Start Antigravity here')).toBeUndefined();
     expect(byText('Start anyway')).toBeUndefined();
+    expect(harnessApi.spawn).not.toHaveBeenCalled();
+  });
+
+  // Review r14, 1 and 4: a role's retry starts the role, so only while the role is still on the agent the panel
+  // checked; asked with Codex found (Start) and missing (Start anyway), so neither button can hide behind the check
+  it.each([
+    ['still on Codex', 'codex', true, true],
+    ['still on Codex', 'codex', true, false],
+    ['moved to Claude', 'claude', false, true],
+    ['moved to Claude', 'claude', false, false],
+  ])('a role session that ended with "not found" offers its start again only while the role is %s', async (_, adapter, offered, found) => {
+    const status = await harnessApi.status();
+    vi.mocked(harnessApi.status).mockResolvedValue({ ...status, agentProfiles: [{ id: 'dev@dev', label: 'dev', adapter, role: 'dev', usable: true } as never] });
+    const dev = { ...running, meta: { ...running.meta, profile: 'codex' }, harness: { ...running.harness!, profile: 'codex', agentProfile: { id: 'dev@dev', version: 1 } } } as Hosted;
+    vi.mocked(harnessApi.list).mockResolvedValue([dev]);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    await act(async () => rows().find(r => r.textContent?.includes('Fixing tests'))!.querySelector('button')!.click()); await flush();
+    const withCodex: AgentCheck = { ...without, agents: [{ id: 'claude', path: null, function: false, version: null }, { id: 'codex', path: '/opt/bin/codex', function: false, version: '0.80.0' }] };
+    vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: found, check: found ? withCodex : without });
+    vi.mocked(harnessApi.list).mockResolvedValue([{ ...dev, exit: { code: 127, signal: null, at: 900 }, missingAgent: 'codex' }]);
+    await focus();
+    const button = found ? 'Start Codex here' : 'Start anyway';
+    expect(host.querySelector('[aria-label="Install Codex"]')).not.toBeNull();
+    expect(!!byText(button), button).toBe(offered);
     expect(harnessApi.spawn).not.toHaveBeenCalled();
   });
 
