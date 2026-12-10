@@ -835,8 +835,16 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     catch (e) { failed(err(e)); }
     finally { setInstalling(false); }
   };
+  /**
+   * Whether the running service still starts what a stopped start was for (MCR-406 review r3): the
+   * Supervisor while one is offered, another agent while the status lists it. An older service that
+   * outlived the update lists only agents it starts with this build's line, so a retry never starts
+   * Antigravity in `auto`, as the menus never do
+   */
+  const launchable = (target: MissingStart) => target.root ? !!status?.supervisorAgent : (status?.profiles ?? []).some(p => p.id === target.agent);
   /** The start the panel was for; `check` false is Start anyway */
   const startAgain = (target: MissingStart, check = true) => {
+    if (!launchable(target)) { setError(`${agentShort(target.agent)} is not started by the running harness service. Restart it from Settings → Harnesses → Background processes, then start again.`); return; }
     setMissing(null);
     // The Supervisor starts as the Supervisor, in its own folder and seat, never as a plain session there (r2, 4)
     if (target.root) void openSupervisor();
@@ -1296,7 +1304,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
               </button>
               {open && <ul aria-label={`Earlier sessions in ${d.path}`}>
                 {d.earlier.slice(0, 12).map(r => { const sub = subfolderTag(d.path, r.cwd); return <li key={r.id} className={`hs-earlier-row${liveList.colours[r.id] ? ' tagged' : ''}`} style={tileStyle(liveList.colours[r.id])}>
-                  <button type="button" className="hs-item hs-resume" disabled={!status || starting} title={`Continue this ${agentShort(r.agent)} session ${sub ? `in ${r.cwd}` : 'here'}${maybeOpenElsewhere(r, Date.now()) ? '. It changed minutes ago: close it in its other terminal first' : ''}\n${r.id}`} onClick={() => void start(undefined, r.cwd, r.id)}>
+                  <button type="button" className="hs-item hs-resume" disabled={!status || starting || lookingForAgents} title={`${lookingForAgents ? 'Looking for agents…\n' : ''}Continue this ${agentShort(r.agent)} session ${sub ? `in ${r.cwd}` : 'here'}${maybeOpenElsewhere(r, Date.now()) ? '. It changed minutes ago: close it in its other terminal first' : ''}\n${r.id}`} onClick={() => void start(undefined, r.cwd, r.id)}>
                     <EarlierRow agent={r.agent} title={titles[r.id] || r.title || `${agentShort(r.agent)} session`} modified={r.modified} note={maybeOpenElsewhere(r, Date.now()) ? ' · open elsewhere?' : ''}/>
                     {sub && <small className="hs-subdir-line"><span className="hs-rel subdir" title={`In ${sub.path}`}>{sub.tag}</span></small>}
                   </button>
@@ -1516,7 +1524,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
             ? <div className="hs-install-over">
               <AgentInstall key={panelKey} agent={missing.agent} why="before" folder={tildePath(missing.cwd, status?.home ?? '')} cwd={missing.cwd} initial={missing.check} installing={installing}
                 problem={installProblem?.target === missing ? installProblem.text : ''}
-                onInstall={id => void runInstall(id, missing)} onStart={() => startAgain(missing)} onStartAnyway={() => startAgain(missing, false)} onClose={() => setMissing(null)}/>
+                onInstall={id => void runInstall(id, missing)} onStart={launchable(missing) ? () => startAgain(missing) : undefined} onStartAnyway={launchable(missing) ? () => startAgain(missing, false) : undefined} onClose={() => setMissing(null)}/>
             </div>
             : null;
           return (
@@ -1545,14 +1553,14 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                 const installStrip = !parked && isUpdateInstall(h.meta.install)
                   ? <UpdateRun session={h}/>
                   : !parked && h.meta.install
-                  ? <InstallRun session={h} onStart={target ? () => startAgain(target) : undefined} onInstalled={() => { setInstalled(n => n + 1); lookForAgents(); }}/>
+                  ? <InstallRun session={h} onStart={target && launchable(target) ? () => startAgain(target) : undefined} onInstalled={() => { setInstalled(n => n + 1); lookForAgents(); }}/>
                   : null;
                 // The backstop: an agent that ended at once because its program was not found. The start after it is
                 // in plan mode or not as that one was (`planning`: it ended before it could report another mode)
                 const again: MissingStart | null = h.missingAgent ? { agent: h.missingAgent, profile: h.harness?.agentProfile?.id ?? h.missingAgent, cwd: h.cwd, resume: '', plan: !!h.harness?.planning, root: isSupervisor(h) } : null;
                 const ended = !parked && h.exit && again
                   ? <AgentInstall agent={again.agent} why="ended" code={h.exit.code} folder={tildePath(h.cwd, status?.home ?? '')} cwd={h.cwd} installing={installing}
-                    onInstall={id => void runInstall(id, again)} onStart={() => startAgain(again)} onStartAnyway={() => startAgain(again, false)}/>
+                    onInstall={id => void runInstall(id, again)} onStart={launchable(again) ? () => startAgain(again) : undefined} onStartAnyway={launchable(again) ? () => startAgain(again, false) : undefined}/>
                   : null;
                 return (
                   <>

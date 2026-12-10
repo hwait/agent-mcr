@@ -563,6 +563,20 @@ fn kept_for(kept: Option<Kept>, agent: &str, folder: Option<&Path>, fresh: bool)
     kept.filter(|k| !fresh && reusable(k, agent, folder)).map(|k| k.2)
 }
 
+/// Whether `agent` is surely in `folder` now, for a step that stops what
+/// runs before it starts the agent (a Supervisor moving to its role,
+/// MCR-406 review r3): a fresh check there, which finished and found it. A
+/// shell that did not answer, or an answer kept from before, is no proof
+#[cfg_attr(test, expect(dead_code, reason = "tests answer through harness::AGENTS_MISSING; surely_found is tested"))]
+pub fn found_now(agent: &str, folder: &Path) -> bool {
+    let folder = Some(folder).filter(|f| f.is_absolute());
+    surely_found(&remember(folder, fresh(false, folder)), agent)
+}
+
+fn surely_found(check: &Check, agent: &str) -> bool {
+    check.checked == Checked::Done && check.agents.iter().any(|f| f.id == agent && f.here())
+}
+
 /// Whether a session of `agent` may start in `folder`, and the answer it
 /// rests on. An answer that found it, younger than `READY_FOR`, is used
 /// again unless a `fresh` one is asked for; any other case asks again in
@@ -1091,9 +1105,11 @@ mod tests {
             assert!(!card.ready("claude"));
             // ... so the menus' check, for no folder, does not say Claude Code is missing: it cannot tell (MCR-406 review r1)
             assert!(card.by_folder && offered_from(&card).is_none());
+            // A step that stops what runs first wants proof: found, from a check that finished (review r3)
+            assert!(!surely_found(&card, "claude") && !surely_found(&Check::unchecked(Checked::Timeout, "zsh".into(), true), "claude"));
             assert_eq!(std::fs::read_to_string(format!("{}.cwd", argv[0])).unwrap().trim(), "/");
             let here = check_in(&argv, "n0nce", "/bin/zsh", None, Some(&project), Duration::from_secs(4), None);
-            assert!(here.ready("claude"), "{here:?}");
+            assert!(here.ready("claude") && surely_found(&here, "claude"), "{here:?}");
             assert_eq!(here.agents[0].path.as_deref(), Some(project.join("node_modules/.bin/claude").display().to_string().as_str()));
             assert_eq!(std::fs::read_to_string(format!("{}.cwd", argv[0])).unwrap().trim(), project.display().to_string());
             // A folder that is gone gives no answer, which never stops a start

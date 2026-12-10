@@ -4486,9 +4486,11 @@ thread_local! {
 }
 
 /// What a restart starts in place of a session, recorded before it ends.
-/// Whether `agent`'s program is found where a session of it would start
-/// (`agent_check::ready`, one login shell at most). No test runs the
-/// person's login shell: there `AGENTS_MISSING` answers
+/// Whether `agent`'s program is surely found where a session of it would
+/// start: a fresh check in that folder that finished and found it
+/// (`agent_check::found_now`, one login shell); a shell that did not answer
+/// is no proof (review r3). No test runs the person's login shell: there
+/// `AGENTS_MISSING` answers
 fn agent_found(agent: &str, folder: &Path) -> bool {
     #[cfg(test)]
     {
@@ -4497,7 +4499,7 @@ fn agent_found(agent: &str, folder: &Path) -> bool {
     }
     #[cfg(not(test))]
     {
-        crate::agent_check::ready(agent, Some(folder), false).0
+        crate::agent_check::found_now(agent, folder)
     }
 }
 

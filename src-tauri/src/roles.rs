@@ -422,10 +422,13 @@ pub fn render(file: &RolesFile) -> Result<String, String> {
 }
 
 /// The agents a role can run on, as the role form needs them: what each
-/// takes, and whether it may be the Supervisor's. Every agent is on (MCR-406)
+/// takes, and whether it may be the Supervisor's. Every agent is on
+/// (MCR-406): every adapter of the agent kind, also one without a turn
+/// signal (OpenCode, Antigravity), which may run a custom role; what a role
+/// kind needs of it (`takesTasks`, `supervises`) is checked by role
 pub fn agents() -> Vec<serde_json::Value> {
     crate::agents::adapters()
-        .filter(|a| a.is_agent())
+        .filter(|a| a.envelope().kind == crate::agents::envelope::Kind::Agent)
         .map(|a| {
             let can = a.expresses();
             let level = profiles::level(a);
@@ -620,6 +623,10 @@ mod tests {
         assert_eq!((agent("codex")["supervises"].as_bool(), agent("codex")["takesTasks"].as_bool()), (Some(false), Some(true)));
         assert!(all.iter().all(|a| a.get("enabled").is_none()), "every agent is on");
         assert!(all.iter().all(|a| a["id"] != "shell" && a["id"] != "pi"), "a terminal runs no role");
+        // An agent without a turn signal may run a custom role, so the form offers it (review r3)
+        for id in ["opencode", "antigravity"] {
+            assert_eq!((agent(id)["takesTasks"].as_bool(), agent(id)["supervises"].as_bool()), (Some(false), Some(false)), "{id}");
+        }
     }
 
     #[test]

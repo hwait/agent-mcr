@@ -1940,6 +1940,24 @@ describe('a missing agent (MCR-281)', () => {
     expect(harnessApi.spawn).toHaveBeenCalledWith('claude', '/Users/me/work/app', 120, 32);
   });
 
+  // MCR-406 review r3: an older service that outlived the update starts Antigravity in auto; a retry
+  // after an install never asks it to, as the menus never offer it
+  it('offers no start again of an agent the running service does not offer', async () => {
+    const status = await harnessApi.status();
+    vi.mocked(harnessApi.status).mockResolvedValue({ ...status, legacyService: true, profiles: status.profiles.filter(p => p.id !== 'antigravity') });
+    const agy = { ...running, meta: { ...running.meta, profile: 'antigravity', label: 'Antigravity' }, harness: { ...running.harness!, profile: 'antigravity' } };
+    vi.mocked(harnessApi.list).mockResolvedValue([agy]);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    await act(async () => rows().find(r => r.textContent?.includes('Fixing tests'))!.querySelector('button')!.click()); await flush();
+    vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: true, check: withClaude });
+    vi.mocked(harnessApi.list).mockResolvedValue([{ ...agy, exit: { code: 127, signal: null, at: 900 }, missingAgent: 'antigravity' }]);
+    await focus();
+    expect(host.querySelector('[aria-label="Install Antigravity"]')!.textContent).toContain('exit 127');
+    expect(byText('Start Antigravity here')).toBeUndefined();
+    expect(byText('Start anyway')).toBeUndefined();
+    expect(harnessApi.spawn).not.toHaveBeenCalled();
+  });
+
   it('shows the panel in the pane of an agent session that ended at once with "not found"', async () => {
     vi.mocked(harnessApi.list).mockResolvedValue([running]);
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
