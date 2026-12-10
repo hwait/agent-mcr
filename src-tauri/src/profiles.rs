@@ -638,6 +638,10 @@ pub fn check(p: &AgentProfile, origin: Origin) -> Result<(), String> {
         return Err("definition: at most 16 KB of text".into());
     }
     let a = adapters().find(|a| a.id() == p.adapter).ok_or_else(|| format!("adapter: no adapter {:?} in this build", p.adapter))?;
+    // A terminal (the shell, Pi) takes no role: the harness only hosts it (MCR-406)
+    if a.envelope().kind == crate::agents::envelope::Kind::Terminal {
+        return Err(format!("adapter: {} is a terminal, and a terminal takes no role", a.envelope().label));
+    }
     let can = a.expresses();
     let lvl = level(a);
 
@@ -1566,11 +1570,16 @@ mod tests {
     fn the_role_needs_its_level() {
         assert!(refused(&base("codex", "supervisor", "workspace-write")).contains("supervisor needs C3"));
         assert!(parse(&base("codex", "lead", "workspace-write"), Origin::Operator).is_ok());
-        assert!(refused(&base("pi", "lead", "x")).contains("lead needs C2"));
-        assert!(refused(&base("pi", "implementer", "x")).contains("needs C2"));
+        assert!(refused(&base("opencode", "lead", "x")).contains("lead needs C2"));
+        assert!(refused(&base("opencode", "implementer", "x")).contains("needs C2"));
         assert!(refused(&base("antigravity", "validator", "x")).contains("needs C2"));
         // An agent below C2 can only be custom, and a profile cannot set its mode
-        assert!(refused(&base("pi", "custom", "x")).contains("cannot set its mode"));
+        assert!(refused(&base("opencode", "custom", "x")).contains("cannot set its mode"));
+        // A terminal takes no role at all (MCR-406)
+        for role in ["custom", "implementer", "supervisor"] {
+            assert!(refused(&base("pi", role, "x")).contains("Pi is a terminal"), "{role}");
+            assert!(refused(&base("shell", role, "x")).contains("Terminal is a terminal"), "{role}");
+        }
         assert!(refused(&base("nonesuch", "custom", "x")).contains("no adapter"));
     }
 
@@ -2150,7 +2159,7 @@ mod tests {
         assert_eq!(parse(&mine.text, Origin::Operator).unwrap(), mine.profile, "the pinned text is the profile");
         let errors: BTreeMap<&str, &str> = loaded.invalid.iter().map(|i| (i.file.as_str(), i.error.as_str())).collect();
         assert!(errors["roles.yaml: bad"].starts_with("permissions.mode"), "{errors:?}");
-        assert!(errors["roles.yaml: odd"].starts_with("rules:") || errors["roles.yaml: odd"].contains("C2"), "{errors:?}");
+        assert_eq!(errors["roles.yaml: odd"], "agent: Terminal is a terminal, and a terminal takes no role", "{errors:?}");
         assert_eq!(errors.len(), 2, "{errors:?}");
         assert_eq!(loaded.profiles.len(), 10);
         // An old id names the role it was seeded as, while the file has it
@@ -2241,9 +2250,9 @@ mod tests {
     #[test]
     fn custom_profiles_fit_agents_below_c2() {
         // L1 (review 16715): an adapter without modes takes a profile without permissions
-        let pi = "id = \"custom@pi\"\nversion = 1\nrole = \"custom\"\nadapter = \"pi\"\nsummary = \"Pi as a terminal agent\"\n";
+        let pi = "id = \"custom@oc\"\nversion = 1\nrole = \"custom\"\nadapter = \"opencode\"\nsummary = \"OpenCode with no modes\"\n";
         assert!(parse(pi, Origin::Operator).is_ok());
-        let agy = pi.replace("custom@pi", "custom@agy").replace("adapter = \"pi\"", "adapter = \"antigravity\"");
+        let agy = pi.replace("custom@oc", "custom@agy").replace("adapter = \"opencode\"", "adapter = \"antigravity\"");
         assert!(parse(&agy, Origin::Operator).is_ok());
         // ... and nothing it cannot pass
         assert!(refused(&format!("{pi}[permissions]\nmode = \"manual\"\n")).contains("cannot set its mode"));
