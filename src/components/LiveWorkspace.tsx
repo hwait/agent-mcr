@@ -811,6 +811,9 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
           return;
         }
       }
+      // A role's start names the agent this page took it for, its install check's or the retry's: the service refuses
+      // a role that resolves to another by then, so a roles.yaml changed meanwhile starts nothing unchecked (review r16)
+      if (!res && p.includes('@')) expectAgent ??= status.agentProfiles?.find(x => x.id === p)?.adapter;
       // The choice of the New agent dialog only: any other start leaves plan mode to the service (MCR-318)
       const h = res ? await harnessApi.spawn('', '', 120, 32, res) : expectAgent ? await harnessApi.spawn(p, dir, 120, 32, undefined, undefined, plan, expectAgent) : plan === undefined ? await harnessApi.spawn(p, dir, 120, 32) : await harnessApi.spawn(p, dir, 120, 32, undefined, undefined, plan);
       setResume(''); setNewAgentOpen(false); setMissing(null); await refresh(); select(h.id); loadResumable();
@@ -1023,6 +1026,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
         setMissing({ agent, profile, cwd: dir, resume: '', supervisor: supervisorId, check: asked.check });
         return;
       }
+      if (profile.includes('@')) expectAgent ??= status?.agentProfiles?.find(x => x.id === profile)?.adapter;
       const x = expectAgent ? await harnessApi.spawn(profile, dir, 120, 32, undefined, supervisorId, undefined, expectAgent) : await harnessApi.spawn(profile, dir, 120, 32, undefined, supervisorId); setMissing(null); await refresh(); select(x.id); loadResumable();
     }
     catch (e) { setError(err(e)); }
@@ -1240,7 +1244,9 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                   </span>
                 </button>;
               })}
-              {projectResumables.length === 0 && !lookingForAgents && <p className="hs-modal-hint">No past sessions recorded for this folder yet.</p>}
+              {projectResumables.length === 0 && !lookingForAgents && <p className="hs-modal-hint">{resumable.some(r => r.cwd === cwd)
+                ? 'This folder has past sessions, but not of an installed agent. Install the agent to continue them.'
+                : 'No past sessions recorded for this folder yet.'}</p>}
             </div>
           </div>
         </div>

@@ -543,6 +543,41 @@ describe('Live workspace', () => {
         pluginRegistry.unregister('mcr-406-dialog');
       }
     });
+    // Review r16, 2: a folder whose past sessions are all of agents not installed says so, not that none were recorded
+    it('says a folder has past sessions of agents not installed', async () => {
+      let controller: LiveControllerContext | undefined;
+      pluginRegistry.register(createPlugin({ id: 'mcr-406-missing', name: 'Dialog', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
+      try {
+        await withAgents();
+        vi.mocked(harnessApi.installedAgents).mockResolvedValue(['claude']);
+        vi.mocked(harnessApi.resumable).mockResolvedValue([{ agent: 'codex', id: 'x-1', cwd: '/Users/me/new', modified: 4, title: 'Codex talk' }]);
+        await act(async () => root.render(<LiveWorkspace active recentDirectories={['/Users/me/new']}/>)); await flush();
+        await act(async () => controller!.sidebarState!.openNewAgentInDir('/Users/me/new')); await flush();
+        expect(document.body.textContent).toContain('This folder has past sessions, but not of an installed agent.');
+        expect(document.body.textContent).not.toContain('No past sessions recorded');
+      } finally {
+        pluginRegistry.unregister('mcr-406-missing');
+      }
+    });
+    // Review r16, 1: a role's first start names the agent this page checked, so the service refuses it if the
+    // role moved meanwhile
+    it('a first start of a role sends the agent it checked', async () => {
+      let controller: LiveControllerContext | undefined;
+      pluginRegistry.register(createPlugin({ id: 'mcr-406-role', name: 'Start', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
+      try {
+        const status = await harnessApi.status();
+        vi.mocked(harnessApi.status).mockResolvedValue({ ...status, agents: agents(), agentProfiles: [{ id: 'dev@dev', label: 'dev', adapter: 'codex', role: 'dev', usable: true } as never] });
+        vi.mocked(harnessApi.installedAgents).mockResolvedValue(['codex']);
+        vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: true, check: { checked: 'done', shell: 'zsh', posix: true, agents: [{ id: 'codex', path: '/opt/bin/codex', function: false, version: '0.80.0' }] } });
+        vi.mocked(harnessApi.spawn).mockResolvedValue(running);
+        await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+        await act(async () => { await controller!.sidebarState!.startSession('dev@dev', '/work/repo'); }); await flush();
+        expect(harnessApi.agentReady).toHaveBeenCalledWith('codex', '/work/repo');
+        expect(harnessApi.spawn).toHaveBeenCalledWith('dev@dev', '/work/repo', 120, 32, undefined, undefined, undefined, 'codex');
+      } finally {
+        pluginRegistry.unregister('mcr-406-role');
+      }
+    });
     it('offers every agent when the shell could not tell, and the start checks its own', async () => {
       await withAgents();
       vi.mocked(harnessApi.installedAgents).mockResolvedValue(null);
