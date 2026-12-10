@@ -3,19 +3,16 @@ import { Button } from '@lambda-house/ui';
 import { PLATFORM } from '../utils/platform';
 import { harnessApi, type AgentCheck, type AgentFound, type Hosted, type InstallOffer, type Resumable } from '../utils/harness';
 import { openExternal } from '../utils/tauri';
+import { agentInfo, agentLabel, agentProgram, isCheckedProgram } from '../utils/agents';
 
-// MCR-281: a Claude Code, Codex, Qwen Code or Antigravity (MCR-320) session whose program is missing. The
+// MCR-281: a session of an agent program (Claude Code, Codex, Qwen Code, Antigravity, OpenCode, Pi) whose program is missing. The
 // panel says so, offers the install command of the fixed table in Rust
 // (`agent_install.rs`) to run in a terminal pane on the person's click, the
 // commands to copy and the vendor's guide, Check again, and the line that
 // puts an installed agent's folder on PATH. It never edits a shell profile.
 
-export const AGENT_NAMES: Record<string, string> = { claude: 'Claude Code', codex: 'Codex', qwen: 'Qwen Code', antigravity: 'Antigravity' };
-/** The agents the check knows, as `agent_check::AGENTS` in Rust */
-export const AGENTS: readonly string[] = ['claude', 'codex', 'qwen', 'antigravity'];
-/** The command an agent's session runs where it is not its id, as `agent_check::program` in Rust */
-const PROGRAMS: Record<string, string> = { antigravity: 'agy' };
-export const agentProgram = (agent: string) => PROGRAMS[agent] ?? agent;
+// The agents the check knows, their names and programs: `agents[]` from the backend (MCR-406)
+export { agentProgram } from '../utils/agents';
 const NEEDS: Record<string, string> = { brew: 'Homebrew', npm: 'Node.js (npm)', curl: 'curl' };
 /** Read at each render, so a test can say which system it is */
 const windows = () => PLATFORM === 'windows';
@@ -30,8 +27,8 @@ const err = (e: unknown) => e instanceof Error ? e.message : String(e);
 export function agentToCheck(profile: string, resume: string, agentProfiles: { id: string; adapter: string }[], resumable: Resumable[]): string | null {
   const agent = resume
     ? resumable.find(r => r.id === resume)?.agent
-    : AGENTS.includes(profile) ? profile : agentProfiles.find(p => p.id === profile)?.adapter;
-  return agent && AGENTS.includes(agent) ? agent : null;
+    : isCheckedProgram(profile) ? profile : agentProfiles.find(p => p.id === profile)?.adapter;
+  return agent && isCheckedProgram(agent) ? agent : null;
 }
 
 /** The agent an install command installs, by its id (`claude-native`) */
@@ -61,7 +58,7 @@ function Copyable({ text, copied, onCopy }: { text: string; copied: string; onCo
 function PathHint({ agent, found, profile, copied, onCopy }: { agent: string; found: AgentFound; profile: string; copied: string; onCopy: (text: string) => void }) {
   const at = found.elsewhere;
   if (!at) return null;
-  const name = AGENT_NAMES[agent] ?? agent;
+  const name = agentLabel(agent);
   return <div className="hs-install-path">
     {windows()
       ? <p>{name} is installed at <code>{at.path}</code>, but its folder is not on your PATH. Run this in PowerShell to add it to your user PATH:</p>
@@ -136,12 +133,13 @@ export function AgentInstall({ agent, why, code, folder, cwd, initial, installin
   // Without an answer to show, the panel asks once
   const asked = useRef(false);
   useEffect(() => { if (!initial && !asked.current) { asked.current = true; run(); } }, [initial, run]);
-  const name = AGENT_NAMES[agent] ?? agent;
+  const name = agentLabel(agent);
   const found = foundOf(check, agent);
   const ok = check?.checked === 'done' && here(found);
   const primary = primaryInstall(check, agent);
   const offers = (check?.installs ?? []).filter(o => o.agent === agent);
-  const docs = offers[0]?.docs;
+  // An agent with no line Agent MCR offers (Pi, OpenCode) still links its maker's guide (MCR-406)
+  const docs = offers[0]?.docs ?? agentInfo(agent)?.installDocs ?? undefined;
   const command = <code>{agentProgram(agent)}</code>;
   const title = ok ? `${name} is installed` : found?.elsewhere ? `${name} is not on your PATH` : `${name} is not installed`;
   const where = folder ? <> in <b title={folder}>{folder}</b></> : null;
@@ -172,7 +170,10 @@ export function AgentInstall({ agent, why, code, folder, cwd, initial, installin
       {offers.length > 0 && <ul className="hs-welcome-install">
         {offers.map(o => <li key={o.id}><Copyable text={o.line} copied={copied} onCopy={copy}/>{o.note ? ` ${o.note}` : ''}{!o.ready && o.needs ? ` Needs ${NEEDS[o.needs] ?? o.needs}.` : ''}</li>)}
       </ul>}
-      <p>Run one in {windows() ? 'PowerShell' : 'Terminal'}, then click Check again.{windows() ? ' Windows gives a changed PATH only to programs started after the change, and Agent MCR and its background processes started before it: if Check again still does not find it, stop the background processes in Settings → Harnesses → Background processes, quit Agent MCR and open it again.' : ''}{docs ? <> The <a href={docs} onClick={e => { e.preventDefault(); void openExternal(docs).catch(() => {}); }}>install guide</a> has more ways.</> : null}</p>
+      {/* No command to give (OpenCode, Pi): the guide is the way (review r30, 2) */}
+      <p>{offers.length > 0 ? `Run one in ${windows() ? 'PowerShell' : 'Terminal'}, then click Check again.` : 'Install it with its install guide, then click Check again.'}{windows() ? ' Windows gives a changed PATH only to programs started after the change, and Agent MCR and its background processes started before it: if Check again still does not find it, stop the background processes in Settings → Harnesses → Background processes, quit Agent MCR and open it again.' : ''}{docs ? (offers.length > 0
+        ? <> The <a href={docs} onClick={e => { e.preventDefault(); void openExternal(docs).catch(() => {}); }}>install guide</a> has more ways.</>
+        : <> <a href={docs} onClick={e => { e.preventDefault(); void openExternal(docs).catch(() => {}); }}>Open the install guide</a>.</>) : null}</p>
     </>}
     {!ok && onStartAnyway && <p className="hs-install-anyway">Installed in a way this check does not see, such as a version manager? Start anyway starts {name} as asked. If it is missing, the session ends at once and says so.</p>}
     <div className="hs-welcome-go">
@@ -198,7 +199,7 @@ export function InstallRun({ session, onStart, onInstalled }: {
   onInstalled?: () => void;
 }) {
   const agent = installAgent(session.meta.install ?? '');
-  const name = AGENT_NAMES[agent] ?? agent;
+  const name = agentLabel(agent);
   const { check, checking, run, error, copied, copy } = useCheck(null);
   const exit = session.exit;
   const succeeded = !!exit && exit.code === 0 && !exit.signal;

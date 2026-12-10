@@ -4,16 +4,43 @@ use super::cli_note;
 use super::super::sh;
 #[cfg(any(unix, test))]
 use super::super::Launch;
-use super::super::{Adapter, Profile, Interrupt};
+use super::super::{Adapter, Interrupt};
+use super::super::envelope::{Conversation, Envelope, History, Install, Intake, Kind, Screen, Mcp, Note, Prompt, Signals, State, Store, Surface, UnderRoot};
+use super::super::Expresses;
+use crate::features::Channel;
 
 pub struct Pi;
 
+/// Pi: a bare launch; the harness reads and sets nothing of it
+pub static ENVELOPE: Envelope = Envelope {
+    id: "pi",
+    label: "Pi",
+    command: "pi",
+    kind: Kind::Terminal,
+    screen: Screen::Own,
+    install: Install { docs: Some("https://github.com/earendil-works/pi/tree/main/packages/coding-agent"), version: true },
+    channel: Channel::Alpha,
+    signals: Signals { state: State::None, prompt: Prompt::None, conversation: Conversation::None, empty_box: false, faint_placeholder: false, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
+    intake: Intake { mcp: Mcp::None, note: Note::SystemPrompt },
+    surface: Surface { expresses: Expresses::NONE, bare_mode: None, under_root: UnderRoot::Nothing, private_tmp: false, supervision: false },
+    history: History { store: Store::None, resume: true },
+    stop: Envelope::stop_with(Interrupt::Key("\x1b")),
+};
+
 impl Adapter for Pi {
+    fn envelope(&self) -> &'static Envelope {
+        &ENVELOPE
+    }
+    #[cfg(any(windows, test))]
+    fn windows_line(&self, l: &super::super::Launch, _task: Option<&str>) -> Result<Vec<String>, String> {
+        let mut args: Vec<String> = ["pi"].into_iter().map(str::to_owned).collect();
+        if let Some(id) = l.resume {
+            args.extend(["--session".into(), id.to_owned()]);
+        }
+        Ok(args)
+    }
     // shortcut: task tracking stays off until this adapter reports turn-end hooks.
     // at_prompt keeps the default (false): its menus are not known yet, so no inbox notice is typed.
-    fn profile(&self) -> Profile {
-        Profile { id: "pi", label: "Pi", command: "pi", optional: true, can_supervise: true, task_tracking: false, plan_first: false }
-    }
     #[cfg(any(unix, test))]
     fn command_line(&self, base: &str, l: &Launch) -> Result<String, String> {
         let mut cmd = format!("exec {base}");
@@ -22,6 +49,5 @@ impl Adapter for Pi {
         if let Some(t) = l.task { cmd += &format!(" {}", sh(&format!("Task:\n{t}"))); }
         Ok(cmd)
     }
-    fn interrupt(&self) -> Interrupt { Interrupt::Key("\x1b") }
 }
 

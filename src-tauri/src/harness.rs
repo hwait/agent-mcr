@@ -11,6 +11,7 @@ pub use crate::agents::command_line;
 #[cfg(any(windows, test))]
 pub use crate::agents::{cmd_line, windows_args};
 pub use crate::agents::Launch;
+use crate::agents::Facts;
 use crate::auto_mode;
 use crate::cockpit::{self, Cockpit};
 use crate::ipc::{self, Listener, Stream};
@@ -198,14 +199,14 @@ pub fn claude_plugin() -> [(&'static str, String); 3] {
 }
 
 /// The plugin of a session with a role: the two skills and its role guide
-/// as the skill `agent-mcr:role` (MCR-126 P2), in a folder per role.
-pub fn role_plugin(role: &str) -> Vec<(&'static str, String)> {
+/// (`profiles::guide_for`) as the skill `agent-mcr:role` (MCR-126 P2), in a
+/// folder per role kind, or per role when the operator defined it (MCR-400).
+pub fn role_plugin(role: &str, guide: &str) -> Vec<(&'static str, String)> {
     let mut files: Vec<(&'static str, String)> = claude_plugin().into_iter().collect();
     files.push((
         "skills/role/SKILL.md",
         format!(
-            "---\nname: role\ndescription: Your role in Agent MCR as your agent profile sets it ({role}): its contract, what done means for it, its owner words and what it never does. Read at the start of a session, before you report done, and before any step that may need the owner's word.\n---\n\n{}",
-            crate::profiles::role_guide(role)
+            "---\nname: role\ndescription: Your role in Agent MCR as your agent profile sets it ({role}): its contract, what done means for it, its owner words and what it never does. Read at the start of a session, before you report done, and before any step that may need the owner's word.\n---\n\n{guide}"
         ),
     ));
     files
@@ -880,18 +881,75 @@ pub fn wants_bracketed_paste(bytes: &[u8]) -> bool {
 
 /// The terminal as text: the last `lines` rows of what a view would show.
 pub fn screen_text(bytes: &[u8], rows: u16, cols: u16, lines: usize) -> String {
+    screen_text_with(bytes, rows, cols, lines, false)
+}
+
+/// What `screen_text_marked` writes for each faint cell (MCR-355): a
+/// private-use character no agent draws. The operator's own text never
+/// shows it: a cell that is not faint and holds it is written `?`
+pub const FAINT_CELL: char = '\u{e000}';
+
+/// The visible screen as `screen_text` reads it, with every faint (SGR 2)
+/// cell written as `FAINT_CELL` (MCR-355): what an agent draws faint in its
+/// input box is a placeholder or a suggestion, never the operator's text,
+/// so an empty box reads as the prompt mark and faint cells alone. No
+/// history above the screen: a cleared screen is blank, not the frame it
+/// once showed. Only for proving an empty box (`Signals::faint_placeholder`)
+pub fn screen_text_marked(bytes: &[u8], rows: u16, cols: u16, lines: usize) -> String {
+    screen_text_with(bytes, rows, cols, lines, true)
+}
+
+/// `now`, the marked screen, when the agent's input box on it is on the
+/// line it was on in `then`, the screen as the last input went in, and
+/// holds something else (MCR-355 reviews r6, r7): cells of that line were
+/// drawn after the input. Both are whole screens, so a line counted from
+/// the top is the same row on both. None when either shows no box (a frame
+/// finished after the input, around a line it did not touch, proves
+/// nothing), the box moved, or it is as it was
+fn redrawn_box(profile: &str, then: &str, now: String) -> Option<String> {
+    let agent = adapter(profile);
+    let (row, box_now) = agent.marked_box_line(&now)?;
+    let (row_then, box_then) = agent.marked_box_line(then)?;
+    (row == row_then && box_then != box_now).then_some(now)
+}
+
+/// One row of the visible screen as `Screen::rows` writes it, each faint cell as `FAINT_CELL`
+fn row_marked(screen: &vt100::Screen, row: u16, cols: u16) -> String {
+    let mut text = String::new();
+    let mut at = 0u16;
+    for col in 0..cols {
+        let Some(cell) = screen.cell(row, col) else { break };
+        if cell.is_wide_continuation() || !cell.has_contents() {
+            continue;
+        }
+        text.extend(std::iter::repeat_n(' ', usize::from(col - at)));
+        if cell.dim() {
+            text.push(FAINT_CELL);
+        } else {
+            text.extend(cell.contents().chars().map(|c| if c == FAINT_CELL { '?' } else { c }));
+        }
+        at = col + if cell.is_wide() { 2 } else { 1 };
+    }
+    text
+}
+
+fn screen_text_with(bytes: &[u8], rows: u16, cols: u16, lines: usize, marked: bool) -> String {
     let size = |n: u16| core::num::NonZeroU16::new(n.max(1)).unwrap_or(core::num::NonZeroU16::MIN);
     let mut parser = vt100::Parser::new(size(rows), size(cols), 5000);
     parser.process(bytes);
     let screen = parser.screen_mut();
-    screen.set_scrollback(usize::MAX);
-    let top = screen.scrollback();
-    let height = rows.max(1) as usize;
     let mut text: Vec<String> = Vec::new();
+    // A proof reads what is on screen now, never history: an empty frame
+    // scrolled away proves nothing about the box (MCR-355 review r1, P2)
+    let top = if marked { 0 } else {
+        screen.set_scrollback(usize::MAX);
+        screen.scrollback()
+    };
+    let height = rows.max(1) as usize;
     let mut offset = top;
     loop {
         screen.set_scrollback(offset);
-        let page: Vec<String> = screen.rows(0, cols).collect();
+        let page: Vec<String> = if marked { (0..rows.max(1)).map(|r| row_marked(screen, r, cols)).collect() } else { screen.rows(0, cols).collect() };
         // The last page overlaps the one before it unless the history is a whole number of screens
         let skip = if offset == 0 && top > 0 { height - (top - 1) % height - 1 } else { 0 };
         text.extend(page.into_iter().skip(skip));
@@ -1257,6 +1315,11 @@ pub struct Awaited {
 #[serde(rename_all = "camelCase", default)]
 pub struct Tracked {
     pub name: String,
+    /// The ids this session had before (MCR-403): a restart and a resume
+    /// from Past start a new id, and a `mcr:` pointer to an earlier one
+    /// leads here. Oldest first, at most `MAX_FORMER_IDS`
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub former_ids: Vec<String>,
     pub profile: String,
     /// starting | working | idle | waiting | unknown
     pub state: String,
@@ -1668,6 +1731,33 @@ const MAX_REPORTS_SENT: usize = 6;
 const STATUS_HISTORY: usize = 20;
 const MAX_NOTES: usize = 200;
 const MAX_NOTES_EACH: usize = 10;
+/// A session's former ids kept (MCR-403)
+const MAX_FORMER_IDS: usize = 20;
+/// Ended sessions remembered, and for how long (MCR-403)
+const MAX_ENDED: usize = 500;
+const ENDED_DAYS: u64 = 30;
+
+/// A session the service forgot (MCR-403): what a later resume of one of
+/// its conversations needs to answer to its id
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+struct Ended {
+    conversations: Vec<String>,
+    former_ids: Vec<String>,
+    at: u64,
+}
+
+/// `ids` with `more` after them, each once, the newest `MAX_FORMER_IDS`
+fn with_former(ids: &[String], more: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut all: Vec<String> = ids.to_vec();
+    for id in more {
+        all.retain(|known| *known != id);
+        all.push(id);
+    }
+    let over = all.len().saturating_sub(MAX_FORMER_IDS);
+    all.drain(..over);
+    all
+}
 const MAX_NOTE_TEXT: usize = 2000;
 const MAX_NOTE_HOURS: u64 = 336;
 
@@ -1705,6 +1795,12 @@ struct Store {
     #[serde(default)]
     turn_wait_seconds: u64,
     waits: BTreeMap<String, Wait>,
+    /// Sessions the service forgot (MCR-403), by id: the conversations they
+    /// ran, so that a resume from Past takes their id as a former one.
+    /// At most `MAX_ENDED`, none older than `ENDED_DAYS`. Left out of the
+    /// file while empty
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    ended: BTreeMap<String, Ended>,
     /// What sessions published for the operator (MCR-95). A
     /// store from before it has none, and loads with an empty one; so does
     /// one whose cockpit this build cannot read, without losing the rest
@@ -1898,10 +1994,43 @@ impl Store {
     fn keep_listed(&mut self, ids: &BTreeSet<&str>) -> bool {
         let restarting = &self.restarting;
         let before = self.sessions.len();
+        let gone: Vec<String> = self.sessions.keys().filter(|k| !ids.contains(k.as_str()) && !restarting.contains(*k)).cloned().collect();
+        let now = now_ms();
+        for id in &gone {
+            self.remember_ended(id, now);
+        }
+        let restarting = &self.restarting;
         self.sessions.retain(|k, _| ids.contains(k.as_str()) || restarting.contains(k));
         // What a forgotten session published for the cockpit goes with it
         let parts = self.cockpit.keep(|id| ids.contains(id) || restarting.contains(id));
         parts || self.sessions.len() != before
+    }
+
+    /// Keep what a resume needs of a session that is about to be forgotten
+    /// (MCR-403), and let go of the oldest past `MAX_ENDED` and `ENDED_DAYS`
+    fn remember_ended(&mut self, id: &str, now: u64) {
+        let Some(t) = self.sessions.get(id) else { return };
+        let conversations: Vec<String> = t.agent_session.iter().chain(t.launch_conversation.iter()).fold(Vec::new(), |mut all, c| {
+            if !all.contains(c) {
+                all.push(c.clone());
+            }
+            all
+        });
+        self.ended.insert(id.to_string(), Ended { conversations, former_ids: t.former_ids.clone(), at: now });
+        let oldest = now.saturating_sub(ENDED_DAYS * 86_400_000);
+        self.ended.retain(|_, e| e.at >= oldest);
+        while self.ended.len() > MAX_ENDED {
+            let Some(first) = self.ended.iter().min_by_key(|(_, e)| e.at).map(|(k, _)| k.clone()) else { break };
+            self.ended.remove(&first);
+        }
+    }
+
+    /// The ids an ended session that ran `conversation` had: its own and its
+    /// former ones, oldest first (MCR-403)
+    fn former_of(&self, conversation: &str) -> Vec<String> {
+        let mut found: Vec<(&String, &Ended)> = self.ended.iter().filter(|(_, e)| e.conversations.iter().any(|c| c == conversation)).collect();
+        found.sort_by_key(|(_, e)| e.at);
+        found.into_iter().fold(Vec::new(), |all, (id, e)| with_former(&all, e.former_ids.iter().cloned().chain(std::iter::once(id.clone()))))
     }
 
     /// Sessions where a message or a task has waited `HELD_TELL_MS` for the
@@ -3321,6 +3450,7 @@ fn read_store(bytes: &[u8]) -> Result<(Store, Vec<String>), String> {
     readable_entries::<Message>(all, "messages", &mut lost);
     readable_entries::<Wait>(all, "waits", &mut lost);
     readable_entries::<Note>(all, "notes", &mut lost);
+    readable_entries::<Ended>(all, "ended", &mut lost);
     match all.get_mut("reports") {
         None => {}
         Some(Value::Array(reports)) => reports.retain(|r| {
@@ -3508,9 +3638,13 @@ fn keep_behind_prompt(tracked: &mut Tracked, open: &Option<String>) {
 /// a line the operator typed ahead just before the prompt keeps its hold. For
 /// the others, a draft that began after the prompt was marked, or at most
 /// `ANSWER_LEAD_MS` before (the key can come just before the hook that marks
-/// the prompt), was that answer and goes. Call it before the mark is taken.
+/// the prompt), was that answer and goes. Codex counts as the others: its
+/// proof needs a runner that marks input (`marked_box_screen`, MCR-355),
+/// and without one nothing else would end that hold. Call it before the
+/// mark is taken.
 fn answered(tracked: &mut Tracked, now: u64) {
-    if adapter(&tracked.profile).shows_empty_input_box() {
+    let agent = adapter(&tracked.profile);
+    if agent.shows_empty_input_box() && !agent.faint_placeholder() {
         return;
     }
     // A subagent's dialog was not answered in the foreground's box (MCR-285 review 18027, 2)
@@ -4269,6 +4403,8 @@ pub struct Harness {
     slack: Arc<Slack>,
     /// The memory server (D16): the sign-in and the router of the `mcr-memory` MCP server
     memory: Arc<Memory>,
+    /// The digest of roles.yaml as last saved from Settings → Roles (`roles::changed`)
+    roles_known: Box<dyn crate::vault::Vault>,
     /// Per session that has not reported yet: the output time at which its
     /// screen was last read for a prompt, and the question found (MCR-71)
     screens: Mutex<BTreeMap<String, Screen>>,
@@ -4286,6 +4422,24 @@ pub struct Harness {
     /// Screens for tests, in place of the runner's
     #[cfg(test)]
     shown: Mutex<BTreeMap<String, String>>,
+    /// The runner's `inputMark` a screen proof ended a hold at, with the
+    /// hold's `typed` stamp as it ended (`check_drafts`, MCR-355 review r10):
+    /// the harness's next write there goes only onto that input
+    /// (`type_into`), while nothing has stamped the hold since. Taken by
+    /// that write. A leaf lock: never held while another is taken
+    proof_marks: Mutex<BTreeMap<String, (u64, u64)>>,
+    /// Test screens drawn before the last input their session was given (`marked_box_screen`)
+    #[cfg(test)]
+    shown_stale: Mutex<BTreeSet<String>>,
+    /// The runner's `inputMark` a test's marked screen stands at (`box_screen_at`)
+    #[cfg(test)]
+    shown_mark: Mutex<BTreeMap<String, u64>>,
+    /// Marks a test's runner refuses a write at, as if a key went in since (`type_into_at`)
+    #[cfg(test)]
+    moved_marks: Mutex<BTreeSet<u64>>,
+    /// Marks a test's runner does not answer a write at in time (`type_into_at`)
+    #[cfg(test)]
+    timed_out_marks: Mutex<BTreeSet<u64>>,
     /// The files a session's process holds open, for tests, in place of the system's
     #[cfg(test)]
     open: Mutex<BTreeMap<String, Vec<PathBuf>>>,
@@ -4411,12 +4565,46 @@ thread_local! {
 }
 
 /// What a restart starts in place of a session, recorded before it ends.
+/// Whether a restart continues the session's conversation. Only a bare root
+/// Supervisor of an earlier build moving to its role's other agent starts a
+/// new one (MCR-406). Any other session keeps it, so a role refreshed onto
+/// another agent is refused by the launch before the old process is stopped,
+/// as it was before E2 (review r6, 1)
+fn keeps_conversation(bare_root: bool, launch_adapter: Option<&str>, profile: &str) -> bool {
+    !bare_root || launch_adapter.is_none_or(|a| a == profile)
+}
+
+/// Whether `agent`'s program is surely found where a session of it would
+/// start: a fresh check in that folder that finished and found it
+/// (`agent_check::found_now`, one login shell); a shell that did not answer
+/// is no proof (review r3). No test runs the person's login shell: there
+/// `AGENTS_MISSING` answers
+fn agent_found(agent: &str, folder: &Path) -> bool {
+    #[cfg(test)]
+    {
+        let _ = folder;
+        !AGENTS_MISSING.with(|m| m.borrow().iter().any(|a| a == agent))
+    }
+    #[cfg(not(test))]
+    {
+        crate::agent_check::found_now(agent, folder)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The agents a test says are not installed (`agent_found`)
+    static AGENTS_MISSING: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 pub struct Resume {
     id: String,
     req: Value,
     supervisor: bool,
     launch: Option<crate::profiles::Launchable>,
     resumed: bool,
+    /// Started fresh because it moved agent (a bare root Supervisor into its role): the page says so (review r17)
+    moved_agent: bool,
 }
 
 /// The runner restart's parts for this service (`upgrade::restart_runner`).
@@ -4506,7 +4694,7 @@ impl Harness {
         store.sessions.values_mut().for_each(|t| t.tools = false);
         // Who asked whom is not in the file: the questions kept there tell it again (MCR-291, review 17940)
         store.asked = store.messages.values().filter(|m| m.expects_reply).map(|m| (m.id.clone(), Asked { asker: m.from.clone(), peer: m.to.clone(), created: m.created })).collect();
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
+        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), proof_marks: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
         // What the first update is compared with (MCR-330): the store as read
         // and set up above, serialised as it would be written, so an update
         // that changes nothing after a start is no change. Before anything
@@ -4736,6 +4924,7 @@ impl Harness {
                 Err(e) if e != format!("No session {id}") => return Err(e),
                 _ => {}
             }
+            s.remember_ended(id, now_ms());
             s.sessions.remove(id);
             s.cockpit.keep(|tracked| tracked != id);
             Ok(json!({}))
@@ -4910,7 +5099,8 @@ impl Harness {
     }
 
     /// The hosted supervisor session: the one already running, or a new one.
-    /// The selected harness in its own folder with the supervisor tools wired in.
+    /// The `roles.yaml` supervisor role (`profiles::supervisor`) in its own
+    /// folder with the supervisor tools wired in (MCR-406).
     fn supervisor(&self, req: &Value) -> Result<Value, String> {
         // Before anything is asked: a Supervisor started after this moment
         // was started for a request that ran beside this one
@@ -4922,8 +5112,7 @@ impl Harness {
             return Ok(found);
         }
         let folder = self.dir.join("supervisor");
-        let prefs = crate::harness_preferences::HarnessPreferences::load(&self.dir)?;
-        let profile = prefs.supervisor_profile.ok_or("Choose a supervisor in Settings → Harnesses")?;
+        let role = crate::profiles::supervisor(&self.dir)?;
         std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
         // Then the look again and the start under the one lock every start
         // takes: of two requests at once the second finds the first one's
@@ -4940,7 +5129,7 @@ impl Harness {
             let listed = self.runner(json!({"op": "list"}))?;
             match supervisor_listed(&listed, asked) {
                 Some(id) => Err(id),
-                None => Ok(self.launch_as(&json!({"profile": profile, "cwd": folder.display().to_string(), "name": "Supervisor", "cols": req["cols"], "rows": req["rows"]}), true, None, None, Origin::Operator)?),
+                None => Ok(self.launch_as(&json!({"profile": role.profile.id, "cwd": folder.display().to_string(), "name": "Supervisor", "cols": req["cols"], "rows": req["rows"]}), true, Some(role), None, Origin::Operator)?),
             }
         };
         match started {
@@ -4980,6 +5169,16 @@ impl Harness {
         self.not_while_runner_restarts()?;
         let _lifecycle = lock(&self.worktree_lifecycle);
         let plan = self.restart_plan(id, force, refresh)?;
+        // A bare Supervisor of an earlier build restarts as its role, perhaps
+        // on another agent (MCR-406): that agent is looked for in the folder
+        // before the running one is stopped (review r2, 1)
+        if let Some(l) = plan.launch.as_ref().filter(|l| plan.supervisor && plan.req["profile"].as_str().is_some_and(|old| old != l.profile.adapter)) {
+            let cwd = plan.req["cwd"].as_str().unwrap_or("");
+            if !agent_found(&l.profile.adapter, Path::new(cwd)) {
+                let (now, was) = (adapter(&l.profile.adapter).envelope().label, adapter(plan.req["profile"].as_str().unwrap_or("")).envelope().label);
+                return Err(format!("Not restarted: the Supervisor's role runs on {now}, which is not found in {cwd}. The Supervisor on {was} keeps running; install {now} (Settings → Agents) and restart again"));
+            }
+        }
         if !self.update(|s| s.restarting.insert(id.to_string())) {
             return Err("That session is already being restarted".into());
         }
@@ -5000,7 +5199,11 @@ impl Harness {
     fn restart_plan(&self, id: &str, force: bool, refresh: bool) -> Result<Resume, String> {
         let old = self.session(id)?;
         let recorded = lock(&self.store).sessions.get(id).and_then(|t| t.agent_profile.clone());
+        // A Supervisor started bare by an earlier build restarts as the
+        // supervisor role: no Supervisor is a bare launch (MCR-406)
+        let bare_root = recorded.is_none() && old["meta"]["role"] == "supervisor";
         let launch = match recorded {
+            None if bare_root => Some(crate::profiles::supervisor(&self.dir)?),
             None => None,
             Some(r) if refresh => Some(crate::profiles::refreshed(&self.dir, &r)?),
             Some(r) => Some(crate::profiles::pinned(&self.dir, &r)?),
@@ -5020,8 +5223,8 @@ impl Harness {
             None => None,
         };
         let profile = old["harness"]["profile"].as_str().unwrap_or("").to_string();
-        crate::harness_preferences::HarnessPreferences::load(&self.dir)?.require_enabled(&profile)?;
-        if !adapter(&profile).is_agent() {
+        // A bare root of any program restarts as the role (a Pi one too)
+        if !bare_root && !adapter(&profile).is_agent() {
             return Err("Only an agent session can be restarted; a shell has no conversation to continue".into());
         }
         // A plan's mark set ahead of its dialog (MCR-318): the session shows
@@ -5031,7 +5234,8 @@ impl Harness {
             return Err("The session is in the middle of a turn; restarting would cut it off. Wait for it, or restart with force".into());
         }
         let home = self.launch_home()?;
-        let resume = old["harness"]["agentSession"].as_str().filter(|c| find_resumable(&home, c).is_some()).map(str::to_owned);
+        let keep = keeps_conversation(bare_root, launch.as_ref().map(|l| l.profile.adapter.as_str()), &profile);
+        let resume = old["harness"]["agentSession"].as_str().filter(|c| keep && find_resumable(&home, c).is_some()).map(str::to_owned);
         let mut req = json!({"cwd": old["cwd"], "cols": old["cols"], "rows": old["rows"]});
         if old["harness"]["named"] == true {
             req["name"] = old["harness"]["name"].clone();
@@ -5043,13 +5247,13 @@ impl Harness {
         // Back into plan only if it was still planning (MCR-318): a session
         // the operator let out of plan is not put back by a restart
         req["plan"] = json!(lock(&self.store).sessions.get(id).is_some_and(|t| t.planning));
-        Ok(Resume { id: id.to_string(), req, supervisor: old["meta"]["role"] == "supervisor", launch, resumed: resume.is_some() })
+        Ok(Resume { id: id.to_string(), req, supervisor: old["meta"]["role"] == "supervisor", launch, resumed: resume.is_some(), moved_agent: !keep })
     }
 
     /// Start what `restart_plan` recorded, in place of the session, which
     /// is marked `restarting` by the caller, and move its records over.
     fn restart_launch(&self, plan: Resume) -> Result<Value, String> {
-        let Resume { id, req, supervisor, launch, resumed } = plan;
+        let Resume { id, req, supervisor, launch, resumed, moved_agent } = plan;
         let id = id.as_str();
         let started = self.launch_as(&req, supervisor, launch, Some(id), Origin::Agent);
         let new = match started {
@@ -5073,11 +5277,14 @@ impl Harness {
             s.move_reports(id, &new_id);
             s.cockpit.moved(id, &new_id);
             let (status, status_since, role, above) = s.sessions.get(id).map(|t| (t.status.clone(), t.status_since, t.role.clone(), t.supervisor.clone())).unwrap_or_default();
+            let former = s.sessions.get(id).map(|t| t.former_ids.clone()).unwrap_or_default();
             if let Some(t) = s.sessions.get_mut(&new_id) {
                 t.status = status;
                 t.status_since = status_since;
                 t.role = role;
                 t.supervisor = above;
+                // A pointer to the old id leads to the new one (MCR-403)
+                t.former_ids = with_former(&former, std::iter::once(id.to_string()));
             }
             // Its executors follow it to the new id
             for t in s.sessions.values_mut().filter(|t| t.supervisor.as_deref() == Some(id)) {
@@ -5104,6 +5311,7 @@ impl Harness {
         let mut out = self.session(&new_id)?;
         out["replaced"] = json!(id);
         out["resumed"] = json!(resumed);
+        out["movedAgent"] = json!(moved_agent);
         Ok(out)
     }
 
@@ -5278,7 +5486,19 @@ impl Harness {
             (None, None) => asked.to_string(),
         };
         let label = profiles().iter().find(|p| p.id == profile).ok_or_else(|| format!("Unknown profile {profile:?}"))?.label;
-        crate::harness_preferences::HarnessPreferences::load(&self.dir)?.require_enabled(&profile)?;
+        // A role's retry names the agent its install check was for: a role that resolves to another now (its file
+        // changed after the page looked) is refused, never started on an agent nobody checked (review r15)
+        if let Some(expected) = req["agent"].as_str().filter(|a| !a.is_empty()) {
+            if expected != profile {
+                let was = profiles().iter().find(|p| p.id == expected).map_or(expected, |p| p.label);
+                return Err(format!("{asked} now starts {label}, not {was}: start it again from the menu"));
+            }
+        }
+        // A terminal (a shell, Pi), or an agent with no turn-end signal (OpenCode, Antigravity), takes no task
+        // on any path: nothing says when its turn ends, so the task would stay working for good (review r13, 1; r14, 3)
+        if req["task"].as_str().is_some_and(|t| !t.trim().is_empty()) && !adapter(&profile).is_agent() {
+            return Err(format!("{profile} takes no task: the harness can't tell when it finishes a turn. Start it without one and work in its terminal"));
+        }
         let worktree = if req["worktree"].is_null() {
             None
         } else {
@@ -5337,12 +5557,23 @@ impl Harness {
             if let Some(c) = chosen.take() {
                 chosen = Some(crate::profiles::below(c, live["meta"]["role"] == "supervisor")?.0);
             }
+            // Its profile's limit holds for every session that works for it, from session_create
+            // as from executor_create (MCR-406 review r9: the Supervisor is pinned to its role).
+            // The pin is read with the store unlocked
+            let up_ref = lock(&self.store).sessions.get(up).and_then(|t| t.agent_profile.clone());
+            let up_max = match up_ref {
+                Some(r) => crate::profiles::pinned(&self.dir, &r).map_err(|e| format!("Refused: the profile of the session it would work for cannot be read ({e})"))?.profile.limits.max_executors,
+                None => None,
+            };
             let store = lock(&self.store);
             if store.chain(up).len() + 1 > MAX_DEPTH {
                 return Err(format!("Refused: more than {MAX_DEPTH} levels of supervisors"));
             }
             if store.executors(up).len() >= MAX_EXECUTORS {
                 return Err(format!("Refused: that session already has {MAX_EXECUTORS} executors"));
+            }
+            if let Some(max) = up_max.filter(|max| store.executors(up).len() >= *max as usize) {
+                return Err(format!("Refused: the profile of the session it would work for allows {max} executors, and it has them"));
             }
         }
         let assigner = req["by"].as_str().unwrap_or("").to_string();
@@ -5361,11 +5592,19 @@ impl Harness {
         let (settings, mcp) = (self.dir.join(settings), self.dir.join(mcp));
         // A session with a role gets the plugin with its role skill too (agent-mcr:role);
         // the bare root Supervisor gets the supervisor's (16647 M5)
-        let role = chosen.as_ref().map(|c| c.profile.role.as_str()).or(supervisor.then_some("supervisor"));
+        // A role the operator defined gets a folder of its own: its guide holds the definition (MCR-400)
+        let role = match chosen.as_ref() {
+            Some(c) if !c.profile.definition.trim().is_empty() => {
+                let name = c.profile.id.split_once('@').map_or("", |(_, n)| n);
+                Some((format!("{}-{name}", c.profile.role.as_str()), c.profile.role.as_str(), crate::profiles::guide_for(&c.profile)))
+            }
+            Some(c) => Some((c.profile.role.as_str().to_string(), c.profile.role.as_str(), crate::profiles::guide_for(&c.profile))),
+            None => supervisor.then(|| ("supervisor".to_string(), "supervisor", crate::profiles::role_guide("supervisor"))),
+        };
         let plugin = match role {
-            Some(role) if agent.files(&exe, supervisor, memory).iter().any(|(name, _)| name.starts_with("claude-plugin/")) => {
-                let folder = self.dir.join(format!("claude-plugin-{role}"));
-                crate::profiles::write_tree(&folder, &role_plugin(role))?;
+            Some((folder, kind, guide)) if agent.files(&exe, supervisor, memory).iter().any(|(name, _)| name.starts_with("claude-plugin/")) => {
+                let folder = self.dir.join(format!("claude-plugin-{folder}"));
+                crate::profiles::write_tree(&folder, &role_plugin(kind, &guide))?;
                 folder
             }
             _ => self.dir.join("claude-plugin"),
@@ -5612,6 +5851,12 @@ impl Harness {
         let task_in_argv = task.is_some() && !cfg!(windows);
         self.update(|s| {
             let worktree = worktree.or_else(|| replacing.and_then(|old| s.sessions.get_mut(old)?.worktree.take()));
+            // A resume from Past answers to the ids of the sessions that ran
+            // its conversation (MCR-403); a restart adds its own below
+            let former_ids = match (resume, replacing) {
+                (Some(conversation), None) => s.former_of(conversation),
+                _ => Vec::new(),
+            };
             let state = match (agent.is_agent(), task_in_argv) {
                 (true, true) => "working",
                 (true, false) if agent.reports_from_start() => "starting",
@@ -5621,6 +5866,7 @@ impl Harness {
                 id.clone(),
                 Tracked {
                     name,
+                    former_ids,
                     profile: profile.clone(),
                     state: state.into(),
                     since: now,
@@ -5791,8 +6037,54 @@ impl Harness {
     }
 
     /// One write to a session's terminal, and when it was.
+    /// A hold ended on a screen proof (`proof_marks`): the first write after
+    /// goes only onto the input that proof saw. Refused (a key went in since,
+    /// its word not here yet), the box is the operator's again: the hold
+    /// comes back and nothing is written
     fn type_into(&self, session: &str, data: &str) -> Result<(), String> {
+        // Nothing to write is no input: the runner asks no mark for it, so it spends none (review r11, 4)
+        if data.is_empty() {
+            return self.type_into_at(session, data, None);
+        }
+        let proof = lock(&self.proof_marks).remove(session);
+        let Some((mark, at)) = proof else { return self.type_into_at(session, data, None) };
+        let (draft, typed) = lock(&self.store).sessions.get(session).map_or((false, 0), |t| (t.draft, t.typed));
+        // A word came after the caller asked (review r11, 1): the line is held, nothing is written
+        if draft {
+            return Err(HELD_LINE.to_string());
+        }
+        // Stamped since (an Enter, a cleared hold): the proof is spent, the write is as before
+        let mark = (typed == at).then_some(mark);
+        let wrote = self.type_into_at(session, data, mark);
+        if let (Some(_), Err(e)) = (mark, &wrote) {
+            // Refused, or not known to have gone in or not (a reply that timed out, review r11, 4):
+            // the box may hold the operator's line, so the hold comes back
+            self.update(|s| {
+                if let Some(t) = s.sessions.get_mut(session) {
+                    (t.draft, t.typed, t.held_told) = (true, now_ms(), false);
+                    t.draft_generation = None;
+                }
+            });
+            // A held line: a task goes back into the queue, as for a hold the store knew
+            if e.contains(runner::INPUT_MOVED) {
+                return Err(HELD_LINE.to_string());
+            }
+        }
+        wrote
+    }
+
+    /// `type_into`; with `mark`, only onto the input the runner had at that
+    /// mark (`ifInputMark`, MCR-355), else refused with `runner::INPUT_MOVED`
+    fn type_into_at(&self, session: &str, data: &str, mark: Option<u64>) -> Result<(), String> {
         lock(&self.wrote).insert(session.to_string(), now_ms());
+        #[cfg(test)]
+        if mark.is_some_and(|m| lock(&self.moved_marks).contains(&m)) {
+            return Err(runner::INPUT_MOVED.to_string());
+        }
+        #[cfg(test)]
+        if mark.is_some_and(|m| lock(&self.timed_out_marks).contains(&m)) {
+            return Err("Timed out waiting for the runner".to_string());
+        }
         #[cfg(test)]
         if let Some(typed) = lock(&self.typed).as_mut() {
             typed.push((session.to_string(), data.to_string()));
@@ -5802,7 +6094,11 @@ impl Harness {
             }
             return Ok(());
         }
-        self.runner(json!({"op": "write", "id": session, "data": data})).map(|_| ())
+        let mut req = json!({"op": "write", "id": session, "data": data});
+        if let Some(mark) = mark {
+            req["ifInputMark"] = json!(mark);
+        }
+        self.runner(req).map(|_| ())
     }
 
     /// Positive proof that a session's input box is on screen (`Adapter::input_box`),
@@ -5909,13 +6205,15 @@ impl Harness {
     }
 
     /// The box on screen, empty by the adapter's own proof (`empty_input_box`)
-    /// as well as found (`input_box`): what a stale hold is ended on
-    fn empty_box(&self, session: &str) -> BoxSeen {
+    /// as well as found (`input_box`): what a stale hold is ended on. With
+    /// the runner's `inputMark` of a marked proof (`box_screen_at`): the line
+    /// may go only onto that input
+    fn empty_box(&self, session: &str) -> (BoxSeen, Option<u64>) {
         let profile = lock(&self.store).sessions.get(session).map(|t| t.profile.clone()).unwrap_or_default();
         let agent = adapter(&profile);
-        match self.screen(session) {
-            Some(text) if agent.input_box(&text) && agent.empty_input_box(&text) => BoxSeen::Ready,
-            _ => BoxSeen::NotFound,
+        match self.box_screen_at(session, &profile) {
+            Some((text, mark)) if agent.input_box(&text) && agent.empty_input_box(&text) => (BoxSeen::Ready, mark),
+            _ => (BoxSeen::NotFound, None),
         }
     }
 
@@ -5946,7 +6244,7 @@ impl Harness {
         }
         // What the store cannot know: that the box is there. A menu takes letters and digits as keys
         // A stale hold ends only on the adapter's proof of an empty box, never on `input_box` alone
-        let seen = if stale.is_some() { self.empty_box(session) } else { self.input_box(session) };
+        let (seen, mark) = if stale.is_some() { self.empty_box(session) } else { (self.input_box(session), None) };
         match (seen, &refusal) {
             (BoxSeen::Ready, _) => {}
             // A hold the screen did not end keeps its own words
@@ -5979,7 +6277,23 @@ impl Harness {
         if let Err(why) = held {
             return refuse(&why);
         }
-        if let Err(e) = self.type_into(session, &format!("\x1b[200~{text}\x1b[201~")) {
+        if let Err(e) = self.type_into_at(session, &format!("\x1b[200~{text}\x1b[201~"), mark) {
+            // A click that ended a stale hold gives it back on any failure (MCR-355 reviews r8, r9):
+            // a key went in since the proof, or the write's end is not known (a reply that timed out
+            // while a paste of the operator's held the writer), and a line may be in the box
+            if stale.is_some() {
+                self.update(|s| {
+                    if let Some(t) = s.sessions.get_mut(session) {
+                        (t.draft, t.typed, t.held_told) = (true, now_ms(), false);
+                        t.draft_generation = None;
+                        t.placed = None;
+                    }
+                });
+                if e.contains(runner::INPUT_MOVED) {
+                    return refuse("a key reached that session as the line was placed; nothing was placed");
+                }
+                return Err(e);
+            }
             self.update(|s| {
                 if let Some(t) = s.sessions.get_mut(session) {
                     (t.draft, t.typed) = (false, now_ms());
@@ -6269,13 +6583,17 @@ impl Harness {
             }
             lock(&self.drafts_checked).insert(id.clone(), now);
             let before = word(&id);
-            if !self.screen(&id).is_some_and(|screen| adapter(&profile).empty_input_box(&screen)) {
+            let Some((_, mark)) = self.box_screen_at(&id, &profile).filter(|(screen, _)| adapter(&profile).empty_input_box(screen)) else {
                 continue;
-            }
+            };
             // Asked again: a word told while the screen was read is a line begun since
             self.update(|s| {
                 if let Some(t) = s.sessions.get_mut(&id).filter(|t| t.draft && word(&id) == before && now_ms().saturating_sub(t.typed.max(before)) >= DRAFT_CHECK_MS) {
                     clear_draft(t, now_ms());
+                    // A key that went in after the proof, whose word has not come yet, refuses the next write
+                    if let Some(mark) = mark {
+                        lock(&self.proof_marks).insert(id.clone(), (mark, t.typed));
+                    }
                 }
             });
         }
@@ -6957,7 +7275,7 @@ impl Harness {
                 let recorded = lock(&self.store).sessions.get(me).and_then(|t| t.agent_profile.clone());
                 let role = match recorded {
                     Some(r) => Some(match crate::profiles::pinned(&self.dir, &r) {
-                        Ok(l) => format!("{}\nYour profile: {} v{}{}. whoami shows its fields.\n", crate::profiles::role_guide(l.profile.role.as_str()), l.profile.id, l.profile.version, if l.lowered { ", lowered to your creator's ceiling" } else { "" }),
+                        Ok(l) => format!("{}\nYour profile: {} v{}{}. whoami shows its fields.\n", crate::profiles::guide_for(&l.profile), l.profile.id, l.profile.version, if l.lowered { ", lowered to your creator's ceiling" } else { "" }),
                         Err(e) => format!("{}\nYour profile {} v{} cannot be read now ({e}); its role guide is above.\n", crate::profiles::role_guide(&r.role), r.id, r.version),
                     }),
                     None if self.session(me).is_ok_and(|s| s["meta"]["role"] == "supervisor") => Some(format!("{}\nYou were started without an agent profile: a bare Supervisor.\n", crate::profiles::role_guide("supervisor"))),
@@ -7108,7 +7426,16 @@ impl Harness {
                 if !adapter(asked.as_ref().map_or(profile.as_str(), |a| a.profile.adapter.as_str())).is_agent() {
                     return Err("An executor is an agent session: a profile id (see whoami and the guide), claude, codex or qwen".into());
                 }
+                // The root Supervisor is pinned to its role (MCR-406), but its
+                // executors were never lowered to it: the role limits how many
+                // it starts, and an executor that works for the root keeps
+                // delivery (MCR-136), as below an unpinned root
+                let root = mine["meta"]["role"] == "supervisor";
                 let (launch, lowered) = match (asked, &own) {
+                    (Some(a), Some(_)) if root => {
+                        let (l, notes) = crate::profiles::below(a, true)?;
+                        if crate::profiles::is_profile_id(&profile) { (Some(l), notes) } else { (None, notes) }
+                    }
                     (Some(a), Some(own)) => {
                         let (mut l, notes) = crate::profiles::lower_of(&a, own)?;
                         // Recorded whether or not it was lowered, for a refresh (16771 M2)
@@ -7376,13 +7703,15 @@ impl Harness {
             let writer = holding.then(|| self.writer(session));
             let typing = writer.as_ref().map(|w| lock(w));
             let payload = &payload;
+            // Asked of the file system before the store is locked (MCR-406 review r10)
+            let program = if event == crate::agents::CODEX_HOOK { this_program() } else { String::new() };
             let outcome = self.update(|s| {
                 if !holding && reported_conversation(event, payload).is_some_and(|id| !takes_conversation(s, session, event, id, payload)) {
                     return None;
                 }
                 let before = s.sessions.get(session).map(|t| (t.state.clone(), t.foreign.clone()));
                 if event == crate::agents::CODEX_HOOK && s.sessions.contains_key(session) {
-                    s.codex_hooks_seen = this_program();
+                    s.codex_hooks_seen = program.clone();
                 }
                 let ready = apply_hook(s, session, event, payload);
                 let tracked = s.sessions.get(session);
@@ -7495,7 +7824,8 @@ impl Harness {
         if !answers_program_query(&lock(&self.store), id, now_ms()) {
             return;
         }
-        let _ = self.type_into(id, crate::program::QUERY_REPLY);
+        // A terminal's answer, not a line: it waits for no proof (`proof_marks`)
+        let _ = self.type_into_at(id, crate::program::QUERY_REPLY, None);
     }
 
     /// A Claude session that printed something, went quiet and never reported
@@ -7559,6 +7889,65 @@ impl Harness {
             return Ok(text.clone());
         }
         self.read_terminal(id, lines)
+    }
+
+    /// The screen an empty input box is proved on (`Adapter::empty_input_box`).
+    /// For an agent that draws its placeholder faint (`Signals::faint_placeholder`,
+    /// MCR-355): `marked_box_screen`, else as `screen`. A test's screen is
+    /// taken as it is (it is written marked), unless `shown_stale` holds it.
+    /// With the runner's `inputMark` the proof was taken at, for a write that
+    /// may go only onto that input (`type_into_at`)
+    fn box_screen_at(&self, id: &str, profile: &str) -> Option<(String, Option<u64>)> {
+        if !adapter(profile).faint_placeholder() {
+            return self.screen(id).map(|text| (text, None));
+        }
+        #[cfg(test)]
+        {
+            let during = lock(&self.on_screen).take();
+            if let Some(during) = during {
+                during(self);
+            }
+            if let Some(text) = lock(&self.shown).get(id) {
+                return (!lock(&self.shown_stale).contains(id)).then(|| (text.clone(), lock(&self.shown_mark).get(id).copied()));
+            }
+        }
+        self.marked_box_screen(id, profile).ok().flatten().map(|(text, mark)| (text, Some(mark)))
+    }
+
+    /// The screen with faint cells marked (`screen_text_marked`), only when
+    /// the runner shows that the program redrew its input box after the last
+    /// input it was given (MCR-355 reviews r4 to r6). Order is counted in the
+    /// runner's output bytes, not in time. The runner's row before and after
+    /// the snapshot must agree: no write under way (`inputPending` 0), the
+    /// same `inputMark`, the same output count (`outputBytes`, beyond the
+    /// mark: so the snapshot ends there) and the same size. The snapshot cut
+    /// at the mark is the screen as the last input went in; the box on it
+    /// must be on the same row and differ from the box now
+    /// (`Adapter::marked_box_line`, `redrawn_box`). A program
+    /// that stalled before it read the keys still shows the box from before
+    /// them, and output that is not a redraw of the box (a title, a spinner)
+    /// leaves it as it was: neither proves anything. `None` when not shown
+    /// so: a runner of an earlier build sends no mark, a session with no
+    /// input since its start has no hold to end, and a mark older than the
+    /// runner's scrollback cannot be cut at
+    fn marked_box_screen(&self, id: &str, profile: &str) -> Result<Option<(String, u64)>, String> {
+        let listed = |s: &Harness| s.runner_sessions()?.into_iter().find(|s| s["id"] == id).ok_or_else(|| format!("No session {id}"));
+        let mark = |row: &Value| row["inputMark"].as_u64().filter(|_| row["inputPending"].as_u64() == Some(0));
+        let shape = |row: &Value| Some((row["outputBytes"].as_u64()?, row["rows"].as_u64()?, row["cols"].as_u64()?));
+        let before = listed(self)?;
+        let bytes = self.snapshot(id)?;
+        let after = listed(self)?;
+        let (Some(input), Some((total, rows, cols))) = (mark(&before), shape(&before)) else { return Ok(None) };
+        if total <= input || mark(&after) != Some(input) || shape(&after) != Some((total, rows, cols)) {
+            return Ok(None);
+        }
+        // The snapshot ends at `total`: no output came while it was taken
+        let Some(cut) = total.checked_sub(bytes.len() as u64).and_then(|start| input.checked_sub(start)) else { return Ok(None) };
+        // Whole screens, each line its row (`redrawn_box`)
+        let (rows, cols) = (rows as u16, cols as u16);
+        let then = screen_text_marked(&bytes[..cut as usize], rows, cols, rows as usize);
+        let now = screen_text_marked(&bytes, rows, cols, rows as usize);
+        Ok(redrawn_box(profile, &then, now).map(|text| (text, input)))
     }
 
     /// Positive proof on the screen that the session's terminal shows a new
@@ -7861,23 +8250,15 @@ impl Harness {
                     let seconds = seconds.ok_or_else(|| format!("turnWaitSeconds: 0 (the default, {TURN_WAIT_DEFAULT_S}) or {} to {}", TURN_WAIT_RANGE_S.start(), TURN_WAIT_RANGE_S.end()))?;
                     self.update(|s| s.turn_wait_seconds = seconds);
                 }
-                let prefs = crate::harness_preferences::HarnessPreferences::load(&self.dir)?;
                 // The operator has seen what the load left out. Not while
                 // the service writes nothing: that must stay said
                 if req["storeNoticeSeen"] == true && !self.frozen {
                     self.update(|s| s.notice = None);
                 }
+                // The program's path is asked of the file system before the store is locked (review r10)
+                let program = this_program();
                 let s = lock(&self.store);
-                Ok(json!({ "outsideSupervisors": s.outside_supervisors, "codexHooks": s.codex_hooks, "codexHooksReporting": s.codex_hooks_seen == this_program(), "programQuery": s.program_query, "turnWaitSeconds": s.turn_wait_ms() / 1000, "storeNotice": s.notice, "profiles": prefs.profiles(), "supervisorProfile": prefs.supervisor_profile }))
-            }
-            "harness_preferences" => {
-                let _store = lock(&self.store);
-                if !req["preferences"].is_null() {
-                    let prefs: crate::harness_preferences::HarnessPreferences = serde_json::from_value(req["preferences"].clone()).map_err(|e| e.to_string())?;
-                    prefs.save(&self.dir)?;
-                }
-                let prefs = crate::harness_preferences::HarnessPreferences::load(&self.dir)?;
-                Ok(json!({"profiles": profiles(), "enabledProfiles": prefs.enabled_profiles, "supervisorProfile": prefs.supervisor_profile}))
+                Ok(json!({ "outsideSupervisors": s.outside_supervisors, "codexHooks": s.codex_hooks, "codexHooksReporting": s.codex_hooks_seen == program, "programQuery": s.program_query, "turnWaitSeconds": s.turn_wait_ms() / 1000, "storeNotice": s.notice }))
             }
             // The local model server and the agents it is given to: read, set
             // (`server`) or taken away (`clear`)
@@ -8040,11 +8421,10 @@ impl Harness {
                 let days = req["days"].as_u64().unwrap_or(3).clamp(1, 90);
                 let listed = self.sessions()?;
                 let running = lock(&self.store).taken_conversations(&listed);
-                let prefs = crate::harness_preferences::HarnessPreferences::load(&self.dir)?;
                 let allowed = has_session_workspace(&self.dir);
                 let list: Vec<Resumable> = resumable(&home, now_ms().saturating_sub(days * 86_400_000), 200)
                     .into_iter()
-                    .filter(|r| !running.contains(&r.id) && prefs.require_enabled(r.agent).is_ok())
+                    .filter(|r| !running.contains(&r.id))
                     .map(|mut r| {
                         if !allowed {
                             r.title = None;
@@ -8083,6 +8463,9 @@ impl Harness {
             // `name`: the person's part of the client name (MCR-196); the memory module cleans it.
             // `address`: the memory service's address the person entered (MCR-246), checked there
             "memory_connect" => self.memory.connect(req["name"].as_str(), req["address"].as_str()),
+            // MCR-400: the app saved roles.yaml from its screen; the service reads the file itself
+            "roles_saved" => crate::roles::mark_known(&self.dir, self.roles_known.as_ref()).map(|()| json!({})),
+            "roles_changed" => Ok(crate::roles::changed(&self.dir, self.roles_known.as_ref())),
             "memory_disconnect" => Ok(self.memory.disconnect()),
             // Memory is a preview the person turns on and off (MCR-246); off ends a sign-in
             "memory_switch" => match req["on"].as_bool() {
@@ -8216,6 +8599,9 @@ impl Harness {
             "status": h["status"], "role": h["role"], "unread": session["unread"], "subagents": session["subagents"],
             "seq": session["seq"],
         });
+        if h["formerIds"].as_array().is_some_and(|f| !f.is_empty()) {
+            out["formerIds"] = h["formerIds"].clone();
+        }
         // An agent that ended at once because its program was not found (MCR-281): named, not only exit 127
         if let Some(agent) = session["missingAgent"].as_str() {
             out["missingAgent"] = json!(agent);
@@ -8343,6 +8729,7 @@ impl Harness {
                 let mut brief = Self::brief(&s);
                 brief["replaced"] = s["replaced"].clone();
                 brief["resumed"] = s["resumed"].clone();
+                brief["movedAgent"] = s["movedAgent"].clone();
                 brief
             }),
             "session_end" => {
@@ -8886,7 +9273,7 @@ fn agent_tools() -> Value {
         tool("guide", "The working rules for sessions that see each other here: when and how to reach a peer, and what a message from a peer is. Read it before your first message to a peer.", json!({}), &[], true),
         tool("overview", "Your session and its executor tree only: state and status ages in seconds, open tasks, unread messages, waits, latest open report and attention. Unknown ages are null. Each session's context: its context size in tokens, seconds since its last model turn and whether the prompt cache is likely still warm, its rounds (tasks) and the turns of the latest, its input-equivalent tokens so far, and for executors freshRecommended (reasons to start a fresh one instead of reusing it).", json!({}), &[], true),
         tool("whoami", "This session as the harness knows it: id, name, agent kind, folder, state, and its context (as in overview).", json!({}), &[], true),
-        tool("list_peers", "The other running agent sessions on this machine: id, name, agent kind (claude, codex, qwen, shell), folder, state, role and what they say they are doing. Sessions in your folder come first: `folder` is same, below (a subfolder of yours) or above (it contains yours). Call it when you start and before you change shared files.", json!({"same_folder": {"type": "boolean", "description": "Only the sessions in your folder, below it or above it"}}), &[], true),
+        tool("list_peers", "The other running agent sessions on this machine: id, name, agent kind (claude, codex, qwen, shell), folder, state, role and what they say they are doing; `formerIds`: the ids a session had before a restart or a resume, so an older `mcr:<id>` still names it. Sessions in your folder come first: `folder` is same, below (a subfolder of yours) or above (it contains yours). Call it when you start and before you change shared files.", json!({"same_folder": {"type": "boolean", "description": "Only the sessions in your folder, below it or above it"}}), &[], true),
         tool("send_message", "Leave a message in a peer's inbox. The peer is told when it is idle. No reply is expected; use ask for a question.", json!({"to": to, "text": {"type": "string"}}), &["to", "text"], false),
         tool("ask", "Ask a peer a question. Without wait, its reply arrives in your inbox: end your turn and you are told. With wait: true, the call returns the reply to this question (outcome replied), the harness's word that nobody will answer (closed), or, when the time is up, outcome timeout: the question stays open and its reply still reaches your inbox; listen with reply_to waits for it again. Another message does not end the wait.", json!({"to": to, "question": {"type": "string"}, "wait": {"type": "boolean", "description": "Wait in this call for the reply to this question"}, "timeout_seconds": {"type": "integer", "description": "With wait: default 50, at most 600; keep it below your client's own limit for one tool call"}}), &["to", "question"], false),
         tool("reply", "Answer a message from your inbox. The sender is told.", json!({"message": {"type": "string", "description": "The id of the message you answer"}, "text": {"type": "string"}}), &["message", "text"], false),
@@ -10751,7 +11138,8 @@ mod tests {
                 mcp: "C:\\cfg\\claude-mcp.json",
                 plugin: "C:\\cfg\\claude-plugin",
                 note: true,
-                supervisor: true,
+                // Only Claude takes the seat (MCR-406)
+                supervisor: adapter(profile).can_supervise(),
                 agent_session: Some(id),
                 task: Some("ignored on windows"),
                 ..Launch::default()
@@ -10930,16 +11318,21 @@ mod tests {
     }
 
     #[test]
-    fn disabled_profiles_are_refused_before_launch_and_cli_never_bypasses_approval() {
+    fn every_agent_is_on_and_cli_never_bypasses_approval() {
         let dir = Path::new("/tmp").join(format!("mcr-disabled-{}", runner::random_id()));
         std::fs::create_dir_all(&dir).unwrap();
         let harness = Harness::open(&dir);
-        assert!(harness.create(&json!({"profile": "pi", "cwd": "/tmp"}), Origin::Operator).unwrap_err().contains("disabled"));
-        assert!(!harness.tool("profiles_list", &json!({})).unwrap()["profiles"].as_array().unwrap().iter().any(|p| p["id"] == "pi"));
-        let saved = harness.control(&json!({"op": "harness_preferences", "preferences": {"enabledProfiles": ["pi"], "supervisorProfile": "pi"}})).unwrap();
-        assert_eq!(saved["supervisorProfile"], "pi");
-        assert_eq!(harness.tool("profiles_list", &json!({})).unwrap()["profiles"][0]["id"], "pi");
-        assert!(harness.create(&json!({"profile": "claude", "cwd": "/tmp"}), Origin::Operator).unwrap_err().contains("disabled"));
+        // No switch stands before a launch (MCR-406): what refuses one here is the missing runner, never an on/off
+        for profile in ["pi", "opencode", "antigravity", "claude"] {
+            let refused = harness.create(&json!({"profile": profile, "cwd": "/tmp"}), Origin::Operator).unwrap_err();
+            assert!(!refused.contains("disabled") && !refused.contains("Settings"), "{profile}: {refused}");
+        }
+        let listed = harness.tool("profiles_list", &json!({})).unwrap();
+        assert!(listed["profiles"].as_array().unwrap().iter().any(|p| p["id"] == "pi"));
+        assert!(listed["adapters"].as_array().unwrap().iter().all(|a| a["enabled"] == true && a.get("installed").is_some()));
+        assert!(harness.control(&json!({"op": "harness_preferences"})).is_err(), "the preferences op is gone");
+        let settings = harness.control(&json!({"op": "settings"})).unwrap();
+        assert!(settings.get("profiles").is_none() && settings.get("supervisorProfile").is_none());
         assert!(tool_cli(&dir, "terminal_write", None, true).unwrap_err().contains("approval"));
         assert!(tool_cli(&dir, "session_list", Some("[]".into()), true).unwrap_err().contains("JSON object"));
         std::fs::remove_dir_all(dir).unwrap();
@@ -10948,8 +11341,10 @@ mod tests {
     #[test]
     fn profiles_list_v2_shows_levels_agent_profiles_refusals_and_compare() {
         let dir = Path::new("/tmp").join(format!("mcr-profiles-{}", runner::random_id()));
-        std::fs::create_dir_all(dir.join("profiles")).unwrap();
-        std::fs::write(dir.join("profiles/bad.toml"), "id = \"implementer@y\"\nversion = 1\nrole = \"implementer\"\nadapter = \"claude\"\n[permissions]\nmode = \"bypassPermissions\"\n").unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut roles = crate::roles::parse(crate::roles::SEED).unwrap();
+        roles.roles.insert("bad".into(), serde_yaml::from_str("rules: implementer\nagent: claude\npermissions:\n  mode: bypassPermissions\n").unwrap());
+        std::fs::write(dir.join(crate::roles::FILE), crate::roles::render(&roles).unwrap()).unwrap();
         let harness = Harness::open(&dir);
         let out = harness.tool("profiles_list", &json!({"compare": ["validator@codex", "validator@claude-opus"]})).unwrap();
         // The launch profiles stay where they were
@@ -10958,23 +11353,20 @@ mod tests {
         assert_eq!(adapter("claude")["level"], "C3");
         assert_eq!(adapter("claude")["supervisorSafe"], true);
         assert_eq!(adapter("codex")["level"], "C2");
-        assert_eq!(adapter("pi")["enabled"], false);
-        let implementer = out["agentProfiles"].as_array().unwrap().iter().find(|p| p["id"] == "implementer@claude-opus").unwrap().clone();
+        assert_eq!(adapter("pi")["enabled"], true, "every agent is on (MCR-406)");
+        let implementer = out["agentProfiles"].as_array().unwrap().iter().find(|p| p["id"] == "implementer@implementer").unwrap().clone();
         assert_eq!(implementer["usable"], true);
-        assert_eq!(implementer["origin"], "builtin");
+        assert_eq!(implementer["origin"], "operator", "from the roles file");
         assert!(implementer["ownerWords"].as_array().unwrap().contains(&json!("build")));
-        assert_eq!(out["invalid"][0]["file"], "bad.toml");
+        assert_eq!(out["invalid"][0]["file"], "roles.yaml: bad");
         assert!(out["invalid"][0]["error"].as_str().unwrap().contains("permissions.mode"));
         assert!(out["ceiling"].as_str().unwrap().contains("best-effort"));
         assert!(out["compare"]["differences"].as_array().unwrap().iter().any(|d| d["field"] == "adapter"));
         assert!(harness.tool("profiles_list", &json!({"compare": ["validator@codex"]})).unwrap_err().contains("two"));
-        assert!(harness.tool("profiles_list", &json!({"compare": ["validator@codex", "implementer@y"]})).unwrap_err().contains("no valid agent profile"));
-        // A disabled adapter makes its profiles unusable, with the reason
-        harness.control(&json!({"op": "harness_preferences", "preferences": {"enabledProfiles": ["claude", "shell"], "supervisorProfile": "claude"}})).unwrap();
-        let out = harness.tool("profiles_list", &json!({})).unwrap();
-        let codex = out["agentProfiles"].as_array().unwrap().iter().find(|p| p["id"] == "validator@codex").unwrap().clone();
-        assert_eq!(codex["usable"], false);
-        assert!(codex["why"].as_str().unwrap().contains("disabled"));
+        assert!(harness.tool("profiles_list", &json!({"compare": ["validator@codex", "implementer@bad"]})).unwrap_err().contains("no valid agent profile"));
+        // No switch makes a profile unusable (MCR-406)
+        let codex = out["agentProfiles"].as_array().unwrap().iter().find(|p| p["id"] == "validator@validator").unwrap().clone();
+        assert_eq!(codex["usable"], true);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -11045,7 +11437,7 @@ mod tests {
         let id = new_uuid();
         assert!(is_uuid(&id), "{id}");
         let claude = command_line(&Launch { agent_session: Some(&id), task: Some("fix it's bug"), ..launch("claude") }).unwrap();
-        assert_eq!(claude, format!("exec claude --permission-mode acceptEdits --settings '/cfg dir/claude-hooks.json' --session-id {id} -- 'fix it'\\''s bug'"));
+        assert_eq!(claude, format!("exec claude --permission-mode acceptEdits '--allowedTools' 'mcp__mcr' --settings '/cfg dir/claude-hooks.json' --session-id {id} -- 'fix it'\\''s bug'"));
         let resumed = command_line(&Launch { resume: Some(&id), ..launch("claude") }).unwrap();
         assert!(resumed.ends_with(&format!("--resume {id}")));
         let codex = command_line(&Launch { resume: Some(&id), ..launch("codex") }).unwrap();
@@ -11348,21 +11740,29 @@ mod tests {
         let started = h.tool("session_create", &json!({"profile": "implementer@claude-opus", "cwd": cwd, "name": "impl"})).unwrap();
         let id = started["id"].as_str().unwrap().to_string();
         let first = line(0);
-        assert!(first.contains("exec claude '--permission-mode' 'acceptEdits' '--model' 'opus' '--fallback-model' 'sonnet' '--effort' 'high' '--disallowedTools' 'Bash(git push:*)' 'Bash(gh pr merge:*)' --mcp-config"), "{first}");
+        let guard = crate::agents::config_guard(&dir).iter().map(|r| format!("'{r}'")).collect::<Vec<_>>().join(" ");
+        assert!(first.contains(&format!("exec claude '--permission-mode' 'acceptEdits' '--model' 'opus' '--fallback-model' 'sonnet' '--effort' 'high' '--disallowedTools' 'Bash(git push:*)' 'Bash(gh pr merge:*)' {guard} '--allowedTools' 'mcp__mcr' --mcp-config")), "{first}");
+        assert!(guard.contains("Edit(//") && guard.contains("/**)"), "{guard}");
         assert!(first.contains("claude-plugin-implementer"), "{first}");
         assert!(dir.join("claude-plugin-implementer/skills/role/SKILL.md").is_file());
-        assert_eq!((started["agentProfile"]["id"].as_str(), started["roleKind"].as_str(), started["profileLabel"].as_str()), (Some("implementer@claude-opus"), Some("implementer"), Some("implementer@claude-opus v1")));
+        // An old built-in id names the role it was seeded as
+        assert_eq!((started["agentProfile"]["id"].as_str(), started["roleKind"].as_str(), started["profileLabel"].as_str()), (Some("implementer@implementer"), Some("implementer"), Some("implementer@implementer v1")));
         let recorded = lock(&h.store).sessions[&id].agent_profile.clone().unwrap();
-        assert_eq!(crate::profiles::pinned(&dir, &recorded).unwrap().profile.id, "implementer@claude-opus");
+        assert_eq!(crate::profiles::pinned(&dir, &recorded).unwrap().profile.id, "implementer@implementer");
         // A bare launch is today's line, with no record
         h.tool("session_create", &json!({"profile": "claude", "cwd": cwd})).unwrap();
-        assert!(line(1).contains("exec claude --permission-mode acceptEdits --mcp-config"));
+        assert!(line(1).contains("exec claude --permission-mode acceptEdits '--allowedTools' 'mcp__mcr' --mcp-config"));
         assert!(lock(&h.store).sessions.values().filter(|t| t.agent_profile.is_some()).count() == 1);
 
         // Refused before anything starts
+        // A profile file of the builds before roles is not read; a role that fails the check says why
         std::fs::create_dir_all(dir.join("profiles")).unwrap();
         std::fs::write(dir.join("profiles/mine.toml"), "id = \"custom@mine\"\nversion = 1\nrole = \"custom\"\nadapter = \"claude\"\n[permissions]\nmode = \"manual\"\n").unwrap();
-        assert!(h.tool("session_create", &json!({"profile": "custom@mine", "cwd": cwd})).unwrap_err().contains("not approved"));
+        assert!(h.tool("session_create", &json!({"profile": "custom@mine", "cwd": cwd})).unwrap_err().contains("No usable agent profile"));
+        let mut roles = crate::roles::parse(crate::roles::SEED).unwrap();
+        roles.roles.insert("loose".into(), serde_yaml::from_str("agent: claude\npermissions:\n  mode: auto\n").unwrap());
+        std::fs::write(dir.join(crate::roles::FILE), crate::roles::render(&roles).unwrap()).unwrap();
+        assert!(h.tool("session_create", &json!({"profile": "custom@loose", "cwd": cwd})).unwrap_err().contains("permissions.mode"));
         assert!(h.tool("session_create", &json!({"profile": "custom@nothing", "cwd": cwd})).unwrap_err().contains("No usable agent profile"));
         assert!(h.tool("session_create", &json!({"profile": "supervisor@claude-opus", "cwd": cwd})).unwrap_err().contains("root Supervisor only"));
         assert_eq!(spawned.lock().unwrap().len(), 2);
@@ -11376,9 +11776,9 @@ mod tests {
         let out = h.agent_tool("lead", "executor_create", &json!({"profile": "implementer@claude-opus", "name": "worker"})).unwrap();
         assert!(out["lowered"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("lowered to manual")), "{out}");
         let lowered = line(2);
-        assert!(lowered.contains("'--permission-mode' 'manual'") && lowered.contains("'--disallowedTools' 'Bash(git push:*)' 'Bash(gh pr merge:*)' 'Edit' 'Write' --mcp-config"), "{lowered}");
+        assert!(lowered.contains("'--permission-mode' 'manual'") && lowered.contains(&format!("'--disallowedTools' 'Bash(git push:*)' 'Bash(gh pr merge:*)' 'Edit' 'Write' {guard} '--allowedTools' 'mcp__mcr' --mcp-config")), "{lowered}");
         let record = lock(&h.store).sessions[out["id"].as_str().unwrap()].agent_profile.clone().unwrap();
-        assert!(record.lowered && record.id == "implementer@claude-opus");
+        assert!(record.lowered && record.id == "implementer@implementer");
         assert!(crate::profiles::pinned(&dir, &record).unwrap().profile.tools.deny.contains(&"Edit".to_string()));
 
         // MCR-147: Claude recorded a suggestion acceptance before the assignment.
@@ -11410,9 +11810,11 @@ mod tests {
         let record = lock(&h.store).sessions[out["id"].as_str().unwrap()].agent_profile.clone().unwrap();
         assert_eq!(record.id, "custom@bare-codex");
         // Started under the lead's profile, which is recorded for a refresh (16771 M2)
-        assert_eq!(record.ceiling.as_deref().map(|c| c.id.as_str()), Some("backlog@claude-opus"));
+        assert_eq!(record.ceiling.as_deref().map(|c| c.id.as_str()), Some("backlog@backlog"));
         // The lead's profile allows two executors: a third is refused (16771 M1)
         assert!(h.agent_tool("lead", "executor_create", &json!({"profile": "claude"})).unwrap_err().contains("allows 2 executors"));
+        // ... also as a session started for it through session_create (MCR-406 review r9)
+        assert!(h.tool("session_create", &json!({"profile": "claude", "cwd": cwd, "supervisor": "lead"})).unwrap_err().contains("allows 2 executors"), "the role's limit holds on every path");
         // A validator's allows none, so it starts no Codex that could edit what it reviews
         let validator = crate::profiles::choose(&dir, "validator@claude-opus").unwrap();
         crate::profiles::pin(&dir, &validator).unwrap();
@@ -11596,11 +11998,13 @@ mod tests {
             for tool in ["mcp__teob-memory", "mcp__teob-harness", "mcp__atlassian"] {
                 assert_eq!(line.contains(tool), expected_auto, "{line}");
             }
+            // The harness tools on every line, root or not (MCR-414)
+            assert_eq!(line.matches("'mcp__mcr'").count(), 1, "{line}");
             // Memory is off here, as on a fresh install (MCR-246): its server is neither passed nor allowed
             assert!(!line.contains("mcr-memory"), "{line}");
         }
         let first = spawned[0].0["argv"].as_array().unwrap().last().unwrap().as_str().unwrap();
-        assert!(first.contains("'--allowedTools' 'Bash(git push origin *)' 'Bash(gh pr merge --merge -- *)' 'mcp__teob-memory'"));
+        assert!(first.contains("'--allowedTools' 'Bash(git push origin *)' 'Bash(gh pr merge --merge -- *)' 'mcp__mcr' 'mcp__teob-memory'"));
         assert!(first.contains("'Bash(gh pr merge * --admin*)'"));
         let second = spawned[1].0["argv"].as_array().unwrap().last().unwrap().as_str().unwrap();
         for deny in crate::profiles::NO_DELIVERY_DENIES {
@@ -11690,6 +12094,8 @@ mod tests {
         // The lead was still planning: its restart plans too (MCR-318), with the trust recorded all the same
         assert_eq!(replacement["effectiveMode"], "plan (at start, root ~/work)");
         assert_ne!(replacement["id"], id);
+        // A pointer to the old id leads to the new session (MCR-403)
+        assert_eq!(lock(&h.store).sessions[replacement["id"].as_str().unwrap()].former_ids, vec![id.to_string()]);
         let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
         writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
         server.join().unwrap();
@@ -12160,10 +12566,8 @@ mod tests {
         h.launch_home = Some(home.clone());
         h.launch_os = os;
         *lock(&h.sockets_check) = Some(Box::new(|_: &[(String, String)], _: &dyn Fn(String) -> Vec<String>| panic!("no root is known, so nothing may be checked")));
-        // A read-only Codex profile of the operator's, approved
-        std::fs::create_dir_all(dir.join("profiles")).unwrap();
-        std::fs::write(dir.join("profiles/ro.toml"), "id = \"custom@codex-ro\"\nversion = 1\nrole = \"custom\"\nadapter = \"codex\"\n\n[permissions]\nmode = \"read-only\"\npush = \"none\"\n").unwrap();
-        crate::profiles::approve(&dir, "ro.toml", 1).unwrap();
+        // A read-only Codex role of the operator's
+        std::fs::write(dir.join(crate::roles::FILE), format!("{}  codex-ro:\n    agent: codex\n    permissions:\n      mode: read-only\n", crate::roles::SEED.split("\nskills:").next().unwrap().trim_end_matches('\n').to_string() + "\n")).unwrap();
         let macos = h.launch_os() == crate::agents::CODEX_SOCKETS_OS;
         let plain = "exec codex --sandbox workspace-write --ask-for-approval on-request ";
         for (broken, kind) in [(&b"{\"roots\":"[..], auto_mode::INVALID), (&b"{\"roots\":[\"~/work\"],\"more\":1}"[..], auto_mode::INVALID), (&b"{\"roots\":[\"work\"]}"[..], auto_mode::RELATIVE_ROOT), (&b""[..], auto_mode::CANNOT_READ)] {
@@ -12303,6 +12707,18 @@ mod tests {
         let out = h.agent_tool("root", "executor_create", &json!({"profile": "lead@claude-opus"})).unwrap();
         let delivering = out["id"].as_str().unwrap().to_string();
         assert!(launched(&delivering).delivers() && !record(&delivering).lowered);
+        // ... also once the root is pinned to its role (MCR-406 review r1, P1):
+        // the role is no ceiling for the root's executors, and a bare request stays bare
+        let role = crate::profiles::supervisor(&dir).unwrap();
+        crate::profiles::pin(&dir, &role).unwrap();
+        h.update(|s| s.sessions.get_mut("root").unwrap().agent_profile = Some(role.reference()));
+        let out = h.agent_tool("root", "executor_create", &json!({"profile": "lead@lead"})).unwrap();
+        let pinned_root = out["id"].as_str().unwrap().to_string();
+        assert!(launched(&pinned_root).delivers() && !record(&pinned_root).lowered, "{out}");
+        assert!(out["lowered"].as_array().is_none_or(|n| n.is_empty()), "{out}");
+        let out = h.agent_tool("root", "executor_create", &json!({"profile": "claude"})).unwrap();
+        assert!(lock(&h.store).sessions[out["id"].as_str().unwrap()].agent_profile.is_none(), "{out}");
+        h.update(|s| s.sessions.get_mut("root").unwrap().agent_profile = None);
 
         // session_create for another session: below a non-root session no delivery, below the root or nobody it keeps it
         let out = h.tool("session_create", &json!({"profile": "lead@claude-opus", "cwd": cwd, "supervisor": "bare"})).unwrap();
@@ -12341,6 +12757,91 @@ mod tests {
         let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
         writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
         server.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_bare_root_moving_agent_starts_a_new_conversation() {
+        assert!(!keeps_conversation(true, Some("claude"), "pi"));
+        assert!(keeps_conversation(true, Some("claude"), "claude"));
+        // Review r6, 1: a role refreshed onto another agent keeps its conversation, so the launch refuses the change
+        assert!(keeps_conversation(false, Some("codex"), "claude"));
+        assert!(keeps_conversation(false, None, "claude"));
+    }
+
+    /// MCR-406: the Supervisor starts from its role, pinned; a bare one of an
+    /// earlier build (on Pi) restarts as the role, and only once the role's
+    /// agent is found in its folder: until then it keeps running (review r2, 1)
+    #[test]
+    #[cfg(unix)]
+    fn the_supervisor_is_its_roles_and_a_bare_one_moves_to_it() {
+        let dir = socket_test_dir("mcr-406-sup-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dunce::canonicalize(&dir).unwrap().display().to_string();
+        let listener = Listener::bind(dir.join("runner.sock")).unwrap();
+        let spawned: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let signalled: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (seen, hung) = (spawned.clone(), signalled.clone());
+        let folder = cwd.clone();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let out = match req["op"].as_str().unwrap() {
+                    "stop-test" => break,
+                    "hello" => json!({"protocol": runner::PROTOCOL}),
+                    "spawn" => {
+                        seen.lock().unwrap().push(req.clone());
+                        json!({})
+                    }
+                    "write" | "forget" => json!({}),
+                    "signal" => {
+                        hung.lock().unwrap().push(req["id"].as_str().unwrap().to_string());
+                        json!({})
+                    }
+                    "snapshot" => json!({"ok": true, "len": 0}),
+                    "list" => {
+                        let gone = hung.lock().unwrap().clone();
+                        let mut pi = json!({"id": "pi-sup", "cwd": folder, "meta": {"profile": "pi", "role": "supervisor"}});
+                        if gone.iter().any(|g| g == "pi-sup") {
+                            pi["exit"] = json!(0);
+                        }
+                        let mut sessions = vec![pi];
+                        sessions.extend(seen.lock().unwrap().iter().map(|r| json!({"id": r["id"], "cwd": r["cwd"], "meta": r["meta"]})));
+                        json!({ "sessions": sessions })
+                    }
+                    other => panic!("unexpected runner call {other}"),
+                };
+                writeln!(stream, "{out}").unwrap();
+            }
+        });
+        let h = Harness::open(&dir);
+        h.update(|s| {
+            s.sessions.insert("pi-sup".into(), Tracked { profile: "pi".into(), state: "idle".into(), cwd: cwd.clone(), ..Tracked::default() });
+        });
+        // Claude Code is not installed: nothing is stopped, and the error says what to do
+        AGENTS_MISSING.with(|m| *m.borrow_mut() = vec!["claude".into()]);
+        let refused = h.tool("session_restart", &json!({"session": "pi-sup", "force": true})).unwrap_err();
+        assert!(refused.contains("Claude Code, which is not found") && refused.contains("on Pi keeps running"), "{refused}");
+        assert!(lock(&signalled).is_empty() && lock(&spawned).is_empty());
+        assert!(!lock(&h.store).restarting.contains("pi-sup"));
+        // Found: the role is started, pinned, on Claude Code, with a new conversation
+        AGENTS_MISSING.with(|m| m.borrow_mut().clear());
+        let out = h.tool("session_restart", &json!({"session": "pi-sup", "force": true})).unwrap();
+        let new = out["id"].as_str().unwrap().to_string();
+        assert_eq!(lock(&signalled).as_slice(), ["pi-sup"]);
+        let record = lock(&h.store).sessions[&new].clone();
+        assert_eq!(record.profile, "claude");
+        assert_eq!(record.agent_profile.as_ref().map(|r| r.id.as_str()), Some("supervisor@supervisor"));
+        let spawn = lock(&spawned).last().cloned().unwrap();
+        assert_eq!(spawn["meta"]["role"], "supervisor");
+        assert!(spawn["meta"]["resume"].is_null(), "{spawn}");
+        // ... and the answer says why it is a new conversation (review r17)
+        assert_eq!((out["resumed"].clone(), out["movedAgent"].clone()), (json!(false), json!(true)), "{out}");
+
+        stop_test_runner(&dir, server);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -12768,24 +13269,24 @@ mod tests {
 
         // The operator's bare Claude session: it explores
         let loose = by_hand(json!({"profile": "claude", "cwd": cwd}));
-        assert!(line(0).contains("exec claude '--permission-mode' 'plan' --mcp-config"), "{}", line(0));
+        assert!(line(0).contains("exec claude '--permission-mode' 'plan' '--allowedTools' 'mcp__mcr' --mcp-config"), "{}", line(0));
         // As the app gets it
         assert_eq!((loose["harness"]["effectiveMode"].as_str(), loose["harness"]["planning"].as_bool()), (Some("plan (at start, adapter default)"), Some(true)));
         assert!(planning(&id_of(&loose)));
         // They turned it off in the New agent dialog: today's line
         let plain = by_hand(json!({"profile": "claude", "cwd": cwd, "plan": false}));
-        assert!(line(1).contains("exec claude --permission-mode acceptEdits --mcp-config"), "{}", line(1));
+        assert!(line(1).contains("exec claude --permission-mode acceptEdits '--allowedTools' 'mcp__mcr' --mcp-config"), "{}", line(1));
         assert!(plain["harness"]["planning"].is_null() && !planning(&id_of(&plain)));
         // With a task it has something to do
         by_hand(json!({"profile": "claude", "cwd": cwd, "task": "Fix the test"}));
-        assert!(line(2).contains("exec claude --permission-mode acceptEdits --mcp-config"), "{}", line(2));
+        assert!(line(2).contains("exec claude --permission-mode acceptEdits '--allowedTools' 'mcp__mcr' --mcp-config"), "{}", line(2));
         // Another agent has no plan mode to start in, whatever is asked
         let codex = by_hand(json!({"profile": "codex", "cwd": cwd, "plan": true}));
         assert!(line(3).contains("exec codex --sandbox workspace-write --ask-for-approval on-request") && !line(3).contains("permission-mode"), "{}", line(3));
         assert!(!planning(&id_of(&codex)));
         // An agent's bare session does not explore, and an agent does not choose
         let made = h.tool("session_create", &json!({"profile": "claude", "cwd": cwd, "plan": true})).unwrap();
-        assert!(line(4).contains("exec claude --permission-mode acceptEdits --mcp-config"), "{}", line(4));
+        assert!(line(4).contains("exec claude --permission-mode acceptEdits '--allowedTools' 'mcp__mcr' --mcp-config"), "{}", line(4));
         assert!(!planning(&id_of(&made)));
 
         // The lead by its profile, whoever starts it; its mode stays what it works in afterwards
@@ -13246,7 +13747,7 @@ mod tests {
     #[test]
     fn launches_carry_the_harness_tools() {
         let claude = command_line(&Launch { mcp: "/cfg dir/claude-mcp.json", ..launch("claude") }).unwrap();
-        assert_eq!(claude, "exec claude --permission-mode acceptEdits --mcp-config '/cfg dir/claude-mcp.json' --settings '/cfg dir/claude-hooks.json'");
+        assert_eq!(claude, "exec claude --permission-mode acceptEdits '--allowedTools' 'mcp__mcr' --mcp-config '/cfg dir/claude-mcp.json' --settings '/cfg dir/claude-hooks.json'");
         let codex = command_line(&Launch { memory: true, ..launch("codex") }).unwrap();
         assert!(codex.contains(" -c 'mcp_servers.mcr.command=\"/Apps/Agent MCR.app/agent-mcr\"' -c 'mcp_servers.mcr.args=[\"--harness-mcp\"]'"), "{codex}");
         assert_eq!(claude_settings("/x", false, true)["permissions"]["allow"], json!(["mcp__mcr", "mcp__mcr-memory"]));
@@ -14323,6 +14824,20 @@ mod tests {
         assert_eq!((lines[0], lines[24], lines[25]), ("line 1", "line 25", "red prompt>"));
         assert_eq!(screen_text(&bytes, 10, 40, 2), "line 25\nred prompt>");
         assert_eq!(screen_text(b"one\r\ntwo", 10, 40, 60), "one\ntwo");
+        // MCR-355: each faint cell marked, the rest where it stood; bold, colour and wide characters
+        // kept, and the mark itself never comes from a cell that is not faint
+        let faint = "\x1b[1m\u{203a}\x1b[22m \x1b[2mAsk Codex\x1b[22m x\r\n\x1b[2mtip\x1b[0m \u{4e2d}\x1b[2m\u{4e2d}\x1b[0m!\r\n\x1b[38;5;6m[Pasted]\x1b[0m \u{e000}\r\n\x1b[2mfaint";
+        assert_eq!(screen_text(faint.as_bytes(), 10, 40, 60), "\u{203a} Ask Codex x\ntip \u{4e2d}\u{4e2d}!\n[Pasted] \u{e000}\nfaint");
+        let m = |n: usize| FAINT_CELL.to_string().repeat(n);
+        assert_eq!(screen_text_marked(faint.as_bytes(), 10, 40, 60), format!("\u{203a} {} x\n{} \u{4e2d}{}!\n[Pasted] ?\n{}", m(9), m(3), m(1), m(5)));
+        // Only the visible screen: never the history above it, and a cleared screen is blank
+        // even where an empty frame was scrolled away (review r1, P2)
+        let long: String = (1..=25).map(|i| format!("\x1b[2mfaint {i}\x1b[0m kept {i}\r\n")).collect();
+        let all = screen_text_marked(long.as_bytes(), 10, 40, 2000);
+        assert_eq!(all.lines().map(|l| l.trim_start_matches(FAINT_CELL).trim()).collect::<Vec<_>>(), (17..=25).map(|i| format!("kept {i}")).collect::<Vec<_>>(), "{all}");
+        assert_eq!(screen_text(long.as_bytes(), 10, 40, 2000).lines().count(), 25);
+        let cleared = format!("{long}\x1b[2J\x1b[H");
+        assert_eq!(screen_text_marked(cleared.as_bytes(), 10, 40, 2000), "");
         assert!(!wants_bracketed_paste(b"bash-3.2$ "));
         // Enter is a write of its own after the text, never glued to it
         assert_eq!(submit_writes("hi", true), ["\x1b[200~hi\x1b[201~", "\r"]);
@@ -14693,6 +15208,15 @@ mod tests {
         let refused = |args: Value| harness.tool("session_create", &args).unwrap_err();
         assert!(refused(json!({"profile": "shell", "cwd": "/tmp", "task": "ls"})).contains("a task for a shell"));
         assert!(refused(json!({"profile": "pi", "cwd": "/tmp", "task": "go"})).contains("can't tell when this agent finishes"));
+        // The app's start, and any other path through the launch, refuses it too (review r13, 1)
+        let e = harness.launch_as(&json!({"profile": "pi", "cwd": "/tmp", "task": "go"}), false, None, None, Origin::Operator).unwrap_err();
+        assert!(e.contains("pi takes no task: the harness can't tell when it finishes a turn"), "{e}");
+        // A role's retry that expects another agent than the role now resolves to is refused (review r15)
+        let e = harness.launch_as(&json!({"profile": "lead@lead", "cwd": "/tmp", "agent": "codex"}), false, None, None, Origin::Operator).unwrap_err();
+        assert!(e.contains("lead@lead now starts Claude Code, not Codex"), "{e}");
+        let e = harness.launch_as(&json!({"profile": "lead@lead", "cwd": "/tmp", "agent": "claude"}), false, None, None, Origin::Operator).unwrap_err();
+        assert!(!e.contains("now starts"), "the expected agent passes: {e}");
+        assert!(lock(&harness.store).sessions.is_empty());
         // A resume names no profile: it is not taken for a shell (MCR-76), and an id without a transcript is `create`'s to refuse
         let none = "00000000-0000-4000-8000-000000000000";
         assert_eq!(refused(json!({"resume": none, "task": "go"})), format!("No Claude Code, Codex or Qwen Code session {none} to resume"));
@@ -14906,19 +15430,27 @@ mod tests {
         let harness = Harness::open(&dir);
         let old = now_ms() - DRAFT_CHECK_MS;
         harness.update(|s| {
-            for (id, profile, typed) in [("empty", "claude", old), ("text", "claude", old), ("menu", "claude", old), ("fresh", "claude", now_ms()), ("codex", "codex", old), ("shell", "shell", old)] {
+            for (id, profile, typed) in [("empty", "claude", old), ("text", "claude", old), ("menu", "claude", old), ("fresh", "claude", now_ms()), ("codex", "codex", old), ("codex_empty", "codex", old), ("codex_text", "codex", old), ("codex_stalled", "codex", old), ("shell", "shell", old)] {
                 s.sessions.insert(id.into(), Tracked { profile: profile.into(), state: "working".into(), draft: true, typed, ..Tracked::default() });
             }
             s.post(Message { to: "empty".into(), text: "hello".into(), ..Message::default() });
         });
         let menu = "(text)\n Do you want to proceed?\n \u{276f} 1. Yes\n   2. Yes, and switch to auto mode\n   3. No\n".to_string();
-        for (id, screen) in [("empty", claude_idle_screen()), ("text", claude_idle_screen().replace("\u{276f}\n", "\u{276f} half a line\n")), ("menu", menu), ("fresh", claude_idle_screen()), ("codex", claude_idle_screen()), ("shell", claude_idle_screen())] {
+        for (id, screen) in [("empty", claude_idle_screen()), ("text", claude_idle_screen().replace("\u{276f}\n", "\u{276f} half a line\n")), ("menu", menu), ("fresh", claude_idle_screen()), ("codex", claude_idle_screen()), ("codex_empty", codex_marked_screen(&codex_placeholder())), ("codex_text", codex_marked_screen(" half a line")), ("codex_stalled", codex_marked_screen(&codex_placeholder())), ("shell", claude_idle_screen())] {
             lock(&harness.shown).insert(id.into(), screen);
         }
+        // Review r3/r4: an empty box the runner shows drawn before the last input is a Codex that
+        // stalled before it read the keys (`marked_box_screen_needs_output_after_the_last_input`)
+        lock(&harness.shown_stale).insert("codex_stalled".into());
         let draft = |id: &str| lock(&harness.store).sessions[id].draft;
+        lock(&harness.shown_mark).insert("codex_empty".into(), 5);
         harness.check_drafts();
-        // Only the empty box ends its hold: text, a menu, a key just typed, and agents whose screen proves nothing keep theirs
-        assert_eq!(["empty", "text", "menu", "fresh", "codex", "shell"].map(draft), [false, true, true, true, true, true]);
+        // Review r10: the proof's mark waits for the harness's next write there
+        let stamp = lock(&harness.store).sessions["codex_empty"].typed;
+        assert_eq!(lock(&harness.proof_marks).get("codex_empty"), Some(&(5, stamp)));
+        // Only an empty box ends its hold: text, a menu, a key just typed, and screens that prove nothing keep theirs.
+        // Codex's box proves itself empty by its faint placeholder alone after the mark (MCR-355)
+        assert_eq!(["empty", "text", "menu", "fresh", "codex", "codex_empty", "codex_text", "codex_stalled", "shell"].map(draft), [false, true, true, true, true, false, true, true, true]);
         // Read at most once per check time: a line typed in the meantime is not looked for again at once
         assert!(lock(&harness.drafts_checked).contains_key("text") && !lock(&harness.drafts_checked).contains_key("fresh"));
         lock(&harness.shown).insert("text".into(), claude_idle_screen());
@@ -14937,7 +15469,53 @@ mod tests {
         // What waited for the line is no longer held once the quiet time is over
         let empty = lock(&harness.store).sessions["empty"].clone();
         assert!(held(&empty, now_ms()) && !held(&empty, now_ms() + DRAFT_QUIET_MS));
+        // Review r10: a key went in after the proof and its word has not come: the harness's next
+        // write is refused on the proof's mark, nothing is typed, the hold comes back, and a task
+        // that was refused so is queued again (`HELD_LINE`)
+        *lock(&harness.typed) = Some(Vec::new());
+        lock(&harness.moved_marks).insert(5);
+        assert_eq!(harness.type_into("codex_empty", "a task"), Err(HELD_LINE.to_string()));
+        assert!(draft("codex_empty") && !lock(&harness.proof_marks).contains_key("codex_empty"));
+        assert!(lock(&harness.typed).as_ref().unwrap().is_empty());
+        // A hold stamped since the proof (a word, an Enter) drops its mark: the write goes in as before
+        harness.update(|s| clear_draft(s.sessions.get_mut("codex_empty").unwrap(), now_ms()));
+        lock(&harness.proof_marks).insert("codex_empty".into(), (5, 1));
+        harness.type_into("codex_empty", "a task").unwrap();
+        assert_eq!(lock(&harness.typed).as_ref().unwrap().len(), 1);
+        assert!(!lock(&harness.proof_marks).contains_key("codex_empty"));
+        // Review r11, 1: a word that came after the caller asked, with a proof waiting: nothing is written
+        harness.update(|s| s.sessions.get_mut("codex_empty").unwrap().draft = true);
+        lock(&harness.proof_marks).insert("codex_empty".into(), (5, 1));
+        assert_eq!(harness.type_into("codex_empty", "a task"), Err(HELD_LINE.to_string()));
+        assert_eq!(lock(&harness.typed).as_ref().unwrap().len(), 1);
+        // Review r11, 4: an empty write spends no proof, and a reply that timed out gives the hold back
+        let stamp = harness.update(|s| {
+            let t = s.sessions.get_mut("codex_empty").unwrap();
+            clear_draft(t, now_ms());
+            t.typed
+        });
+        lock(&harness.proof_marks).insert("codex_empty".into(), (6, stamp));
+        harness.type_into("codex_empty", "").unwrap();
+        assert_eq!(lock(&harness.proof_marks).get("codex_empty"), Some(&(6, stamp)));
+        lock(&harness.timed_out_marks).insert(6);
+        assert_eq!(harness.type_into("codex_empty", "a notice"), Err("Timed out waiting for the runner".to_string()));
+        assert!(draft("codex_empty") && !lock(&harness.proof_marks).contains_key("codex_empty"));
+        assert_eq!(lock(&harness.typed).as_ref().unwrap().len(), 2, "the empty write is the only one typed");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The faint placeholder of Codex's empty box as `screen_text_marked`
+    /// reads it: "Ask Codex to do anything", one `FAINT_CELL` a cell.
+    fn codex_placeholder() -> String {
+        format!(" {}", FAINT_CELL.to_string().repeat(24))
+    }
+
+    /// Codex's idle screen as `screen_text_marked` reads it (codex-cli 0.174,
+    /// recorded on 2026-12-10), with `text` after the mark: an empty box is
+    /// `codex_placeholder()`.
+    fn codex_marked_screen(text: &str) -> String {
+        let rule = "\u{2500}".repeat(80);
+        format!("\u{2022} Done.\n{rule}\n\u{203a}{text}\n{rule}\n  GPT-6.2-Astra high \u{b7} ~/work/repo\n  \u{2190} for agents \u{b7} ? for shortcuts\n")
     }
 
     /// Claude Code's idle screen with an empty input box, as recorded on 2026-11-19.
@@ -15116,10 +15694,14 @@ mod tests {
         let err = click().unwrap_err();
         assert!(err.contains("a line was just cleared"), "{err}");
         harness.update(stale);
-        // An agent whose screen cannot prove an empty box keeps the hold
+        // A screen that proves nothing for the agent keeps the hold: Claude Code's box under
+        // Codex, and Codex's box with text in it when its faint cells are marked (MCR-355)
         lock(&harness.draft_words).insert("ex".into(), now_ms() - DRAFT_QUIET_MS - 1_000);
         harness.update(|s| s.sessions.get_mut("ex").unwrap().profile = "codex".into());
         unsent(click().unwrap_err());
+        lock(&harness.shown).insert("ex".into(), codex_marked_screen(" half a line"));
+        unsent(click().unwrap_err());
+        lock(&harness.shown).insert("ex".into(), claude_idle_screen());
         harness.update(|s| s.sessions.get_mut("ex").unwrap().profile = "claude".into());
         assert!(typed_so_far(&harness).is_empty());
         assert!(lock(&harness.store).sessions["ex"].draft);
@@ -15131,6 +15713,45 @@ mod tests {
         assert!(!lock(&harness.draft_words).contains_key("ex"));
         // The placed line is the operator's now: a second click is refused while it stands
         assert!(click().unwrap_err().contains("an earlier click placed there"));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Codex the same, on its box proved empty by its faint placeholder alone (MCR-355)
+        let (dir, harness, stamp) = clickable("stale-codex");
+        harness.update(|s| {
+            stale(s);
+            s.sessions.get_mut("ex").unwrap().profile = "codex".into();
+        });
+        lock(&harness.draft_words).insert("ex".into(), now_ms() - DRAFT_QUIET_MS - 1_000);
+        lock(&harness.shown).insert("ex".into(), codex_marked_screen(&codex_placeholder()));
+        // Drawn before the last input was read (review r3/r4): the hold stays, nothing typed
+        lock(&harness.shown_stale).insert("ex".into());
+        let err = harness.cockpit_act(None, "lead", "word", stamp, cockpit::Act::Place).unwrap_err();
+        assert!(err.starts_with("Refused: an unsent line is in its input box. "), "{err}");
+        assert!(typed_so_far(&harness).is_empty() && lock(&harness.store).sessions["ex"].draft);
+        lock(&harness.shown_stale).remove("ex");
+        // A key went in after the proof (review r8): the runner refuses the write on the proof's
+        // mark, nothing is typed, and the box is the operator's again
+        lock(&harness.shown_mark).insert("ex".into(), 42);
+        lock(&harness.moved_marks).insert(42);
+        let err = harness.cockpit_act(None, "lead", "word", stamp, cockpit::Act::Place).unwrap_err();
+        assert!(err.contains("a key reached that session as the line was placed"), "{err}");
+        let t = lock(&harness.store).sessions["ex"].clone();
+        assert!(typed_so_far(&harness).is_empty() && t.draft && t.placed.is_none(), "{t:?}");
+        // Review r9: a write whose end is not known (the reply timed out) gives the hold back too
+        lock(&harness.moved_marks).clear();
+        lock(&harness.timed_out_marks).insert(42);
+        lock(&harness.wrote).clear();
+        harness.update(stale);
+        lock(&harness.draft_words).insert("ex".into(), now_ms() - DRAFT_QUIET_MS - 1_000);
+        assert_eq!(harness.cockpit_act(None, "lead", "word", stamp, cockpit::Act::Place).unwrap_err(), "Timed out waiting for the runner");
+        let t = lock(&harness.store).sessions["ex"].clone();
+        assert!(typed_so_far(&harness).is_empty() && t.draft && t.placed.is_none(), "{t:?}");
+        lock(&harness.timed_out_marks).clear();
+        // On a mark nothing has moved since, the line is placed
+        lock(&harness.wrote).clear();
+        harness.update(stale);
+        lock(&harness.draft_words).insert("ex".into(), now_ms() - DRAFT_QUIET_MS - 1_000);
+        assert_eq!(harness.cockpit_act(None, "lead", "word", stamp, cockpit::Act::Place).unwrap(), json!({"placed": "ex"}));
+        assert_eq!(typed_so_far(&harness), [("ex".to_string(), "\x1b[200~merge MCR-97\x1b[201~".to_string())]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -18964,6 +19585,86 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// MCR-355 reviews r4 to r6: a marked screen proves an empty box only
+    /// when the runner shows that the box was redrawn after the last input:
+    /// the snapshot cut at `inputMark` shows a box that differs from the box
+    /// now. No output since the input (a program that stalled before it read
+    /// the keys), output since that leaves the box as it was, a write under
+    /// way, no input since the start, a runner of an earlier build that sends
+    /// no mark, no output count, no size, and a mark older than the
+    /// scrollback: no screen, the hold stays.
+    #[cfg(unix)]
+    #[test]
+    fn marked_box_screen_needs_the_box_redrawn_after_the_last_input() {
+        let dir = socket_test_dir("mcr-355-box-");
+        std::fs::create_dir_all(&dir).unwrap();
+        // The box with the operator's "abc" as the last key went in; then Codex redraws it empty
+        const THEN: &[u8] = b"\x1b[H\x1b[1m\xe2\x80\xba\x1b[22m abc\r\n\r\ngpt \xc2\xb7 ~/w\r\n? for shortcuts";
+        const REDRAW: &[u8] = b"\x1b[1;3H\x1b[2mAsk\x1b[0m";
+        const SCREEN: &[u8] = b"\x1b[H\x1b[1m\xe2\x80\xba\x1b[22m abc\r\n\r\ngpt \xc2\xb7 ~/w\r\n? for shortcuts\x1b[1;3H\x1b[2mAsk\x1b[0m";
+        assert_eq!(SCREEN, [THEN, REDRAW].concat());
+        // The ring holds the last bytes of more output than it keeps
+        let total = SCREEN.len() as u64 + 1_000;
+        let at_then = total - REDRAW.len() as u64;
+        let row = |id: &str, extra: Value| {
+            let mut r = json!({"id": id, "cwd": "/tmp", "rows": 4, "cols": 20, "meta": {"profile": "codex"}});
+            r.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            r
+        };
+        let rows = Arc::new(Mutex::new(vec![
+            row("drawn", json!({"inputMark": at_then, "inputPending": 0, "outputBytes": total})),
+            row("stalled", json!({"inputMark": total, "inputPending": 0, "outputBytes": total})),
+            // Only the attribute reset came after the input: the box was drawn before it
+            row("undrawn", json!({"inputMark": total - 4, "inputPending": 0, "outputBytes": total})),
+            row("typing", json!({"inputMark": at_then, "inputPending": 1, "outputBytes": total})),
+            row("none", json!({"inputPending": 0, "outputBytes": total})),
+            row("old", json!({"lastOutput": 100})),
+            row("uncounted", json!({"inputMark": at_then, "inputPending": 0})),
+            row("unsized", json!({"inputMark": at_then, "inputPending": 0, "outputBytes": total, "rows": null})),
+            row("evicted", json!({"inputMark": 999, "inputPending": 0, "outputBytes": total})),
+        ]));
+        let (_asked, server) = list_runner(&dir, rows, SCREEN);
+        // Review r7: a frame only finished after the input (the hint drawn last, the box line
+        // untouched) shows no box as the input went in; it proves nothing
+        let footer = |at_hint: bool| {
+            let mut b = b"\x1b[H\x1b[1m\xe2\x80\xba\x1b[22m \x1b[2mAsk\x1b[0m\r\n\r\ngpt \xc2\xb7 ~/w\r\n".to_vec();
+            let cut = b.len();
+            b.extend_from_slice(b"? for shortcuts");
+            let cut = if at_hint { cut } else { b.len() };
+            (screen_text_marked(&b[..cut], 4, 20, 4), screen_text_marked(&b, 4, 20, 4))
+        };
+        let (then, now) = footer(true);
+        assert!(adapter("codex").empty_input_box(&now));
+        assert_eq!(redrawn_box("codex", &then, now), None);
+        let (then, now) = footer(false);
+        assert_eq!(redrawn_box("codex", &then, now), None, "nothing after the input");
+        // A box on another line than at the input: moved, not proved redrawn
+        let moved = screen_text_marked(b"\x1b[H\r\n\x1b[1m\xe2\x80\xba\x1b[22m abc\r\n\r\ngpt \xc2\xb7 ~/w\r\n? for shortcuts", 5, 20, 5);
+        let empty = screen_text_marked(b"\x1b[H\x1b[1m\xe2\x80\xba\x1b[22m \x1b[2mAsk\x1b[0m\r\n\r\ngpt \xc2\xb7 ~/w\r\n? for shortcuts", 5, 20, 5);
+        assert_eq!(redrawn_box("codex", &moved, empty.clone()), None);
+        let same_line = screen_text_marked(b"\x1b[H\x1b[1m\xe2\x80\xba\x1b[22m abc\r\n\r\ngpt \xc2\xb7 ~/w\r\n? for shortcuts", 5, 20, 5);
+        assert_eq!(redrawn_box("codex", &same_line, empty.clone()), Some(empty));
+        let h = Harness::open(&dir);
+        let marked = format!("\u{203a} {}\n\ngpt \u{b7} ~/w\n? for shortcuts", FAINT_CELL.to_string().repeat(3));
+        let (drawn, mark) = h.marked_box_screen("drawn", "codex").unwrap().unwrap();
+        assert_eq!(mark, at_then, "the proof's mark goes with it to the write");
+        assert_eq!(drawn.trim_end(), marked);
+        assert!(adapter("codex").empty_input_box(&drawn));
+        for id in ["stalled", "undrawn", "typing", "none", "old", "uncounted", "unsized", "evicted"] {
+            assert_eq!(h.marked_box_screen(id, "codex").unwrap(), None, "{id}");
+        }
+        assert_eq!(h.marked_box_screen("x", "codex"), Err("No session x".to_string()));
+        // An agent that does not say what its box holds proves nothing this way
+        assert_eq!(h.marked_box_screen("drawn", "claude").unwrap(), None);
+        assert_eq!(h.box_screen_at("drawn", "codex").map(|(text, _)| text).map(|s| s.trim_end().to_string()), Some(marked));
+        assert_eq!(h.box_screen_at("stalled", "codex").map(|(text, _)| text), None);
+        let _ = Client::connect(&dir.join("runner.sock")).and_then(|mut c| c.call(json!({"op": "stop-test"})));
+        server.join().unwrap();
+        // No runner: no screen
+        assert_eq!(h.box_screen_at("drawn", "codex").map(|(text, _)| text), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// MCR-333: list builds are counted per call site, through `session` too.
     #[test]
     fn session_list_builds_are_counted_per_call_site() {
@@ -19875,5 +20576,68 @@ mod tests {
             assert!(on_disk() && writes() == 2, "{blocked}");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    // MCR-403: a session that is forgotten is remembered by its
+    // conversations, and the session that resumes one answers to its ids
+    #[test]
+    fn a_forgotten_session_is_remembered_and_a_resume_takes_its_ids() {
+        let mut s = Store::default();
+        s.sessions.insert("old1".into(), Tracked { agent_session: Some("conv-a".into()), launch_conversation: Some("conv-a".into()), ..Tracked::default() });
+        s.sessions.insert("live".into(), Tracked { agent_session: Some("conv-b".into()), ..Tracked::default() });
+        assert!(s.keep_listed(&BTreeSet::from(["live"])));
+        assert_eq!(s.ended["old1"].conversations, vec!["conv-a".to_string()]);
+        assert!(!s.ended.contains_key("live"));
+        assert_eq!(s.former_of("conv-a"), vec!["old1".to_string()]);
+        assert!(s.former_of("conv-b").is_empty());
+        // A chain: the resumed session ends too, and the next resume answers to both
+        s.sessions.insert("old2".into(), Tracked { agent_session: Some("conv-a".into()), former_ids: s.former_of("conv-a"), ..Tracked::default() });
+        s.keep_listed(&BTreeSet::from(["live"]));
+        assert_eq!(s.former_of("conv-a"), vec!["old1".to_string(), "old2".to_string()]);
+        // A session being restarted is not forgotten
+        s.restarting.insert("live".into());
+        s.keep_listed(&BTreeSet::new());
+        assert!(s.sessions.contains_key("live") && !s.ended.contains_key("live"));
+    }
+
+    #[test]
+    fn former_ids_are_each_once_newest_last_and_capped() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(with_former(&ids(&["a", "b"]), ids(&["a", "c"])), ids(&["b", "a", "c"]));
+        let many: Vec<String> = (0..MAX_FORMER_IDS + 5).map(|n| format!("{n:012}")).collect();
+        let kept = with_former(&[], many.clone());
+        assert_eq!((kept.len(), kept.first(), kept.last()), (MAX_FORMER_IDS, many.get(5), many.last()));
+    }
+
+    #[test]
+    fn ended_sessions_are_kept_for_a_while_and_up_to_a_number() {
+        let mut s = Store::default();
+        let day = 86_400_000;
+        let now = 100 * day;
+        s.ended.insert("ancient".into(), Ended { at: now - (ENDED_DAYS + 1) * day, ..Ended::default() });
+        s.sessions.insert("x".into(), Tracked::default());
+        s.remember_ended("x", now);
+        assert!(s.ended.contains_key("x") && !s.ended.contains_key("ancient"));
+        for n in 0..MAX_ENDED {
+            s.ended.insert(format!("e{n}"), Ended { at: now - 1 - n as u64, ..Ended::default() });
+        }
+        s.remember_ended("x", now);
+        assert_eq!(s.ended.len(), MAX_ENDED);
+        assert!(s.ended.contains_key("x") && !s.ended.contains_key(&format!("e{}", MAX_ENDED - 1)));
+    }
+
+    #[test]
+    fn the_state_file_keeps_ended_sessions_and_former_ids() {
+        let bytes = serde_json::to_vec(&json!({
+            "sessions": {"new": {"profile": "claude", "state": "idle", "formerIds": ["old"]}},
+            "ended": {"old": {"conversations": ["c"], "formerIds": [], "at": 5}, "bad": {"conversations": 7}}
+        })).unwrap();
+        let (store, lost) = read_store(&bytes).unwrap();
+        assert_eq!(lost, vec!["ended: bad".to_string()]);
+        assert_eq!(store.sessions["new"].former_ids, vec!["old".to_string()]);
+        assert_eq!(store.ended["old"], Ended { conversations: vec!["c".into()], former_ids: vec![], at: 5 });
+        // Written back as it was read
+        let again: Value = serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
+        assert_eq!((again["sessions"]["new"]["formerIds"].clone(), again["ended"]["old"]["conversations"].clone()), (json!(["old"]), json!(["c"])));
     }
 }

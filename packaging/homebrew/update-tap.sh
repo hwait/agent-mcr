@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # Writes Casks/agent-mcr.rb into a checkout of lambda-house/homebrew-tap for
 # <version>, unless the tap already installs a newer one (MCR-251, review
-# 17714 P3-3: a re-run of an older tag must not take the tap back).
+# 17714 P3-3: a re-run of an older tag must not take the tap back), and the
+# tag's CHANGELOG.md as Notes/agent-mcr.md: the app reads it from the tap's
+# local checkout after `brew update`, to say what a newer version brings
+# before it is installed (update.rs `read_notes`; no request of its own).
 #
-#   update-tap.sh <version> <sha256 of the aarch64 dmg> <tap checkout>
+#   update-tap.sh <version> <sha256 of the universal dmg> <tap checkout>
 #
 # It changes the file only; the release workflow commits and pushes it.
 set -euo pipefail
@@ -31,3 +34,13 @@ mkdir -p "$tap/Casks"
 "$(dirname "$0")/cask.sh" "$version" "$sha" > "$cask.new"
 mv "$cask.new" "$cask"
 echo "Casks/agent-mcr.rb says $version."
+
+changelog="$(dirname "$0")/../../CHANGELOG.md"
+if [ -f "$changelog" ]; then
+  mkdir -p "$tap/Notes"
+  cp "$changelog" "$tap/Notes/agent-mcr.md.new"
+  mv "$tap/Notes/agent-mcr.md.new" "$tap/Notes/agent-mcr.md"
+  echo "Notes/agent-mcr.md is the changelog of $version."
+else
+  echo "::warning::$changelog is missing: the tap's notes were left as they were"
+fi

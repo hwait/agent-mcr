@@ -13,7 +13,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-const FILE: &str = "local-model-server.json";
+pub(crate) const FILE: &str = "local-model-server.json";
 /// The agents that can be given the server: those whose launch can carry a
 /// provider of its kind
 pub const AGENTS: [&str; 1] = ["opencode"];

@@ -237,7 +237,7 @@ it('shows only the switch on a fresh install, where memory is a preview that is 
   vi.mocked(memoryApi.switch).mockResolvedValue({ ...fresh, on: true });
   await act(async () => root.render(<MemoryConnection/>)); await flush();
   expect(host.textContent).toContain('One shared memory for every agent session Agent MCR starts, kept by a memory service you choose. While this is off, sessions get no memory server and Agent MCR connects to nothing.');
-  expect(host.querySelector('.hs-preview')?.textContent).toBe('Preview');
+  expect(host.querySelector('.hs-preview')?.textContent).toBe('Experimental');
   expect(toggle().checked).toBe(false);
   expect(addressField()).toBeNull();
   expect(host.querySelectorAll('button')).toHaveLength(0);

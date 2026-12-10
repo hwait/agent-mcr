@@ -1,0 +1,102 @@
+# Agent MCR features: stage and channel
+
+Every feature Agent MCR has, how far along it is, and which channel offers it. This is the one place a feature's channel is recorded. `src-tauri/src/features.rs` holds the flags, and the design is in `docs/ARCHITECTURE.md` → Feature channels.
+
+Review of 10 Dec 2026, against `main` at 0.3.2. The owner decided the model that day:
+- a preset chosen on the welcome card, with a switch per feature in Settings → Features;
+- an existing install starts on Beta and keeps what it uses;
+- flags only, with no separate beta build.
+
+The channel each feature gets below is proposed, and the owner confirms it in review.
+
+## Channels
+
+| Channel | Who gets it | Meaning |
+|---|---|---|
+| **Stable** | Everyone. No flag. | Built, released, used daily, with no open live check that would change its behaviour. |
+| **Beta** | Presets Beta and Experimental, or switched on alone. | Released and working, but a live check is still owed, the decision it rests on is unsigned, or part of it is not built. |
+| **Experimental** (`alpha`) | Preset Experimental, or switched on alone. | Early: marked preview, not run live end to end, off by default, or for experts only. |
+
+A flag decides what the app **offers**: menus, tabs, rows and defaults. It never decides what the service **allows**.
+
+Some features change what the service does: memory, Slack, Codex hooks, program status and outside agents. Each of them keeps its own native confirmation. A feature that is **in use** (its own settings have it on) stays on under any preset, and cannot be switched off from Settings → Features.
+
+**Agents are never flags.** The owner's agent-contract decision of 10 Dec 2026 is that every installed agent is offered. An agent carries a channel for its badge only, from `features::agent_channel`, and from the adapter's envelope once MCR-405 gives it one.
+
+## Stable: the MVP
+
+| Feature | What it does | Since | Notes |
+|---|---|---|---|
+| Runner and Live | Terminals in their own process that outlive the window; panes, layouts, Back/Forward, the command panel | 0.1, Live layout 0.2.0 | Runner protocol N−1. |
+| Harness service and hook state | Working, idle and waiting from each agent's hooks; tasks; attention | 0.2.0 | Performance work in 0.3.0 (MCR-330/333/335). |
+| Claude Code, Codex (notify), Terminal | The built-in agents | 0.1 | |
+| Background consent and upgrades | Asks before the two background items; Stop everything; restarts the service after an upgrade; asks about the runner | 0.2.0, 0.2.1 | |
+| In-app updater | Asks Homebrew once a day; Update now runs `brew upgrade` in a visible terminal | 0.3.1 | Ungated: every later fix arrives through it. Homebrew installs only. |
+| Update history | The changelog in Settings → About; what changed after an update; a newer version's notes before updating | next | Notes come from the tap's local checkout, with no request of the app's own. |
+| Welcome card and install panel | First run: agents found, background question, notifications, features preset, first session | 0.2.1, 0.2.3 | |
+| Past (journal) and session access | Find and continue earlier conversations, behind one grant | 0.2.0 | Qwen Code and OpenCode coverage in 0.3.0. |
+| Changes, Documents | Read-only Git work tree and agent documents beside a session | 0.2.0, 0.2.1 | Work-tree picker in 0.3.0. |
+| Usage (Claude Code, Codex) | Cost estimate, models, tools, context | 0.2.0 (MCR-149), 0.3.0 | |
+| Notifications, banner hold | macOS banners; a click opens the session and holds input | 0.2.0, 0.2.1 | macOS only. |
+| Unsent-line hold, Shift+Enter | Nothing is typed over your unsent line | 0.2.0, 0.3.0 | |
+| `mcr:` links, Copy as task, tile colours | | 0.2.0, 0.3.0, 0.3.2 | |
+| `mcr` peer tools, Reports, Bulletin | Messages, ask with wait, reports, notes | 0.2.0, 0.2.3 | |
+| Security fixes | Codex private `TMPDIR` (MCR-243), Git config hooks off around worktrees (MCR-204) | 0.3.0 | |
+
+## Agents (badge only)
+
+Every agent is on (MCR-406): an installed one is offered, and Settings → Agents lists them all. The badge comes from each adapter's envelope (`Envelope.channel`).
+
+| Agent | Badge | Why |
+|---|---|---|
+| Claude Code, Codex, Terminal | none (stable) | |
+| Qwen Code | Beta | A live run with the real `qwen` is still owed (MCR-286). Open: MCR-303 and MCR-312. Not a Supervisor. |
+| OpenCode | Beta | Usage has no cost or context limit, and there is no restart. |
+| Antigravity | Experimental | Read from the screen only, with no hooks, MCP or tasks; starts in `accept-edits`. Slices 5–6 are unmerged (MCR-319). |
+| Pi | Experimental | A terminal (MCR-406): hosted, with no tasks, roles or supervisor seat. |
+
+## Beta
+
+| Feature (flag) | What it covers | Why beta | Gate points |
+|---|---|---|---|
+| Roles and supervision (`supervision`) | Roles in a folder's + menu, Settings → Roles, Open supervisor, New executor, Connect to supervisor, and managed worktrees | D18 (roles.yaml) is unsigned; R2 and R3 are not built; executors were labelled Preview (D15) | `harness_status` (agent profiles), `SettingsTabs` (Roles tab), `LiveWorkspace` (Supervisor tile, New executor, Connect to supervisor), Settings → Harnesses (Supervisor harness). A running Supervisor keeps its tile and Cockpit, and Detach stays. |
+| Plan first by default (`plan-first`) | A Claude Code session you start by hand starts in plan mode | Its live checks are owed (ARCHITECTURE → Plan first) | `LiveWorkspace`: the New agent dialog's default, and the + menu and welcome starts. Leads keep `plan_first` from `roles.yaml`. |
+
+## Experimental
+
+| Feature (flag) | Why experimental | Gate points |
+|---|---|---|
+| Memory for agents (`memory`) | D16 is unsigned; no live sign-in run against the real service | Settings → Memories (`App.tsx`). The Live card shows only while memory is on. |
+| Slack (`slack`) | Many paths have not been run live (HD §Slack); gaps MCR-29 to MCR-37 | The Integrations view (`SessionWorkspace`), and the body of Slack's four panes wherever Live mounts them (`SlackPane`) |
+| Local model server (`local-model`) | New in 0.3.0; to move to the shared inference endpoints (agent contract E4) | Settings → Local model server |
+| Codex hooks (`codex-hooks`) | Off by default; no effect on Windows | Settings → Harnesses row, kept while the setting is on |
+| Program status queries (`program-status`) | Off by default; MCP hint and OSC 133 not built | Settings → Harnesses row, kept while the setting is on |
+| Outside supervisors (`outside-agents`) | Gives an outside agent the supervisor tools | Settings → Harnesses row and the setup command, kept while the setting is on |
+| Delivering leads (`delivering-lead`) | Pushes and merges without asking; `push.followTags` not covered; Windows enforcement not verified | `harness_status`: roles with `deliversWithoutAsking` leave the + menu |
+
+## Labels only, not flags
+
+- **Auto-mode roots** (`auto-mode.json`): Experimental. Only the operator edits the file, so the app has nothing to gate.
+- **Session analysis for agents** (Settings → Session access → Agent access): Beta, because its docs are out of date. Its switch is in the shared journal package, which is changed upstream first.
+- **Windows**: Experimental. Not validated on a real Windows machine; unsigned; no notifications, banner hold, updater or Codex hooks.
+- **Intel Macs** (universal build, 0.3.2): Beta.
+
+## Built but dormant, or not built
+
+- Antigravity plugin slices 2–4: on main but dormant. Slices 5–6 are on branch `mcr-319-plugin-tree`.
+- herdr communication (epic MCR-290):
+  - Built: `ask` with wait (MCR-291) and the not-taken mark (MCR-292).
+  - Storage only: MCR-293.
+  - Not built: requeue (MCR-304), `peer_wait` (MCR-294), push events (MCR-295), and MCR-296 to MCR-299.
+- Roles R2 (each agent's models) and R3 (skills), and flows: designed, not built.
+- Agent contract E1–E9 (envelope, settings, permission ladder, inference endpoints, Hermes, Gemini CLI, Copilot CLI): in progress (MCR-405).
+
+## Adding a feature
+
+A user-facing feature that is not stable gets:
+- an id and channel in `features.rs` `FEATURES`;
+- the same id in `src/utils/features.ts` `FEATURE`;
+- a gate at the places that offer it (`useFeature`, `FeatureGate`, or `features::on` in Rust);
+- a row here.
+
+When it becomes stable, its entry leaves `FEATURES`, and its changelog heading loses the channel.

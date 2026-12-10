@@ -92,11 +92,11 @@ pub struct Install {
     pub docs: &'static str,
 }
 
-const CLAUDE_DOCS: &str = "https://code.claude.com/docs/en/setup";
-const CODEX_DOCS: &str = "https://github.com/openai/codex#quickstart";
-const QWEN_DOCS: &str = "https://github.com/QwenLM/qwen-code#installation";
+pub const CLAUDE_DOCS: &str = "https://code.claude.com/docs/en/setup";
+pub const CODEX_DOCS: &str = "https://github.com/openai/codex#quickstart";
+pub const QWEN_DOCS: &str = "https://github.com/QwenLM/qwen-code#installation";
 const QWEN_NODE: &str = "It needs Node.js 22 or newer.";
-const AGY_DOCS: &str = "https://antigravity.google/docs/getting-started/";
+pub const AGY_DOCS: &str = "https://antigravity.google/docs/getting-started/";
 const AGY_SIGN_IN: &str = "Its first start asks you to sign in with your Google account in the browser.";
 
 /// The table. For each agent and system the first entry that runs and
@@ -190,6 +190,27 @@ pub const TABLE: &[Install] = &[
     },
 ];
 
+/// Agent MCR's own update through Homebrew (MCR-401), offered by the app
+/// when `update::check` finds a newer cask, and run like an install: on the
+/// person's click, in a terminal they watch. The window quits after it
+/// starts, Homebrew replaces the app (the cask quits it too), and `open`
+/// starts the new one. Not an agent, so not in `TABLE`
+pub const UPDATE: Install = Install {
+    id: "agent-mcr-update",
+    agent: "agent-mcr",
+    system: System::Unix,
+    line: "brew upgrade --cask agent-mcr && open -b cc.lambdahouse.agent-mcr",
+    windows: &[],
+    needs: Some(Needs::Brew),
+    runs: true,
+    note: "",
+    docs: "https://github.com/lambda-house/agent-mcr/releases",
+};
+
+/// The same when Homebrew's record is already the newest but the app is
+/// older (it was replaced by hand): `brew upgrade` would do nothing
+pub const REINSTALL: Install = Install { id: "agent-mcr-reinstall", line: "brew reinstall --cask agent-mcr && open -b cc.lambdahouse.agent-mcr", ..UPDATE };
+
 /// The entries for a system, in the table's order
 pub fn for_system(system: System) -> impl Iterator<Item = &'static Install> {
     TABLE.iter().filter(move |i| i.system == system)
@@ -197,7 +218,7 @@ pub fn for_system(system: System) -> impl Iterator<Item = &'static Install> {
 
 /// An entry that Install for me may run on this system, by id
 pub fn runnable(id: &str, system: System) -> Result<&'static Install, String> {
-    for_system(system).find(|i| i.id == id && i.runs).ok_or_else(|| "No such install command".to_string())
+    for_system(system).chain([&UPDATE, &REINSTALL].into_iter().filter(move |u| u.system == system)).find(|i| i.id == id && i.runs).ok_or_else(|| "No such install command".to_string())
 }
 
 /// What the runner starts for an install: on Unix the entry's line in the
@@ -239,6 +260,15 @@ mod tests {
     const COPY_ONLY: &[(&str, System)] = &[("antigravity", System::Windows)];
 
     #[test]
+    fn the_update_runs_on_unix_only_and_is_the_fixed_line() {
+        assert_eq!(runnable("agent-mcr-update", System::Unix).unwrap().line, "brew upgrade --cask agent-mcr && open -b cc.lambdahouse.agent-mcr");
+        assert!(runnable("agent-mcr-update", System::Windows).is_err());
+        assert_eq!(runnable("agent-mcr-reinstall", System::Unix).unwrap().line, "brew reinstall --cask agent-mcr && open -b cc.lambdahouse.agent-mcr");
+        assert!(!UPDATE.line.contains("sudo") && TABLE.iter().all(|i| i.id != UPDATE.id));
+        assert!(UPDATE.line.contains(crate::update::CASK));
+    }
+
+    #[test]
     fn every_entry_is_fixed_and_never_uses_sudo() {
         let mut ids = std::collections::BTreeSet::new();
         for i in TABLE {
@@ -265,10 +295,18 @@ mod tests {
                 assert!(!i.runs && !i.note.is_empty(), "{}", i.id);
             }
         }
-        // Each agent has something that runs on each system, but the ones
-        // named as copy-only there, which still have a line to copy
+        // Each agent offered here has something that runs on each system, but
+        // the ones named as copy-only there, which still have a line to copy.
+        // The others the check finds have no one-click line: the welcome card
+        // and Settings → Agents link their maker's guide (MCR-406)
+        let offered = ["claude", "codex", "qwen", "antigravity"];
+        for agent in crate::agent_check::AGENTS.iter().copied().filter(|a| !offered.contains(a)) {
+            assert!(TABLE.iter().all(|i| i.agent != agent), "{agent}");
+            assert!(crate::agents::adapter(agent).envelope().install.docs.is_some_and(|d| d.starts_with("https://")), "{agent}");
+        }
         for system in [System::Unix, System::Windows] {
-            for agent in crate::agent_check::AGENTS {
+            for agent in offered {
+                assert!(crate::agent_check::AGENTS.contains(&agent), "{agent}");
                 let runs = for_system(system).any(|i| i.agent == agent && i.runs);
                 assert_eq!(runs, !COPY_ONLY.contains(&(agent, system)), "{agent} {system:?}");
                 assert!(for_system(system).any(|i| i.agent == agent), "{agent} {system:?}");

@@ -15,7 +15,6 @@ export default function LocalModelServerSettings() {
   const [saved, setSaved] = useState<LocalModelServer | null>(null);
   const [draft, setDraft] = useState<LocalModelServer>(EMPTY);
   const [ids, setIds] = useState('');
-  const [openCodeOn, setOpenCodeOn] = useState<boolean | null>(null);
   const [loaded, setLoaded] = useState(false);
   // A server the page could not read is never written over
   const [unread, setUnread] = useState(false);
@@ -31,7 +30,6 @@ export default function LocalModelServerSettings() {
   useEffect(() => {
     let active = true;
     harnessApi.localModelServer().then(m => { if (active) { show(m); setLoaded(true); } }).catch(e => { if (active) { setError(String(e)); setUnread(true); setLoaded(true); } });
-    harnessApi.preferences().then(p => { if (active) setOpenCodeOn(p.enabledProfiles.includes('opencode')); }).catch(() => {});
     return () => { active = false; };
   }, []);
 
@@ -81,7 +79,7 @@ export default function LocalModelServerSettings() {
       }/>
     </div>
     <div className="settings-card">
-      <SettingRow label="OpenCode" description={`New OpenCode sessions get it as the provider mcr-local, next to your own OpenCode configuration, which is left as it is.${openCodeOn === false ? ' OpenCode is off in Settings → Harnesses: turn it on there to start OpenCode sessions.' : ''}`} control={
+      <SettingRow label="OpenCode" description={`New OpenCode sessions get it as the provider mcr-local, next to your own OpenCode configuration, which is left as it is.`} control={
         <label className="settings-toggle">
           <input type="checkbox" aria-label="Give the local model server to OpenCode" checked={gives('opencode')} disabled={busy} onChange={e => give('opencode', e.target.checked)}/>
           <span className="settings-toggle-slider"/>

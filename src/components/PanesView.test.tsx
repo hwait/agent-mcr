@@ -8,6 +8,7 @@ import { slackPanes } from './SlackView';
 import { pluginRegistry } from '../plugins';
 import { useSessionsLayout } from '../sessionsLayout';
 import { harnessApi, slackApi } from '../utils/harness';
+import { useFeatures } from '../utils/features';
 
 vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), board: vi.fn() }, slackApi: { status: vi.fn() } }));
 vi.mock('../utils/tauri', () => ({ isTauri: () => true }));
@@ -27,6 +28,8 @@ const choose = async (label: string) => { await act(async () => items().find(b =
 const paneMenu = (type: string) => host.querySelector<HTMLButtonElement>(`[data-leaf="${leafOf(type)}"] button[aria-label$="pane menu"]`)!;
 
 beforeEach(() => {
+  // Slack on, as with the Experimental preset (features.rs)
+  useFeatures.setState({ status: { preset: 'alpha', chosen: true, features: [] } });
   vi.resetAllMocks();
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });

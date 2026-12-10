@@ -36,7 +36,8 @@ pub fn matching_root(
     supervisor: bool,
 ) -> Result<RootMatch, String> {
     let mut matched = RootMatch::default();
-    if !matches!(adapter, "claude" | "codex") || supervisor {
+    // Only an agent whose envelope says what a root does to it (MCR-405)
+    if crate::agents::adapter(adapter).envelope().surface.under_root == crate::agents::envelope::UnderRoot::Nothing || supervisor {
         return Ok(matched);
     }
     let path = config_dir.join(CONFIG);
@@ -386,8 +387,10 @@ mod tests {
                 expected.extend(["Bash(git push origin *)", "Bash(gh pr merge --merge -- *)"]);
                 assert!(args.iter().any(|arg| arg == "Bash(git push * --exec*)"));
             }
+            // The harness rules on every launch (MCR-414), the root's after them
+            expected.extend(["mcp__mcr", "mcp__mcr-memory"]);
             if mode == "auto" {
-                expected.extend(["mcp__teob-memory", "mcp__teob-harness", "mcp__mcr-memory", "mcp__atlassian"]);
+                expected.extend(["mcp__teob-memory", "mcp__teob-harness", "mcp__atlassian"]);
             }
             assert_eq!(allowed, expected);
             if let Some(profile) = profile {
@@ -410,12 +413,13 @@ mod tests {
         assert!(lead.profile.plans_first());
         assert_eq!(lead.profile.permissions.mode.as_deref(), Some("acceptEdits"));
         let delivery = ["Bash(git push origin *)", "Bash(gh pr merge --merge -- *)"];
-        let root_rules = ["mcp__teob-memory", "mcp__teob-harness", "mcp__mcr-memory", "mcp__atlassian"];
+        let harness = ["mcp__mcr", "mcp__mcr-memory"];
+        let root_rules = ["mcp__teob-memory", "mcp__teob-harness", "mcp__atlassian"];
         for (agent, root, reason, expected) in [
-            (None, None, "at start, adapter default", vec![]),
-            (None, Some("~/work"), "at start, root ~/work", root_rules.to_vec()),
-            (Some(&lead.profile), None, "at start, profile", delivery.to_vec()),
-            (Some(&lead.profile), Some("~/work"), "at start, root ~/work", [delivery.as_slice(), root_rules.as_slice()].concat()),
+            (None, None, "at start, adapter default", harness.to_vec()),
+            (None, Some("~/work"), "at start, root ~/work", [harness.as_slice(), root_rules.as_slice()].concat()),
+            (Some(&lead.profile), None, "at start, profile", [delivery.as_slice(), harness.as_slice()].concat()),
+            (Some(&lead.profile), Some("~/work"), "at start, root ~/work", [delivery.as_slice(), harness.as_slice(), root_rules.as_slice()].concat()),
         ] {
             let launch = Launch { profile: "claude", agent, auto_root: root, plan_first: true, settings: "claude-hooks.json", memory: true, ..Default::default() };
             let args = windows_args(&launch).unwrap();

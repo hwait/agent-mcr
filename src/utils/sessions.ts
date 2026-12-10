@@ -1,3 +1,4 @@
+import { agentInfo } from './agents';
 import { invoke } from '@tauri-apps/api/core';
 import type { JournalUpdate, MemoryCatalog, MemoryDocument, Session, SessionEvent, Snapshot } from '@lambda-house/journal';
 
@@ -14,15 +15,14 @@ export {
 } from '@lambda-house/journal';
 
 /**
- * The agents whose sessions the Sessions index reads: Claude Code, Codex and
- * Qwen Code from their transcripts, OpenCode from its own session database.
- * A hosted session of another kind has no figures to ask for
+ * The agents whose sessions the Sessions index reads: those whose history is
+ * transcripts or a database of their own (`agents[]`, MCR-406). A hosted
+ * session of another kind has no figures to ask for
  */
-export const INDEXED_AGENTS: readonly string[] = ['claude', 'codex', 'qwen', 'opencode'];
-export const isIndexedAgent = (provider: string | undefined): provider is string => !!provider && INDEXED_AGENTS.includes(provider);
+export { isIndexedAgent } from './agents';
 
 /** Where the index reads an agent's sessions, as the Usage pane names it */
-export const usageSource = (provider: string) => provider === 'opencode' ? "OpenCode's session database" : "the session's transcript";
+export const usageSource = (provider: string) => agentInfo(provider)?.history === 'database' ? `${agentInfo(provider)?.label}'s session database` : "the session's transcript";
 
 export const sessionApi = {
   memoryAccess: () => invoke<boolean>('session_memory_access'),

@@ -1,0 +1,88 @@
+import { describe, expect, it } from 'vitest';
+import type { RoleAgent, RoleDef } from './harness';
+import { clean, inShort, lineupText, newName, onAgent, parseList, renamed, roleModes, validName } from './roles';
+
+const agent = (id: string, over: Partial<RoleAgent> = {}): RoleAgent => ({
+  id, label: id === 'claude' ? 'Claude Code' : id === 'codex' ? 'Codex' : id, supervises: id === 'claude', takesTasks: ['claude', 'codex', 'qwen'].includes(id),
+  model: ['claude', 'codex', 'qwen'].includes(id), fallbackModel: ['claude', 'qwen'].includes(id),
+  efforts: id === 'claude' ? ['low', 'medium', 'high', 'xhigh', 'max'] : id === 'codex' ? ['low', 'medium', 'high', 'xhigh'] : [],
+  modes: id === 'claude' ? ['plan', 'manual', 'acceptEdits', 'auto'] : id === 'codex' ? ['read-only', 'workspace-write'] : [],
+  tools: id === 'claude', planFirst: id === 'claude', ...over,
+});
+const lead: RoleDef = { label: 'Lead', rules: 'lead', agent: 'claude', model: 'opus', effort: 'max', permissions: { mode: 'acceptEdits', plan_first: true, push: 'delivery', deny_sets: ['force-push'] } };
+
+describe('roles form', () => {
+  it('takes out what another agent cannot take, and names it', () => {
+    const { def, cleared } = onAgent('lead', lead, agent('codex'));
+    expect(def).toEqual({ label: 'Lead', rules: 'lead', agent: 'codex', model: 'opus', permissions: { mode: 'read-only', push: 'delivery' } });
+    expect(cleared).toEqual(['effort', 'mode (now read-only)', 'plan first', 'deny rules']);
+    // An agent that takes no tasks loses the harness rules, and with them delivery
+    const pi = onAgent('lead', lead, agent('pi'));
+    expect(pi.def).toEqual({ label: 'Lead', agent: 'pi' });
+    expect(pi.cleared).toContain('harness rules');
+    expect(pi.cleared).toContain('push');
+    // ... and its executor limit, which the file check refuses on an agent without tasks (review r10)
+    const opencode = onAgent('implementer', { agent: 'claude', rules: 'implementer', limits: { max_executors: 2 } }, agent('opencode'));
+    expect(opencode.def.limits?.max_executors).toBeUndefined();
+    expect(opencode.cleared).toContain('executors');
+  });
+
+  it('moves the Supervisor onto a mode the file check takes, never plan or auto (review r14)', () => {
+    expect(roleModes('supervisor', agent('claude'))).toEqual(['manual', 'acceptEdits']);
+    expect(roleModes('lead', agent('claude'))).toEqual(['plan', 'manual', 'acceptEdits', 'auto']);
+    const { def, cleared } = onAgent('supervisor', { agent: 'codex', permissions: { mode: 'workspace-write' } }, agent('claude'));
+    expect(def.permissions?.mode).toBe('manual');
+    expect(cleared).toEqual(['mode (now manual)']);
+  });
+
+  it('keeps the force-push denies of a delivering lead on an agent with tool rules', () => {
+    const codexLead: RoleDef = { rules: 'lead', agent: 'codex', permissions: { mode: 'workspace-write', push: 'delivery' } };
+    expect(onAgent('lead', codexLead, agent('claude')).def.permissions?.deny_sets).toEqual(['force-push']);
+  });
+
+  it('leaves out empty fields, as the file does', () => {
+    expect(clean({ agent: 'claude', label: '', skills: [], permissions: { push: 'none', plan_first: false, mode: 'manual' }, limits: { max_executors: 0 } }))
+      .toEqual({ agent: 'claude', permissions: { mode: 'manual' }, limits: { max_executors: 0 } });
+  });
+
+  it('names, lists and renames', () => {
+    expect(validName('lead-codex')).toBe(true);
+    expect(validName('Lead')).toBe(false);
+    expect(validName('-x')).toBe(false);
+    expect(parseList('a, b,,a\nc')).toEqual(['a', 'b', 'c']);
+    expect(parseList('Bash(a, b)\nEdit', true)).toEqual(['Bash(a, b)', 'Edit']);
+    const file = { roles: { supervisor: { agent: 'claude' }, 'new-role': { agent: 'claude' }, lead } };
+    expect(newName(file)).toBe('new-role-2');
+    expect(Object.keys(renamed(file, 'new-role', 'notes').roles)).toEqual(['supervisor', 'notes', 'lead']);
+    // The menus that offer a renamed role follow it (the owner's ticket flow, this fork)
+    const flow = { roles: { supervisor: { agent: 'claude' }, 'ticket-lead': { agent: 'claude', menu: { offers: ['ticket-planner', 'ticket-tester'] } }, 'ticket-planner': { agent: 'claude', menu: { offered_only: true } } } };
+    const moved = renamed(flow, 'ticket-planner', 'planner');
+    expect(Object.keys(moved.roles)).toEqual(['supervisor', 'ticket-lead', 'planner']);
+    expect(moved.roles['ticket-lead'].menu).toEqual({ offers: ['planner', 'ticket-tester'] });
+    expect(moved.roles.planner.menu).toEqual({ offered_only: true });
+    // The form's clean keeps a menu, and drops one that says nothing
+    expect(clean({ agent: 'claude', menu: { offers: ['a'], offered_only: true } }).menu).toEqual({ offers: ['a'], offered_only: true });
+    expect(clean({ agent: 'claude', menu: { offers: [], offered_only: false } }).menu).toBeUndefined();
+    expect(lineupText(lead, [agent('claude')])).toBe('Claude Code · opus · max · pushes and merges');
+  });
+
+  it('says in fixed sentences what a role may do', () => {
+    const said = inShort('lead', lead, agent('claude'), true);
+    expect(said).toContain('Shows you its plan before it starts.');
+    // Review r35: a Supervisor role in plan mode is refused: the summary says so, never "changes no file"
+    const planned = inShort('supervisor', { agent: 'claude', permissions: { mode: 'plan' } }, agent('claude'), false);
+    expect(planned.join(' ')).not.toContain('changes no file');
+    expect(planned.join(' ')).toContain('this role is refused');
+    // Review r33, 2: the Supervisor's plan_first is ignored at launch, so it promises no plan
+    expect(inShort('supervisor', { ...lead, permissions: { ...lead.permissions, plan_first: true } }, agent('claude'), true)).not.toContain('Shows you its plan before it starts.');
+    expect(said).toContain('Pushes branches and merges pull requests without asking (never a force push).');
+    const own: RoleDef = { agent: 'claude', permissions: { mode: 'manual' } };
+    expect(inShort('notes', own, agent('claude'), false)).toEqual([
+      'No harness rules: the definition is the whole role.',
+      'Asks you before every edit and every command.',
+      'No rule of it denies git push and gh pr merge: it asks you first, as for any command.',
+    ]);
+    // Every agent is on (MCR-406): no note says one is off
+    expect(inShort('notes', { agent: 'codex' }, agent('codex'), false).join(' ')).not.toContain('Settings → Harnesses');
+  });
+});

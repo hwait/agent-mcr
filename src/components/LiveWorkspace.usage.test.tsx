@@ -11,7 +11,7 @@ import { sessionApi } from '../utils/sessions';
 import { useSessionsLayout } from '../sessionsLayout';
 
 vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), resumable: vi.fn(), ack: vi.fn(), appCounters: vi.fn() }, memoryApi: { status: vi.fn() } }));
-vi.mock('../utils/tauri', () => ({ isTauri: () => true, pickDirectory: vi.fn() }));
+vi.mock('../utils/tauri', () => ({ isTauri: () => true, pickDirectory: vi.fn(), getAppVersion: vi.fn(async () => null), openExternal: vi.fn() }));
 vi.mock('../utils/sessions', async importOriginal => { const real = await importOriginal<typeof import('../utils/sessions')>(); return { ...real, sessionApi: { ...real.sessionApi, access: vi.fn(), stats: vi.fn() } }; });
 // Terminals need a real canvas: a stand-in that says whether it is mounted
 vi.mock('./TerminalPane', () => ({ keep: { retain() {}, protect() {}, forget() {} }, default: ({ id }: { id: string }) => <div data-terminal={id}/> }));
@@ -50,7 +50,7 @@ beforeEach(() => {
   useSessionsLayout.getState().reset('live');
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   host = document.createElement('div'); document.body.appendChild(host); root = createRoot(host);
-  vi.mocked(harnessApi.status).mockResolvedValue({ runner: { protocol: 1, pid: 7, version: '0.1.0', exe: '/x' }, profiles: [{ id: 'claude', label: 'Claude Code', command: 'claude', optional: false, canSupervise: true, taskTracking: true }], supervisorProfile: 'claude', home: '/Users/me' });
+  vi.mocked(harnessApi.status).mockResolvedValue({ runner: { protocol: 1, pid: 7, version: '0.1.0', exe: '/x' }, profiles: [{ id: 'claude', label: 'Claude Code', command: 'claude', canSupervise: true, taskTracking: true }], supervisorAgent: 'claude', home: '/Users/me' });
   vi.mocked(harnessApi.list).mockResolvedValue([running]);
   vi.mocked(harnessApi.listSince).mockImplementation(async held => {
     const sessions = (await harnessApi.list()).map(({ lastOutput: _, ...row }) => row);

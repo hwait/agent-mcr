@@ -7,20 +7,21 @@
 //! the tools show. Nothing is launched from a profile yet (P2), and nothing
 //! here reads transcripts (usage facts are P4).
 //!
-//! Profiles come from two places only: the built-ins compiled in below, and
-//! TOML files directly in `<config dir>/profiles/`. Never from a repository or
-//! a session's folder: a link in that folder is refused, and so is the folder
-//! itself when it is a link. No tool writes a profile. Validation is an
-//! allow-list (M1): there is no field that passes words through to an agent's
-//! command line, every field must be one the adapter can pass (`Expresses`),
-//! and the bypass and danger modes are not in any adapter's list.
+//! Profiles come from the roles file only (MCR-400, `roles.rs`): each role
+//! of `<config dir>/roles.yaml` is expanded into a profile, and the compiled
+//! Supervisor stands in when the file has no usable Supervisor. Never from a
+//! repository or a session's folder, and never through a link. No agent or
+//! supervisor tool writes a role. Validation is an allow-list (M1): there is
+//! no field that passes words through to an agent's command line, every field
+//! must be one the adapter can pass (`Expresses`), and the bypass and danger
+//! modes are not in any adapter's list.
 //!
-//! Every agent runs as the owner's user and can write that folder, so an
-//! operator file is used only when its content hash was approved in the app's
-//! native dialog (owner's decision 16697 A; `APPROVALS`). A new or changed file
-//! is shown as not approved and not used. This stops accidental and
-//! cooperative writes, not a hostile agent: the real boundary is the OS user.
+//! The file is read as it is, with no approval (the owner's decision of
+//! 2026-12-08, which replaced the approval by content hash of 16697 A): any
+//! program of the owner's user can change a role, and `check` with
+//! `lower_of` is what bounds it.
 
+use crate::agents::Facts;
 use crate::agents::{adapters, Adapter};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -131,25 +132,18 @@ pub const NO_DELIVERY_DENIES: [&str; 2] = ["Bash(git push:*)", "Bash(gh pr merge
 pub const CEILING_NOTE: &str = "The ceiling bounds what the harness passes to an agent. The operator's own ~/.claude/settings.json allow rules and ~/.codex/config.toml still apply under any profile, and a command-line flag wins over a config file where both set the same thing. Deny lists are best-effort: the real boundaries are branch protection, read-only credentials and the operator's prompts.";
 
 /// Said with every list: how a profile is used.
-pub const USE_NOTE: &str = "Start a session with an agent profile by giving its id as profile to session_create or executor_create; a bare adapter id (claude, codex, ...) starts today's line with no profile. An executor's profile is lowered to its creator's where it would be wider. A restart keeps the version a session was started with unless refresh_profile is true. Approval and the operator's edits of profile files come with the app.";
+pub const USE_NOTE: &str = "Start a session with an agent profile by giving its id as profile to session_create or executor_create; a bare adapter id (claude, codex, ...) starts today's line with no profile. An executor's profile is lowered to its creator's where it would be wider. A restart keeps the version a session was started with unless refresh_profile is true. The operator edits the roles in the app (Settings → Roles), which writes roles.yaml in the config folder; an old built-in id (lead@claude-opus) names the role it became.";
 
 /// Where the text of every launched version is kept, by digest (16647 L5)
 const VERSIONS: &str = ".versions";
 /// A pinned version no session names is removed after this long
 const PIN_DAYS: u64 = 30;
 
-/// The content hashes of operator profile files the operator approved, in the
-/// config folder. Written only by `approve`, which the app's native dialog calls
-const APPROVALS: &str = "profile-approvals.json";
-const MAX_APPROVALS_FILE: u64 = 256 * 1024;
-
 const MAX_FILE: u64 = 64 * 1024;
-const MAX_FILES: usize = 64;
 const MAX_LIST: usize = 32;
 const MAX_ITEM: usize = 200;
 const MAX_SUMMARY: usize = 200;
 const MAX_EXTRA_WORDS: usize = 8;
-const MAX_LABEL: usize = 32;
 const MAX_OFFERS: usize = 6;
 
 #[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
@@ -356,29 +350,6 @@ pub struct Limits {
     pub reservations: Vec<String>,
 }
 
-/// What the app's menus show of a profile: its short name, the profiles a
-/// session of it offers to start as its executors (its row menu), and
-/// whether a folder's start menu lists it. Data only: the app never chooses
-/// by a profile's id.
-#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
-#[serde(deny_unknown_fields)]
-pub struct Menu {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    /// Profile ids; `load` drops one that is not loaded, is this profile or the Supervisor's role
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub offers: Vec<String>,
-    /// False: only offered from another profile's menu (default true)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub folder: Option<bool>,
-}
-
-impl Menu {
-    fn is_empty(&self) -> bool {
-        *self == Menu::default()
-    }
-}
-
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AgentProfile {
@@ -386,8 +357,15 @@ pub struct AgentProfile {
     pub version: u32,
     pub role: Role,
     pub adapter: String,
+    /// What menus show; empty: the id
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
     #[serde(default)]
     pub summary: String,
+    /// The role in the operator's words (MCR-400): given to the session after
+    /// the harness's role guide, which wins; never typed into a terminal
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub definition: String,
     #[serde(default)]
     pub inference: Inference,
     #[serde(default)]
@@ -402,6 +380,33 @@ pub struct AgentProfile {
     pub limits: Limits,
     #[serde(default, skip_serializing_if = "Menu::is_empty")]
     pub menu: Menu,
+}
+
+/// The owner's ticket flow (this fork, not upstream): the roles a chat of
+/// this role offers to start below it from its row menu, and whether a
+/// folder's start menu lists it. Data for the app's menus only: nothing is
+/// launched from it, and the app never chooses by a profile's id.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Menu {
+    /// Role names (`ticket-planner`); a version pinned before roles names profile ids
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offers: Vec<String>,
+    /// Offered only from the menus of the roles that offer it, never in a folder's start menu
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub offered_only: bool,
+    /// Read from a version pinned before roles (`[menu] label`, `folder`), so
+    /// that its session still restarts; never written and never used
+    #[serde(default, skip_serializing)]
+    pub(crate) label: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub(crate) folder: Option<bool>,
+}
+
+impl Menu {
+    fn is_empty(&self) -> bool {
+        self.offers.is_empty() && !self.offered_only
+    }
 }
 
 impl AgentProfile {
@@ -486,11 +491,9 @@ pub enum Origin {
 pub struct Entry {
     pub profile: AgentProfile,
     pub origin: Origin,
-    /// The file name under `profiles/` (operator profiles)
-    pub file: Option<String>,
-    /// SHA-256 of the file's bytes
+    /// SHA-256 of `text`
     pub digest: String,
-    /// The file's text, as it is pinned at a launch
+    /// The profile's text, as it is pinned at a launch
     pub text: String,
 }
 
@@ -500,74 +503,16 @@ pub struct Invalid {
     pub error: String,
 }
 
-/// A valid operator file whose content the operator has not approved
-#[derive(Serialize, Clone, Debug, PartialEq)]
-pub struct NotApproved {
-    pub file: String,
-    pub id: String,
-    pub digest: String,
-}
-
 #[derive(Default, Debug)]
 pub struct Loaded {
     pub profiles: Vec<Entry>,
     pub invalid: Vec<Invalid>,
-    pub not_approved: Vec<NotApproved>,
-}
-
-/// One approval: the hash of a file's content, with what it was when approved
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct Approval {
-    pub file: String,
-    pub id: String,
-    pub at: u64,
-}
-
-/// The approved content hashes. A file that cannot be read approves nothing
-fn approvals(config_dir: &Path) -> Result<BTreeMap<String, Approval>, String> {
-    let path = config_dir.join(APPROVALS);
-    let meta = match std::fs::symlink_metadata(&path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(e) => return Err(e.to_string()),
-    };
-    if !meta.is_file() || meta.len() > MAX_APPROVALS_FILE {
-        return Err("not a regular file of at most 256 KB".into());
-    }
-    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    serde_json::from_str(&text).map_err(|e| format!("not readable at line {}", e.line()))
-}
-
-/// Approve the content of an operator profile file: the app calls this after
-/// the operator said yes in a native dialog (the app slice brings the dialog).
-/// The approval is of the bytes now in the file; a later change needs another
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn approve(config_dir: &Path, file: &str, now: u64) -> Result<Approval, String> {
-    let path = config_dir.join("profiles").join(file);
-    if file.contains(['/', '\\']) || file.starts_with('.') || !file.ends_with(".toml") {
-        return Err("Not a profile file name".into());
-    }
-    if std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?.file_type().is_symlink() {
-        return Err("A link is never approved".into());
-    }
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-    let text = std::str::from_utf8(&bytes).map_err(|_| "Not UTF-8 text")?;
-    let profile = parse(text, Origin::Operator)?;
-    let mut all = approvals(config_dir).unwrap_or_default();
-    // The newest approval of a file or an id is the only one (review 16715 M1):
-    // bringing back the bytes of an earlier version must not make it count again
-    all.retain(|_, a| a.file != file && a.id != profile.id);
-    let approval = Approval { file: file.to_string(), id: profile.id, at: now };
-    all.insert(digest(&bytes), approval.clone());
-    let json = serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?;
-    write_private(config_dir, APPROVALS, json.as_bytes())?;
-    Ok(approval)
 }
 
 /// Replaces a file in a folder whole, readable by the owner only. The
 /// temporary file is made new, so a link planted at its name is not
 /// followed (16715 L4)
-fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let tmp = dir.join(format!("{name}.tmp"));
     let _ = std::fs::remove_file(&tmp);
@@ -584,13 +529,23 @@ fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
 }
 
 impl Loaded {
+    /// By id; an old built-in id (`lead@claude-opus`) finds the role it was seeded as
     pub fn get(&self, id: &str) -> Option<&Entry> {
-        self.profiles.iter().find(|e| e.profile.id == id)
+        self.profiles.iter().find(|e| e.profile.id == id).or_else(|| {
+            let name = crate::roles::renamed(id)?;
+            self.profiles.iter().find(|e| e.profile.id.split_once('@').is_some_and(|(_, n)| n == name))
+        })
     }
 }
 
-const BUILT_INS: [(&str, &str); 15] = [
-    ("supervisor-claude-opus.toml", include_str!("profiles/supervisor-claude-opus.toml")),
+/// The Supervisor used when the roles file has no usable one (MCR-400)
+const SUPERVISOR_FALLBACK: &str = include_str!("profiles/supervisor-claude-opus.toml");
+
+/// The built-in profiles of the builds before roles, which the seeded roles
+/// must equal (`roles::tests`)
+#[cfg(test)]
+const BUILT_INS: [(&str, &str); 9] = [
+    ("supervisor-claude-opus.toml", SUPERVISOR_FALLBACK),
     ("lead-claude-opus.toml", include_str!("profiles/lead-claude-opus.toml")),
     ("lead-codex.toml", include_str!("profiles/lead-codex.toml")),
     ("sre-claude-sonnet.toml", include_str!("profiles/sre-claude-sonnet.toml")),
@@ -598,15 +553,15 @@ const BUILT_INS: [(&str, &str); 15] = [
     ("implementer-claude-opus.toml", include_str!("profiles/implementer-claude-opus.toml")),
     ("implementer-codex.toml", include_str!("profiles/implementer-codex.toml")),
     ("validator-codex.toml", include_str!("profiles/validator-codex.toml")),
-    ("validator-claude-opus.toml", include_str!("profiles/validator-claude-opus.toml")),    ("custom-ticket-lead.toml", include_str!("profiles/custom-ticket-lead.toml")),
-    ("custom-ticket-planner.toml", include_str!("profiles/custom-ticket-planner.toml")),
-    ("custom-ticket-implementer.toml", include_str!("profiles/custom-ticket-implementer.toml")),
-    ("custom-ticket-tester.toml", include_str!("profiles/custom-ticket-tester.toml")),
-    ("custom-ticket-reviewer-claude.toml", include_str!("profiles/custom-ticket-reviewer-claude.toml")),
-    ("custom-ticket-reviewer-codex.toml", include_str!("profiles/custom-ticket-reviewer-codex.toml")),
+    ("validator-claude-opus.toml", include_str!("profiles/validator-claude-opus.toml")),
 ];
 
-fn digest(bytes: &[u8]) -> String {
+#[cfg(test)]
+pub fn built_in_text(file: &str) -> Option<&'static str> {
+    BUILT_INS.iter().find(|(f, _)| *f == file).map(|(_, t)| *t)
+}
+
+pub(crate) fn digest(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -620,113 +575,50 @@ pub fn parse(text: &str, origin: Origin) -> Result<AgentProfile, String> {
     Ok(profile)
 }
 
-/// The built-ins and the operator's files. A file that cannot be read or is
-/// refused costs that file only and is listed with its reason.
-pub fn load(config_dir: &Path) -> Loaded {
-    let mut loaded = Loaded::default();
-    for (file, text) in BUILT_INS {
-        match parse(text, Origin::Builtin) {
-            Ok(profile) => loaded.profiles.push(Entry { profile, origin: Origin::Builtin, file: None, digest: digest(text.as_bytes()), text: text.to_string() }),
-            Err(error) => loaded.invalid.push(Invalid { file: format!("built-in {file}"), error }),
-        }
-    }
-    let dir = config_dir.join("profiles");
-    let Ok(meta) = std::fs::symlink_metadata(&dir) else { return loaded };
-    let approved = approvals(config_dir).unwrap_or_else(|error| {
-        loaded.invalid.push(Invalid { file: APPROVALS.into(), error: format!("{error}; no operator profile is approved until it is fixed") });
-        BTreeMap::new()
-    });
-    if !meta.is_dir() {
-        loaded.invalid.push(Invalid { file: "profiles".into(), error: "Not a folder: profiles are read only from a real folder in the config folder, never through a link".into() });
-        return loaded;
-    }
-    let Ok(entries) = std::fs::read_dir(&dir) else { return loaded };
-    let mut names: Vec<String> = entries.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.ends_with(".toml") && !n.starts_with('.')).collect();
-    names.sort();
-    for (i, name) in names.into_iter().enumerate() {
-        let refuse = |error: String| Invalid { file: name.clone(), error };
-        if i >= MAX_FILES {
-            loaded.invalid.push(refuse(format!("More than {MAX_FILES} profile files; this one is not read")));
-            continue;
-        }
-        let path = dir.join(&name);
-        match std::fs::symlink_metadata(&path) {
-            Ok(m) if m.file_type().is_symlink() => {
-                loaded.invalid.push(refuse("A link: profiles are read only from files in this folder, never from a repository".into()));
-                continue;
-            }
-            Ok(m) if !m.is_file() => continue,
-            Ok(m) if m.len() > MAX_FILE => {
-                loaded.invalid.push(refuse(format!("Larger than {} KB", MAX_FILE / 1024)));
-                continue;
-            }
-            Ok(_) => {}
-            Err(e) => {
-                loaded.invalid.push(refuse(e.to_string()));
-                continue;
-            }
-        }
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(e) => {
-                loaded.invalid.push(refuse(e.to_string()));
-                continue;
-            }
-        };
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            loaded.invalid.push(refuse("Not UTF-8 text".into()));
-            continue;
-        };
-        let profile = match parse(text, Origin::Operator) {
-            Ok(p) => p,
-            Err(error) => {
-                loaded.invalid.push(refuse(error));
-                continue;
-            }
-        };
-        if loaded.get(&profile.id).is_some_and(|e| e.origin == Origin::Builtin) {
-            loaded.invalid.push(refuse(format!("id {:?} is already defined by a built-in profile; copy it under another variant", profile.id)));
-            continue;
-        }
-        let hash = digest(&bytes);
-        // Approved for this file: the same bytes under another name are not
-        if !approved.get(&hash).is_some_and(|a| a.file == name && a.id == profile.id) {
-            loaded.not_approved.push(NotApproved { file: name.clone(), id: profile.id, digest: hash });
-            continue;
-        }
-        if let Some(other) = loaded.get(&profile.id) {
-            let by = other.file.clone().unwrap_or_default();
-            loaded.invalid.push(refuse(format!("id {:?} is already defined by the file {by}", profile.id)));
-            continue;
-        }
-        loaded.profiles.push(Entry { profile, origin: Origin::Operator, file: Some(name.clone()), digest: hash, text: text.to_string() });
-    }
-    resolve_offers(&mut loaded);
-    loaded
+/// A checked profile with the text it is pinned as
+fn entry(profile: AgentProfile, origin: Origin) -> Result<Entry, String> {
+    let text = toml::to_string(&profile).map_err(|e| e.to_string())?;
+    Ok(Entry { digest: digest(text.as_bytes()), text, profile, origin })
 }
 
-/// Each profile offers only profiles that loaded, never itself or the
-/// Supervisor's role; a dropped offer is listed with its profile's file.
-fn resolve_offers(loaded: &mut Loaded) {
-    let known: BTreeMap<String, Role> = loaded.profiles.iter().map(|e| (e.profile.id.clone(), e.profile.role)).collect();
-    let mut dropped = Vec::new();
-    for e in &mut loaded.profiles {
-        let file = e.file.clone().unwrap_or_else(|| format!("built-in {}", e.profile.id));
-        let own = e.profile.id.clone();
-        e.profile.menu.offers.retain(|id| {
-            let why = match known.get(id) {
-                None => Some("is not a loaded profile"),
-                Some(_) if *id == own => Some("is this profile itself"),
-                Some(Role::Supervisor) => Some("is the Supervisor's role, never an executor"),
-                Some(_) => None,
-            };
-            if let Some(why) = why {
-                dropped.push(Invalid { file: file.clone(), error: format!("menu.offers: {id} {why}; not offered") });
+/// The roles of the roles file, each expanded and checked (MCR-400). A role
+/// that is refused costs that role only and is listed with its reason; a file
+/// that cannot be read leaves the compiled Supervisor alone. With no file
+/// yet, the seed is what the roles are
+pub fn load(config_dir: &Path) -> Loaded {
+    let mut loaded = Loaded::default();
+    let read = crate::roles::read(config_dir);
+    let origin = if read.text.is_some() { Origin::Operator } else { Origin::Builtin };
+    match &read.roles {
+        Ok(file) => {
+            let (ok, faults) = crate::roles::expand_all(file);
+            for profile in ok {
+                let id = profile.id.clone();
+                match entry(profile, origin) {
+                    Ok(e) => loaded.profiles.push(e),
+                    Err(error) => loaded.invalid.push(Invalid { file: format!("{}: {id}", crate::roles::FILE), error }),
+                }
             }
-            why.is_none()
-        });
+            loaded.invalid.extend(faults.into_iter().map(|f| Invalid { file: format!("{}: {}", crate::roles::FILE, f.role), error: f.error }));
+        }
+        Err(error) => loaded.invalid.push(Invalid { file: crate::roles::FILE.into(), error: format!("{error}; only the Supervisor is offered until it is fixed") }),
     }
+    if !loaded.profiles.iter().any(|e| e.profile.role == Role::Supervisor) {
+        match parse(SUPERVISOR_FALLBACK, Origin::Builtin) {
+            Ok(profile) => loaded.profiles.push(Entry { profile, origin: Origin::Builtin, digest: digest(SUPERVISOR_FALLBACK.as_bytes()), text: SUPERVISOR_FALLBACK.into() }),
+            Err(error) => loaded.invalid.push(Invalid { file: "the compiled Supervisor".into(), error }),
+        }
+    }
+    let dropped: Vec<Invalid> = loaded
+        .profiles
+        .iter()
+        .flat_map(|e| {
+            let name = e.profile.id.split_once('@').map_or(e.profile.id.as_str(), |(_, n)| n).to_string();
+            offered(&loaded, &e.profile).1.into_iter().map(move |error| Invalid { file: format!("{}: {name}", crate::roles::FILE), error })
+        })
+        .collect();
     loaded.invalid.extend(dropped);
+    loaded
 }
 
 fn ident(s: &str, max: usize, extra: &str) -> bool {
@@ -742,7 +634,7 @@ fn model_id(s: &str) -> bool {
 }
 
 /// Text shown as written: no control, format or direction characters
-fn shown(s: &str) -> bool {
+pub(crate) fn shown(s: &str) -> bool {
     !s.chars().any(|c| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'))
 }
 
@@ -778,7 +670,17 @@ pub fn check(p: &AgentProfile, origin: Origin) -> Result<(), String> {
     if p.summary.chars().count() > MAX_SUMMARY || !shown(&p.summary) {
         return Err(format!("summary: one line of at most {MAX_SUMMARY} characters"));
     }
+    if p.label.chars().count() > 60 || !shown(&p.label) {
+        return Err("label: one line of at most 60 characters".into());
+    }
+    if p.definition.len() > 16 * 1024 || !p.definition.lines().all(|l| shown(&l.replace('\t', " "))) {
+        return Err("definition: at most 16 KB of text".into());
+    }
     let a = adapters().find(|a| a.id() == p.adapter).ok_or_else(|| format!("adapter: no adapter {:?} in this build", p.adapter))?;
+    // A terminal (the shell, Pi) takes no role: the harness only hosts it (MCR-406)
+    if a.envelope().kind == crate::agents::envelope::Kind::Terminal {
+        return Err(format!("adapter: {} is a terminal, and a terminal takes no role", a.envelope().label));
+    }
     let can = a.expresses();
     let lvl = level(a);
 
@@ -833,6 +735,10 @@ pub fn check(p: &AgentProfile, origin: Origin) -> Result<(), String> {
             return Err(format!("permissions.mode: {} takes {}; bypass and danger modes are never allowed", p.adapter, choices(can.modes)));
         }
         _ => {}
+    }
+    // The Supervisor acts on the operator's requests: never in plan mode, which only plans (review r12)
+    if mode == Some("plan") && p.role == Role::Supervisor {
+        return Err("permissions.mode: never plan for the supervisor: it acts on your requests".into());
     }
     if mode == Some("auto") {
         return Err(match p.role {
@@ -918,14 +824,30 @@ pub fn check(p: &AgentProfile, origin: Origin) -> Result<(), String> {
     }
     list("limits.reservations", &p.limits.reservations, 8, |s| ident(s, 32, "-"))?;
 
-    // Menu: a short label shown as written, and profile ids (checked against the loaded ones in `load`)
-    if let Some(l) = &p.menu.label {
-        if l.trim().is_empty() || l.chars().count() > MAX_LABEL || !shown(l) {
-            return Err(format!("menu.label: one line of 1 to {MAX_LABEL} characters"));
+    // Menu (the owner's ticket flow): role names, or the profile ids of a
+    // version pinned before roles; `offered` resolves them against what loaded
+    list("menu.offers", &p.menu.offers, MAX_OFFERS, |s| crate::roles::role_name(s) || (s.contains('@') && ident(s, 64, "@._-")))?;
+    Ok(())
+}
+
+/// The profile ids a role's menu offers, in its order: a role name finds the
+/// role of that name, a profile id (a version pinned before roles) that
+/// profile; never the role itself or the Supervisor. Each one dropped is
+/// said, with why.
+pub fn offered(loaded: &Loaded, p: &AgentProfile) -> (Vec<String>, Vec<String>) {
+    let mut ids: Vec<String> = Vec::new();
+    let mut dropped = Vec::new();
+    for o in &p.menu.offers {
+        let found = if o.contains('@') { loaded.get(o) } else { loaded.profiles.iter().find(|e| e.profile.id.split_once('@').is_some_and(|(_, n)| n == o)) };
+        match found {
+            None => dropped.push(format!("menu.offers: {o} is not a role that loaded; not offered")),
+            Some(e) if e.profile.id == p.id => dropped.push(format!("menu.offers: {o} is this role itself; not offered")),
+            Some(e) if e.profile.role == Role::Supervisor => dropped.push(format!("menu.offers: {o} is the Supervisor, never started from a menu; not offered")),
+            Some(e) if !ids.contains(&e.profile.id) => ids.push(e.profile.id.clone()),
+            Some(_) => {}
         }
     }
-    list("menu.offers", &p.menu.offers, MAX_OFFERS, |s| ident(s, 64, "@._-") && s.contains('@'))?;
-    Ok(())
+    (ids, dropped)
 }
 
 fn choices(list: &[&str]) -> String {
@@ -936,9 +858,11 @@ fn choices(list: &[&str]) -> String {
     }
 }
 
-/// One adapter as the profiles see it.
-pub fn adapter_facts(a: &dyn Adapter, enabled: bool) -> Value {
-    json!({ "id": a.id(), "level": level(a).as_str(), "supervisorSafe": supervisor_safe(a), "mcp": a.takes_mcp(), "enabled": enabled })
+/// One adapter as the profiles see it. `enabled` is always true: every
+/// agent is on (MCR-406); kept for one release for supervisors that read it.
+/// `installed`: what the install check found, null when it could not tell
+pub fn adapter_facts(a: &dyn Adapter, installed: Option<bool>) -> Value {
+    json!({ "id": a.id(), "level": level(a).as_str(), "supervisorSafe": supervisor_safe(a), "mcp": a.takes_mcp(), "enabled": true, "installed": installed })
 }
 
 /// One profile in `profiles_list`.
@@ -947,14 +871,11 @@ pub fn summary(e: &Entry, usable: Result<(), String>) -> Value {
     let a = crate::agents::adapter(&p.adapter);
     let mut out = json!({
         "id": p.id, "version": p.version, "role": p.role, "adapter": p.adapter, "summary": p.summary,
-        "origin": e.origin, "digest": e.digest,
+        "label": p.label, "origin": e.origin, "digest": e.digest,
         "level": level(a).as_str(), "supervisorSafe": supervisor_safe(a),
         "model": p.inference.model, "effort": p.inference.effort, "mode": p.permissions.mode, "start": p.permissions.start, "push": p.permissions.push,
         "ownerWords": p.owner_words(), "usable": usable.is_ok(),
     });
-    if let Some(f) = &e.file {
-        out["file"] = json!(f);
-    }
     if let Err(why) = usable {
         out["why"] = json!(why);
     }
@@ -1023,16 +944,31 @@ pub fn is_profile_id(id: &str) -> bool {
     id.contains('@')
 }
 
-/// The profile `id` as it is now: a built-in or an approved operator file.
+/// The profile `id` as it is now, from the roles file. An old built-in id
+/// (`lead@claude-opus`) names the role it was seeded as, while the file has
+/// a role of that name
 pub fn choose(config_dir: &Path, id: &str) -> Result<Launchable, String> {
     let loaded = load(config_dir);
     if let Some(e) = loaded.get(id) {
         return Ok(Launchable::of(e));
     }
-    if let Some(n) = loaded.not_approved.iter().find(|n| n.id == id) {
-        return Err(format!("The profile {id} ({}) is not approved: the operator approves a profile file's content in the app before it is used", n.file));
+    if let Some(bad) = loaded.invalid.iter().find(|i| i.file.ends_with(&format!(": {}", id.split_once('@').map_or(id, |(_, n)| n)))) {
+        return Err(format!("The role of {id} is refused: {}", bad.error));
     }
-    Err(format!("No usable agent profile {id:?}: profiles_list shows the profiles there are, and why a file is refused"))
+    Err(format!("No usable agent profile {id:?}: profiles_list shows the roles there are, and why one is refused"))
+}
+
+/// The Supervisor as the roles file has it: its `supervisor` role (`agent`,
+/// `model`, `effort`), checked by `check` for C3 and supervision, or the
+/// compiled one when the file has no usable Supervisor (MCR-400). Every
+/// Supervisor starts from it; none is a bare launch (MCR-406)
+pub fn supervisor(config_dir: &Path) -> Result<Launchable, String> {
+    let loaded = load(config_dir);
+    let found = loaded.profiles.iter().find(|e| e.profile.role == Role::Supervisor);
+    found.map(Launchable::of).ok_or_else(|| {
+        let why: Vec<_> = loaded.invalid.iter().map(|i| format!("{}: {}", i.file, i.error)).collect();
+        format!("No usable Supervisor role: {}", why.join("; "))
+    })
 }
 
 /// A folder of the pins, made when missing; never through a link
@@ -1130,7 +1066,9 @@ pub fn bare(adapter_id: &str) -> Option<Launchable> {
         version: 1,
         role: Role::Custom,
         adapter: adapter_id.into(),
+        label: String::new(),
         summary: format!("{adapter_id} as its bare line starts it"),
+        definition: String::new(),
         inference: Inference::default(),
         permissions: Permissions { mode: Some(mode), ..Permissions::default() },
         tools: Tools::default(),
@@ -1387,23 +1325,39 @@ pub fn role_guide(role: &str) -> String {
     format!("{ROLE_COMMON}\n{}", role_part(role))
 }
 
-/// The profiles the app offers in a folder's start menu (16647 L7): usable
-/// ones only (their adapter is on), never the root Supervisor's role.
-pub fn picker(config_dir: &Path, prefs: &crate::harness_preferences::HarnessPreferences) -> Vec<Value> {
-    load(config_dir)
+/// The role guide of a profile: the harness's guide for its kind, then the
+/// role as the operator defined it in the roles file (MCR-400), which never
+/// overrides the harness's rules above it
+pub fn guide_for(p: &AgentProfile) -> String {
+    let guide = role_guide(p.role.as_str());
+    if p.definition.trim().is_empty() {
+        return guide;
+    }
+    let name = if p.label.is_empty() { p.id.as_str() } else { p.label.as_str() };
+    format!("{guide}\n## {name}, as the operator defined it\nThe operator wrote this for your role. Where it and the rules above differ, the rules above hold.\n\n{}\n", p.definition.trim_end())
+}
+
+/// The profiles the app offers in a folder's start menu (16647 L7), never the
+/// root Supervisor's role. The page offers one only while its agent is
+/// installed (MCR-406)
+pub fn picker(config_dir: &Path) -> Vec<Value> {
+    let loaded = load(config_dir);
+    loaded
         .profiles
         .iter()
-        .filter(|e| e.profile.role != Role::Supervisor && prefs.require_enabled(&e.profile.adapter).is_ok())
+        .filter(|e| e.profile.role != Role::Supervisor)
         .map(|e| {
             let p = &e.profile;
             let unasked = crate::agents::adapter(&p.adapter).delivers_unasked(p);
-            json!({ "id": p.id, "version": p.version, "role": p.role, "adapter": p.adapter, "summary": p.summary, "model": p.inference.model, "effort": p.inference.effort, "mode": p.permissions.mode, "start": p.permissions.start, "deliversWithoutAsking": unasked, "label": p.menu.label, "offers": p.menu.offers, "folder": p.menu.folder.unwrap_or(true) })
+            // The owner's ticket flow: the profiles its row menu offers, and whether a folder's start menu lists it
+            let (offers, _) = offered(&loaded, p);
+            json!({ "id": p.id, "label": p.label, "version": p.version, "role": p.role, "adapter": p.adapter, "summary": p.summary, "model": p.inference.model, "effort": p.inference.effort, "mode": p.permissions.mode, "start": p.permissions.start, "deliversWithoutAsking": unasked, "offers": offers, "folder": !p.menu.offered_only })
         })
         .collect()
 }
 
 /// The profile a session takes at a restart with `refresh_profile`: as it is
-/// now (a built-in, an approved file, or a bare line), lowered again to the
+/// now (a role of the roles file, or a bare line), lowered again to the
 /// ceiling it was started under, which is kept pinned (16771 M2)
 pub fn refreshed(config_dir: &Path, r: &ProfileRef) -> Result<Launchable, String> {
     let now = match r.id.strip_prefix("custom@bare-") {
@@ -1453,7 +1407,7 @@ pub fn write_tree(root: &Path, files: &[(&str, String)]) -> Result<(), String> {
 pub fn details(l: &Launchable) -> Value {
     let p = &l.profile;
     json!({
-        "id": p.id, "version": p.version, "role": p.role, "adapter": p.adapter, "summary": p.summary, "lowered": l.lowered,
+        "id": p.id, "version": p.version, "role": p.role, "adapter": p.adapter, "label": p.label, "summary": p.summary, "lowered": l.lowered,
         "model": p.inference.model, "fallbackModel": p.inference.fallback_model, "effort": p.inference.effort,
         "mode": p.permissions.mode, "start": p.permissions.start, "push": p.permissions.push, "worktree": p.permissions.worktree,
         "toolsDeny": p.tools.deny, "toolsOnly": p.tools.only,
@@ -1466,19 +1420,20 @@ pub fn details(l: &Launchable) -> Value {
 
 
 /// The supervisor tool `profiles_list` (v2). `profiles` stays the launch
-/// profiles it always was; the rest is new: every adapter with its level, the
-/// agent profiles with whether their adapter is turned on, the files that
-/// were refused and why, and with `compare: [a, b]` the fields that differ.
+/// profiles it always was; the rest is new: every adapter with its level and
+/// whether it is installed, the agent profiles, the files that were refused
+/// and why, and with `compare: [a, b]` the fields that differ. Every agent
+/// is on (MCR-406).
 pub fn list_tool(config_dir: &Path, args: &Value) -> Result<Value, String> {
-    let prefs = crate::harness_preferences::HarnessPreferences::load(config_dir)?;
     let loaded = load(config_dir);
+    let installed = crate::agent_check::installed();
+    let found = |id: &str| installed.as_ref().filter(|_| crate::agent_check::AGENTS.contains(&id)).map(|ids| ids.contains(&id));
     let mut out = json!({
-        "profiles": prefs.profiles(),
-        "adapters": adapters().map(|a| adapter_facts(a, prefs.require_enabled(a.id()).is_ok())).collect::<Vec<_>>(),
-        "agentProfiles": loaded.profiles.iter().map(|e| summary(e, prefs.require_enabled(&e.profile.adapter))).collect::<Vec<_>>(),
+        "profiles": crate::agents::profiles(),
+        "adapters": adapters().map(|a| adapter_facts(a, if a.envelope().command.is_empty() { Some(true) } else { found(a.id()) })).collect::<Vec<_>>(),
+        "agentProfiles": loaded.profiles.iter().map(|e| summary(e, Ok(()))).collect::<Vec<_>>(),
         "invalid": loaded.invalid,
-        "notApproved": loaded.not_approved,
-        "notApprovedNote": "A profile file in the config folder is used only after the operator approved its content in the app; a new or changed file waits here. Any agent can write that folder, so an approval is of the exact bytes.",
+        "rolesNote": "Every profile is a role of roles.yaml in the config folder, which the operator edits in the app. A role that fails the check is listed under invalid with its reason and is not offered.",
         "ceiling": CEILING_NOTE,
         "note": USE_NOTE,
     });
@@ -1579,10 +1534,11 @@ mod tests {
     }
 
     #[test]
-    fn every_built_in_is_valid_and_every_role_has_one() {
+    fn every_seeded_role_is_valid_and_every_kind_has_one() {
         let loaded = load(Path::new("/nonexistent-config-dir"));
         assert!(loaded.invalid.is_empty(), "{:?}", loaded.invalid);
-        assert_eq!(loaded.profiles.len(), BUILT_INS.len());
+        // The nine built-ins, and the owner's ticket flow (this fork)
+        assert_eq!(loaded.profiles.len(), BUILT_INS.len() + crate::roles::TICKET_ROLES.len());
         for role in [Role::Supervisor, Role::Lead, Role::Sre, Role::Backlog, Role::Implementer, Role::Validator] {
             assert!(loaded.profiles.iter().any(|e| e.profile.role == role), "{role:?}");
         }
@@ -1592,7 +1548,7 @@ mod tests {
             let mode = e.profile.permissions.mode.as_deref();
             assert!(mode.is_some() && mode != Some("auto") && mode != Some("plan"), "{}: no built-in uses auto, nor plan until it is verified (M3)", e.profile.id);
             // Plan as the start is the Claude lead's alone (MCR-318): its mode stays the ceiling of its executors
-            assert_eq!(e.profile.plans_first(), e.profile.id == "lead@claude-opus", "{}", e.profile.id);
+            assert_eq!(e.profile.plans_first(), e.profile.id == "lead@lead", "{}", e.profile.id);
             // Only the leads deliver (MCR-136); every other built-in never pushes
             let push = if e.profile.role == Role::Lead { Push::Delivery } else { Push::None };
             assert_eq!(e.profile.permissions.push, push, "{}", e.profile.id);
@@ -1686,11 +1642,16 @@ mod tests {
     fn the_role_needs_its_level() {
         assert!(refused(&base("codex", "supervisor", "workspace-write")).contains("supervisor needs C3"));
         assert!(parse(&base("codex", "lead", "workspace-write"), Origin::Operator).is_ok());
-        assert!(refused(&base("pi", "lead", "x")).contains("lead needs C2"));
-        assert!(refused(&base("pi", "implementer", "x")).contains("needs C2"));
+        assert!(refused(&base("opencode", "lead", "x")).contains("lead needs C2"));
+        assert!(refused(&base("opencode", "implementer", "x")).contains("needs C2"));
         assert!(refused(&base("antigravity", "validator", "x")).contains("needs C2"));
         // An agent below C2 can only be custom, and a profile cannot set its mode
-        assert!(refused(&base("pi", "custom", "x")).contains("cannot set its mode"));
+        assert!(refused(&base("opencode", "custom", "x")).contains("cannot set its mode"));
+        // A terminal takes no role at all (MCR-406)
+        for role in ["custom", "implementer", "supervisor"] {
+            assert!(refused(&base("pi", role, "x")).contains("Pi is a terminal"), "{role}");
+            assert!(refused(&base("shell", role, "x")).contains("Terminal is a terminal"), "{role}");
+        }
         assert!(refused(&base("nonesuch", "custom", "x")).contains("no adapter"));
     }
 
@@ -1787,8 +1748,8 @@ mod tests {
         for id in ["lead@claude-opus", "lead@codex"] {
             let e = loaded.get(id).unwrap();
             let p = &e.profile;
-            // The Claude lead plans first since its version 3 (MCR-318); Codex has no plan mode to start in
-            let (version, start) = if id == "lead@claude-opus" { (3, Some("plan")) } else { (2, None) };
+            // The Claude lead plans first (MCR-318); Codex has no plan mode to start in. A role is version 1: its digest tells versions apart
+            let (version, start) = if id == "lead@claude-opus" { (1, Some("plan")) } else { (1, None) };
             assert_eq!((p.role, p.permissions.push, p.version, p.permissions.start.as_deref()), (Role::Lead, Push::Delivery, version, start), "{id}");
             assert_eq!(p.owner_words(), without, "{id}");
             // As profiles_list and whoami show it
@@ -1801,9 +1762,9 @@ mod tests {
         assert_eq!(claude.tools.deny, FORCE_PUSH_DENIES.map(String::from).to_vec());
         assert!(NO_DELIVERY_DENIES.iter().all(|r| !claude.tools.deny.contains(&r.to_string())), "the lead may push and merge");
         assert!(loaded.get("lead@codex").unwrap().profile.tools.deny.is_empty(), "Codex takes no tool lists");
-        // The other seven and the six ticket profiles: no push, every core owner word, the push and merge denies where they were
+        // The other seven and the six ticket roles: no push, every core owner word, the push and merge denies where they were
         let others: Vec<&Entry> = loaded.profiles.iter().filter(|e| e.profile.role != Role::Lead).collect();
-        assert_eq!(others.len(), 13);
+        assert_eq!(others.len(), 7 + crate::roles::TICKET_ROLES.len());
         for e in others {
             let p = &e.profile;
             assert_eq!((p.permissions.push, p.version), (Push::None, 1), "{}", p.id);
@@ -1858,8 +1819,8 @@ mod tests {
             words[start..].iter().take_while(|word| !word.starts_with("--"))
         };
         for mid_empty in [false, true] {
-            let allowed = |cmd| rules("--allowedTools").any(|rule| bash_rule_matches(rule, cmd, mid_empty));
-            let denied = |cmd| rules("--disallowedTools").any(|rule| bash_rule_matches(rule, cmd, mid_empty));
+            let allowed = |cmd| rules("--allowedTools").filter(|rule| rule.starts_with("Bash(")).any(|rule| bash_rule_matches(rule, cmd, mid_empty));
+            let denied = |cmd| rules("--disallowedTools").filter(|rule| rule.starts_with("Bash(")).any(|rule| bash_rule_matches(rule, cmd, mid_empty));
             for cmd in ["git push origin feature-branch", "gh pr merge --merge -- 6"] {
                 assert!(allowed(cmd) && !denied(cmd), "{cmd}");
             }
@@ -2003,10 +1964,10 @@ mod tests {
                 words[start..].iter().take_while(|word| !word.starts_with("--"))
             };
             // What the launcher controls: the cmd.exe line carries no `"` rule, the other eleven (ten names, `refs/tags/`)
-            assert_eq!(rules("--disallowedTools").filter(|rule| rule.contains('"')).count(), if cmd_exe { 0 } else { 11 }, "cmd.exe {cmd_exe}");
+            assert_eq!(rules("--disallowedTools").filter(|rule| rule.starts_with("Bash(")).filter(|rule| rule.contains('"')).count(), if cmd_exe { 0 } else { 11 }, "cmd.exe {cmd_exe}");
             for mid_empty in [false, true] {
-                let allowed = |cmd: &str| rules("--allowedTools").any(|rule| bash_rule_matches(rule, cmd, mid_empty));
-                let denied = |cmd: &str| rules("--disallowedTools").any(|rule| bash_rule_matches(rule, cmd, mid_empty));
+                let allowed = |cmd: &str| rules("--allowedTools").filter(|rule| rule.starts_with("Bash(")).any(|rule| bash_rule_matches(rule, cmd, mid_empty));
+                let denied = |cmd: &str| rules("--disallowedTools").filter(|rule| rule.starts_with("Bash(")).any(|rule| bash_rule_matches(rule, cmd, mid_empty));
                 let at = format!("(cmd.exe {cmd_exe}, mid_empty {mid_empty})");
                 if !cmd_exe {
                     assert!(allowed("git push origin \"refs/tags/v0.2.4\"") && denied("git push origin \"refs/tags/v0.2.4\""), "{at}");
@@ -2170,7 +2131,7 @@ mod tests {
         let again = refreshed(&dir, &r).unwrap();
         assert!(!again.profile.delivers() && again.lowered && again.reference().undelivered);
         assert!(NO_DELIVERY_DENIES.iter().all(|d| again.profile.tools.deny.contains(&d.to_string())));
-        assert_eq!(again.profile.version, 3);
+        assert_eq!(again.profile.id, "lead@lead");
         // Without the mark it is refused as before: that lowering could have been anything
         assert!(refreshed(&dir, &ProfileRef { undelivered: false, ..r.clone() }).unwrap_err().contains("not recorded"));
         // A record of an older build has no mark
@@ -2243,92 +2204,63 @@ mod tests {
     fn temp_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("amcr-profiles-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("profiles")).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
+    /// Adds or replaces roles in the config folder's roles file, saved as the app saves it
+    fn set_roles(dir: &Path, roles: &[(&str, &str)]) {
+        let mut file = crate::roles::read(dir).roles.unwrap();
+        for (name, yaml) in roles {
+            file.roles.insert(name.to_string(), serde_yaml::from_str(yaml).unwrap());
+        }
+        std::fs::write(dir.join(crate::roles::FILE), crate::roles::render(&file).unwrap()).unwrap();
+    }
+
     #[test]
-    fn operator_files_load_and_a_bad_one_costs_only_itself() {
+    fn roles_load_from_the_file_and_a_bad_one_costs_only_itself() {
         let dir = temp_dir("load");
-        let p = dir.join("profiles");
-        std::fs::write(p.join("mine.toml"), base("claude", "implementer", "acceptEdits")).unwrap();
-        std::fs::write(p.join("bad.toml"), base("claude", "implementer", "bypassPermissions").replace("@x", "@y")).unwrap();
-        std::fs::write(p.join("zcopy.toml"), base("claude", "implementer", "acceptEdits")).unwrap();
-        std::fs::write(p.join("shadow.toml"), base("claude", "backlog", "manual").replace("backlog@x", "backlog@claude-opus")).unwrap();
-        std::fs::write(p.join("notes.txt"), "not a profile").unwrap();
-        std::fs::write(p.join(".hidden.toml"), "garbage").unwrap();
-        std::fs::write(p.join("new.toml"), base("codex", "lead", "workspace-write")).unwrap();
-        // Only approved content is used (16697 A), and only under the file it
-        // was approved for: zcopy has mine's bytes and is not approved
-        approve(&dir, "mine.toml", 1).unwrap();
+        set_roles(&dir, &[
+            ("mine", "rules: implementer\nagent: claude\npermissions:\n  mode: acceptEdits\n"),
+            ("bad", "rules: implementer\nagent: claude\npermissions:\n  mode: bypassPermissions\n"),
+            ("odd", "rules: implementer\nagent: shell\n"),
+        ]);
         let loaded = load(&dir);
-        let mine = loaded.get("implementer@x").expect("loaded");
-        assert_eq!((mine.origin, mine.file.as_deref()), (Origin::Operator, Some("mine.toml")));
+        let mine = loaded.get("implementer@mine").expect("loaded");
+        assert_eq!(mine.origin, Origin::Operator);
+        assert_eq!(parse(&mine.text, Origin::Operator).unwrap(), mine.profile, "the pinned text is the profile");
         let errors: BTreeMap<&str, &str> = loaded.invalid.iter().map(|i| (i.file.as_str(), i.error.as_str())).collect();
-        assert!(errors["bad.toml"].contains("permissions.mode"));
-        assert!(errors["shadow.toml"].contains("built-in"));
+        assert!(errors["roles.yaml: bad"].starts_with("permissions.mode"), "{errors:?}");
+        assert_eq!(errors["roles.yaml: odd"], "agent: Terminal is a terminal, and a terminal takes no role", "{errors:?}");
         assert_eq!(errors.len(), 2, "{errors:?}");
-        assert_eq!(loaded.profiles.len(), BUILT_INS.len() + 1);
-        let waiting = |l: &Loaded| l.not_approved.iter().map(|n| n.file.clone()).collect::<Vec<_>>();
-        assert_eq!(waiting(&loaded), ["new.toml", "zcopy.toml"]);
-        // A changed file is not approved any more, until it is approved again
-        let v1 = std::fs::read(p.join("mine.toml")).unwrap();
-        std::fs::write(p.join("mine.toml"), base("claude", "implementer", "acceptEdits").replace("version = 1", "version = 2")).unwrap();
+        assert_eq!(loaded.profiles.len(), 10 + crate::roles::TICKET_ROLES.len());
+        // An old id names the role it was seeded as, while the file has it
+        assert_eq!(choose(&dir, "backlog@claude-opus").unwrap().profile.id, "backlog@backlog");
+        assert!(choose(&dir, "implementer@bad").unwrap_err().contains("permissions.mode"));
+        // A file that cannot be read leaves the compiled Supervisor alone, and says why
+        std::fs::write(dir.join(crate::roles::FILE), "roles: [\n").unwrap();
         let loaded = load(&dir);
-        assert!(loaded.get("implementer@x").is_none());
-        assert!(waiting(&loaded).contains(&"mine.toml".to_string()));
-        approve(&dir, "mine.toml", 2).unwrap();
-        assert_eq!(load(&dir).get("implementer@x").unwrap().profile.version, 2);
-        // M1 (review 16715): the newest approval of a file and of an id is the
-        // only one, so v1's bytes brought back are not approved any more
-        std::fs::write(p.join("mine.toml"), &v1).unwrap();
+        assert_eq!(loaded.profiles.iter().map(|e| e.profile.id.as_str()).collect::<Vec<_>>(), ["supervisor@claude-opus"]);
+        assert!(loaded.invalid.iter().any(|i| i.file == "roles.yaml" && i.error.contains("only the Supervisor")));
+        // ... and so does a file whose Supervisor is refused
+        std::fs::write(dir.join(crate::roles::FILE), "roles:\n  supervisor:\n    agent: codex\n    permissions:\n      mode: workspace-write\n").unwrap();
         let loaded = load(&dir);
-        assert!(loaded.get("implementer@x").is_none(), "an earlier approved version counts again");
-        assert!(waiting(&loaded).contains(&"mine.toml".to_string()));
-        // ... also when the old bytes come back under another file name
-        std::fs::write(p.join("mine.toml"), base("claude", "implementer", "acceptEdits").replace("version = 1", "version = 2")).unwrap();
-        std::fs::write(p.join("old.toml"), &v1).unwrap();
-        let loaded = load(&dir);
-        assert_eq!(loaded.get("implementer@x").unwrap().profile.version, 2);
-        assert!(waiting(&loaded).contains(&"old.toml".to_string()));
-        // Approving the same id in another file takes the approval from the first
-        approve(&dir, "old.toml", 3).unwrap();
-        let loaded = load(&dir);
-        assert_eq!(loaded.get("implementer@x").unwrap().file.as_deref(), Some("old.toml"));
-        assert!(waiting(&loaded).contains(&"mine.toml".to_string()));
-        let kept = approvals(&dir).unwrap();
-        assert_eq!(kept.len(), 1, "one approval per id: {kept:?}");
-        std::fs::remove_file(p.join("old.toml")).unwrap();
-        // Nothing but a valid profile file in the folder is approved
-        assert!(approve(&dir, "bad.toml", 3).unwrap_err().contains("permissions.mode"));
-        assert!(approve(&dir, "../x.toml", 3).is_err());
-        assert!(approve(&dir, "notes.txt", 3).is_err());
-        // An approvals file that cannot be read approves nothing, and says so
-        std::fs::write(dir.join(APPROVALS), "{not json").unwrap();
-        let loaded = load(&dir);
-        assert_eq!(loaded.profiles.len(), BUILT_INS.len());
-        assert!(loaded.invalid.iter().any(|i| i.file == APPROVALS));
+        assert_eq!(loaded.profiles.iter().map(|e| e.profile.id.as_str()).collect::<Vec<_>>(), ["supervisor@claude-opus"]);
+        assert!(loaded.invalid.iter().any(|i| i.file == "roles.yaml: supervisor"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
-    fn profiles_are_never_read_through_a_link() {
+    fn roles_are_never_read_through_a_link() {
         let dir = temp_dir("links");
         let outside = dir.join("repo");
         std::fs::create_dir_all(&outside).unwrap();
-        std::fs::write(outside.join("x.toml"), base("claude", "implementer", "acceptEdits")).unwrap();
-        std::os::unix::fs::symlink(outside.join("x.toml"), dir.join("profiles/x.toml")).unwrap();
+        std::fs::write(outside.join("roles.yaml"), crate::roles::SEED).unwrap();
+        std::os::unix::fs::symlink(outside.join("roles.yaml"), dir.join(crate::roles::FILE)).unwrap();
         let loaded = load(&dir);
-        assert!(loaded.get("implementer@x").is_none());
-        assert!(loaded.invalid.iter().any(|i| i.file == "x.toml" && i.error.contains("link")));
-        assert!(approve(&dir, "x.toml", 1).unwrap_err().contains("link"));
-        // The folder itself as a link into a repository
-        std::fs::remove_dir_all(dir.join("profiles")).unwrap();
-        std::os::unix::fs::symlink(&outside, dir.join("profiles")).unwrap();
-        let loaded = load(&dir);
-        assert!(loaded.get("implementer@x").is_none());
-        assert!(loaded.invalid.iter().any(|i| i.file == "profiles"));
+        assert_eq!(loaded.profiles.len(), 1, "the compiled Supervisor only");
+        assert!(loaded.invalid.iter().any(|i| i.file == "roles.yaml" && i.error.contains("link")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2390,9 +2322,9 @@ mod tests {
     #[test]
     fn custom_profiles_fit_agents_below_c2() {
         // L1 (review 16715): an adapter without modes takes a profile without permissions
-        let pi = "id = \"custom@pi\"\nversion = 1\nrole = \"custom\"\nadapter = \"pi\"\nsummary = \"Pi as a terminal agent\"\n";
+        let pi = "id = \"custom@oc\"\nversion = 1\nrole = \"custom\"\nadapter = \"opencode\"\nsummary = \"OpenCode with no modes\"\n";
         assert!(parse(pi, Origin::Operator).is_ok());
-        let agy = pi.replace("custom@pi", "custom@agy").replace("adapter = \"pi\"", "adapter = \"antigravity\"");
+        let agy = pi.replace("custom@oc", "custom@agy").replace("adapter = \"opencode\"", "adapter = \"antigravity\"");
         assert!(parse(&agy, Origin::Operator).is_ok());
         // ... and nothing it cannot pass
         assert!(refused(&format!("{pi}[permissions]\nmode = \"manual\"\n")).contains("cannot set its mode"));
@@ -2580,10 +2512,8 @@ mod tests {
         let dir = temp("mcr-refresh-");
         let backlog = choose(&dir, "backlog@claude-opus").unwrap();
         pin(&dir, &backlog).unwrap();
-        std::fs::create_dir_all(dir.join("profiles")).unwrap();
-        let file = |mode: &str, version: u32| format!("id = \"custom@mine\"\nversion = {version}\nrole = \"custom\"\nadapter = \"claude\"\n[permissions]\nmode = \"{mode}\"\n[tools]\ndeny = [\"Edit\", \"Write\"]\n[limits]\nmax_executors = 1\n");
-        std::fs::write(dir.join("profiles/mine.toml"), file("manual", 1)).unwrap();
-        approve(&dir, "mine.toml", 1).unwrap();
+        let role = |mode: &str| format!("agent: claude\npermissions:\n  mode: {mode}\n  deny: [Edit, Write]\nlimits:\n  max_executors: 1\n");
+        set_roles(&dir, &[("mine", &role("manual"))]);
         // It fits the backlog creator: started as it is, with the ceiling recorded
         let (mut started, notes) = lower_of(&choose(&dir, "custom@mine").unwrap(), &backlog.profile).unwrap();
         assert!(notes.is_empty() && !started.lowered);
@@ -2591,10 +2521,10 @@ mod tests {
         pin(&dir, &started).unwrap();
         let r = started.reference();
         // The operator widens it later
-        std::fs::write(dir.join("profiles/mine.toml"), file("acceptEdits", 2)).unwrap();
-        approve(&dir, "mine.toml", 2).unwrap();
+        set_roles(&dir, &[("mine", &role("acceptEdits"))]);
         let again = refreshed(&dir, &r).unwrap();
-        assert_eq!((again.profile.version, again.profile.permissions.mode.as_deref()), (2, Some("manual")));
+        assert_eq!(again.profile.permissions.mode.as_deref(), Some("manual"));
+        assert_ne!(again.digest, started.digest, "the role as it is now, lowered again");
         assert!(again.lowered && again.reference().ceiling.is_some());
         // Without a ceiling it takes the profile as it is now; a lowered one without one refuses
         assert_eq!(refreshed(&dir, &ProfileRef { ceiling: None, ..r.clone() }).unwrap().profile.permissions.mode.as_deref(), Some("acceptEdits"));
@@ -2606,18 +2536,32 @@ mod tests {
     }
 
     #[test]
-    fn the_picker_offers_usable_profiles_and_never_the_supervisor() {
+    fn the_picker_offers_every_role_but_the_supervisor() {
         let dir = Path::new("/nonexistent-config-dir");
-        let ids = |enabled: &[&str]| -> Vec<String> {
-            let prefs = crate::harness_preferences::HarnessPreferences { enabled_profiles: enabled.iter().map(|s| s.to_string()).collect(), supervisor_profile: None };
-            picker(dir, &prefs).iter().map(|p| p["id"].as_str().unwrap().to_string()).collect()
-        };
-        let both = ids(&["claude", "codex"]);
-        assert!(both.contains(&"implementer@claude-opus".to_string()) && both.contains(&"validator@codex".to_string()));
-        assert!(!both.iter().any(|id| id.starts_with("supervisor@")));
-        let claude = ids(&["claude"]);
-        assert!(!claude.is_empty() && claude.iter().all(|id| !id.ends_with("codex")));
-        assert!(ids(&[]).is_empty());
+        // Every agent is on (MCR-406): the page leaves out a role whose agent is not installed
+        let ids: Vec<String> = picker(dir).iter().map(|p| p["id"].as_str().unwrap().to_string()).collect();
+        assert!(ids.contains(&"implementer@implementer".to_string()) && ids.contains(&"validator@validator".to_string()));
+        assert!(ids.contains(&"implementer@implementer-codex".to_string()));
+        assert!(!ids.iter().any(|id| id.starts_with("supervisor@")));
+    }
+
+    /// The Supervisor is its role's, checked for C3 and supervision; a file
+    /// whose supervisor role is refused leaves the compiled one (MCR-406)
+    #[test]
+    fn the_supervisor_comes_from_its_role() {
+        let dir = std::env::temp_dir().join(format!("mcr-sup-role-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = supervisor(&dir).unwrap();
+        assert_eq!((s.profile.id.as_str(), s.profile.adapter.as_str(), s.profile.role), ("supervisor@supervisor", "claude", Role::Supervisor));
+        assert_eq!((s.profile.inference.model.as_deref(), s.profile.inference.effort.as_deref()), (Some("opus"), Some("high")));
+        // A supervisor role on Codex is refused (C3 and supervision): the compiled Claude one stands in
+        let seed = crate::roles::SEED.replacen("agent: claude", "agent: codex", 1);
+        crate::roles::save(&dir, &seed).unwrap_or_else(|e| panic!("{e}"));
+        let s = supervisor(&dir).unwrap();
+        assert_eq!((s.profile.adapter.as_str(), s.profile.role), ("claude", Role::Supervisor));
+        assert!(load(&dir).invalid.iter().any(|i| i.file.ends_with("supervisor") && i.error.contains("C3")), "{:?}", load(&dir).invalid);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// MCR-251 17755: the start menu says which profile pushes and merges
@@ -2627,13 +2571,16 @@ mod tests {
     #[test]
     fn the_picker_says_which_profile_delivers_without_asking() {
         let dir = Path::new("/nonexistent-config-dir");
-        let prefs = crate::harness_preferences::HarnessPreferences { enabled_profiles: vec!["claude".into(), "codex".into()], supervisor_profile: None };
-        let offered = picker(dir, &prefs);
+        let offered = picker(dir);
         let flag = |id: &str| offered.iter().find(|p| p["id"] == id).unwrap_or_else(|| panic!("{id} offered"))["deliversWithoutAsking"].clone();
-        assert_eq!(flag("lead@claude-opus"), true);
-        assert_eq!(flag("lead@codex"), false, "Codex keeps its on-request approvals");
-        assert_eq!(flag("implementer@claude-opus"), false);
+        assert_eq!(flag("lead@lead"), true);
+        assert_eq!(flag("lead@lead-codex"), false, "Codex keeps its on-request approvals");
+        assert_eq!(flag("implementer@implementer"), false);
         assert!(offered.iter().all(|p| p["deliversWithoutAsking"].is_boolean()));
+        // The menu names a role by its label (MCR-400)
+        let label = |id: &str| offered.iter().find(|p| p["id"] == id).unwrap()["label"].clone();
+        assert_eq!(label("lead@lead"), "Lead");
+        assert_eq!(label("lead@lead-codex"), "Lead Codex");
 
         // For every built-in: the flag is exactly what its launch pre-approves
         let unasked = |p: &AgentProfile| {
@@ -2677,14 +2624,10 @@ mod tests {
         // The Claude implementer's contract, owner words and summary, on another adapter
         let claude = &loaded.get("implementer@claude-opus").unwrap().profile;
         assert_eq!((&p.contract.done, &p.context.skills, p.owner_words(), &p.summary), (&claude.contract.done, &claude.context.skills, claude.owner_words(), &claude.summary));
-        // Usable where Codex is on, as profiles_list says it
-        let prefs = |enabled: &[&str]| crate::harness_preferences::HarnessPreferences { enabled_profiles: enabled.iter().map(|s| s.to_string()).collect(), supervisor_profile: None };
-        let listed = summary(e, prefs(&["claude", "codex"]).require_enabled(&p.adapter));
+        // Usable, as profiles_list says it: every agent is on (MCR-406)
+        let listed = summary(e, Ok(()));
         assert_eq!((listed["origin"].as_str(), listed["usable"].as_bool()), (Some("builtin"), Some(true)));
-        assert_eq!(summary(e, prefs(&["claude"]).require_enabled(&p.adapter))["usable"], false);
-        let offered = |enabled: &[&str]| picker(dir, &prefs(enabled)).iter().any(|x| x["id"] == "implementer@codex");
-        assert!(offered(&["codex"]) && offered(&["claude", "codex"]));
-        assert!(!offered(&["claude"]) && !offered(&[]));
+        assert!(picker(dir).iter().any(|x| x["id"] == "implementer@implementer-codex"));
         // Below a lead@claude-opus: no error, still workspace-write, and the
         // lead's push denies are named as not passed rather than dropped silently
         let (low, notes) = lower_of(&choose(dir, "implementer@codex").unwrap(), &choose(dir, "lead@claude-opus").unwrap().profile).unwrap();
@@ -2725,95 +2668,95 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn menu_table_parses_and_round_trips() {
-        let text = format!("{}[menu]\nlabel = \"Planner\"\noffers = [\"validator@codex\"]\nfolder = false\n", base("claude", "custom", "acceptEdits"));
-        let p = parse(&text, Origin::Operator).unwrap();
-        assert_eq!((p.menu.label.as_deref(), p.menu.offers.clone(), p.menu.folder), (Some("Planner"), vec!["validator@codex".to_string()], Some(false)));
-        let again = parse(&toml::to_string(&p).unwrap(), Origin::Operator).unwrap();
-        assert_eq!(again, p);
-        // A profile without the table writes none
-        let plain = parse(&base("claude", "custom", "acceptEdits"), Origin::Operator).unwrap();
-        assert!(!toml::to_string(&plain).unwrap().contains("[menu]"));
-    }
+    // The owner's ticket flow (this fork): the seeded ticket roles, their menus, and the versions pinned before roles
 
     #[test]
-    fn menu_refuses_unknown_fields_and_long_labels() {
-        let with = |menu: &str| format!("{}[menu]\n{menu}\n", base("claude", "custom", "acceptEdits"));
-        assert!(refused(&with("colour = \"red\"")).contains("colour"));
-        assert!(refused(&with(&format!("label = \"{}\"", "x".repeat(33)))).contains("menu.label"));
-        assert!(refused(&with("label = \"a\\u0007b\"")).contains("menu.label"));
-        assert!(refused(&with("label = \"\"")).contains("menu.label"));
-        assert!(refused(&with("offers = [\"a@1\", \"a@2\", \"a@3\", \"a@4\", \"a@5\", \"a@6\", \"a@7\"]")).contains("menu.offers"));
-        assert!(refused(&with("offers = [\"bad id\"]")).contains("menu.offers"));
-    }
-
-    #[test]
-    fn an_offer_of_an_unknown_own_or_supervisor_profile_is_dropped_with_a_reason() {
-        let dir = temp_dir("offers");
-        let text = format!("{}[menu]\noffers = [\"nope@x\", \"custom@x\", \"supervisor@claude-opus\", \"validator@codex\"]\n", base("claude", "custom", "acceptEdits"));
-        std::fs::write(dir.join("profiles").join("mine.toml"), text).unwrap();
-        approve(&dir, "mine.toml", 1).unwrap();
-        let loaded = load(&dir);
-        assert_eq!(loaded.get("custom@x").expect("loaded").profile.menu.offers, vec!["validator@codex".to_string()]);
-        let reasons: Vec<&str> = loaded.invalid.iter().filter(|i| i.file == "mine.toml").map(|i| i.error.as_str()).collect();
-        assert_eq!(reasons.len(), 3, "{reasons:?}");
-        for id in ["nope@x", "custom@x", "supervisor@claude-opus"] {
-            assert!(reasons.iter().any(|r| r.starts_with("menu.offers") && r.contains(id)), "{id}: {reasons:?}");
-        }
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn picker_carries_label_offers_and_folder() {
-        let dir = temp_dir("picker-menu");
-        let text = format!("{}[menu]\nlabel = \"Planner\"\noffers = [\"validator@codex\"]\nfolder = false\n", base("claude", "custom", "acceptEdits"));
-        std::fs::write(dir.join("profiles").join("mine.toml"), text).unwrap();
-        approve(&dir, "mine.toml", 1).unwrap();
-        let prefs = crate::harness_preferences::HarnessPreferences { enabled_profiles: vec!["claude".into(), "codex".into()], supervisor_profile: None };
-        let list = picker(&dir, &prefs);
-        let mine = list.iter().find(|p| p["id"] == "custom@x").expect("listed");
-        assert_eq!((&mine["label"], &mine["offers"], &mine["folder"]), (&json!("Planner"), &json!(["validator@codex"]), &json!(false)));
-        let other = list.iter().find(|p| p["id"] == "validator@codex").expect("listed");
-        assert_eq!((&other["label"], &other["offers"], &other["folder"]), (&Value::Null, &json!([]), &json!(true)));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn ticket_profiles_load_with_their_offers() {
+    fn ticket_roles_load_with_their_offers() {
         let loaded = load(Path::new("/nonexistent-config-dir"));
         assert!(loaded.invalid.is_empty(), "{:?}", loaded.invalid);
         let get = |id: &str| loaded.get(id).unwrap_or_else(|| panic!("{id}")).profile.clone();
         let reviewers = vec!["custom@ticket-reviewer-claude".to_string(), "custom@ticket-reviewer-codex".to_string()];
-        let lead = get("custom@ticket-lead");
-        assert_eq!(lead.menu.offers, ["custom@ticket-planner", "custom@ticket-implementer", "custom@ticket-tester"]);
-        assert_eq!((lead.menu.label.as_deref(), lead.menu.folder), (Some("Lead (task chat)"), None));
-        for (id, label, model, effort, offers) in [
-            ("custom@ticket-lead", "Lead (task chat)", Some("opus"), "high", 3),
-            ("custom@ticket-planner", "Planner", Some("opus"), "xhigh", 2),
-            ("custom@ticket-implementer", "Implementer", Some("opus"), "high", 2),
-            ("custom@ticket-tester", "Tester", Some("opus"), "high", 0),
-            ("custom@ticket-reviewer-claude", "Reviewer (Claude)", Some("opus"), "xhigh", 0),
-            ("custom@ticket-reviewer-codex", "Reviewer (Codex)", None, "xhigh", 0),
+        for (id, label, model, effort, offers, only) in [
+            ("custom@ticket-lead", "Lead (task chat)", Some("opus"), "high", vec!["custom@ticket-planner", "custom@ticket-implementer", "custom@ticket-tester"], false),
+            ("custom@ticket-planner", "Planner", Some("opus"), "xhigh", vec!["custom@ticket-reviewer-claude", "custom@ticket-reviewer-codex"], true),
+            ("custom@ticket-implementer", "Implementer", Some("opus"), "high", vec!["custom@ticket-reviewer-claude", "custom@ticket-reviewer-codex"], true),
+            ("custom@ticket-tester", "Tester", Some("opus"), "high", vec![], true),
+            ("custom@ticket-reviewer-claude", "Reviewer (Claude)", Some("opus"), "xhigh", vec![], true),
+            ("custom@ticket-reviewer-codex", "Reviewer (Codex)", None, "xhigh", vec![], true),
         ] {
             let p = get(id);
-            assert_eq!((p.role, p.menu.label.as_deref(), p.inference.model.as_deref(), p.inference.effort.as_deref(), p.menu.offers.len()), (Role::Custom, Some(label), model, Some(effort), offers), "{id}");
+            assert_eq!((p.role, p.label.as_str(), p.inference.model.as_deref(), p.inference.effort.as_deref()), (Role::Custom, label, model, Some(effort)), "{id}");
+            assert_eq!(offered(&loaded, &p), (offers.iter().map(|s| s.to_string()).collect::<Vec<_>>(), vec![]), "{id}");
+            assert_eq!(p.menu.offered_only, only, "{id}");
             assert_eq!(p.permissions.push, Push::None, "{id}");
             // Agents choosing a profile for a track read the summary: these have no role rules
             assert!(p.summary.contains("owner's ticket flow, not for tracks"), "{id}: {}", p.summary);
             assert!(p.tools.deny.is_empty() && p.tools.only.is_none() && p.permissions.worktree.is_none(), "{id}: settings only");
             assert_eq!(p.permissions.mode.as_deref(), Some(if p.adapter == "codex" { "workspace-write" } else { "acceptEdits" }), "{id}");
-            if offers == 2 {
-                assert_eq!(p.menu.offers, reviewers, "{id}");
-            }
-            if id != "custom@ticket-lead" {
-                assert_eq!(p.menu.folder, Some(false), "{id}: offered only from another chat's menu");
-            }
         }
-        // A lowered copy keeps its menu (the TOML round trip of lower_of)
+        assert_eq!(offered(&loaded, &get("custom@ticket-planner")).0, reviewers);
+        // A lowered copy keeps its menu
         let planner = loaded.get("custom@ticket-planner").unwrap();
         let cap = loaded.get("custom@ticket-lead").unwrap();
-        let (lowered, _) = lower_of(&Launchable { profile: planner.profile.clone(), digest: planner.digest.clone(), text: planner.text.clone(), lowered: false, ceiling: None, undelivered: false }, &cap.profile).unwrap();
+        let (lowered, _) = lower_of(&Launchable::of(planner), &cap.profile).unwrap();
         assert_eq!(lowered.profile.menu, planner.profile.menu);
+        assert_eq!(parse(&lowered.text, Origin::Operator).unwrap().menu, planner.profile.menu);
+    }
+
+    #[test]
+    fn the_picker_carries_offers_and_whether_a_folder_lists_the_role() {
+        let offered = picker(Path::new("/nonexistent-config-dir"));
+        let get = |id: &str| offered.iter().find(|p| p["id"] == id).unwrap_or_else(|| panic!("{id} offered")).clone();
+        let lead = get("custom@ticket-lead");
+        assert_eq!((&lead["label"], &lead["offers"], &lead["folder"]), (&json!("Lead (task chat)"), &json!(["custom@ticket-planner", "custom@ticket-implementer", "custom@ticket-tester"]), &json!(true)));
+        let planner = get("custom@ticket-planner");
+        assert_eq!((&planner["offers"], &planner["folder"]), (&json!(["custom@ticket-reviewer-claude", "custom@ticket-reviewer-codex"]), &json!(false)));
+        let other = get("implementer@implementer");
+        assert_eq!((&other["offers"], &other["folder"]), (&json!([]), &json!(true)));
+    }
+
+    #[test]
+    fn an_offer_of_an_unknown_own_or_supervisor_role_is_dropped_with_a_reason() {
+        let dir = temp_dir("offers");
+        set_roles(&dir, &[("mine", "agent: claude\npermissions:\n  mode: acceptEdits\nlimits:\n  max_executors: 2\nmenu:\n  offers: [nope, mine, supervisor, validator, validator]\n")]);
+        let loaded = load(&dir);
+        let mine = loaded.get("custom@mine").expect("loaded");
+        assert_eq!(offered(&loaded, &mine.profile).0, vec!["validator@validator".to_string()], "a repeat is offered once");
+        let reasons: Vec<&str> = loaded.invalid.iter().filter(|i| i.file == "roles.yaml: mine").map(|i| i.error.as_str()).collect();
+        assert_eq!(reasons.len(), 3, "{reasons:?}");
+        for (name, why) in [("nope", "not a role that loaded"), ("mine", "this role itself"), ("supervisor", "the Supervisor")] {
+            assert!(reasons.iter().any(|r| r.starts_with(&format!("menu.offers: {name} ")) && r.contains(why)), "{name}: {reasons:?}");
+        }
+        // The role itself is not refused: a bad offer costs only that offer
+        assert!(picker(&dir).iter().any(|p| p["id"] == "custom@mine"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn menu_offers_are_role_names_or_ids_and_at_most_six() {
+        let with = |menu: &str| format!("{}[menu]\n{menu}\n", base("claude", "custom", "acceptEdits"));
+        assert!(parse(&with("offers = [\"ticket-planner\", \"custom@ticket-tester\"]"), Origin::Operator).is_ok());
+        assert!(refused(&with("offers = [\"a\", \"b\", \"c\", \"d\", \"e\", \"f\", \"g\"]")).contains("menu.offers"));
+        assert!(refused(&with("offers = [\"Bad Name\"]")).contains("menu.offers"));
+        assert!(refused(&with("colour = \"red\"")).contains("colour"));
+        // Without the table nothing is written
+        let plain = parse(&base("claude", "custom", "acceptEdits"), Origin::Operator).unwrap();
+        assert!(!toml::to_string(&plain).unwrap().contains("[menu]"));
+    }
+
+    /// A session started under a ticket profile of the build before roles is
+    /// pinned to that text (`[menu]` with a label, profile ids and `folder`):
+    /// it still parses, so the session restarts as it was started
+    #[test]
+    fn a_ticket_version_pinned_before_roles_still_parses() {
+        let pinned = "id = \"custom@ticket-planner\"\nversion = 1\nrole = \"custom\"\nadapter = \"claude\"\nsummary = \"Plans a ticket\"\n\n[inference]\nmodel = \"opus\"\neffort = \"xhigh\"\n\n[permissions]\nmode = \"acceptEdits\"\n\n[limits]\nmax_executors = 4\n\n[menu]\nlabel = \"Planner\"\noffers = [\"custom@ticket-reviewer-claude\", \"custom@ticket-reviewer-codex\"]\nfolder = false\n";
+        let p = parse(pinned, Origin::Operator).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(p.menu.offers, ["custom@ticket-reviewer-claude", "custom@ticket-reviewer-codex"]);
+        // What was only read is never written again
+        let again = toml::to_string(&p).unwrap();
+        assert!(!again.contains("label = \"Planner\"") && !again.contains("folder"), "{again}");
+        // Ids resolve as names do
+        let loaded = load(Path::new("/nonexistent-config-dir"));
+        assert_eq!(offered(&loaded, &p).0, ["custom@ticket-reviewer-claude", "custom@ticket-reviewer-codex"]);
     }
 }

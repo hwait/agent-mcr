@@ -1,0 +1,483 @@
+//! The agent contract (MCR-404, slice E1 MCR-405): what the harness may rely
+//! on from an agent program, declared once per adapter as data. The behaviour
+//! an adapter needs code for (its command line, reading its screen, its
+//! transcripts) stays in `Adapter`; every fact the harness decides by is here,
+//! and `Facts` derives the answers the harness asks from it, so no adapter can
+//! answer one of them differently from what its envelope says.
+//!
+//! `conform` lists where an agent falls short of the contract. The test holds
+//! the list of today's gaps exactly: a slice that closes one, or an adapter
+//! that opens one, changes that list in the same PR.
+
+use super::{Adapter, Expresses, Interrupt, Profile, Records};
+use serde::Serialize;
+
+/// What a session of the program is to the harness. A terminal takes no
+/// tasks, roles or supervisor seat, and owes the contract nothing (MCR-406).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Kind {
+    /// An agent: a program with an input box that takes prompts
+    Agent,
+    /// A terminal: a shell, or a program the harness only hosts (Pi)
+    Terminal,
+}
+
+/// Whose screen the session shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Screen {
+    /// A shell line: the program that reads its input is whatever the person
+    /// runs in it, so a program's status query may be answered (MCR-115)
+    Shell,
+    /// The program's own screen and input box: nothing is typed into it as
+    /// an answer to what it drew (MCR-85)
+    Own,
+}
+
+/// How the program is found, installed and asked for its version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Install {
+    /// Its maker's install guide, linked in Settings → Agents while it is
+    /// not installed; opened only on the person's click
+    pub docs: Option<&'static str>,
+    /// The install check runs its `--version` (`agent_check`). Not for a
+    /// program whose `--version` is not known to answer at once
+    pub version: bool,
+}
+
+/// How the harness learns that a turn runs and ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum State {
+    /// Hooks from its first moment: the state is exact, its terminal
+    /// notifications only repeat the hooks, and one that went quiet without
+    /// a single hook is asking a start-up question
+    HooksFromStart,
+    /// A process it starts at each turn's end (Codex's `notify`): nothing
+    /// until the first turn ends, and only the screen tells before that
+    AfterFirstTurn,
+    /// Nothing: the harness cannot tell a turn from an idle prompt
+    None,
+}
+
+/// How the harness knows that the input box is on screen and waits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Prompt {
+    /// From its hooks; the screen is not read for tasks or notices
+    Hooks,
+    /// `at_prompt` reads it from the screen, failing closed
+    Screen,
+    /// Not at all
+    None,
+}
+
+/// How the session's conversation is bound to it (MCR-179).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Conversation {
+    /// The harness chooses the id at launch, so the transcript link is exact
+    AtLaunch,
+    /// The agent names it in its hooks or notifications
+    Reported,
+    /// The one hook event by which an agent without turn hooks tells which
+    /// conversation it started (OpenCode's plugin): it binds the session's
+    /// conversation and changes nothing else
+    Hook(&'static str),
+    /// Not bound
+    None,
+}
+
+/// What the harness can read from its screen and its title.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Signals {
+    pub state: State,
+    pub prompt: Prompt,
+    pub conversation: Conversation,
+    /// `empty_input_box` can ever be true; where not, no screen is read for it
+    pub empty_box: bool,
+    /// Its input box draws a placeholder or a suggestion faint (SGR 2) and
+    /// the operator's text never faint: `empty_input_box` is asked of the
+    /// screen with faint cells marked (`screen_text_marked`, MCR-355)
+    pub faint_placeholder: bool,
+    /// A subagent's permission dialog can stay open while the session's own
+    /// next turn runs (MCR-285 review 18040)
+    pub child_dialogs_outlive_turn: bool,
+    /// A variable the agent sets for the commands it runs itself, when its
+    /// hooks reach it through the environment: `--harness-hook` says nothing
+    /// while it is set (MCR-285)
+    pub nested: Option<&'static str>,
+    /// What it puts before the folder's name in a terminal title that names
+    /// nothing else (`Qwen - folder`)
+    pub title_prefix: Option<&'static str>,
+}
+
+/// How the harness's MCP servers reach a launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Mcp {
+    /// A config file the launch names
+    File,
+    /// Config words on its command line
+    Flags,
+    /// Its configuration in an environment variable
+    Env,
+    /// None: it reaches the harness tools through the command form
+    /// (`--harness-tool`) only
+    None,
+}
+
+/// How the peers note reaches the agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Note {
+    /// Appended to its system prompt by a flag
+    SystemPrompt,
+    /// Its one developer-instructions value, unless the operator set their own
+    Developer,
+    /// Before the first prompt, with the task
+    Prompt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Intake {
+    pub mcp: Mcp,
+    pub note: Note,
+}
+
+/// What an auto-mode root (auto-mode.json) does to a session of the program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UnderRoot {
+    /// Nothing
+    Nothing,
+    /// It starts in its auto mode from these modes (MCR-152, MCR-160)
+    Auto { from: &'static [&'static str] },
+    /// Its sandbox gets Unix sockets and the build caches (MCR-162, MCR-205)
+    Sockets,
+}
+
+/// What the harness can set of what the agent may do.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Surface {
+    /// What an agent profile may set for it (MCR-126)
+    #[serde(skip)]
+    pub expresses: Expresses,
+    /// The mode its bare line starts in, as `effectiveMode` names it
+    pub bare_mode: Option<&'static str>,
+    pub under_root: UnderRoot,
+    /// A temporary folder of its own as `TMPDIR` on macOS (MCR-243): its OS
+    /// sandbox may write its `TMPDIR`
+    pub private_tmp: bool,
+    /// Launched as Supervisor so that `terminal_write` is the one tool left
+    /// to its own permission prompt (MCR-76)
+    pub supervision: bool,
+}
+
+/// Where its conversations are kept, for History, Usage and resume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Store {
+    /// JSONL transcripts under the home folder, this deep, in this format
+    Jsonl { root: &'static str, depth: usize, #[serde(skip)] records: Records },
+    /// Its own database (OpenCode, `sessions/opencode.rs`)
+    Database,
+    /// None the harness reads
+    None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct History {
+    pub store: Store,
+    /// Its command line takes a conversation to continue
+    pub resume: bool,
+}
+
+/// How its current turn is stopped: at an idle prompt and while a turn runs.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Stop {
+    #[serde(skip)]
+    pub idle: Interrupt,
+    #[serde(skip)]
+    pub working: Interrupt,
+}
+
+/// The contract one adapter declares.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Envelope {
+    pub id: &'static str,
+    pub label: &'static str,
+    /// The bare line run in the login shell (D7); its first word is the program
+    pub command: &'static str,
+    pub kind: Kind,
+    pub screen: Screen,
+    pub install: Install,
+    /// Its maturity, for its badge only: every installed agent is offered
+    pub channel: crate::features::Channel,
+    pub signals: Signals,
+    pub intake: Intake,
+    pub surface: Surface,
+    pub history: History,
+    pub stop: Stop,
+}
+
+impl Envelope {
+    pub const fn stop_with(idle: Interrupt) -> Stop {
+        Stop { idle, working: idle }
+    }
+}
+
+/// The answers the harness asks of an adapter, derived from its envelope
+/// alone. A blanket impl: no adapter can answer one differently.
+pub trait Facts {
+    fn profile(&self) -> Profile;
+    /// Takes prompts and ends turns (a shell does neither)
+    fn is_agent(&self) -> bool;
+    fn is_plain_terminal(&self) -> bool;
+    /// May hold the Supervisor seat: an agent with hooks from its first
+    /// moment (C3) that asks before `terminal_write` (MCR-76, MCR-406). The
+    /// rule `profiles::check` applies to the supervisor role
+    fn can_supervise(&self) -> bool;
+    fn names_conversation(&self) -> bool;
+    fn reports_from_start(&self) -> bool;
+    fn silent_until_first_turn(&self) -> bool;
+    /// `at_prompt` reliably detects the input box (queued first-task delivery)
+    fn detects_prompt(&self) -> bool;
+    /// `at_prompt` knows this program's input box at all
+    fn sees_prompt(&self) -> bool;
+    fn shows_empty_input_box(&self) -> bool;
+    fn faint_placeholder(&self) -> bool;
+    fn child_dialogs_outlive_turn(&self) -> bool;
+    fn asks_before_terminal_write(&self) -> bool;
+    fn takes_mcp(&self) -> bool;
+    fn private_tmpdir(&self) -> bool;
+    fn nested_marker(&self) -> Option<&'static str>;
+    fn conversation_hook(&self) -> Option<&'static str>;
+    fn title_prefix(&self) -> Option<&'static str>;
+    fn records(&self) -> Option<Records>;
+    fn transcripts(&self) -> Option<(&'static str, usize)>;
+    fn expresses(&self) -> Expresses;
+    fn interrupt_in(&self, state: &str) -> Interrupt;
+}
+
+impl<T: Adapter + ?Sized> Facts for T {
+    fn profile(&self) -> Profile {
+        let e = self.envelope();
+        Profile {
+            id: e.id,
+            label: e.label,
+            command: e.command,
+            can_supervise: self.can_supervise(),
+            task_tracking: self.is_agent(),
+            plan_first: e.surface.expresses.plan_first,
+        }
+    }
+    fn is_agent(&self) -> bool {
+        let e = self.envelope();
+        e.kind == Kind::Agent && e.signals.state != State::None
+    }
+    fn is_plain_terminal(&self) -> bool {
+        let e = self.envelope();
+        e.kind == Kind::Terminal && e.screen == Screen::Shell
+    }
+    fn can_supervise(&self) -> bool {
+        self.is_agent() && self.reports_from_start() && self.envelope().surface.supervision
+    }
+    fn names_conversation(&self) -> bool {
+        self.envelope().signals.conversation == Conversation::AtLaunch
+    }
+    fn reports_from_start(&self) -> bool {
+        self.envelope().signals.state == State::HooksFromStart
+    }
+    fn silent_until_first_turn(&self) -> bool {
+        self.envelope().signals.state == State::AfterFirstTurn
+    }
+    fn detects_prompt(&self) -> bool {
+        self.envelope().signals.prompt == Prompt::Screen
+    }
+    fn sees_prompt(&self) -> bool {
+        self.envelope().signals.prompt == Prompt::Screen
+    }
+    fn shows_empty_input_box(&self) -> bool {
+        self.envelope().signals.empty_box
+    }
+    fn faint_placeholder(&self) -> bool {
+        self.envelope().signals.faint_placeholder
+    }
+    fn child_dialogs_outlive_turn(&self) -> bool {
+        self.envelope().signals.child_dialogs_outlive_turn
+    }
+    fn asks_before_terminal_write(&self) -> bool {
+        self.envelope().surface.supervision
+    }
+    fn takes_mcp(&self) -> bool {
+        self.envelope().intake.mcp != Mcp::None
+    }
+    fn private_tmpdir(&self) -> bool {
+        self.envelope().surface.private_tmp
+    }
+    fn nested_marker(&self) -> Option<&'static str> {
+        self.envelope().signals.nested
+    }
+    fn conversation_hook(&self) -> Option<&'static str> {
+        match self.envelope().signals.conversation {
+            Conversation::Hook(event) => Some(event),
+            _ => None,
+        }
+    }
+    fn title_prefix(&self) -> Option<&'static str> {
+        self.envelope().signals.title_prefix
+    }
+    fn records(&self) -> Option<Records> {
+        match self.envelope().history.store {
+            Store::Jsonl { records, .. } => Some(records),
+            _ => None,
+        }
+    }
+    fn transcripts(&self) -> Option<(&'static str, usize)> {
+        match self.envelope().history.store {
+            Store::Jsonl { root, depth, .. } => Some((root, depth)),
+            _ => None,
+        }
+    }
+    fn expresses(&self) -> Expresses {
+        self.envelope().surface.expresses
+    }
+    fn interrupt_in(&self, state: &str) -> Interrupt {
+        let stop = self.envelope().stop;
+        if state == "working" { stop.working } else { stop.idle }
+    }
+}
+
+/// Where an agent falls short of the contract: what it lacks. Served to the
+/// page with each agent (Settings → Agents)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Gap {
+    /// The harness cannot tell a turn from an idle prompt: no tasks
+    Turns,
+    /// Its prompts are seen neither in hooks nor on screen: D6 rests on the
+    /// operator's eyes alone
+    Prompt,
+    /// Its conversation is not bound to the session (MCR-179)
+    Conversation,
+    /// It gets no `mcr` MCP server
+    Mcp,
+    /// The harness sets nothing of what it may do: no mode a profile can name
+    Permissions,
+    /// Its conversations are read neither for History nor for Usage
+    History,
+    /// Its command line takes no conversation to continue
+    Resume,
+}
+
+/// The gaps of one envelope. A plain terminal owes the contract nothing: it
+/// takes no tasks, roles or supervisor seat.
+pub fn conform(e: &Envelope) -> Vec<Gap> {
+    if e.kind == Kind::Terminal {
+        return Vec::new();
+    }
+    let mut gaps = Vec::new();
+    if e.signals.state == State::None {
+        gaps.push(Gap::Turns);
+    }
+    if e.signals.prompt == Prompt::None && e.signals.state != State::HooksFromStart {
+        gaps.push(Gap::Prompt);
+    }
+    if e.signals.conversation == Conversation::None {
+        gaps.push(Gap::Conversation);
+    }
+    if e.intake.mcp == Mcp::None {
+        gaps.push(Gap::Mcp);
+    }
+    if e.surface.expresses.modes.is_empty() {
+        gaps.push(Gap::Permissions);
+    }
+    if e.history.store == Store::None {
+        gaps.push(Gap::History);
+    }
+    if !e.history.resume {
+        gaps.push(Gap::Resume);
+    }
+    gaps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::adapters;
+
+    /// Today's gaps, agent by agent. Closing one (MCR-407 permissions,
+    /// MCR-410 OpenCode, MCR-319 Antigravity) or adding an agent changes this
+    /// list in the same PR; an agent that opens a gap fails here.
+    const KNOWN: &[(&str, &[Gap])] = &[
+        ("claude", &[]),
+        ("codex", &[]),
+        ("qwen", &[]),
+        ("shell", &[]),
+        ("antigravity", &[Gap::Turns, Gap::Conversation, Gap::Mcp, Gap::Permissions, Gap::History]),
+        ("pi", &[]),
+        ("opencode", &[Gap::Turns, Gap::Prompt, Gap::Permissions]),
+    ];
+
+    #[test]
+    fn every_adapter_meets_the_contract_but_for_its_known_gaps() {
+        let ids: Vec<_> = adapters().map(|a| a.id()).collect();
+        assert_eq!(ids.len(), KNOWN.len(), "every adapter has its line in KNOWN: {ids:?}");
+        for a in adapters() {
+            let known = KNOWN.iter().find(|(id, _)| *id == a.id()).map(|(_, g)| *g).unwrap_or_else(|| panic!("{} is not in KNOWN", a.id()));
+            assert_eq!(conform(a.envelope()), known, "{}", a.id());
+        }
+    }
+
+    #[test]
+    fn an_envelope_names_its_own_adapter_and_ids_are_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for a in adapters() {
+            assert!(seen.insert(a.envelope().id), "{} twice", a.envelope().id);
+            assert_eq!(a.id(), a.envelope().id);
+        }
+    }
+
+    #[test]
+    fn a_terminal_takes_no_tasks_mcp_or_seat() {
+        for a in adapters().filter(|a| a.envelope().kind == Kind::Terminal) {
+            assert!(!a.is_agent() && !a.takes_mcp() && !a.can_supervise(), "{}", a.id());
+        }
+    }
+
+    /// Only a shell line answers a program's status query: Pi is a terminal
+    /// with its own input box, where an answer would be sent with the
+    /// operator's next Enter (MCR-85, MCR-406)
+    #[test]
+    fn only_a_shell_line_is_a_plain_terminal() {
+        let plain: Vec<_> = adapters().filter(|a| a.is_plain_terminal()).map(|a| a.id()).collect();
+        assert_eq!(plain, ["shell"]);
+        assert_eq!(crate::agents::adapter("pi").envelope().kind, Kind::Terminal);
+    }
+
+    /// The seat is derived, never declared: today Claude alone holds it
+    #[test]
+    fn the_seat_is_c3_and_supervision() {
+        let seats: Vec<_> = adapters().filter(|a| a.can_supervise()).map(|a| a.id()).collect();
+        assert_eq!(seats, ["claude"]);
+    }
+
+    /// A program the person installs has an install guide; the shell has none
+    #[test]
+    fn every_program_links_its_install_guide() {
+        for a in adapters() {
+            let e = a.envelope();
+            assert_eq!(e.install.docs.is_some(), !e.command.is_empty(), "{}", e.id);
+            assert!(e.install.docs.is_none_or(|d| d.starts_with("https://")), "{}", e.id);
+        }
+    }
+}

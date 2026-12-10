@@ -1,0 +1,122 @@
+import type { RoleAgent, RoleDef, RolesFile } from './harness';
+
+// Settings → Roles (MCR-400): the pure part of the form. The file's own rules
+// are checked in Rust (`roles.rs`, `profiles::check`); what is here only keeps
+// the form from offering what the chosen agent cannot take, and words it.
+
+export const SUPERVISOR = 'supervisor';
+
+/** The harness's own kinds of role; a role without one is the person's own */
+export const RULES = ['lead', 'validator', 'implementer', 'sre', 'backlog'] as const;
+
+export const DONE_FIELDS = ['refs', 'gates', 'verdict', 'unverified'] as const;
+
+/** What each mode lets the agent do, in one sentence */
+export const MODE_SAYS: Record<string, string> = {
+  plan: 'Reads and plans. It changes no file.',
+  'read-only': 'Reads and plans. It changes no file.',
+  manual: 'Asks you before every edit and every command.',
+  default: 'Asks you before every edit and every command.',
+  acceptEdits: 'Edits files in its folder without asking. Commands still ask.',
+  'auto-edit': 'Edits files in its folder without asking. Commands still ask.',
+  'workspace-write': 'Edits files and runs commands inside its folder without asking. Anything outside asks.',
+};
+
+/** A role's or skill's name: lower-case letters, digits and '-', at most 40 */
+export const validName = (s: string): boolean => /^[a-z0-9][a-z0-9-]{0,39}$/.test(s);
+
+/** Items typed one per line, or separated by commas, without blanks or repeats */
+export const parseList = (text: string, lines = false): string[] =>
+  [...new Set(text.split(lines ? /\n/ : /[\n,]/).map(s => s.trim()).filter(Boolean))];
+
+/** A role without the fields that are empty: the file leaves them out */
+export function clean(def: RoleDef): RoleDef {
+  const drop = (o: Record<string, unknown>) => {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(o)) {
+      if (v === undefined || v === null || v === '' || v === false || (Array.isArray(v) && v.length === 0)) continue;
+      if (typeof v === 'object' && !Array.isArray(v)) {
+        const inner = drop(v as Record<string, unknown>);
+        if (Object.keys(inner).length) out[k] = inner;
+        continue;
+      }
+      out[k] = v;
+    }
+    return out;
+  };
+  const out = drop(def as unknown as Record<string, unknown>) as unknown as RoleDef;
+  if (out.permissions?.push === 'none') delete out.permissions.push;
+  return { ...out, agent: def.agent };
+}
+
+/**
+ * The role on another agent: what that agent cannot take is taken out, and
+ * named. A mode it lacks becomes its first; a lead that delivers on an agent
+ * with tool rules keeps the force-push denies
+ */
+/** The modes a role may have on an agent: never plan (MCR-318) or auto (MCR-126 M8) for the Supervisor, which the file check refuses (review r12–r14) */
+export function roleModes(name: string, a: RoleAgent | undefined): string[] {
+  return (a?.modes ?? []).filter(m => !(name === SUPERVISOR && (m === 'plan' || m === 'auto')));
+}
+
+export function onAgent(name: string, def: RoleDef, a: RoleAgent): { def: RoleDef; cleared: string[] } {
+  const cleared: string[] = [];
+  const next: RoleDef = { ...def, agent: a.id, permissions: { ...def.permissions } };
+  const p = next.permissions!;
+  if (next.model && !a.model) { delete next.model; cleared.push('model'); }
+  if (next.fallback_model && !a.fallbackModel) { delete next.fallback_model; cleared.push('fallback model'); }
+  if (next.effort && !a.efforts.includes(next.effort)) { delete next.effort; cleared.push('effort'); }
+  const modes = roleModes(name, a);
+  if (!p.mode || !modes.includes(p.mode)) {
+    if (p.mode) cleared.push(modes.length ? `mode (now ${modes[0]})` : 'mode');
+    if (modes.length) p.mode = modes[0]; else delete p.mode;
+  }
+  if (p.plan_first && !a.planFirst) { delete p.plan_first; cleared.push('plan first'); }
+  if ((p.deny_sets?.length || p.deny?.length || p.only) && !a.tools) { delete p.deny_sets; delete p.deny; delete p.only; cleared.push('deny rules'); }
+  if (name !== SUPERVISOR && next.rules && !a.takesTasks) { delete next.rules; cleared.push('harness rules'); }
+  if (p.push === 'delivery' && next.rules !== 'lead') { delete p.push; cleared.push('push'); }
+  if (p.worktree && !a.takesTasks) { delete p.worktree; cleared.push('worktree'); }
+  // An agent that takes no tasks has no executors: the file check refuses a limit on one (review r10)
+  if (next.limits?.max_executors !== undefined && !a.takesTasks) { next.limits = { ...next.limits }; delete next.limits.max_executors; cleared.push('executors'); }
+  if (p.push === 'delivery' && a.tools && !p.deny_sets?.includes('force-push')) p.deny_sets = [...(p.deny_sets ?? []), 'force-push'];
+  return { def: clean(next), cleared };
+}
+
+/** A name for a new role that no role has yet */
+export function newName(file: RolesFile): string {
+  let name = 'new-role';
+  for (let n = 2; name in file.roles; n++) name = `new-role-${n}`;
+  return name;
+}
+
+/** The roles with one renamed, in the same order; the menus that offer it (the owner's ticket flow) follow the new name */
+export function renamed(file: RolesFile, from: string, to: string): RolesFile {
+  const follow = (def: RoleDef): RoleDef => def.menu?.offers?.includes(from) ? { ...def, menu: { ...def.menu, offers: def.menu.offers.map(o => o === from ? to : o) } } : def;
+  return { ...file, roles: Object.fromEntries(Object.entries(file.roles).map(([k, v]) => [k === from ? to : k, follow(v)])) };
+}
+
+/** One line for the lineup: the agent, the model, the effort, and delivery */
+export function lineupText(def: RoleDef, agents: RoleAgent[]): string {
+  const agent = agents.find(a => a.id === def.agent)?.label ?? def.agent;
+  return [agent, def.model, def.effort, def.permissions?.push === 'delivery' ? 'pushes and merges' : ''].filter(Boolean).join(' · ');
+}
+
+/** What the role may do, in fixed sentences: the words the first design's approval dialog had */
+export function inShort(name: string, def: RoleDef, a: RoleAgent | undefined, deliversWithoutAsking: boolean | undefined): string[] {
+  if (!a) return [`No agent "${def.agent}" in this app.`];
+  const p = def.permissions ?? {};
+  const out: string[] = [];
+  out.push(name === SUPERVISOR ? "The Supervisor's rules are fixed." : def.rules ? `The harness's rules for a ${def.rules} come first.` : 'No harness rules: the definition is the whole role.');
+  // A mode the Supervisor never takes (plan, auto) refuses the role: the built-in Claude Supervisor starts instead,
+  // and the summary says so rather than promise the mode (review r35)
+  if (name === SUPERVISOR && p.mode && !roleModes(name, a).includes(p.mode)) out.push(`The Supervisor never starts in the mode ${p.mode}: this role is refused, and the built-in Claude Code Supervisor starts instead, editing files in its folder without asking.`);
+  else out.push(p.mode && MODE_SAYS[p.mode] ? MODE_SAYS[p.mode] : p.mode ? `Starts in the mode ${p.mode}.` : `${a.label} is started as its own settings say. A role cannot set how it asks.`);
+  // The Supervisor never starts in plan mode (roles.rs drops it): no promise of a plan (review r33, 2)
+  if (p.plan_first && a.planFirst && name !== SUPERVISOR) out.push('Shows you its plan before it starts.');
+  if (p.push === 'delivery') out.push(deliversWithoutAsking ? 'Pushes branches and merges pull requests without asking (never a force push).' : `Pushes and merges its track's work; ${a.label} asks you before each.`);
+  const denied = p.deny_sets?.includes('push-and-merge') || (p.deny?.includes('Bash(git push:*)') && p.deny?.includes('Bash(gh pr merge:*)'));
+  if (a.tools && p.push !== 'delivery' && !denied) out.push('No rule of it denies git push and gh pr merge: it asks you first, as for any command.');
+  if (!a.tools) out.push(`${a.label} takes no deny rules from a role.`);
+  if (def.model) out.push(`The model name "${def.model}" is passed to ${a.label} as written.`);
+  return out;
+}

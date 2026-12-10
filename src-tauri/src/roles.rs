@@ -1,0 +1,749 @@
+//! Roles (MCR-400; design D18, revision 3, in `docs/AGENT_HARNESS_DESIGN.md`).
+//!
+//! Every agent role is an entry of one file, `<config dir>/roles.yaml`, which
+//! the person edits in Settings → Roles or by hand. Only the Supervisor is
+//! fixed: a file without it, or one that cannot be read, leaves the compiled
+//! Supervisor in use. The other roles are seeded from `roles-seed.yaml` (the
+//! nine built-in profiles of the builds before) and are ordinary entries.
+//!
+//! A role is expanded into an `AgentProfile` with the id `<rules>@<name>` and
+//! goes through `profiles::check` like any profile: the file is read as it
+//! is, with no approval (the owner's decision of 2026-12-08), so the check is
+//! what bounds it. Any program of the owner's user can write the file; no
+//! agent or supervisor tool does.
+
+use crate::agents::Facts;
+use crate::profiles::{self, AgentProfile, Context, Contract, DoneField, Inference, Limits, Mcp, Permissions, Push, Role, Tools, Worktree};
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+/// The roles file, in the config folder
+pub const FILE: &str = "roles.yaml";
+/// What the file holds when there is none yet
+pub const SEED: &str = include_str!("roles-seed.yaml");
+/// The one role every file has
+pub const SUPERVISOR: &str = "supervisor";
+
+const MAX_FILE: u64 = 256 * 1024;
+const MAX_ROLES: usize = 64;
+const MAX_LABEL: usize = 60;
+const MAX_DEFINITION: usize = 16 * 1024;
+const MAX_SKILLS: usize = 64;
+const MAX_SKILL_TEXT: usize = 64 * 1024;
+
+/// The ids of the built-in profiles before roles, and the seeded role each
+/// became: a session, a guide or a supervisor that names an old id still
+/// finds the role, for as long as the file has a role of that name
+/// The roles of the owner's ticket flow that this fork seeds after the nine
+/// (`roles-seed.yaml`)
+#[cfg(test)]
+pub const TICKET_ROLES: [&str; 6] = ["ticket-lead", "ticket-planner", "ticket-implementer", "ticket-tester", "ticket-reviewer-claude", "ticket-reviewer-codex"];
+
+pub const OLD_IDS: [(&str, &str); 9] = [
+    ("supervisor@claude-opus", "supervisor"),
+    ("lead@claude-opus", "lead"),
+    ("lead@codex", "lead-codex"),
+    ("validator@codex", "validator"),
+    ("validator@claude-opus", "validator-claude"),
+    ("implementer@claude-opus", "implementer"),
+    ("implementer@codex", "implementer-codex"),
+    ("sre@claude-sonnet", "sre"),
+    ("backlog@claude-opus", "backlog"),
+];
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct RolesFile {
+    #[serde(default)]
+    pub roles: IndexMap<String, RoleDef>,
+    /// Skills written in the app (slice R3); read and checked, not yet shipped
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub skills: IndexMap<String, SkillDef>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SkillDef {
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub text: String,
+}
+
+#[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "kebab-case")]
+pub enum DenySet {
+    /// `profiles::FORCE_PUSH_DENIES`
+    ForcePush,
+    /// `profiles::NO_DELIVERY_DENIES`
+    PushAndMerge,
+}
+
+impl DenySet {
+    pub fn rules(self) -> &'static [&'static str] {
+        match self {
+            DenySet::ForcePush => &profiles::FORCE_PUSH_DENIES,
+            DenySet::PushAndMerge => &profiles::NO_DELIVERY_DENIES,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct RolePermissions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plan_first: bool,
+    #[serde(default, skip_serializing_if = "is_no_push")]
+    pub push: Push,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_sets: Vec<DenySet>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<Worktree>,
+}
+
+fn is_no_push(p: &Push) -> bool {
+    *p == Push::None
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct RoleContract {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub done: Vec<DoneField>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_status_every_min: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owner_words: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct RoleDef {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    /// The harness's own rules for a kind of role; left out: none
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub definition: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub permissions: RolePermissions,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp: Vec<String>,
+    #[serde(default)]
+    pub contract: RoleContract,
+    #[serde(default)]
+    pub limits: Limits,
+    /// The owner's ticket flow (this fork): what the role's chats offer in their menus
+    #[serde(default, skip_serializing_if = "RoleMenu::is_empty")]
+    pub menu: RoleMenu,
+}
+
+/// A role's menus (the owner's ticket flow, this fork): the roles its chat
+/// offers to start below it, by name, and whether it is offered only so,
+/// never in a folder's start menu. `true` rather than a `folder: false`,
+/// which the form's `clean` would drop
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct RoleMenu {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offers: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub offered_only: bool,
+}
+
+impl RoleMenu {
+    fn is_empty(&self) -> bool {
+        self.offers.is_empty() && !self.offered_only
+    }
+}
+
+/// The file's text read as roles. The error names the line where there is one
+pub fn parse(text: &str) -> Result<RolesFile, String> {
+    let file: RolesFile = serde_yaml::from_str(text).map_err(|e| match e.location() {
+        Some(at) => format!("line {}: {}", at.line(), strip_location(&e.to_string())),
+        None => e.to_string(),
+    })?;
+    if file.roles.len() > MAX_ROLES {
+        return Err(format!("roles: at most {MAX_ROLES}"));
+    }
+    if !file.roles.contains_key(SUPERVISOR) {
+        return Err("roles.supervisor: the Supervisor is always there and cannot be removed".into());
+    }
+    if file.skills.len() > MAX_SKILLS {
+        return Err(format!("skills: at most {MAX_SKILLS}"));
+    }
+    for (name, skill) in &file.skills {
+        check_skill(name, skill).map_err(|e| format!("skills.{name}.{e}"))?;
+    }
+    Ok(file)
+}
+
+/// serde_yaml ends its messages with " at line L column C"; the line is said first instead
+fn strip_location(s: &str) -> String {
+    match s.rfind(" at line ") {
+        Some(i) => s[..i].to_string(),
+        None => s.to_string(),
+    }
+}
+
+fn check_skill(name: &str, s: &SkillDef) -> Result<(), String> {
+    if !role_name(name) {
+        return Err("name: lower-case letters, digits and '-', at most 40".into());
+    }
+    if s.description.chars().count() > 200 || s.description.contains(['\n', '\r']) || !profiles::shown(&s.description) {
+        return Err("description: one line of at most 200 characters".into());
+    }
+    if s.text.trim().is_empty() {
+        return Err("text: a skill needs its text".into());
+    }
+    if s.text.len() > MAX_SKILL_TEXT || !multiline(&s.text) {
+        return Err(format!("text: at most {} KB of text", MAX_SKILL_TEXT / 1024));
+    }
+    Ok(())
+}
+
+/// A role's or a skill's name: the variant of its profile id
+pub fn role_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 40 && s.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit()) && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// Text of several lines that is shown as written: no control or direction characters but line ends and tabs
+fn multiline(s: &str) -> bool {
+    s.lines().all(|l| profiles::shown(&l.replace('\t', " ")))
+}
+
+/// The harness kind a role's `rules` names
+fn kind(name: &str, rules: Option<&str>) -> Result<Role, String> {
+    if name == SUPERVISOR {
+        return match rules {
+            None | Some("supervisor") => Ok(Role::Supervisor),
+            Some(_) => Err("rules: the Supervisor's rules are fixed".into()),
+        };
+    }
+    match rules {
+        None | Some("custom") => Ok(Role::Custom),
+        Some("lead") => Ok(Role::Lead),
+        Some("validator") => Ok(Role::Validator),
+        Some("implementer") => Ok(Role::Implementer),
+        Some("sre") => Ok(Role::Sre),
+        Some("backlog") => Ok(Role::Backlog),
+        Some("supervisor") => Err("rules: there is one Supervisor, the role named supervisor".into()),
+        Some(_) => Err("rules: lead, validator, implementer, sre or backlog, or leave it out".into()),
+    }
+}
+
+/// The profile a role is launched as, checked. Its faults are named by the
+/// role file's fields, not the profile's
+pub fn expand(name: &str, r: &RoleDef) -> Result<AgentProfile, String> {
+    if !role_name(name) {
+        return Err("name: lower-case letters, digits and '-', at most 40".into());
+    }
+    let role = kind(name, r.rules.as_deref())?;
+    if r.label.chars().count() > MAX_LABEL || r.label.contains(['\n', '\r']) || !profiles::shown(&r.label) {
+        return Err(format!("label: one line of at most {MAX_LABEL} characters"));
+    }
+    if r.definition.len() > MAX_DEFINITION || !multiline(&r.definition) {
+        return Err(format!("definition: at most {} KB of text", MAX_DEFINITION / 1024));
+    }
+    let mut deny: Vec<String> = Vec::new();
+    for rule in r.permissions.deny_sets.iter().flat_map(|s| s.rules().iter().map(|r| r.to_string())).chain(r.permissions.deny.iter().cloned()) {
+        if !deny.contains(&rule) {
+            deny.push(rule);
+        }
+    }
+    let p = AgentProfile {
+        id: format!("{}@{name}", role.as_str()),
+        version: 1,
+        role,
+        adapter: r.agent.clone(),
+        label: r.label.clone(),
+        summary: r.summary.clone(),
+        definition: r.definition.trim_end().to_string(),
+        inference: Inference { source: Default::default(), model: r.model.clone(), fallback_model: r.fallback_model.clone(), effort: r.effort.clone() },
+        // The Supervisor never starts with a plan (MCR-318): its plan_first is not used, so it
+        // cannot make the role fail its check either; the file keeps it, the screen says so (review r12)
+        permissions: Permissions { mode: r.permissions.mode.clone(), start: r.permissions.plan_first.then(|| "plan".to_string()).filter(|_| role != Role::Supervisor), push: r.permissions.push, worktree: r.permissions.worktree },
+        tools: Tools { deny, only: r.permissions.only.clone() },
+        context: Context { skills: r.skills.clone(), mcp: Mcp { require: r.mcp.clone() } },
+        contract: Contract { done: r.contract.done.clone(), report_status_every_min: r.contract.report_status_every_min, owner_words: r.contract.owner_words.clone(), independent: role == Role::Validator },
+        limits: r.limits.clone(),
+        menu: profiles::Menu { offers: r.menu.offers.clone(), offered_only: r.menu.offered_only, ..Default::default() },
+    };
+    profiles::check(&p, profiles::Origin::Operator).map_err(|e| in_file_terms(&e))?;
+    Ok(p)
+}
+
+/// A fault of `profiles::check` in the role file's words
+fn in_file_terms(e: &str) -> String {
+    const NAMES: [(&str, &str); 11] = [
+        ("inference.model", "model"),
+        ("inference.fallback_model", "fallback_model"),
+        ("inference.effort", "effort"),
+        ("inference.source", "model"),
+        ("permissions.start", "permissions.plan_first"),
+        ("tools.deny", "permissions.deny"),
+        ("tools.only", "permissions.only"),
+        ("tools", "permissions.deny"),
+        ("context.skills", "skills"),
+        ("context.mcp.require", "mcp"),
+        ("adapter", "agent"),
+    ];
+    for (from, to) in NAMES {
+        if let Some(rest) = e.strip_prefix(from).filter(|r| r.starts_with(':')) {
+            return format!("{to}{rest}");
+        }
+    }
+    match e.strip_prefix("id:") {
+        Some(rest) => format!("name:{rest}"),
+        None => e.replace("profile", "role"),
+    }
+}
+
+/// What the config folder holds: the file's text, or the seed when there is
+/// none. Never read through a link. `None` text: no file yet
+pub struct Read {
+    pub text: Option<String>,
+    pub roles: Result<RolesFile, String>,
+}
+
+impl Read {
+    /// The text the screen shows: the file's, or the seed's
+    pub fn shown(&self) -> &str {
+        self.text.as_deref().unwrap_or(SEED)
+    }
+}
+
+pub fn read(config_dir: &Path) -> Read {
+    let path = config_dir.join(FILE);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Read { text: None, roles: parse(SEED) },
+        Err(e) => return Read { text: None, roles: Err(format!("{FILE}: {e}")) },
+    };
+    if !meta.is_file() {
+        return Read { text: None, roles: Err(format!("{FILE} is not a regular file (a link is never followed)")) };
+    }
+    if meta.len() > MAX_FILE {
+        return Read { text: None, roles: Err(format!("{FILE} is larger than {} KB", MAX_FILE / 1024)) };
+    }
+    match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| String::from_utf8(b).map_err(|_| "not UTF-8 text".into())) {
+        Ok(text) => {
+            let roles = parse(&text).map_err(|e| format!("{FILE}, {e}"));
+            Read { text: Some(text), roles }
+        }
+        Err(e) => Read { text: None, roles: Err(format!("{FILE}: {e}")) },
+    }
+}
+
+/// One role's fault, for the screen and `profiles_list`
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Fault {
+    pub role: String,
+    pub error: String,
+}
+
+/// Every role expanded: the profiles that pass, and a fault for each that does not
+pub fn expand_all(file: &RolesFile) -> (Vec<AgentProfile>, Vec<Fault>) {
+    let mut ok = Vec::new();
+    let mut faults = Vec::new();
+    for (name, def) in &file.roles {
+        match expand(name, def) {
+            Ok(p) => ok.push(p),
+            Err(error) => faults.push(Fault { role: name.clone(), error }),
+        }
+    }
+    (ok, faults)
+}
+
+/// Writes the file whole, readable by the owner only, after it parsed. Called
+/// only by the app on the person's Save
+/// Where the service keeps the digest of roles.yaml as last saved from
+/// Settings → Roles (MCR-400): in the secret store, which an agent cannot
+/// write without a prompt, rather than beside the file, which it can. A
+/// notice only: a changed file is still read and blocks nothing
+#[cfg_attr(test, allow(dead_code))]
+pub const KEYCHAIN_SERVICE: &str = "cc.lambdahouse.agent-mcr.roles";
+const KNOWN_ACCOUNT: &str = "roles.yaml";
+
+/// The store of that digest; no test reaches the Keychain
+pub fn known_vault() -> Box<dyn crate::vault::Vault> {
+    #[cfg(test)]
+    return Box::new(crate::vault::Held::default());
+    #[cfg(not(test))]
+    Box::new(crate::vault::Keychain::new(KEYCHAIN_SERVICE, "The digest of roles.yaml"))
+}
+
+/// The digest of the file as it is now; none when there is no file (the
+/// seed is offered)
+fn file_digest(config_dir: &Path) -> Option<String> {
+    read(config_dir).text.map(|t| crate::profiles::digest(t.as_bytes()))
+}
+
+/// The service, on the app's word after a save: the file as it is now is the
+/// operator's. It reads the file itself; the app sends no digest
+pub fn mark_known(config_dir: &Path, vault: &dyn crate::vault::Vault) -> Result<(), String> {
+    match file_digest(config_dir) {
+        Some(d) => vault.set(KNOWN_ACCOUNT, &d),
+        None => vault.delete(KNOWN_ACCOUNT),
+    }
+    .map_err(|why| format!("Not kept: {}", why.0))
+}
+
+/// Whether roles.yaml differs from what was last saved from the screen:
+/// `{"changed": bool}`, or `{"unknown": why}` when the store did not answer
+pub fn changed(config_dir: &Path, vault: &dyn crate::vault::Vault) -> serde_json::Value {
+    let now = file_digest(config_dir);
+    match vault.get(KNOWN_ACCOUNT) {
+        Ok(known) => serde_json::json!({ "changed": known != now }),
+        Err(why) => serde_json::json!({ "unknown": why.0 }),
+    }
+}
+
+pub fn save(config_dir: &Path, text: &str) -> Result<(), String> {
+    if text.len() as u64 > MAX_FILE {
+        return Err(format!("{FILE} would be larger than {} KB", MAX_FILE / 1024));
+    }
+    parse(text)?;
+    let path = config_dir.join(FILE);
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file()) {
+        return Err(format!("{FILE} is not a regular file (a link is never followed)"));
+    }
+    profiles::write_private(config_dir, FILE, text.as_bytes())
+}
+
+/// The agent the Supervisor role names in this roles text, and in the file
+/// as it is now (the seed's when there is none): Settings → Roles asks before
+/// a save gives the Supervisor's tools to another agent (MCR-406). None where
+/// the text does not parse
+pub fn supervisor_agents(config_dir: &Path, next: &str) -> (Option<String>, Option<String>) {
+    let agent = |file: &RolesFile| file.roles.get(SUPERVISOR).map(|r| r.agent.clone());
+    let now = read(config_dir).roles.ok().as_ref().and_then(agent);
+    (now, parse(next).ok().as_ref().and_then(agent))
+}
+
+/// The agent a Supervisor role on `agent` really starts: its own when that
+/// agent may hold the seat (`can_supervise`, the rule `profiles::check`
+/// applies), else the compiled Claude Supervisor that stands in for a
+/// refused role (MCR-406 review r30)
+pub fn seat_agent(agent: &str) -> &str {
+    use crate::agents::envelope::Facts;
+    if crate::agents::adapter(agent).can_supervise() { agent } else { "claude" }
+}
+
+/// What a save naming `asked` for the Supervisor does, against the agent the
+/// file names `now` (none: the file is missing, unreadable or has no
+/// supervisor role, and the compiled Claude Supervisor stands in): the agent
+/// the next Supervisor starts, whether `asked` is refused, and whether the
+/// agent that starts changes. A repair to the agent that already starts asks
+/// nothing (MCR-406 review r30, r32)
+pub fn seat_change<'a>(now: Option<&str>, asked: &'a str) -> (&'a str, bool, bool) {
+    let next = seat_agent(asked);
+    (next, next != asked, seat_agent(now.unwrap_or("claude")) != next)
+}
+
+/// The role an old built-in id became, if the file has it
+pub fn renamed(old_id: &str) -> Option<&'static str> {
+    OLD_IDS.iter().find(|(id, _)| *id == old_id).map(|(_, name)| *name)
+}
+
+/// The text of a roles file holding these roles, for the form view: the
+/// person's comments are not kept
+pub fn render(file: &RolesFile) -> Result<String, String> {
+    serde_yaml::to_string(file).map_err(|e| e.to_string())
+}
+
+/// The agents a role can run on, as the role form needs them: what each
+/// takes, and whether it may be the Supervisor's. Every agent is on
+/// (MCR-406): every adapter of the agent kind, also one without a turn
+/// signal (OpenCode, Antigravity), which may run a custom role; what a role
+/// kind needs of it (`takesTasks`, `supervises`) is checked by role
+pub fn agents() -> Vec<serde_json::Value> {
+    crate::agents::adapters()
+        .filter(|a| a.envelope().kind == crate::agents::envelope::Kind::Agent)
+        .map(|a| {
+            let can = a.expresses();
+            let level = profiles::level(a);
+            serde_json::json!({
+                "id": a.id(), "label": a.profile().label,
+                "supervises": a.can_supervise(), "takesTasks": level >= profiles::Level::C2,
+                "model": can.model, "fallbackModel": can.fallback_model, "efforts": can.efforts, "modes": can.modes, "tools": can.tools, "planFirst": can.plan_first,
+            })
+        })
+        .collect()
+}
+
+/// What the Roles screen shows of a file: each role with the id it is
+/// started as, or its fault; whether its launch pushes and merges unasked
+pub fn view(file: &RolesFile) -> serde_json::Value {
+    let roles: Vec<serde_json::Value> = file
+        .roles
+        .iter()
+        .map(|(name, def)| match expand(name, def) {
+            Ok(p) => serde_json::json!({ "name": name, "id": p.id, "deliversWithoutAsking": crate::agents::adapter(&p.adapter).delivers_unasked(&p) }),
+            Err(fault) => serde_json::json!({ "name": name, "fault": fault }),
+        })
+        .collect();
+    serde_json::json!({ "roles": roles, "file": file })
+}
+
+#[cfg(test)]
+mod tests {
+    /// Review r30: the save asks about the agent that really starts; one that may not hold the seat gives way to Claude
+    #[test]
+    fn a_supervisor_role_starts_its_agent_only_where_it_may_hold_the_seat() {
+        assert_eq!(seat_agent("claude"), "claude");
+        for refused in ["codex", "qwen", "antigravity", "opencode", "pi", "shell", "unknown"] {
+            assert_eq!(seat_agent(refused), "claude", "{refused}");
+        }
+    }
+
+    /// Review r32: a file with no readable supervisor role already starts the compiled Claude one: repairing it
+    /// to Claude asks nothing; to a refused agent it is named refused and changes nothing; a real change asks
+    #[test]
+    fn a_save_asks_only_when_the_agent_that_starts_changes() {
+        assert_eq!(seat_change(None, "claude"), ("claude", false, false));
+        assert_eq!(seat_change(Some("claude"), "claude"), ("claude", false, false));
+        assert_eq!(seat_change(None, "codex"), ("claude", true, false));
+        assert_eq!(seat_change(Some("codex"), "claude"), ("claude", false, false));
+        assert_eq!(seat_change(Some("claude"), "codex"), ("claude", true, false));
+    }
+
+    use super::*;
+
+    #[test]
+    fn the_seed_holds_the_nine_built_ins_and_each_passes_the_check() {
+        let file = parse(SEED).unwrap();
+        let (ok, faults) = expand_all(&file);
+        assert!(faults.is_empty(), "{faults:?}");
+        // The nine, then the owner's ticket flow (this fork)
+        assert_eq!(ok.len(), 9 + TICKET_ROLES.len());
+        assert_eq!(ok[9..].iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), TICKET_ROLES.map(|n| format!("custom@{n}")));
+        for (old, name) in OLD_IDS {
+            let p = ok.iter().find(|p| p.id.ends_with(&format!("@{name}"))).unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(p.role.as_str(), old.split('@').next().unwrap(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_seeded_role_is_what_its_built_in_profile_was() {
+        let file = parse(SEED).unwrap();
+        for (old, name) in OLD_IDS {
+            let file_name = format!("{}.toml", old.replace('@', "-"));
+            let built_in = profiles::built_in_text(&file_name).unwrap_or_else(|| panic!("{file_name}"));
+            let was = profiles::parse(built_in, profiles::Origin::Builtin).unwrap();
+            let now = expand(name, &file.roles[name]).unwrap();
+            // Everything but the id, version, label and definition is the same
+            let strip = |p: &AgentProfile| AgentProfile { id: String::new(), version: 1, label: String::new(), definition: String::new(), ..p.clone() };
+            assert_eq!(strip(&now), strip(&was), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_supervisor_cannot_be_removed_or_given_other_rules() {
+        let file = parse(SEED).unwrap();
+        let mut without = file.clone();
+        without.roles.shift_remove(SUPERVISOR);
+        let text = render(&without).unwrap();
+        assert!(parse(&text).unwrap_err().contains("cannot be removed"));
+        let mut other = file.roles[SUPERVISOR].clone();
+        other.rules = Some("lead".into());
+        assert!(expand(SUPERVISOR, &other).unwrap_err().starts_with("rules:"));
+        let lead = file.roles["lead"].clone();
+        let mut second = lead.clone();
+        second.rules = Some("supervisor".into());
+        assert!(expand("boss", &second).unwrap_err().contains("one Supervisor"));
+    }
+
+    /// Review r12: the Supervisor never starts with a plan (MCR-318). Its plan_first is not
+    /// used and fails nothing, so a role that denies the plan tool still stands; plan mode is refused
+    #[test]
+    fn the_supervisor_ignores_plan_first_and_is_never_in_plan_mode() {
+        let file = parse(SEED).unwrap();
+        let mut r = file.roles[SUPERVISOR].clone();
+        r.permissions.plan_first = true;
+        r.permissions.deny.push(crate::harness::PLAN_TOOL.into());
+        r.limits = Limits { max_executors: Some(0), ..Default::default() };
+        let p = expand(SUPERVISOR, &r).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((p.permissions.start, p.limits.max_executors), (None, Some(0)));
+        let mut r = file.roles[SUPERVISOR].clone();
+        r.permissions.mode = Some("plan".into());
+        assert!(expand(SUPERVISOR, &r).unwrap_err().starts_with("permissions.mode: never plan"));
+        // Another role keeps both
+        let mut r = file.roles["lead"].clone();
+        r.permissions.mode = Some("plan".into());
+        r.permissions.plan_first = true;
+        assert_eq!(expand("lead", &r).unwrap().permissions.start.as_deref(), Some("plan"));
+    }
+
+    #[test]
+    fn faults_are_named_by_the_file_fields() {
+        let file = parse(SEED).unwrap();
+        let mut r = file.roles["implementer"].clone();
+        r.effort = Some("ultra".into());
+        assert!(expand("implementer", &r).unwrap_err().starts_with("effort:"));
+        let mut r = file.roles["lead"].clone();
+        r.permissions.deny_sets.clear();
+        assert!(expand("lead", &r).unwrap_err().starts_with("permissions.deny:"));
+        let mut r = file.roles["sre"].clone();
+        r.permissions.mode = Some("bypassPermissions".into());
+        assert!(expand("sre", &r).unwrap_err().starts_with("permissions.mode:"));
+        let mut r = file.roles["backlog"].clone();
+        r.agent = "nope".into();
+        assert!(expand("backlog", &r).unwrap_err().starts_with("agent:"));
+        assert!(expand("Bad Name", &file.roles["backlog"]).unwrap_err().starts_with("name:"));
+        let mut r = file.roles["implementer"].clone();
+        r.permissions.push = Push::Delivery;
+        assert!(expand("implementer", &r).unwrap_err().contains("lead role only"));
+    }
+
+    #[test]
+    fn unknown_fields_and_a_broken_file_are_refused_with_their_line() {
+        let e = parse("roles:\n  supervisor:\n    agent: claude\n    colour: red\n").unwrap_err();
+        assert!(e.starts_with("line 4:") && e.contains("colour"), "{e}");
+        let e = parse("roles:\n  supervisor: [\n").unwrap_err();
+        assert!(e.starts_with("line "), "{e}");
+        assert!(parse("roles: {}\nextra: 1\n").is_err());
+        assert!(parse("---\nroles: {}\n---\nroles: {}\n").is_err());
+    }
+
+    #[test]
+    fn deny_sets_expand_into_the_rules_the_harness_holds() {
+        let file = parse(SEED).unwrap();
+        let lead = expand("lead", &file.roles["lead"]).unwrap();
+        assert_eq!(lead.tools.deny, profiles::FORCE_PUSH_DENIES.map(String::from).to_vec());
+        let mut r = file.roles["implementer"].clone();
+        r.permissions.deny = vec!["Bash(git push:*)".into(), "Bash(rm:*)".into()];
+        let p = expand("implementer", &r).unwrap();
+        assert_eq!(p.tools.deny, ["Bash(git push:*)", "Bash(gh pr merge:*)", "Bash(rm:*)"]);
+    }
+
+    #[test]
+    fn a_role_without_rules_is_custom_and_its_definition_is_kept() {
+        let r = RoleDef { agent: "claude".into(), permissions: RolePermissions { mode: Some("manual".into()), ..Default::default() }, definition: "Write release notes.\n\n".into(), ..Default::default() };
+        let p = expand("notes", &r).unwrap();
+        assert_eq!((p.id.as_str(), p.role, p.definition.as_str()), ("custom@notes", Role::Custom, "Write release notes."));
+        // The session reads it after the harness's guide, which wins
+        let guide = profiles::guide_for(&p);
+        assert!(guide.starts_with(profiles::ROLE_COMMON) && guide.trim_end().ends_with("Write release notes."), "{guide}");
+        assert!(guide.contains("the rules above hold"));
+        assert_eq!(profiles::guide_for(&expand("notes", &RoleDef { definition: String::new(), ..r.clone() }).unwrap()), profiles::role_guide("custom"));
+        let bad = RoleDef { definition: "a\u{202e}b".into(), ..r };
+        assert!(expand("notes", &bad).unwrap_err().starts_with("definition:"));
+    }
+
+    #[test]
+    fn written_skills_are_checked() {
+        let base = "roles:\n  supervisor:\n    agent: claude\n    permissions:\n      mode: acceptEdits\n";
+        assert!(parse(&format!("{base}skills:\n  review:\n    description: When reviewing\n    text: Read the diff.\n")).is_ok());
+        assert!(parse(&format!("{base}skills:\n  review:\n    description: x\n    text: ''\n")).unwrap_err().starts_with("skills.review.text"));
+        assert!(parse(&format!("{base}skills:\n  Review:\n    text: x\n")).unwrap_err().starts_with("skills.Review.name"));
+    }
+
+    #[test]
+    fn the_file_is_read_from_the_config_folder_never_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = read(dir.path());
+        assert!(r.text.is_none() && r.roles.is_ok());
+        save(dir.path(), SEED).unwrap();
+        assert_eq!(read(dir.path()).text.as_deref(), Some(SEED));
+        assert!(save(dir.path(), "roles: {}\n").is_err(), "a file without the Supervisor is not saved");
+        assert_eq!(read(dir.path()).text.as_deref(), Some(SEED));
+        #[cfg(unix)]
+        {
+            let other = tempfile::tempdir().unwrap();
+            std::fs::write(other.path().join("x.yaml"), SEED).unwrap();
+            std::fs::remove_file(dir.path().join(FILE)).unwrap();
+            std::os::unix::fs::symlink(other.path().join("x.yaml"), dir.path().join(FILE)).unwrap();
+            assert!(read(dir.path()).roles.unwrap_err().contains("link"));
+            assert!(save(dir.path(), SEED).is_err());
+        }
+    }
+
+    #[test]
+    fn a_file_written_outside_the_screen_is_noticed_and_nothing_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = crate::vault::Held::default();
+        // No file and nothing kept: the seed is offered, nothing changed
+        assert_eq!(changed(dir.path(), &vault), serde_json::json!({"changed": false}));
+        save(dir.path(), SEED).unwrap();
+        assert_eq!(changed(dir.path(), &vault), serde_json::json!({"changed": true}), "saved but not yet marked");
+        mark_known(dir.path(), &vault).unwrap();
+        assert_eq!(changed(dir.path(), &vault), serde_json::json!({"changed": false}));
+        // Another program writes the file: noticed, and the file still loads
+        std::fs::write(dir.path().join(FILE), format!("{SEED}\n# added\n")).unwrap();
+        assert_eq!(changed(dir.path(), &vault), serde_json::json!({"changed": true}));
+        assert!(read(dir.path()).roles.is_ok());
+        mark_known(dir.path(), &vault).unwrap();
+        assert_eq!(changed(dir.path(), &vault), serde_json::json!({"changed": false}));
+        // A store that does not answer is said so, never taken for "unchanged"
+        vault.refuse(Some(crate::vault::KEYCHAIN_REFUSED));
+        assert_eq!(changed(dir.path(), &vault), serde_json::json!({"unknown": crate::vault::KEYCHAIN_REFUSED.0}));
+        assert!(mark_known(dir.path(), &vault).is_err());
+    }
+
+    #[test]
+    fn the_screen_sees_each_role_with_its_id_or_its_fault() {
+        let mut file = parse(SEED).unwrap();
+        file.roles["sre"].permissions.mode = Some("auto".into());
+        let v = view(&file);
+        let role = |n: &str| v["roles"].as_array().unwrap().iter().find(|r| r["name"] == n).unwrap().clone();
+        assert_eq!((role("lead")["id"].as_str(), role("lead")["deliversWithoutAsking"].as_bool()), (Some("lead@lead"), Some(true)));
+        assert_eq!(role("lead-codex")["deliversWithoutAsking"], false);
+        assert!(role("sre")["fault"].as_str().unwrap().starts_with("permissions.mode"));
+        assert_eq!(v["file"]["roles"]["lead"]["permissions"]["deny_sets"], serde_json::json!(["force-push"]));
+        let all = agents();
+        let agent = |id: &str| all.iter().find(|a| a["id"] == id).unwrap().clone();
+        assert_eq!(agent("claude")["supervises"].as_bool(), Some(true));
+        assert_eq!((agent("codex")["supervises"].as_bool(), agent("codex")["takesTasks"].as_bool()), (Some(false), Some(true)));
+        assert!(all.iter().all(|a| a.get("enabled").is_none()), "every agent is on");
+        assert!(all.iter().all(|a| a["id"] != "shell" && a["id"] != "pi"), "a terminal runs no role");
+        // An agent without a turn signal may run a custom role, so the form offers it (review r3)
+        for id in ["opencode", "antigravity"] {
+            assert_eq!((agent(id)["takesTasks"].as_bool(), agent(id)["supervises"].as_bool()), (Some(false), Some(false)), "{id}");
+        }
+    }
+
+    #[test]
+    fn render_and_parse_give_back_the_same_roles() {
+        let file = parse(SEED).unwrap();
+        assert_eq!(parse(&render(&file).unwrap()).unwrap(), file);
+    }
+
+    /// The owner's ticket flow (this fork): a role's menu goes through the
+    /// file and back, and the file takes no other key there
+    #[test]
+    fn a_role_menu_round_trips_and_takes_no_other_key() {
+        let file = parse(SEED).unwrap();
+        let lead = &file.roles["ticket-lead"];
+        assert_eq!(lead.menu, RoleMenu { offers: vec!["ticket-planner".into(), "ticket-implementer".into(), "ticket-tester".into()], offered_only: false });
+        assert!(file.roles["ticket-tester"].menu.offered_only);
+        let text = render(&file).unwrap();
+        assert!(text.contains("offered_only: true"), "{text}");
+        assert_eq!(parse(&text).unwrap(), file);
+        // A role without a menu writes none
+        assert!(!render(&RolesFile { roles: [(SUPERVISOR.to_string(), file.roles[SUPERVISOR].clone())].into_iter().collect(), skills: Default::default() }).unwrap().contains("menu"));
+        let with = |menu: &str| format!("roles:\n  supervisor:\n    agent: claude\n  mine:\n    agent: claude\n    menu:\n      {menu}\n");
+        assert!(parse(&with("folder: false")).unwrap_err().contains("folder"));
+        assert!(parse(&with("label: Mine")).unwrap_err().contains("label"));
+        assert!(parse(&with("offers: [validator]")).is_ok());
+    }
+}

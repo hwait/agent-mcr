@@ -30,6 +30,7 @@ mod task_copy;
 mod harness;
 mod harness_perf;
 mod upgrade;
+mod update;
 mod banner;
 mod git;
 mod worktrees;
@@ -42,10 +43,10 @@ mod bounded;
 mod agent_check;
 mod agent_install;
 mod agent_plugin;
-mod harness_preferences;
 mod local_model;
 mod profiles;
-mod previews;
+mod roles;
+mod features;
 mod harness_commands;
 mod app_counters;
 mod session_analysis;
@@ -1375,8 +1376,19 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             harness_commands::harness_status,
-            harness_commands::harness_preferences,
+            harness_commands::harness_agents,
+            harness_commands::harness_agents_installed,
+            harness_commands::features_status,
+            harness_commands::features_set,
             harness_commands::harness_local_model_server,
+            harness_commands::roles_read,
+            harness_commands::roles_parse,
+            harness_commands::roles_render,
+            harness_commands::roles_save,
+            harness_commands::roles_accept,
+            harness_commands::update_check,
+            harness_commands::update_replaced,
+            harness_commands::update_restart,
             harness_commands::harness_background,
             harness_commands::harness_background_allow,
             harness_commands::harness_agent_check,

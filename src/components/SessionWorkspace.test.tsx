@@ -4,15 +4,17 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import SessionWorkspace, { sessionViews } from './SessionWorkspace';
 import { sessionApi, type Session } from '../utils/sessions';
-import { harnessApi, type Hosted } from '../utils/harness';
+import { harnessApi, slackApi, type Hosted } from '../utils/harness';
+import { useFeatures } from '../utils/features';
+import { useSlack } from './SlackView';
 import { createPlugin, pluginRegistry } from '../plugins';
 import { journal } from '../journal';
 import { savedView, useSessionsView } from '../sessionsView';
 vi.mock('../utils/sessions', async importOriginal => ({ ...await importOriginal<object>(), sessionApi: { access: vi.fn(), enable: vi.fn(), disable: vi.fn(), snapshot: vi.fn(), journalSince: vi.fn(), detail: vi.fn(), control: vi.fn(), context: vi.fn() } }));
-vi.mock('../utils/tauri', () => ({ isTauri: () => true }));
+vi.mock('../utils/tauri', () => ({ isTauri: () => true, getAppVersion: vi.fn(async () => null), openExternal: vi.fn() }));
 vi.mock('../utils/agent', () => ({ formatAge: () => 'just now' }));
 // The Live view connects to the runner; these tests are about History.
-vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(() => new Promise(() => {})), listSince: vi.fn(), spawn: vi.fn(), agentReady: vi.fn() } }));
+vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(() => new Promise(() => {})), listSince: vi.fn(), spawn: vi.fn(), agentReady: vi.fn() }, slackApi: { waiting: vi.fn() } }));
 const session: Session = { id:'a',provider:'codex',parentId:null,name:'root',cwd:'/work/demo',title:'Fix CORE-123',model:'model-a',effort:'high',started:'2026-01-01T00:00:00Z',updated:'2026-01-01T00:00:00Z',modified:Date.now(),status:'working',usage:{input:100,cached:70,cacheWrite:0,output:20,reasoning:5},usageKnown:true,models:{},tools:{shell:2},tickets:['CORE-123'],memoryRefs:[],events:[{seq:1,at:'2026-01-01T00:00:00Z',kind:'assistant',text:'<script>untrusted()</script>',tool:null}],eventCount:1,malformedLines:0,source:'/fake/session.jsonl',turnId:'turn'};
 // The journal's store is the app's one; each test starts from its first state
 const fresh = journal.store.getState();
@@ -147,12 +149,25 @@ describe('Sessions workspace', () => {
     try {
       await act(async () => root.render(<SessionWorkspace/>)); await flush();
       expect(host.querySelector('.ss-results .hs-resume')?.textContent).toContain(session.title);
+      // The running service, asked before the continue (MCR-406 review r10)
+      vi.mocked(harnessApi.status).mockResolvedValueOnce({ profiles: [{ id: 'codex' }] } as never);
       await act(async () => button('resume in live').click()); await flush();
       expect(harnessApi.spawn).toHaveBeenCalledWith('', '', 120, 32, session.id);
       // Live is shown, with the resumed session brought forward
       expect(useSessionsView.getState().view).toBe('live');
       expect(selected).toHaveBeenCalledWith('session:selected', { id: 'resumed' });
     } finally { selected.mockRestore(); }
+  });
+  it('a continue is not sent to an older service that does not start its agent (MCR-406 review r10)', async () => {
+    const ended: Hosted = { id: 'old', pid: 42, argv: ['codex'], cwd: session.cwd, started: 1, cols: 120, rows: 32, title: '',
+      exit: { code: 0, signal: null, at: 2 }, meta: { profile: 'codex' }, harness: { profile: 'codex', agentSession: session.id } as Hosted['harness'] };
+    vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: 'ended', sessions: [ended] });
+    await act(async () => root.render(<SessionWorkspace/>)); await flush();
+    vi.mocked(harnessApi.status).mockResolvedValueOnce({ legacyService: true, profiles: [{ id: 'claude' }] } as never);
+    await act(async () => button('resume in live').click()); await flush();
+    expect(harnessApi.agentReady).not.toHaveBeenCalled();
+    expect(harnessApi.spawn).not.toHaveBeenCalled();
+    expect(host.textContent).toContain('Codex is not started by the running harness service');
   });
   it('a continue whose agent is missing shows Live with its install panel instead (review 17904 P3-1)', async () => {
     const ended: Hosted = { id: 'old', pid: 42, argv: ['codex'], cwd: session.cwd, started: 1, cols: 120, rows: 32, title: '',
@@ -163,6 +178,7 @@ describe('Sessions workspace', () => {
     const openMissing = vi.spyOn(useSessionsView.getState(), 'openMissing');
     try {
       await act(async () => root.render(<SessionWorkspace/>)); await flush();
+      vi.mocked(harnessApi.status).mockResolvedValueOnce({ profiles: [{ id: 'codex' }] } as never);
       await act(async () => button('resume in live').click()); await flush();
       expect(harnessApi.agentReady).toHaveBeenCalledWith(session.provider, session.cwd);
       expect(harnessApi.spawn).not.toHaveBeenCalled();
@@ -196,7 +212,7 @@ describe('Sessions workspace', () => {
     try {
       await act(async () => root.render(<SessionWorkspace />)); await flush();
       const options = [...document.querySelectorAll('[aria-label="Sessions view"] [class*="segmented__option"]')].map(o => o.textContent?.trim());
-      expect(options).toEqual(['Live', 'Notes', 'Past', 'Integrations Preview']);
+      expect(options).toEqual(['Live', 'Notes', 'Past', 'Integrations Experimental']);
       expect(host.querySelector('[data-notes]')).toBeNull();
       await act(async () => button('notes').click()); await flush();
       expect(host.querySelector('[data-notes]')).not.toBeNull();
@@ -207,5 +223,30 @@ describe('Sessions workspace', () => {
   it('does not read transcripts before access is enabled', async () => {
     vi.mocked(sessionApi.access).mockResolvedValue(false);
     await act(async () => root.render(<SessionWorkspace />));await flush();expect(host.textContent).toContain('Enable session access');expect(sessionApi.snapshot).not.toHaveBeenCalled();
+  });
+});
+
+describe('the Integrations count', () => {
+  const slack = (on: boolean) => useFeatures.setState({ status: { preset: on ? 'alpha' : 'stable', chosen: true, features: [{ id: 'slack', channel: 'alpha', label: 'Slack', summary: '', on, inUse: false, own: null }] } });
+  afterEach(() => useFeatures.setState({ status: null }));
+
+  it('asks Slack what waits only while Slack is on', async () => {
+    vi.mocked(slackApi.waiting).mockResolvedValue(0);
+    slack(false);
+    await act(async () => root.render(<SessionWorkspace/>)); await flush();
+    expect(slackApi.waiting).not.toHaveBeenCalled();
+    await act(async () => slack(true)); await flush();
+    expect(slackApi.waiting).toHaveBeenCalled();
+  });
+
+  it('shows no count while Slack is off, also one a late reply writes after it was switched off', async () => {
+    vi.mocked(slackApi.waiting).mockResolvedValue(3);
+    slack(true);
+    await act(async () => root.render(<SessionWorkspace/>)); await flush();
+    expect(host.querySelector('.hs-slack-badge')?.textContent).toBe('3');
+    await act(async () => slack(false)); await flush();
+    // A pane's status that was on its way when Slack went off
+    await act(async () => useSlack.setState({ waiting: 3 }));
+    expect(host.querySelector('.hs-slack-badge')).toBeNull();
   });
 });

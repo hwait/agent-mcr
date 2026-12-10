@@ -34,8 +34,9 @@ export function isCopyKey(e: KeyboardEvent, platform: Platform = PLATFORM): bool
 
 /**
  * Shift+Enter alone (no Ctrl, Alt or Meta): a new line in an agent chat's
- * input box, typed as LF (Ctrl+J), which Claude Code and Codex both read as a
- * line break; xterm would send it as Enter (CR) and submit the line.
+ * input box, typed as LF (Ctrl+J), which Claude Code, Codex and Qwen Code read
+ * as a line break (Qwen Code 0.29.4 submits on `return` only and breaks the
+ * line at a `\n`); xterm would send it as Enter (CR) and submit the line.
  */
 export function isNewLineKey(e: KeyboardEvent): boolean {
   return e.key === 'Enter' && e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey;

@@ -41,8 +41,8 @@ afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi
 it('offers to connect at an address the person enters, with the suggested name, while memory is turned on and not connected', async () => {
   vi.mocked(memoryApi.status).mockResolvedValue(base);
   await act(async () => root.render(<MemoryCard/>)); await flush();
-  expect(card()!.querySelector('strong')?.textContent).toBe('Connect memory Preview');
-  expect(card()!.querySelector('strong .hs-preview')?.textContent).toBe('Preview');
+  expect(card()!.querySelector('strong')?.textContent).toBe('Connect memory Experimental');
+  expect(card()!.querySelector('strong .hs-preview')?.textContent).toBe('Experimental');
   expect(card()!.textContent).toContain('Your agent sessions can share one memory kept by a memory service: what they learn, decide and claim. Enter the address it gave you and sign in in your browser.');
   expect(card()!.textContent).not.toContain('GitHub');
   // No address is offered: the person enters the one their memory service gave them
@@ -96,7 +96,7 @@ it('stays away once dismissed, until memory has been connected', async () => {
   expect(useStore.getState().liveList.memoryCardDismissed).toBe(false);
   vi.mocked(memoryApi.status).mockResolvedValue({ ...base, state: 'signed_out' });
   await act(async () => { window.dispatchEvent(new Event('focus')); }); await flush();
-  expect(card()!.querySelector('strong')?.textContent).toBe('Sign in to memory again Preview');
+  expect(card()!.querySelector('strong')?.textContent).toBe('Sign in to memory again Experimental');
 });
 
 it('offers no sign-in on a fresh install, where memory is a preview not turned on (MCR-246)', async () => {

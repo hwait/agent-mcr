@@ -2,8 +2,10 @@ import { invoke } from '@tauri-apps/api/core';
 
 /**
  * The Changes pane of a hosted session (MCR-176): what `changes::read` in
- * Rust found in the session's work tree. The page names the session only;
- * Rust takes the folder from the runner's record. Read only.
+ * Rust found in the session's work tree. Rust takes the folder from the
+ * runner's record; the page may add a hint (where the agent last worked, or
+ * a tree picked in the pane), which only selects one of the trees Rust
+ * found from that folder (`changes::place`). Read only.
  */
 export interface ChangedFile {
   path: string;
@@ -47,12 +49,23 @@ export interface Repo {
   untrackedMore: boolean;
   hidden: number;
 }
-export interface Changes { repo: Repo | null; note: string | null }
+/** A work tree of the session's repository; `branch` null: a detached head */
+export interface Tree { path: string; branch: string | null }
+export interface Changes {
+  repo: Repo | null; note: string | null;
+  /** The work trees the pane may show instead, for its picker */
+  trees: Tree[];
+  /** The tree shown is the one the hint named */
+  followed: boolean;
+}
 
 export const changesApi = {
   /** One read of the session's work tree; nothing polls it (MCR-139) */
-  read: (id: string) => invoke<Changes>('harness_changes', { id }),
+  read: (id: string, tree?: string) => invoke<Changes>('harness_changes', { id, tree: tree || null }),
 };
+
+/** A tree's name in the picker: its branch, else its folder's name */
+export const treeLabel = (t: Tree) => t.branch ?? `${t.path.split(/[\\/]/).filter(Boolean).pop() ?? t.path} (detached)`;
 
 export type Which = 'committed' | 'uncommitted';
 export const fileKey = (which: Which, path: string) => `${which}:${path}`;

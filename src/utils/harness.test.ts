@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { normalizeLiveList } from '../store';
-import { agentProfileTitle, offeredProfiles, type AgentProfileChoice, canRestart, canUnlockStore, DEFAULT_LIVE_LIST, folderVisibility, temporaryFolder, type DirSection, gist, heldNote, hostedLabel, hostedState, pastedImage, needLinks, pointerMatcher, pointerSpans, programHint, runningFor, secretStoreName, sessionLinks, sessionReference, sessionSummary, stateMark, shellQuote, showHostedRow, type Hosted, relationRows, executorsBelow, supervisorChoices, reportGroups, type Report, directorySections, pathBelow, subfolderTag, type Resumable, unframe, frameStart, frameReplay } from './harness';
+import { agentProfileLabel, agentProfileTitle, offeredProfiles, type AgentProfileChoice, canRestart, endedLinks, sessionResolver, canUnlockStore, DEFAULT_LIVE_LIST, folderVisibility, temporaryFolder, type DirSection, gist, heldNote, hostedLabel, hostedState, pastedImage, needLinks, pointerMatcher, pointerSpans, programHint, runningFor, secretStoreName, sessionLinks, sessionReference, sessionSummary, stateMark, shellQuote, showHostedRow, type Hosted, relationRows, executorsBelow, supervisorChoices, reportGroups, type Report, directorySections, pathBelow, subfolderTag, type Resumable, unframe, frameStart, frameReplay } from './harness';
 
 const hosted = (over: Partial<Hosted> = {}): Hosted => ({ id: 'a', pid: 1, argv: ['/bin/zsh', '-l', '-i', '-c', 'exec codex'], cwd: '/w', started: 0, cols: 80, rows: 24, title: '', lastOutput: 0, exit: null, meta: {}, ...over });
 
@@ -78,6 +78,21 @@ describe('harness helpers', () => {
     expect(hostedLabel(qwen('\u25d0 Qwen - parser review'.padEnd(80)))).toBe('parser review');
     expect(canRestart(qwen('Qwen - api'))).toBe(true);
     expect(canRestart({ ...qwen('Qwen - api'), exit: { code: 0, signal: null, at: 1 } })).toBe(false);
+  });
+  it('restarts an agent and the Supervisor on whatever it runs, never a terminal (MCR-406 review r1)', () => {
+    const on = (profile: string, role?: string) => hosted({ cwd: '/w', meta: { profile, label: profile, ...(role ? { role } : {}) } });
+    expect(canRestart(on('claude'))).toBe(true);
+    expect(canRestart(on('pi'))).toBe(false);
+    expect(canRestart(on('shell'))).toBe(false);
+    // A bare Supervisor of an earlier build on Pi: Restart reaches its move to the role
+    expect(canRestart(on('pi', 'supervisor'))).toBe(true);
+    expect(canRestart({ ...on('pi', 'supervisor'), exit: { code: 0, signal: null, at: 1 } })).toBe(false);
+    // ... not under an older service, whose restart refuses it (review r2)
+    expect(canRestart(on('pi', 'supervisor'), true)).toBe(false);
+    expect(canRestart(on('claude', 'supervisor'), true)).toBe(true);
+    // ... nor a bare Codex one there: the older service would start another bare Codex Supervisor (review r6, 2)
+    expect(canRestart(on('codex', 'supervisor'), true)).toBe(false);
+    expect(canRestart(on('codex', 'supervisor'))).toBe(true);
   });
   it('escapes pasted paths the way Terminal does for dropped files', () => {
     expect(shellQuote('/Users/me/Library/Caches/agent-mcr/a.png')).toBe('/Users/me/Library/Caches/agent-mcr/a.png');
@@ -359,8 +374,8 @@ describe('pointerSpans (MCR-106)', () => {
     expect(pointerSpans([row('日本 mcr:a27f56d8749b')], live)[0].cells).toEqual([{ row: 0, x: 5, width: 16 }]);
     expect(pointerSpans([row('see: mcr:a27f'), row('56d8749b ok')], live)[0].cells).toEqual([{ row: 0, x: 5, width: 8 }, { row: 1, x: 0, width: 8 }]);
   });
-  it('finds nothing for an unknown id, a bare id, or an empty cell inside a pointer', () => {
-    expect(pointerSpans([row('mcr:000000000000 a27f56d8749b')], live)).toEqual([]);
+  it('finds an unknown id as ended (MCR-403), and nothing for a bare id or an empty cell inside a pointer', () => {
+    expect(pointerSpans([row('mcr:000000000000 a27f56d8749b')], live)).toEqual([{ id: '000000000000', kind: 'ended', text: 'mcr:000000000000', cells: [{ row: 0, x: 0, width: 16 }] }]);
     const gap = row('mcr:a27f56d8749b');
     gap[6] = { chars: '', width: 1 };
     expect(pointerSpans([gap], live)).toEqual([]);
@@ -549,16 +564,23 @@ describe('programHint (MCR-115)', () => {
 describe('agentProfileTitle', () => {
   it('says what a profile is and how it runs, leaving out what it does not set', () => {
     expect(agentProfileTitle({ id: 'implementer@claude-opus', version: 1, role: 'implementer', adapter: 'claude', summary: 'Builds one issue', model: 'opus', effort: 'high', mode: 'acceptEdits' }))
-      .toBe('Builds one issue (v1; model opus, effort high, mode acceptEdits)');
+      .toBe('Builds one issue (implementer@claude-opus; model opus, effort high, mode acceptEdits)');
     expect(agentProfileTitle({ id: 'lead@codex', version: 2, role: 'lead', adapter: 'codex', summary: '', model: null, effort: 'high', mode: 'workspace-write' }))
-      .toBe('lead@codex (v2; effort high, mode workspace-write)');
-    expect(agentProfileTitle({ id: 'custom@pi', version: 1, role: 'custom', adapter: 'pi', summary: 'Pi' })).toBe('Pi (v1)');
+      .toBe('lead@codex; effort high, mode workspace-write');
+    expect(agentProfileTitle({ id: 'custom@pi', version: 1, role: 'custom', adapter: 'pi', summary: 'Pi' })).toBe('Pi (custom@pi)');
+  });
+
+  it('names a role by its label in the menu, and by its id when it has none (MCR-400)', () => {
+    const lead = { id: 'lead@lead', version: 1, role: 'lead', adapter: 'claude', summary: 'Leads one track' };
+    expect(agentProfileLabel({ ...lead, label: 'Lead' })).toBe('Lead');
+    expect(agentProfileLabel({ ...lead, label: '  ' })).toBe('lead@lead');
+    expect(agentProfileLabel(lead)).toBe('lead@lead');
   });
 
   it('says that a delivering profile pushes and merges without asking, from the flag and not the id (MCR-251 17755)', () => {
     const lead = { id: 'lead@claude-opus', version: 2, role: 'lead', adapter: 'claude', summary: 'Leads one track', model: 'opus', mode: 'acceptEdits' };
     expect(agentProfileTitle({ ...lead, deliversWithoutAsking: true }))
-      .toBe('Leads one track (v2; model opus, mode acceptEdits). Pushes branches and merges pull requests without asking.');
+      .toBe('Leads one track (lead@claude-opus; model opus, mode acceptEdits). Pushes branches and merges pull requests without asking.');
     // lead@codex asks first; an older build sends no flag
     expect(agentProfileTitle({ ...lead, id: 'lead@codex', adapter: 'codex', deliversWithoutAsking: false })).not.toContain('without asking');
     expect(agentProfileTitle(lead)).not.toContain('without asking');
@@ -591,13 +613,40 @@ describe('terminal output frames (MCR-139)', () => {
   });
 });
 
+describe('former ids and ended sessions (MCR-403)', () => {
+  const h = (id: string, formerIds?: string[], exit: unknown = null) => ({ id, exit, harness: { formerIds } }) as unknown as Hosted;
+
+  it('leads a former id to the running session that took over, and a running id to itself', () => {
+    const resolve = sessionResolver([h('e5d556b59eea', ['7c1ab01cba99', '111111111111']), h('a79a07b5d14d'), h('222222222222', ['333333333333'], { code: 0 })]);
+    expect(resolve.get('7c1ab01cba99')).toBe('e5d556b59eea');
+    expect(resolve.get('111111111111')).toBe('e5d556b59eea');
+    expect(resolve.get('a79a07b5d14d')).toBe('a79a07b5d14d');
+    // An exited session leads nowhere, nor do its former ids
+    expect(resolve.has('222222222222') || resolve.has('333333333333')).toBe(false);
+  });
+
+  it('keeps a running id its own even when another session holds it as former', () => {
+    expect(sessionResolver([h('aaaaaaaaaaaa', ['bbbbbbbbbbbb']), h('bbbbbbbbbbbb')]).get('bbbbbbbbbbbb')).toBe('bbbbbbbbbbbb');
+  });
+
+  it('marks the pointers no running session answers to as ended, and only the mcr: form', () => {
+    const known = (id: string) => id === 'a27f56d8749b';
+    const text = 'mcr:7c1ab01cba99 and mcr:a27f56d8749b, bare 7c1ab01cba99, xmcr:7c1ab01cba99';
+    expect(endedLinks(text, known).map(l => text.slice(l.start, l.end))).toEqual(['mcr:7c1ab01cba99']);
+    expect(pointerMatcher(known)(text).map(p => [p.kind, p.id])).toEqual([['ended', '7c1ab01cba99'], ['session', 'a27f56d8749b']]);
+    // Without sessions named, nothing is ended either
+    expect(pointerMatcher(undefined)(text)).toEqual([]);
+  });
+});
+
+// The owner's ticket flow (this fork)
 describe('offered profiles', () => {
   const p = (id: string, offers?: string[]): AgentProfileChoice => ({ id, version: 1, role: 'custom', adapter: 'claude', summary: id, offers });
   const h = (profile?: string): Hosted => ({ id: 'a', pid: 1, argv: [], cwd: '/w', started: 1, cols: 80, rows: 24, title: '', exit: null, meta: { label: 'Claude Code', profile: 'claude' },
     ...(profile ? { harness: { name: '', profile: 'claude', state: 'idle', agentProfile: { id: profile } } as Hosted['harness'] } : {}) });
   const all = [p('lead', ['tester', 'gone', 'planner']), p('planner'), p('tester')];
 
-  it("is the parent profile's offers that are usable, in its order", () => {
+  it("is the parent profile's offers that are listed, in its order", () => {
     expect(offeredProfiles(h('lead'), all).map(x => x.id)).toEqual(['tester', 'planner']);
   });
 
