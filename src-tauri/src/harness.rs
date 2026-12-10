@@ -899,6 +899,16 @@ pub fn screen_text_marked(bytes: &[u8], rows: u16, cols: u16, lines: usize) -> S
     screen_text_with(bytes, rows, cols, lines, true)
 }
 
+/// `now`, the marked screen, when the agent's input box on it differs from
+/// the box on `then`, the screen as the last input went in (MCR-355 review
+/// r6): the agent drew the box after that input. None when `now` shows no
+/// box, or the box is as it was; a box `then` did not show differs
+fn redrawn_box(profile: &str, then: &str, now: String) -> Option<String> {
+    let agent = adapter(profile);
+    let box_now = agent.marked_box_line(&now)?;
+    (agent.marked_box_line(then).as_ref() != Some(&box_now)).then_some(now)
+}
+
 /// One row of the visible screen as `Screen::rows` writes it, each faint cell as `FAINT_CELL`
 fn row_marked(screen: &vt100::Screen, row: u16, cols: u16) -> String {
     let mut text = String::new();
@@ -7723,32 +7733,41 @@ impl Harness {
                 return (!lock(&self.shown_stale).contains(id)).then(|| text.clone());
             }
         }
-        self.marked_box_screen(id).ok().flatten()
+        self.marked_box_screen(id, profile).ok().flatten()
     }
 
     /// The screen with faint cells marked (`screen_text_marked`), only when
-    /// the runner shows that the program drew output after the last input
-    /// it was given (MCR-355 reviews r4, r5): no write under way
-    /// (`inputPending` 0), more output (`outputBytes`) than when the last
-    /// input went in (`inputMark`), and in the list after the snapshot the
-    /// same mark, nothing under way and the same size. Counted in bytes,
-    /// not time. A program that stalled while keys were typed still shows
-    /// the box from before them, which proves nothing. `None` when not
-    /// shown so: a runner of an earlier build sends no mark, and a session
-    /// with no input since its start has no hold to end
-    fn marked_box_screen(&self, id: &str) -> Result<Option<String>, String> {
+    /// the runner shows that the program redrew its input box after the last
+    /// input it was given (MCR-355 reviews r4 to r6). Order is counted in the
+    /// runner's output bytes, not in time. The runner's row before and after
+    /// the snapshot must agree: no write under way (`inputPending` 0), the
+    /// same `inputMark`, the same output count (`outputBytes`, beyond the
+    /// mark: so the snapshot ends there) and the same size. The snapshot cut
+    /// at the mark is the screen as the last input went in; the box on it
+    /// must differ from the box now (`Adapter::marked_box_line`). A program
+    /// that stalled before it read the keys still shows the box from before
+    /// them, and output that is not a redraw of the box (a title, a spinner)
+    /// leaves it as it was: neither proves anything. `None` when not shown
+    /// so: a runner of an earlier build sends no mark, a session with no
+    /// input since its start has no hold to end, and a mark older than the
+    /// runner's scrollback cannot be cut at
+    fn marked_box_screen(&self, id: &str, profile: &str) -> Result<Option<String>, String> {
         let listed = |s: &Harness| s.runner_sessions()?.into_iter().find(|s| s["id"] == id).ok_or_else(|| format!("No session {id}"));
         let mark = |row: &Value| row["inputMark"].as_u64().filter(|_| row["inputPending"].as_u64() == Some(0));
-        let size = |row: &Value| row["rows"].as_u64().zip(row["cols"].as_u64());
+        let shape = |row: &Value| Some((row["outputBytes"].as_u64()?, row["rows"].as_u64()?, row["cols"].as_u64()?));
         let before = listed(self)?;
         let bytes = self.snapshot(id)?;
         let after = listed(self)?;
-        let (Some(input), Some((rows, cols))) = (mark(&before), size(&before)) else { return Ok(None) };
-        let drawn = before["outputBytes"].as_u64().is_some_and(|out| out > input);
-        if !drawn || mark(&after) != Some(input) || size(&after) != Some((rows, cols)) {
+        let (Some(input), Some((total, rows, cols))) = (mark(&before), shape(&before)) else { return Ok(None) };
+        if total <= input || mark(&after) != Some(input) || shape(&after) != Some((total, rows, cols)) {
             return Ok(None);
         }
-        Ok(Some(screen_text_marked(&bytes, rows as u16, cols as u16, LOOK_LINES)))
+        // The snapshot ends at `total`: no output came while it was taken
+        let Some(cut) = total.checked_sub(bytes.len() as u64).and_then(|start| input.checked_sub(start)) else { return Ok(None) };
+        let (rows, cols) = (rows as u16, cols as u16);
+        let then = screen_text_marked(&bytes[..cut as usize], rows, cols, LOOK_LINES);
+        let now = screen_text_marked(&bytes, rows, cols, LOOK_LINES);
+        Ok(redrawn_box(profile, &then, now))
     }
 
     /// Positive proof on the screen that the session's terminal shows a new
@@ -19225,42 +19244,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// MCR-355 reviews r4, r5: a marked screen proves an empty box only when
-    /// the runner shows output read after the last input it wrote. No output
-    /// since the input (a program that stalled before it read the keys), a
-    /// write under way, no input since the start, a runner of an earlier
-    /// build that sends no mark, no output count, no size: no screen, the
-    /// hold stays. (The list after the snapshot is the same here; a mark that
-    /// moves between the two lists is the same `None`.)
+    /// MCR-355 reviews r4 to r6: a marked screen proves an empty box only
+    /// when the runner shows that the box was redrawn after the last input:
+    /// the snapshot cut at `inputMark` shows a box that differs from the box
+    /// now. No output since the input (a program that stalled before it read
+    /// the keys), output since that leaves the box as it was, a write under
+    /// way, no input since the start, a runner of an earlier build that sends
+    /// no mark, no output count, no size, and a mark older than the
+    /// scrollback: no screen, the hold stays.
     #[cfg(unix)]
     #[test]
-    fn marked_box_screen_needs_output_after_the_last_input() {
+    fn marked_box_screen_needs_the_box_redrawn_after_the_last_input() {
         let dir = socket_test_dir("mcr-355-box-");
         std::fs::create_dir_all(&dir).unwrap();
-        const SCREEN: &[u8] = b"\x1b[1m\xe2\x80\xba\x1b[22m \x1b[2mAsk\x1b[0m";
+        // The box with the operator's "abc" as the last key went in; then Codex redraws it empty
+        const THEN: &[u8] = b"\x1b[H\x1b[1m\xe2\x80\xba\x1b[22m abc\r\n\r\ngpt \xc2\xb7 ~/w\r\n? for shortcuts";
+        const REDRAW: &[u8] = b"\x1b[1;3H\x1b[2mAsk\x1b[0m";
+        const SCREEN: &[u8] = b"\x1b[H\x1b[1m\xe2\x80\xba\x1b[22m abc\r\n\r\ngpt \xc2\xb7 ~/w\r\n? for shortcuts\x1b[1;3H\x1b[2mAsk\x1b[0m";
+        assert_eq!(SCREEN, [THEN, REDRAW].concat());
+        // The ring holds the last bytes of more output than it keeps
+        let total = SCREEN.len() as u64 + 1_000;
+        let at_then = total - REDRAW.len() as u64;
         let row = |id: &str, extra: Value| {
             let mut r = json!({"id": id, "cwd": "/tmp", "rows": 4, "cols": 20, "meta": {"profile": "codex"}});
             r.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
             r
         };
         let rows = Arc::new(Mutex::new(vec![
-            row("drawn", json!({"inputMark": 100, "inputPending": 0, "outputBytes": 200})),
-            row("stalled", json!({"inputMark": 200, "inputPending": 0, "outputBytes": 200})),
-            row("typing", json!({"inputMark": 100, "inputPending": 1, "outputBytes": 200})),
-            row("none", json!({"inputPending": 0, "outputBytes": 200})),
+            row("drawn", json!({"inputMark": at_then, "inputPending": 0, "outputBytes": total})),
+            row("stalled", json!({"inputMark": total, "inputPending": 0, "outputBytes": total})),
+            // Only the attribute reset came after the input: the box was drawn before it
+            row("undrawn", json!({"inputMark": total - 4, "inputPending": 0, "outputBytes": total})),
+            row("typing", json!({"inputMark": at_then, "inputPending": 1, "outputBytes": total})),
+            row("none", json!({"inputPending": 0, "outputBytes": total})),
             row("old", json!({"lastOutput": 100})),
-            row("uncounted", json!({"inputMark": 100, "inputPending": 0})),
-            row("unsized", json!({"inputMark": 100, "inputPending": 0, "outputBytes": 200, "rows": null})),
+            row("uncounted", json!({"inputMark": at_then, "inputPending": 0})),
+            row("unsized", json!({"inputMark": at_then, "inputPending": 0, "outputBytes": total, "rows": null})),
+            row("evicted", json!({"inputMark": 999, "inputPending": 0, "outputBytes": total})),
         ]));
         let (_asked, server) = list_runner(&dir, rows, SCREEN);
         let h = Harness::open(&dir);
-        let marked = format!("\u{203a} {}", FAINT_CELL.to_string().repeat(3));
-        assert_eq!(h.marked_box_screen("drawn").unwrap(), Some(marked.clone()));
-        for id in ["stalled", "typing", "none", "old", "uncounted", "unsized"] {
-            assert_eq!(h.marked_box_screen(id).unwrap(), None, "{id}");
+        let marked = format!("\u{203a} {}\n\ngpt \u{b7} ~/w\n? for shortcuts", FAINT_CELL.to_string().repeat(3));
+        let drawn = h.marked_box_screen("drawn", "codex").unwrap().unwrap();
+        assert_eq!(drawn.trim_end(), marked);
+        assert!(adapter("codex").empty_input_box(&drawn));
+        for id in ["stalled", "undrawn", "typing", "none", "old", "uncounted", "unsized", "evicted"] {
+            assert_eq!(h.marked_box_screen(id, "codex").unwrap(), None, "{id}");
         }
-        assert_eq!(h.marked_box_screen("x"), Err("No session x".to_string()));
-        assert_eq!(h.box_screen("drawn", "codex"), Some(marked));
+        assert_eq!(h.marked_box_screen("x", "codex"), Err("No session x".to_string()));
+        // An agent that does not say what its box holds proves nothing this way
+        assert_eq!(h.marked_box_screen("drawn", "claude").unwrap(), None);
+        assert_eq!(h.box_screen("drawn", "codex").map(|s| s.trim_end().to_string()), Some(marked));
         assert_eq!(h.box_screen("stalled", "codex"), None);
         let _ = Client::connect(&dir.join("runner.sock")).and_then(|mut c| c.call(json!({"op": "stop-test"})));
         server.join().unwrap();

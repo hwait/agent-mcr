@@ -587,6 +587,13 @@ pub trait Adapter: Sync {
     fn empty_input_box(&self, _screen: &str) -> bool {
         false
     }
+    /// What the input box holds on a screen with faint cells marked
+    /// (`faint_placeholder`, MCR-355), faint cells included: a box the agent
+    /// drew after the last input differs from the box at that input (review
+    /// r6). None: no box seen, or an agent that does not say
+    fn marked_box_line(&self, _screen: &str) -> Option<String> {
+        None
+    }
     /// The agent's input box is on screen with text in it (MCR-154): an
     /// unsent line, or a suggestion the agent draws there. Only for saying
     /// why a click placed nothing; it never lets anything be typed. False
@@ -1160,6 +1167,9 @@ impl Adapter for Codex {
     /// empty box, and a line of the operator's is never faint (review r2)
     fn empty_input_box(&self, screen: &str) -> bool {
         codex_box_text(screen).is_some_and(|t| t.contains(crate::harness::FAINT_CELL) && t.chars().all(|c| c == crate::harness::FAINT_CELL || c == ' '))
+    }
+    fn marked_box_line(&self, screen: &str) -> Option<String> {
+        codex_box_text(screen).map(str::to_string)
     }
     /// A new conversation, as codex-cli 0.172 draws it (recorded 2026-11-26):
     /// its banner, nothing said yet, and the line under the input box naming

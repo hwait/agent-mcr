@@ -390,6 +390,17 @@ struct Session {
     output: Mutex<Output>,
 }
 
+impl Info {
+    /// A write into the terminal ended with the output count at `mark`. The
+    /// mark only moves forward: two writes that end together count their
+    /// output apart, and the one that counted earlier may publish later
+    /// (MCR-355 review r6)
+    fn input_written(&mut self, mark: u64) {
+        self.input_pending = self.input_pending.saturating_sub(1);
+        self.input_mark = Some(self.input_mark.map_or(mark, |was| was.max(mark)));
+    }
+}
+
 impl Session {
     /// Types `bytes` into the terminal: all of them, or an error. On unix a
     /// write waits for room in `poll`, never in the kernel, and gives up when
@@ -405,9 +416,7 @@ impl Session {
         lock(&self.info).input_pending += 1;
         let wrote = self.write_in(bytes);
         let mark = lock(&self.output).total;
-        let mut info = lock(&self.info);
-        info.input_pending = info.input_pending.saturating_sub(1);
-        info.input_mark = Some(mark);
+        lock(&self.info).input_written(mark);
         wrote
     }
 
@@ -2342,6 +2351,12 @@ mod tests {
         assert!(session.type_in(b"late").is_err());
         // A write cut short is marked after it ended (its first bytes went in), none under way
         assert_eq!(marked(&session), (Some(9), 0));
+        // Two writes that end together: the one that counted earlier and publishes later moves nothing back
+        lock(&session.info).input_pending = 2;
+        lock(&session.info).input_written(12);
+        assert_eq!(marked(&session), (Some(12), 1));
+        lock(&session.info).input_written(10);
+        assert_eq!(marked(&session), (Some(12), 0));
         assert_eq!(drain(&mut slave), 0);
     }
 
