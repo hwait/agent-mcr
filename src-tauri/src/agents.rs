@@ -581,7 +581,9 @@ pub trait Adapter: Sync {
     }
     /// Positive proof that the agent's input box is on screen and empty
     /// (MCR-122): a hold for an unsent line that is not there ends. False
-    /// when unsure; an agent whose empty box shows suggestions cannot say
+    /// when unsure; an agent whose empty box shows suggestions cannot say,
+    /// unless it draws them faint and is asked with faint cells blank
+    /// (`Signals::faint_placeholder`, MCR-355)
     fn empty_input_box(&self, _screen: &str) -> bool {
         false
     }
@@ -693,7 +695,7 @@ pub static CLAUDE_ENVELOPE: Envelope = Envelope {
     kind: Kind::Agent,
     optional: false,
     seat: true,
-    signals: Signals { state: State::HooksFromStart, prompt: Prompt::Hooks, conversation: Conversation::AtLaunch, empty_box: true, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
+    signals: Signals { state: State::HooksFromStart, prompt: Prompt::Hooks, conversation: Conversation::AtLaunch, empty_box: true, faint_placeholder: false, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
     intake: Intake { mcp: Mcp::File, note: Note::SystemPrompt },
     surface: Surface {
         expresses: Expresses { model: true, fallback_model: true, efforts: &["low", "medium", "high", "xhigh", "max"], modes: &["plan", "manual", "acceptEdits", "auto"], tools: true, plan_first: true },
@@ -719,7 +721,7 @@ pub static CODEX_ENVELOPE: Envelope = Envelope {
     kind: Kind::Agent,
     optional: false,
     seat: true,
-    signals: Signals { state: State::AfterFirstTurn, prompt: Prompt::Screen, conversation: Conversation::Reported, empty_box: false, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
+    signals: Signals { state: State::AfterFirstTurn, prompt: Prompt::Screen, conversation: Conversation::Reported, empty_box: true, faint_placeholder: true, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
     intake: Intake { mcp: Mcp::Flags, note: Note::Developer },
     surface: Surface {
         expresses: Expresses { model: true, fallback_model: false, efforts: &["low", "medium", "high", "xhigh"], modes: &["read-only", "workspace-write"], tools: false, plan_first: false },
@@ -750,7 +752,7 @@ pub static QWEN_ENVELOPE: Envelope = Envelope {
     kind: Kind::Agent,
     optional: false,
     seat: false,
-    signals: Signals { state: State::HooksFromStart, prompt: Prompt::Hooks, conversation: Conversation::AtLaunch, empty_box: false, child_dialogs_outlive_turn: true, nested: Some(QWEN_NESTED), title_prefix: Some("Qwen - ") },
+    signals: Signals { state: State::HooksFromStart, prompt: Prompt::Hooks, conversation: Conversation::AtLaunch, empty_box: false, faint_placeholder: false, child_dialogs_outlive_turn: true, nested: Some(QWEN_NESTED), title_prefix: Some("Qwen - ") },
     intake: Intake { mcp: Mcp::File, note: Note::SystemPrompt },
     surface: Surface {
         expresses: Expresses { model: true, fallback_model: true, efforts: &[], modes: &["plan", "default", QWEN_MODE], tools: false, plan_first: false },
@@ -771,7 +773,7 @@ pub static SHELL_ENVELOPE: Envelope = Envelope {
     kind: Kind::Terminal,
     optional: false,
     seat: false,
-    signals: Signals { state: State::None, prompt: Prompt::None, conversation: Conversation::None, empty_box: false, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
+    signals: Signals { state: State::None, prompt: Prompt::None, conversation: Conversation::None, empty_box: false, faint_placeholder: false, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
     intake: Intake { mcp: Mcp::None, note: Note::Prompt },
     surface: Surface { expresses: Expresses::NONE, bare_mode: None, under_root: UnderRoot::Nothing, private_tmp: false, supervision: false },
     history: History { store: Store::None, resume: false },
@@ -1147,10 +1149,15 @@ impl Adapter for Codex {
     fn at_prompt(&self, screen: &str) -> bool {
         screen.contains("for shortcuts") && screen.lines().any(|l| l.starts_with('\u{203a}'))
     }
-    /// As for a task. Codex shows a suggestion in an empty box, so the line
-    /// after the mark proves nothing about emptiness: that is the app's witness
+    /// As for a task. Codex shows a suggestion in an empty box: on the plain
+    /// screen the line after the mark proves nothing about emptiness
     fn input_box(&self, screen: &str) -> bool {
         self.at_prompt(screen)
+    }
+    /// Asked of the screen with faint cells blank (`faint_placeholder`,
+    /// MCR-355): the mark alone in the box's frame
+    fn empty_input_box(&self, screen: &str) -> bool {
+        codex_box_text(screen).is_some_and(str::is_empty)
     }
     /// A new conversation, as codex-cli 0.172 draws it (recorded 2026-11-26):
     /// its banner, nothing said yet, and the line under the input box naming
@@ -1479,6 +1486,28 @@ fn qwen_box_text(screen: &str) -> Option<String> {
         return None;
     }
     Some(prompt[1..].trim().to_string())
+}
+
+/// The text in Codex's input box, read from the screen with faint cells
+/// blank (`harness::screen_text_unfaint`, MCR-355), when the box's frame is
+/// whole. As codex-cli 0.172–0.174 draw it (recorded 2026-12-10): the last
+/// `›` line, under it only blank lines and `─` rules, at most one status
+/// line (model and folder), and last the hint line naming `for shortcuts`,
+/// which Codex hides while the box holds text. The `›` is bold, the
+/// placeholder or suggestion after it faint, typed or recalled text and a
+/// `[Pasted Content …]` element neither. None when unsure: a menu, an
+/// overlay, a draft whose first line is empty, a frame cut short
+fn codex_box_text(screen: &str) -> Option<&str> {
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    let last = lines.iter().rposition(|l| !l.is_empty())?;
+    if !lines[last].contains("for shortcuts") {
+        return None;
+    }
+    let at = lines[..last].iter().rposition(|l| l.starts_with('\u{203a}'))?;
+    let rule = |l: &str| l.chars().count() >= 20 && l.chars().all(|c| c == '\u{2500}');
+    let below = &lines[at + 1..last];
+    let status = below.iter().filter(|l| !l.trim().is_empty() && !rule(l.trim())).count();
+    (below.len() <= 4 && status <= 1).then(|| lines[at]['\u{203a}'.len_utf8()..].trim())
 }
 
 /// Qwen Code's empty input box: the frame of `qwen_box_text`, the prompt
@@ -2219,6 +2248,50 @@ mod tests {
         let menu = "\u{203a} 1. Trust and continue\n  2. Back to Agent Command Center\n  ? for shortcuts\n";
         assert!(!codex.fresh_conversation(menu, "~/work/infra/wt/infra-253-skills"));
         assert!(!Claude.fresh_conversation(&fresh, "~/work/infra/wt/infra-253-skills"));
+    }
+
+    #[test]
+    fn codexs_empty_input_box_is_proved_with_its_faint_placeholder_left_blank() {
+        // MCR-355: codex-cli 0.174 as recorded on 10 Dec, rows 4-8 of a 10x100 screen.
+        // The mark bold, the placeholder faint (SGR 2), the model and folder in colour
+        let codex = adapter("codex");
+        assert!(codex.shows_empty_input_box() && codex.faint_placeholder());
+        assert!(!Claude.faint_placeholder() && !Qwen.faint_placeholder() && !Shell.faint_placeholder());
+        let rule = "\u{2500}".repeat(100);
+        let hint = "\x1b[8;3H\x1b[1m\x1b[39;49m\u{2190}\x1b[22m for agents \u{b7} \x1b[1m?\x1b[22m for shortcuts";
+        let frame = |boxed: &str, hint: &str| {
+            let bytes = format!(
+                "\x1b[2J\x1b[1;1H\x1b[1m\u{2022}\x1b[22m Done.\x1b[4;1H\x1b[38;2;128;128;128;49m{rule}\x1b[5;1H\x1b[1m\x1b[39;49m\u{203a}\x1b[22m {boxed}\x1b[0m\x1b[6;1H\x1b[38;2;128;128;128;49m{rule}\x1b[7;1H\x1b[39;49m  \x1b[38;2;246;226;183;49mGPT-6.2-Astra high\x1b[39;49m \u{b7} \x1b[38;2;171;223;167;49m~/work/repo\x1b[0m{hint}\x1b[0m"
+            );
+            (crate::harness::screen_text(bytes.as_bytes(), 10, 100, 60), crate::harness::screen_text_unfaint(bytes.as_bytes(), 10, 100, 60))
+        };
+        // The placeholder (or another suggestion) alone: empty, but only once the faint text is blank
+        for suggestion in ["Ask Codex to do anything", "Explain this codebase"] {
+            let (plain, blank) = frame(&format!("\x1b[2m{suggestion}"), hint);
+            assert!(plain.contains(suggestion) && !blank.contains(suggestion), "{blank}");
+            assert!(codex.input_box(&blank) && codex.empty_input_box(&blank), "{blank}");
+            assert!(!codex.empty_input_box(&plain));
+        }
+        // The older layout (0.172): a blank line where the rule is
+        let older = "\u{203a}\n\n  GPT-6.2-Sol high \u{b7} ~/work/repo\n  \u{2190} for agents \u{b7} ? for shortcuts\n";
+        assert!(codex.empty_input_box(older));
+        // Text that is the operator's is never faint: typed, recalled, a pasted block
+        for text in ["\x1b[0mhello", "\x1b[0mreview slice 2", "\x1b[38;5;6;49m[Pasted Content 3000 chars]"] {
+            // Codex hides the hint while the box holds text; with it or without, no proof
+            for h in [hint, ""] {
+                let (_, blank) = frame(text, h);
+                assert!(!codex.empty_input_box(&blank), "{blank}");
+            }
+        }
+        // A draft whose first line is empty: its second line sits above the status line
+        let two = "\u{203a}\n  second line\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n  GPT-6.2-Sol high \u{b7} ~/work/repo\n  ? for shortcuts\n";
+        assert!(!codex.empty_input_box(two));
+        // A menu choice with the mark, an overlay in place of the hint, a frame cut short, nothing
+        assert!(!codex.empty_input_box("\u{203a} 1. Trust and continue\n  2. Back\n  ? for shortcuts\n"));
+        assert!(!codex.empty_input_box("\u{203a}\n  GPT-6.2-Sol high\n  /  for commands     !  for shell commands\n  esc again to edit previous message\n"));
+        assert!(!codex.empty_input_box("\u{203a}\n") && !codex.empty_input_box("  ? for shortcuts\n") && !codex.empty_input_box(""));
+        // Too much between the box and the hint: not the box's own frame
+        assert!(!codex.empty_input_box("\u{203a}\n\n\n\n\n\n  ? for shortcuts\n"));
     }
 
     #[test]

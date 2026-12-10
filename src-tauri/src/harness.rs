@@ -881,6 +881,34 @@ pub fn wants_bracketed_paste(bytes: &[u8]) -> bool {
 
 /// The terminal as text: the last `lines` rows of what a view would show.
 pub fn screen_text(bytes: &[u8], rows: u16, cols: u16, lines: usize) -> String {
+    screen_text_with(bytes, rows, cols, lines, false)
+}
+
+/// `screen_text` with every faint (SGR 2) cell left blank (MCR-355): what
+/// an agent draws faint in its input box is a placeholder or a suggestion,
+/// never the operator's text, so an empty box reads as the prompt mark
+/// alone. Only for proving an empty box (`Signals::faint_placeholder`)
+pub fn screen_text_unfaint(bytes: &[u8], rows: u16, cols: u16, lines: usize) -> String {
+    screen_text_with(bytes, rows, cols, lines, true)
+}
+
+/// One row of the visible screen as `Screen::rows` writes it, with faint cells left out
+fn row_unfaint(screen: &vt100::Screen, row: u16, cols: u16) -> String {
+    let mut text = String::new();
+    let mut at = 0u16;
+    for col in 0..cols {
+        let Some(cell) = screen.cell(row, col) else { break };
+        if cell.is_wide_continuation() || !cell.has_contents() || cell.dim() {
+            continue;
+        }
+        text.extend(std::iter::repeat_n(' ', usize::from(col - at)));
+        text.push_str(cell.contents());
+        at = col + if cell.is_wide() { 2 } else { 1 };
+    }
+    text
+}
+
+fn screen_text_with(bytes: &[u8], rows: u16, cols: u16, lines: usize, unfaint: bool) -> String {
     let size = |n: u16| core::num::NonZeroU16::new(n.max(1)).unwrap_or(core::num::NonZeroU16::MIN);
     let mut parser = vt100::Parser::new(size(rows), size(cols), 5000);
     parser.process(bytes);
@@ -892,7 +920,7 @@ pub fn screen_text(bytes: &[u8], rows: u16, cols: u16, lines: usize) -> String {
     let mut offset = top;
     loop {
         screen.set_scrollback(offset);
-        let page: Vec<String> = screen.rows(0, cols).collect();
+        let page: Vec<String> = if unfaint { (0..rows.max(1)).map(|r| row_unfaint(screen, r, cols)).collect() } else { screen.rows(0, cols).collect() };
         // The last page overlaps the one before it unless the history is a whole number of screens
         let skip = if offset == 0 && top > 0 { height - (top - 1) % height - 1 } else { 0 };
         text.extend(page.into_iter().skip(skip));
@@ -6007,7 +6035,7 @@ impl Harness {
     fn empty_box(&self, session: &str) -> BoxSeen {
         let profile = lock(&self.store).sessions.get(session).map(|t| t.profile.clone()).unwrap_or_default();
         let agent = adapter(&profile);
-        match self.screen(session) {
+        match self.box_screen(session, &profile) {
             Some(text) if agent.input_box(&text) && agent.empty_input_box(&text) => BoxSeen::Ready,
             _ => BoxSeen::NotFound,
         }
@@ -6363,7 +6391,7 @@ impl Harness {
             }
             lock(&self.drafts_checked).insert(id.clone(), now);
             let before = word(&id);
-            if !self.screen(&id).is_some_and(|screen| adapter(&profile).empty_input_box(&screen)) {
+            if !self.box_screen(&id, &profile).is_some_and(|screen| adapter(&profile).empty_input_box(&screen)) {
                 continue;
             }
             // Asked again: a word told while the screen was read is a line begun since
@@ -7641,6 +7669,18 @@ impl Harness {
     /// `screen_lines`, keeping a failed read apart from a screen: a caller
     /// that would take "nothing found" as an answer asks this (MCR-362).
     fn screen_read(&self, id: &str, lines: usize) -> Result<String, String> {
+        self.screen_read_as(id, lines, false)
+    }
+
+    /// The screen an empty input box is proved on (`Adapter::empty_input_box`):
+    /// with faint cells blank for an agent that draws its placeholder faint
+    /// (`Signals::faint_placeholder`, MCR-355), else as `screen`. A test's
+    /// screen is taken as it is: it is written as the blanked text
+    fn box_screen(&self, id: &str, profile: &str) -> Option<String> {
+        self.screen_read_as(id, LOOK_LINES, adapter(profile).faint_placeholder()).ok()
+    }
+
+    fn screen_read_as(&self, id: &str, lines: usize, unfaint: bool) -> Result<String, String> {
         #[cfg(test)]
         {
             let during = lock(&self.on_screen).take();
@@ -7652,7 +7692,7 @@ impl Harness {
         if let Some(text) = lock(&self.shown).get(id) {
             return Ok(text.clone());
         }
-        self.read_terminal(id, lines)
+        self.read_terminal_as(id, lines, unfaint)
     }
 
     /// Positive proof on the screen that the session's terminal shows a new
@@ -7894,11 +7934,16 @@ impl Harness {
     }
 
     fn read_terminal(&self, id: &str, lines: usize) -> Result<String, String> {
+        self.read_terminal_as(id, lines, false)
+    }
+
+    fn read_terminal_as(&self, id: &str, lines: usize, unfaint: bool) -> Result<String, String> {
         // The size is the runner's, which the full row copies unchanged: a
         // screen read builds no session list (MCR-333)
         let info = self.runner_sessions()?.into_iter().find(|s| s["id"] == id).ok_or_else(|| format!("No session {id}"))?;
         let bytes = self.snapshot(id)?;
-        Ok(screen_text(&bytes, info["rows"].as_u64().unwrap_or(32) as u16, info["cols"].as_u64().unwrap_or(120) as u16, lines.clamp(1, 2000)))
+        let (rows, cols, lines) = (info["rows"].as_u64().unwrap_or(32) as u16, info["cols"].as_u64().unwrap_or(120) as u16, lines.clamp(1, 2000));
+        Ok(if unfaint { screen_text_unfaint(&bytes, rows, cols, lines) } else { screen_text(&bytes, rows, cols, lines) })
     }
 
     /// Requests from the app and from hooks.
@@ -14435,6 +14480,15 @@ mod tests {
         assert_eq!((lines[0], lines[24], lines[25]), ("line 1", "line 25", "red prompt>"));
         assert_eq!(screen_text(&bytes, 10, 40, 2), "line 25\nred prompt>");
         assert_eq!(screen_text(b"one\r\ntwo", 10, 40, 60), "one\ntwo");
+        // MCR-355: faint cells blank, the rest where it stood; bold, colour and wide characters kept
+        let faint = "\x1b[1m\u{203a}\x1b[22m \x1b[2mAsk Codex\x1b[22m x\r\n\x1b[2mtip\x1b[0m \u{4e2d}\x1b[2m\u{4e2d}\x1b[0m!\r\n\x1b[38;5;6m[Pasted]\x1b[0m\r\n\x1b[2monly faint";
+        assert_eq!(screen_text(faint.as_bytes(), 10, 40, 60), "\u{203a} Ask Codex x\ntip \u{4e2d}\u{4e2d}!\n[Pasted]\nonly faint");
+        assert_eq!(screen_text_unfaint(faint.as_bytes(), 10, 40, 60), "\u{203a}           x\n    \u{4e2d}  !\n[Pasted]");
+        // History above the screen is read the same way
+        let long: String = (1..=25).map(|i| format!("\x1b[2mfaint {i}\x1b[0m kept {i}\r\n")).collect();
+        let all = screen_text_unfaint(long.as_bytes(), 10, 40, 2000);
+        assert_eq!(all.lines().count(), 25);
+        assert!(all.lines().enumerate().all(|(i, l)| l.trim() == format!("kept {}", i + 1)), "{all}");
         assert!(!wants_bracketed_paste(b"bash-3.2$ "));
         // Enter is a write of its own after the text, never glued to it
         assert_eq!(submit_writes("hi", true), ["\x1b[200~hi\x1b[201~", "\r"]);
@@ -14945,7 +14999,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("agent-mcr-answered-{}", runner::random_id()));
         let harness = Harness::open(&dir);
         harness.update(|s| {
-            for (id, profile) in [("codex", "codex"), ("codex-line", "codex"), ("claude", "claude"), ("claude-line", "claude"), ("guessed", "codex")] {
+            for (id, profile) in [("qwen", "qwen"), ("qwen-line", "qwen"), ("claude", "claude"), ("claude-line", "claude"), ("guessed", "qwen")] {
                 s.sessions.insert(id.into(), Tracked { profile: profile.into(), state: "working".into(), hooked: true, precise: true, ..Tracked::default() });
             }
         });
@@ -14957,22 +15011,22 @@ mod tests {
             (t.draft, t.typed) = (true, at);
         };
         let now = now_ms();
-        // Where the screen cannot tell (Codex): a draft begun just before the mark was the answer
-        assert_eq!(word("codex", true)["draft"], true);
+        // Where the screen cannot tell (Qwen Code; Codex until MCR-355): a draft begun just before the mark was the answer
+        assert_eq!(word("qwen", true)["draft"], true);
         harness.update(|s| {
-            ask(s, "codex", now_ms() + 1_000);
-            apply_hook(s, "codex", "PostToolUse", &json!({}));
+            ask(s, "qwen", now_ms() + 1_000);
+            apply_hook(s, "qwen", "PostToolUse", &json!({}));
         });
-        assert!(!tracked("codex").draft, "the key was the answer");
-        assert!(held(&tracked("codex"), now_ms()), "for the quiet time, so a key told just now lands first");
+        assert!(!tracked("qwen").draft, "the key was the answer");
+        assert!(held(&tracked("qwen"), now_ms()), "for the quiet time, so a key told just now lands first");
         // A line typed ahead 10 s before the question is a line: it keeps its hold through the answer
         harness.update(|s| {
-            begun(s, "codex-line", now - 10_000);
-            ask(s, "codex-line", now);
-            apply_hook(s, "codex-line", "PostToolUse", &json!({}));
+            begun(s, "qwen-line", now - 10_000);
+            ask(s, "qwen-line", now);
+            apply_hook(s, "qwen-line", "PostToolUse", &json!({}));
         });
-        assert!(tracked("codex-line").draft);
-        // Where the screen can (Claude Code), the answer changes nothing: the screen ends a digit's hold
+        assert!(tracked("qwen-line").draft);
+        // Where the screen can (Claude Code, Codex), the answer changes nothing: the screen ends a digit's hold
         // (`an_empty_input_box_on_screen_ends_a_hold`), and a line typed ahead stays held
         harness.update(|s| {
             begun(s, "claude", now);
@@ -14984,8 +15038,8 @@ mod tests {
         });
         assert!(tracked("claude").draft && tracked("claude-line").draft);
         // A key at a question the service knows of: no draft, and the app is told so
-        harness.update(|s| ask(s, "codex", now_ms()));
-        assert_eq!(word("codex", true)["draft"], false);
+        harness.update(|s| ask(s, "qwen", now_ms()));
+        assert_eq!(word("qwen", true)["draft"], false);
         // A plan's mark set at the tool's start, ahead of the dialog (MCR-318;
         // review of a4a325a, 1): the session is at a prompt for D6, and a
         // key is still a line the operator began, until the agent says it
@@ -15018,19 +15072,20 @@ mod tests {
         let harness = Harness::open(&dir);
         let old = now_ms() - DRAFT_CHECK_MS;
         harness.update(|s| {
-            for (id, profile, typed) in [("empty", "claude", old), ("text", "claude", old), ("menu", "claude", old), ("fresh", "claude", now_ms()), ("codex", "codex", old), ("shell", "shell", old)] {
+            for (id, profile, typed) in [("empty", "claude", old), ("text", "claude", old), ("menu", "claude", old), ("fresh", "claude", now_ms()), ("codex", "codex", old), ("codex_empty", "codex", old), ("codex_text", "codex", old), ("shell", "shell", old)] {
                 s.sessions.insert(id.into(), Tracked { profile: profile.into(), state: "working".into(), draft: true, typed, ..Tracked::default() });
             }
             s.post(Message { to: "empty".into(), text: "hello".into(), ..Message::default() });
         });
         let menu = "(text)\n Do you want to proceed?\n \u{276f} 1. Yes\n   2. Yes, and switch to auto mode\n   3. No\n".to_string();
-        for (id, screen) in [("empty", claude_idle_screen()), ("text", claude_idle_screen().replace("\u{276f}\n", "\u{276f} half a line\n")), ("menu", menu), ("fresh", claude_idle_screen()), ("codex", claude_idle_screen()), ("shell", claude_idle_screen())] {
+        for (id, screen) in [("empty", claude_idle_screen()), ("text", claude_idle_screen().replace("\u{276f}\n", "\u{276f} half a line\n")), ("menu", menu), ("fresh", claude_idle_screen()), ("codex", claude_idle_screen()), ("codex_empty", codex_blank_screen("")), ("codex_text", codex_blank_screen(" half a line")), ("shell", claude_idle_screen())] {
             lock(&harness.shown).insert(id.into(), screen);
         }
         let draft = |id: &str| lock(&harness.store).sessions[id].draft;
         harness.check_drafts();
-        // Only the empty box ends its hold: text, a menu, a key just typed, and agents whose screen proves nothing keep theirs
-        assert_eq!(["empty", "text", "menu", "fresh", "codex", "shell"].map(draft), [false, true, true, true, true, true]);
+        // Only an empty box ends its hold: text, a menu, a key just typed, and screens that prove nothing keep theirs.
+        // Codex's box proves itself empty once its faint placeholder is blank (MCR-355)
+        assert_eq!(["empty", "text", "menu", "fresh", "codex", "codex_empty", "codex_text", "shell"].map(draft), [false, true, true, true, true, false, true, true]);
         // Read at most once per check time: a line typed in the meantime is not looked for again at once
         assert!(lock(&harness.drafts_checked).contains_key("text") && !lock(&harness.drafts_checked).contains_key("fresh"));
         lock(&harness.shown).insert("text".into(), claude_idle_screen());
@@ -15050,6 +15105,13 @@ mod tests {
         let empty = lock(&harness.store).sessions["empty"].clone();
         assert!(held(&empty, now_ms()) && !held(&empty, now_ms() + DRAFT_QUIET_MS));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Codex's idle screen as `screen_text_unfaint` reads it (codex-cli 0.174,
+    /// recorded on 2026-12-10): its faint placeholder blank, `text` in the box.
+    fn codex_blank_screen(text: &str) -> String {
+        let rule = "\u{2500}".repeat(80);
+        format!("\u{2022} Done.\n{rule}\n\u{203a}{text}\n{rule}\n  GPT-6.2-Astra high \u{b7} ~/work/repo\n  \u{2190} for agents \u{b7} ? for shortcuts\n")
     }
 
     /// Claude Code's idle screen with an empty input box, as recorded on 2026-11-19.
@@ -15228,10 +15290,14 @@ mod tests {
         let err = click().unwrap_err();
         assert!(err.contains("a line was just cleared"), "{err}");
         harness.update(stale);
-        // An agent whose screen cannot prove an empty box keeps the hold
+        // A screen that proves nothing for the agent keeps the hold: Claude Code's box under
+        // Codex, and Codex's box with text in it once its faint placeholder is blank (MCR-355)
         lock(&harness.draft_words).insert("ex".into(), now_ms() - DRAFT_QUIET_MS - 1_000);
         harness.update(|s| s.sessions.get_mut("ex").unwrap().profile = "codex".into());
         unsent(click().unwrap_err());
+        lock(&harness.shown).insert("ex".into(), codex_blank_screen(" half a line"));
+        unsent(click().unwrap_err());
+        lock(&harness.shown).insert("ex".into(), claude_idle_screen());
         harness.update(|s| s.sessions.get_mut("ex").unwrap().profile = "claude".into());
         assert!(typed_so_far(&harness).is_empty());
         assert!(lock(&harness.store).sessions["ex"].draft);
@@ -15243,6 +15309,17 @@ mod tests {
         assert!(!lock(&harness.draft_words).contains_key("ex"));
         // The placed line is the operator's now: a second click is refused while it stands
         assert!(click().unwrap_err().contains("an earlier click placed there"));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Codex the same, on its box proved empty with the faint placeholder blank (MCR-355)
+        let (dir, harness, stamp) = clickable("stale-codex");
+        harness.update(|s| {
+            stale(s);
+            s.sessions.get_mut("ex").unwrap().profile = "codex".into();
+        });
+        lock(&harness.draft_words).insert("ex".into(), now_ms() - DRAFT_QUIET_MS - 1_000);
+        lock(&harness.shown).insert("ex".into(), codex_blank_screen(""));
+        assert_eq!(harness.cockpit_act(None, "lead", "word", stamp, cockpit::Act::Place).unwrap(), json!({"placed": "ex"}));
+        assert_eq!(typed_so_far(&harness), [("ex".to_string(), "\x1b[200~merge MCR-97\x1b[201~".to_string())]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
