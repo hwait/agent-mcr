@@ -4425,6 +4425,12 @@ pub struct Harness {
     /// Test screens drawn before the last input their session was given (`marked_box_screen`)
     #[cfg(test)]
     shown_stale: Mutex<BTreeSet<String>>,
+    /// The runner's `inputMark` a test's marked screen stands at (`box_screen_at`)
+    #[cfg(test)]
+    shown_mark: Mutex<BTreeMap<String, u64>>,
+    /// Marks a test's runner refuses a write at, as if a key went in since (`type_into_at`)
+    #[cfg(test)]
+    moved_marks: Mutex<BTreeSet<u64>>,
     /// The files a session's process holds open, for tests, in place of the system's
     #[cfg(test)]
     open: Mutex<BTreeMap<String, Vec<PathBuf>>>,
@@ -4645,7 +4651,7 @@ impl Harness {
         store.sessions.values_mut().for_each(|t| t.tools = false);
         // Who asked whom is not in the file: the questions kept there tell it again (MCR-291, review 17940)
         store.asked = store.messages.values().filter(|m| m.expects_reply).map(|m| (m.id.clone(), Asked { asker: m.from.clone(), peer: m.to.clone(), created: m.created })).collect();
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
+        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
         // What the first update is compared with (MCR-330): the store as read
         // and set up above, serialised as it would be written, so an update
         // that changes nothing after a start is no change. Before anything
@@ -5950,7 +5956,17 @@ impl Harness {
 
     /// One write to a session's terminal, and when it was.
     fn type_into(&self, session: &str, data: &str) -> Result<(), String> {
+        self.type_into_at(session, data, None)
+    }
+
+    /// `type_into`; with `mark`, only onto the input the runner had at that
+    /// mark (`ifInputMark`, MCR-355), else refused with `runner::INPUT_MOVED`
+    fn type_into_at(&self, session: &str, data: &str, mark: Option<u64>) -> Result<(), String> {
         lock(&self.wrote).insert(session.to_string(), now_ms());
+        #[cfg(test)]
+        if mark.is_some_and(|m| lock(&self.moved_marks).contains(&m)) {
+            return Err(runner::INPUT_MOVED.to_string());
+        }
         #[cfg(test)]
         if let Some(typed) = lock(&self.typed).as_mut() {
             typed.push((session.to_string(), data.to_string()));
@@ -5960,7 +5976,11 @@ impl Harness {
             }
             return Ok(());
         }
-        self.runner(json!({"op": "write", "id": session, "data": data})).map(|_| ())
+        let mut req = json!({"op": "write", "id": session, "data": data});
+        if let Some(mark) = mark {
+            req["ifInputMark"] = json!(mark);
+        }
+        self.runner(req).map(|_| ())
     }
 
     /// Positive proof that a session's input box is on screen (`Adapter::input_box`),
@@ -6067,13 +6087,15 @@ impl Harness {
     }
 
     /// The box on screen, empty by the adapter's own proof (`empty_input_box`)
-    /// as well as found (`input_box`): what a stale hold is ended on
-    fn empty_box(&self, session: &str) -> BoxSeen {
+    /// as well as found (`input_box`): what a stale hold is ended on. With
+    /// the runner's `inputMark` of a marked proof (`box_screen_at`): the line
+    /// may go only onto that input
+    fn empty_box(&self, session: &str) -> (BoxSeen, Option<u64>) {
         let profile = lock(&self.store).sessions.get(session).map(|t| t.profile.clone()).unwrap_or_default();
         let agent = adapter(&profile);
-        match self.box_screen(session, &profile) {
-            Some(text) if agent.input_box(&text) && agent.empty_input_box(&text) => BoxSeen::Ready,
-            _ => BoxSeen::NotFound,
+        match self.box_screen_at(session, &profile) {
+            Some((text, mark)) if agent.input_box(&text) && agent.empty_input_box(&text) => (BoxSeen::Ready, mark),
+            _ => (BoxSeen::NotFound, None),
         }
     }
 
@@ -6104,7 +6126,7 @@ impl Harness {
         }
         // What the store cannot know: that the box is there. A menu takes letters and digits as keys
         // A stale hold ends only on the adapter's proof of an empty box, never on `input_box` alone
-        let seen = if stale.is_some() { self.empty_box(session) } else { self.input_box(session) };
+        let (seen, mark) = if stale.is_some() { self.empty_box(session) } else { (self.input_box(session), None) };
         match (seen, &refusal) {
             (BoxSeen::Ready, _) => {}
             // A hold the screen did not end keeps its own words
@@ -6137,7 +6159,18 @@ impl Harness {
         if let Err(why) = held {
             return refuse(&why);
         }
-        if let Err(e) = self.type_into(session, &format!("\x1b[200~{text}\x1b[201~")) {
+        if let Err(e) = self.type_into_at(session, &format!("\x1b[200~{text}\x1b[201~"), mark) {
+            // A key went in since the proof (MCR-355 review r8): the box is the operator's again
+            if e.contains(runner::INPUT_MOVED) {
+                self.update(|s| {
+                    if let Some(t) = s.sessions.get_mut(session) {
+                        (t.draft, t.typed, t.held_told) = (true, now_ms(), false);
+                        t.draft_generation = None;
+                        t.placed = None;
+                    }
+                });
+                return refuse("a key reached that session as the line was placed; nothing was placed");
+            }
             self.update(|s| {
                 if let Some(t) = s.sessions.get_mut(session) {
                     (t.draft, t.typed) = (false, now_ms());
@@ -7724,8 +7757,14 @@ impl Harness {
     /// MCR-355): `marked_box_screen`, else as `screen`. A test's screen is
     /// taken as it is (it is written marked), unless `shown_stale` holds it
     fn box_screen(&self, id: &str, profile: &str) -> Option<String> {
+        self.box_screen_at(id, profile).map(|(text, _)| text)
+    }
+
+    /// `box_screen`, with the runner's `inputMark` the proof was taken at,
+    /// for a write that may go only onto that input (`type_into_at`)
+    fn box_screen_at(&self, id: &str, profile: &str) -> Option<(String, Option<u64>)> {
         if !adapter(profile).faint_placeholder() {
-            return self.screen(id);
+            return self.screen(id).map(|text| (text, None));
         }
         #[cfg(test)]
         {
@@ -7734,10 +7773,10 @@ impl Harness {
                 during(self);
             }
             if let Some(text) = lock(&self.shown).get(id) {
-                return (!lock(&self.shown_stale).contains(id)).then(|| text.clone());
+                return (!lock(&self.shown_stale).contains(id)).then(|| (text.clone(), lock(&self.shown_mark).get(id).copied()));
             }
         }
-        self.marked_box_screen(id, profile).ok().flatten()
+        self.marked_box_screen(id, profile).ok().flatten().map(|(text, mark)| (text, Some(mark)))
     }
 
     /// The screen with faint cells marked (`screen_text_marked`), only when
@@ -7756,7 +7795,7 @@ impl Harness {
     /// so: a runner of an earlier build sends no mark, a session with no
     /// input since its start has no hold to end, and a mark older than the
     /// runner's scrollback cannot be cut at
-    fn marked_box_screen(&self, id: &str, profile: &str) -> Result<Option<String>, String> {
+    fn marked_box_screen(&self, id: &str, profile: &str) -> Result<Option<(String, u64)>, String> {
         let listed = |s: &Harness| s.runner_sessions()?.into_iter().find(|s| s["id"] == id).ok_or_else(|| format!("No session {id}"));
         let mark = |row: &Value| row["inputMark"].as_u64().filter(|_| row["inputPending"].as_u64() == Some(0));
         let shape = |row: &Value| Some((row["outputBytes"].as_u64()?, row["rows"].as_u64()?, row["cols"].as_u64()?));
@@ -7773,7 +7812,7 @@ impl Harness {
         let (rows, cols) = (rows as u16, cols as u16);
         let then = screen_text_marked(&bytes[..cut as usize], rows, cols, rows as usize);
         let now = screen_text_marked(&bytes, rows, cols, rows as usize);
-        Ok(redrawn_box(profile, &then, now))
+        Ok(redrawn_box(profile, &then, now).map(|text| (text, input)))
     }
 
     /// Positive proof on the screen that the session's terminal shows a new
@@ -15415,6 +15454,19 @@ mod tests {
         assert!(err.starts_with("Refused: an unsent line is in its input box. "), "{err}");
         assert!(typed_so_far(&harness).is_empty() && lock(&harness.store).sessions["ex"].draft);
         lock(&harness.shown_stale).remove("ex");
+        // A key went in after the proof (review r8): the runner refuses the write on the proof's
+        // mark, nothing is typed, and the box is the operator's again
+        lock(&harness.shown_mark).insert("ex".into(), 42);
+        lock(&harness.moved_marks).insert(42);
+        let err = harness.cockpit_act(None, "lead", "word", stamp, cockpit::Act::Place).unwrap_err();
+        assert!(err.contains("a key reached that session as the line was placed"), "{err}");
+        let t = lock(&harness.store).sessions["ex"].clone();
+        assert!(typed_so_far(&harness).is_empty() && t.draft && t.placed.is_none(), "{t:?}");
+        // On a mark nothing has moved since, the line is placed
+        lock(&harness.moved_marks).clear();
+        lock(&harness.wrote).clear();
+        harness.update(stale);
+        lock(&harness.draft_words).insert("ex".into(), now_ms() - DRAFT_QUIET_MS - 1_000);
         assert_eq!(harness.cockpit_act(None, "lead", "word", stamp, cockpit::Act::Place).unwrap(), json!({"placed": "ex"}));
         assert_eq!(typed_so_far(&harness), [("ex".to_string(), "\x1b[200~merge MCR-97\x1b[201~".to_string())]);
         let _ = std::fs::remove_dir_all(&dir);
@@ -19311,7 +19363,8 @@ mod tests {
         assert_eq!(redrawn_box("codex", &same_line, empty.clone()), Some(empty));
         let h = Harness::open(&dir);
         let marked = format!("\u{203a} {}\n\ngpt \u{b7} ~/w\n? for shortcuts", FAINT_CELL.to_string().repeat(3));
-        let drawn = h.marked_box_screen("drawn", "codex").unwrap().unwrap();
+        let (drawn, mark) = h.marked_box_screen("drawn", "codex").unwrap().unwrap();
+        assert_eq!(mark, at_then, "the proof's mark goes with it to the write");
         assert_eq!(drawn.trim_end(), marked);
         assert!(adapter("codex").empty_input_box(&drawn));
         for id in ["stalled", "undrawn", "typing", "none", "old", "uncounted", "unsized", "evicted"] {

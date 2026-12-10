@@ -408,24 +408,49 @@ impl Session {
     /// cannot hold the writer's lock, and with it the end of the session
     /// (review 17215).
     fn type_in(&self, bytes: &[u8]) -> std::io::Result<()> {
+        self.type_in_if(bytes, None)
+    }
+
+    /// As `type_in`; with `if_mark`, only when the terminal's last input is
+    /// still the one at that mark and no other write is under way, asked
+    /// under the writer's lock before the first byte (MCR-355 review r8).
+    /// Refused with `INPUT_MOVED`, and nothing written, otherwise. A key
+    /// that comes in later waits for the writer and goes in after these bytes
+    fn type_in_if(&self, bytes: &[u8], if_mark: Option<u64>) -> std::io::Result<()> {
         if bytes.is_empty() {
-            return self.write_in(bytes);
+            return self.write_in(bytes, || true);
         }
         // Under way from before the first byte; the mark after the last, even
         // of a write cut short, whose first bytes may be in (MCR-355)
         lock(&self.info).input_pending += 1;
-        let wrote = self.write_in(bytes);
+        let mut moved = false;
+        let wrote = self.write_in(bytes, || {
+            let info = lock(&self.info);
+            // Ours is the one write under way
+            moved = if_mark.is_some_and(|mark| info.input_mark != Some(mark) || info.input_pending != 1);
+            !moved
+        });
+        if moved {
+            let mut info = lock(&self.info);
+            info.input_pending = info.input_pending.saturating_sub(1);
+            return Err(std::io::Error::other(INPUT_MOVED));
+        }
         let mark = lock(&self.output).total;
         lock(&self.info).input_written(mark);
         wrote
     }
 
-    fn write_in(&self, bytes: &[u8]) -> std::io::Result<()> {
+    /// Writes `bytes` under the writer's lock, when `first` (asked under
+    /// that lock, before any byte) says so; else writes nothing and succeeds
+    fn write_in(&self, bytes: &[u8], first: impl FnOnce() -> bool) -> std::io::Result<()> {
         let ended = || std::io::Error::new(std::io::ErrorKind::BrokenPipe, "The session has ended");
         let mut writer = lock(&self.writer);
         let Some(writer) = writer.as_mut() else {
             return Err(ended());
         };
+        if !first() {
+            return Ok(());
+        }
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
@@ -988,7 +1013,8 @@ impl Runner {
             "write" => {
                 let session = self.get(id()?)?;
                 let data = req["data"].as_str().ok_or("Missing data")?;
-                session.type_in(data.as_bytes()).map_err(|e| e.to_string())?;
+                // A write placed on a proof of the screen (MCR-355): only onto the input it saw
+                session.type_in_if(data.as_bytes(), req["ifInputMark"].as_u64()).map_err(|e| e.to_string())?;
                 Ok(json!({}))
             }
             "signal" => {
@@ -1303,6 +1329,10 @@ pub const RUNNER: Unit = Unit { label: LAUNCH_LABEL, flag: "--runner", name: "ru
 /// What `ensure_unit` answers while the person has not allowed the background
 /// units, or has stopped them. The app shows its question on this text.
 pub const NOT_ALLOWED: &str = "Background processes are not allowed";
+
+/// A `write` with `ifInputMark` refused: other input went into the terminal
+/// since the mark was read, or is going in (MCR-355). Nothing was written
+pub const INPUT_MOVED: &str = "Other input reached the terminal since its screen was read";
 
 /// Whether this process may query launchd or install, start, replace or remove
 /// background units for the socket's folder. Only the app's own config folder
@@ -2326,7 +2356,9 @@ mod tests {
         lock(&session.output).total = 7;
         session.type_in(b"a").unwrap();
         assert_eq!(marked(&session), (Some(7), 0));
-        drain(&mut slave);
+        // On the mark it saw, a write goes in
+        session.type_in_if(b"b", Some(7)).unwrap();
+        assert_eq!(drain(&mut slave), 2);
         lock(&session.output).total = 9;
         let typing = {
             let session = session.clone();
@@ -2351,6 +2383,13 @@ mod tests {
         assert!(session.type_in(b"late").is_err());
         // A write cut short is marked after it ended (its first bytes went in), none under way
         assert_eq!(marked(&session), (Some(9), 0));
+        // A write on a mark: refused, nothing written, when the mark moved or another write is under way
+        assert_eq!(session.type_in_if(b"p", Some(8)).unwrap_err().to_string(), INPUT_MOVED);
+        lock(&session.info).input_pending = 1;
+        assert_eq!(session.type_in_if(b"p", Some(9)).unwrap_err().to_string(), INPUT_MOVED);
+        lock(&session.info).input_pending = 0;
+        assert_eq!(marked(&session), (Some(9), 0));
+        session.type_in_if(b"", Some(8)).unwrap();
         // Two writes that end together: the one that counted earlier and publishes later moves nothing back
         lock(&session.info).input_pending = 2;
         lock(&session.info).input_written(12);

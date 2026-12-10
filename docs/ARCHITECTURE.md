@@ -326,9 +326,11 @@ A folder or a title that says "for shortcuts" cannot stand in for the hint (revi
 
 A hold therefore ends from the screen only when the operator's last key made Codex redraw the box empty: a line deleted, a recalled line scrolled back, a turn submitted. A key that leaves an empty box as it was (a Down in an empty box, Esc closing an overlay drawn beside it) proves nothing, and the hold stays as before, until the next key, Enter, Ctrl+C or Clear hold. Until the runner is restarted on a build that marks input, Codex holds end only those ways, and through `answered` for a digit that answered a prompt.
 
+A click that ends a stale hold places its line only onto the input the proof saw (review r8). `marked_box_screen` gives back the mark it was taken at, and the placement's `write` carries it as `ifInputMark`. Under the writer's lock, before the first byte, the runner refuses the write (`INPUT_MOVED`, nothing written) when its mark has moved or another write is under way. The service then gives the box back to the operator as a hold and says so. A key that comes in after the check waits for the writer and goes in after the line, as any key typed after a click does. An earlier runner ignores `ifInputMark`, but it sends no mark, so no Codex placement is proved on it.
+
 Left open:
 - a frame that redraws the box empty and was already on its way out of the program when the next key went in, followed by a stall before the program reads that key. Codex redraws within milliseconds of a key, so the key has to come within that time of the frame;
-- a key that is still in the view's socket when the second list is taken.
+- a key that is still in the view's socket when the second list is taken, or, for a placement, when the runner checks its mark. Neither the runner nor the service can see it yet; both callers ask the app's last word again.
 
 Both then need the stall to last until a proof is taken: `DRAFT_CHECK_MS` for `check_drafts`, and for a cockpit click `DRAFT_QUIET_MS` (3 s) with no word from the app (MCR-354). A placement never adds Enter; a task the queue then delivers does. Claude Code's proof does not ask this yet (MCR-419).
 
