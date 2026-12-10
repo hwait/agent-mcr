@@ -42,6 +42,7 @@ describe('Settings → Agents (MCR-406)', () => {
   });
 
   it('says each level and what an agent still lacks', () => {
+    expect(agentFacts(agentInfo('antigravity')!)).toContain('starts in accept-edits, no modes a role can set');
     const agy = agentInfo('antigravity')!;
     expect(agentFacts(agy)).toContain(`level ${agy.level}`);
     for (const gap of agy.gaps) expect(agentFacts(agy)).toContain(GAP_TEXT[gap]);

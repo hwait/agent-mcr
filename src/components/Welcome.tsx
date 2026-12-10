@@ -242,7 +242,9 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
 
   const agents = (status?.profiles ?? []).filter(p => checked.some(a => a.id === p.id));
   const terminal = status?.profiles.find(p => p.id === 'shell');
-  const result = check?.checked === 'done' ? check : null;
+  // An answer that depends on the folder says nothing of a project's own agents: every one is offered, and the
+  // start checks in its folder, as the menus do (review r6, 4)
+  const result = check?.checked === 'done' && !check.byFolder ? check : null;
   const found = result ? foundIds(result, checked) : [];
   const startable = result ? agents.filter(p => found.includes(p.id)) : agents;
   const unfinished = check?.checked === 'timeout' || check?.checked === 'no_answer';

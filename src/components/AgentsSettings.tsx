@@ -25,7 +25,8 @@ export function agentFacts(a: AgentInfo): string {
   if (a.kind === 'terminal') return a.program ? `Terminal: Agent MCR hosts it, and gives it no tasks, roles or supervisor seat. Runs ${a.program}.` : 'Terminal: your login shell.';
   const parts = [
     `Agent, level ${a.level}${a.takesTasks ? ', takes tasks' : ''}${a.canSupervise ? ', can be the Supervisor' : ''}`,
-    a.rungs.length ? `modes ${a.rungs.join(', ')}${a.bareMode ? ` (starts in ${a.bareMode})` : ''}` : 'no modes a role can set',
+    // The launch mode stands apart from the modes a role can set: Antigravity starts in accept-edits, and no role sets one (review r6, 5)
+    a.rungs.length ? `modes ${a.rungs.join(', ')}${a.bareMode ? ` (starts in ${a.bareMode})` : ''}` : `${a.bareMode ? `starts in ${a.bareMode}, ` : ''}no modes a role can set`,
     `history: ${HISTORY[a.history]}${a.resume ? ', resumable' : ''}`,
   ];
   if (a.inference.length) parts.push(`inference: ${a.inference.join(', ')}`);

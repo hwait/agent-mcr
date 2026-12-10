@@ -156,8 +156,9 @@ pub struct Check {
     /// The login shell's PATH has an entry that is not absolute (a project's
     /// `node_modules/.bin`, or empty: the working folder): what it finds
     /// depends on the folder, so a check for no folder cannot say what a
-    /// folder lacks (MCR-406 review r1)
-    #[serde(skip)]
+    /// folder lacks (MCR-406 review r1). The page reads it too: Welcome takes
+    /// such an answer as no answer, as the menus do (review r6, 4)
+    #[serde(rename = "byFolder")]
     pub by_folder: bool,
     /// The shell ended by itself after its answer; a PATH line read before a
     /// deadline (a startup that left a process holding stdout) is `Done` for

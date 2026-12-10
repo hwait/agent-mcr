@@ -150,6 +150,17 @@ describe('the card', () => {
     expect(harnessApi.agentCheck).toHaveBeenCalledTimes(1);
   });
 
+  it('an answer that depends on the folder is no answer: step 2 offers every agent, not the install help (review r6, 4)', async () => {
+    // PATH holds node_modules/.bin: OpenCode may be in the project only
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue({ ...checked(false, false), byFolder: true });
+    vi.mocked(pickDirectory).mockResolvedValue('/Users/me/work/app');
+    await show('new');
+    await show('allowed', false);
+    expect(card()!.querySelector('strong')!.textContent).not.toContain('found');
+    await act(async () => button('Choose folder…')!.click()); await flush();
+    expect(labels()).toEqual(['Change…', 'Start Claude Code', 'Start Codex', 'Open a terminal']);
+  });
+
   it('consent new, check unfinished: says so, and step 2 offers every enabled agent', async () => {
     vi.mocked(harnessApi.agentCheck).mockResolvedValue({ checked: 'timeout', shell: 'zsh', posix: true, agents: [] });
     vi.mocked(pickDirectory).mockResolvedValue('/Users/me/work/app');
