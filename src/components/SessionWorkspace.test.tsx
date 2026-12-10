@@ -6,6 +6,7 @@ import SessionWorkspace, { sessionViews } from './SessionWorkspace';
 import { sessionApi, type Session } from '../utils/sessions';
 import { harnessApi, slackApi, type Hosted } from '../utils/harness';
 import { useFeatures } from '../utils/features';
+import { useSlack } from './SlackView';
 import { createPlugin, pluginRegistry } from '../plugins';
 import { journal } from '../journal';
 import { savedView, useSessionsView } from '../sessionsView';
@@ -222,5 +223,16 @@ describe('the Integrations count', () => {
     expect(slackApi.waiting).not.toHaveBeenCalled();
     await act(async () => slack(true)); await flush();
     expect(slackApi.waiting).toHaveBeenCalled();
+  });
+
+  it('shows no count while Slack is off, also one a late reply writes after it was switched off', async () => {
+    vi.mocked(slackApi.waiting).mockResolvedValue(3);
+    slack(true);
+    await act(async () => root.render(<SessionWorkspace/>)); await flush();
+    expect(host.querySelector('.hs-slack-badge')?.textContent).toBe('3');
+    await act(async () => slack(false)); await flush();
+    // A pane's status that was on its way when Slack went off
+    await act(async () => useSlack.setState({ waiting: 3 }));
+    expect(host.querySelector('.hs-slack-badge')).toBeNull();
   });
 });

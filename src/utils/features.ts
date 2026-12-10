@@ -112,17 +112,18 @@ let watching = false;
  * or the main window seen from a reader) reaches this one. Every reader of
  * the status calls it
  */
-export function watchFeatures(): void {
-  if (watching) return;
+export function watchFeatures(): boolean {
+  if (watching) return false;
   watching = true;
   void useFeatures.getState().refresh();
   window.addEventListener('focus', () => void useFeatures.getState().refresh());
+  return true;
 }
 
 /** Whether a feature is on, kept fresh across the window */
 export function useFeature(id: FeatureId): boolean {
   const status = useFeatures(s => s.status);
-  useEffect(watchFeatures, []);
+  useEffect(() => { watchFeatures(); }, []);
   return featureOn(status, id);
 }
 

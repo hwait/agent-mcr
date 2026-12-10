@@ -10,7 +10,8 @@ const PRESETS: Channel[] = ['stable', 'beta', 'alpha'];
 /** The status, read when shown and kept fresh when the window is looked at again */
 function useFeaturesStatus() {
   const status = useFeatures(s => s.status);
-  useEffect(() => { watchFeatures(); void useFeatures.getState().refresh(); }, []);
+  // The window's first read is watchFeatures' own; a later showing of the tab reads again
+  useEffect(() => { if (!watchFeatures()) void useFeatures.getState().refresh(); }, []);
   return status;
 }
 

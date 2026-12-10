@@ -136,6 +136,8 @@ it('sends writes one at a time and keeps the answer of the last', async () => {
 it('reads the features again when its window is looked at, opened straight to Features', async () => {
   vi.mocked(invoke).mockResolvedValue(status());
   await act(async () => root.render(<FeaturesSettings/>));
+  // Read once when shown, not twice
+  expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'features_status').length).toBe(1);
   vi.mocked(invoke).mockClear();
   vi.mocked(invoke).mockResolvedValue(status({ preset: 'beta' }));
   await act(async () => { window.dispatchEvent(new Event('focus')); await Promise.resolve(); });

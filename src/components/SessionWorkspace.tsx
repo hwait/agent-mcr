@@ -62,7 +62,10 @@ function JournalViewBody() {
 
 /** Slack posts that wait for the person's approval, on the Integrations tab from every view (Slack is its only integration for now). */
 function IntegrationsLabel() {
-  const slackWaiting = useSlack(s => s.waiting);
+  // While Slack is off there is no count, whatever a reply that was on its way still writes (features.rs)
+  const slackOn = useFeature(FEATURE.slack);
+  const count = useSlack(s => s.waiting);
+  const slackWaiting = slackOn ? count : 0;
   return <>Integrations <ChannelBadge channel="alpha"/>{slackWaiting > 0 && <span className="hs-slack-badge" aria-label={`${slackWaiting} Slack posts waiting for your approval`}>{slackWaiting}</span>}</>;
 }
 
@@ -95,11 +98,10 @@ export default function SessionWorkspace({ active = true }: { active?: boolean }
   const { show, openLive, openMissing } = useSessionsView.getState();
   // Posts that wait for the person's approval: shown on the Integrations tab from every view; Slack's panes read them while shown
   const showingSlack = view === 'slack';
-  // While Slack is off nothing waits to be shown: no count, and no asking (features.rs)
+  // While Slack is off nothing is asked; the tab shows no count (features.rs)
   const slackOn = useFeature(FEATURE.slack);
   useEffect(() => {
-    if (!slackOn) { setSlackWaiting(0); return; }
-    if (!active || showingSlack || !isTauri()) return;
+    if (!slackOn || !active || showingSlack || !isTauri()) return;
     let live = true;
     const look = () => { if (!document.hidden) slackApi.waiting().then(count => { if (live) setSlackWaiting(count); }).catch(() => {}); };
     look();
