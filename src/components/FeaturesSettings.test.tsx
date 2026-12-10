@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act } from 'react';
+import { act, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
@@ -133,11 +133,29 @@ it('sends writes one at a time and keeps the answer of the last', async () => {
   expect(useFeatures.getState().status!.preset).toBe('alpha');
 });
 
+const reads = () => vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'features_status').length;
+
+it('reads the features once in a window that has not read them yet, also under StrictMode', async () => {
+  // A window of its own: the modules fresh, so no earlier test has started watching
+  vi.resetModules();
+  const { default: Cold } = await import('./FeaturesSettings');
+  vi.mocked(invoke).mockResolvedValue(status());
+  await act(async () => root.render(<StrictMode><Cold/></StrictMode>));
+  expect(reads()).toBe(1);
+});
+
+it('reads once more on each later showing of the tab, also under StrictMode', async () => {
+  vi.mocked(invoke).mockResolvedValue(status());
+  await act(async () => root.render(<FeaturesSettings/>));
+  vi.mocked(invoke).mockClear();
+  await act(async () => root.render(<></>));
+  await act(async () => root.render(<StrictMode><FeaturesSettings/></StrictMode>));
+  expect(reads()).toBe(1);
+});
+
 it('reads the features again when its window is looked at, opened straight to Features', async () => {
   vi.mocked(invoke).mockResolvedValue(status());
   await act(async () => root.render(<FeaturesSettings/>));
-  // Read once when shown, not twice
-  expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'features_status').length).toBe(1);
   vi.mocked(invoke).mockClear();
   vi.mocked(invoke).mockResolvedValue(status({ preset: 'beta' }));
   await act(async () => { window.dispatchEvent(new Event('focus')); await Promise.resolve(); });
