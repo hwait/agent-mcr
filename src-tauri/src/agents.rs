@@ -12,6 +12,8 @@ use std::io::Read;
 use std::path::Path;
 
 mod plugins;
+#[cfg(test)]
+mod golden;
 
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
