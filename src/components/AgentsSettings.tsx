@@ -61,7 +61,8 @@ export const AgentsSettings: React.FC = () => {
   useEffect(() => {
     mounted.current = true;
     Promise.resolve().then(() => harnessApi.agentCheck())
-      .then(c => { if (mounted.current) setCheck(c ?? null); if (c?.checked === 'done') window.dispatchEvent(new CustomEvent(AGENTS_CHECKED, { detail: c })); })
+      // Only the tab that is open speaks: a check of a tab closed meanwhile is older than the open one's (review r22, 4)
+      .then(c => { if (mounted.current) setCheck(c ?? null); if (c?.checked === 'done' && mounted.current) window.dispatchEvent(new CustomEvent(AGENTS_CHECKED, { detail: c })); })
       .catch(() => {})
       .finally(() => { if (mounted.current) setChecking(false); });
     return () => { mounted.current = false; };

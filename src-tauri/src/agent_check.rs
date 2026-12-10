@@ -445,7 +445,7 @@ pub fn check_in(argv: &[String], nonce: &str, shell: &str, home: Option<&Path>, 
 /// The check as the welcome card and the install panel ask it, with each
 /// agent's version
 pub fn check() -> Check {
-    remember(None, fresh(true, None))
+    ask_and_keep(true, None)
 }
 
 #[cfg(unix)]
@@ -562,9 +562,24 @@ fn windows_absolute(dir: &str) -> bool {
 type Kept = (Instant, Option<PathBuf>, Check);
 static LAST: Mutex<Option<Kept>> = Mutex::new(None);
 
-fn remember(folder: Option<&Path>, check: Check) -> Check {
+/// Ask the shell now and keep the answer, timed from when it was asked. An answer to an earlier
+/// question that finishes after a later one (a version read that stalled) is returned to its
+/// caller but never replaces the later one: the kept answer is always the newest asked (review r22)
+fn ask_and_keep(versions: bool, folder: Option<&Path>) -> Check {
+    let asked = Instant::now();
+    remember(folder, asked, fresh(versions, folder))
+}
+
+/// Whether an answer asked at `asked` replaces the kept one, asked at `kept`: only a newer question does
+fn replaces(kept: Option<Instant>, asked: Instant) -> bool {
+    kept.is_none_or(|at| at <= asked)
+}
+
+fn remember(folder: Option<&Path>, asked: Instant, check: Check) -> Check {
     if let Ok(mut last) = LAST.lock() {
-        *last = Some((Instant::now(), folder.map(Path::to_path_buf), check.clone()));
+        if replaces(last.as_ref().map(|(at, _, _)| *at), asked) {
+            *last = Some((asked, folder.map(Path::to_path_buf), check.clone()));
+        }
     }
     check
 }
@@ -593,7 +608,7 @@ fn kept_for(kept: Option<Kept>, agent: &str, folder: Option<&Path>, fresh: bool)
 #[cfg_attr(test, expect(dead_code, reason = "tests answer through harness::AGENTS_MISSING; surely_found is tested"))]
 pub fn found_now(agent: &str, folder: &Path) -> bool {
     let folder = Some(folder).filter(|f| f.is_absolute());
-    surely_found(&remember(folder, fresh(false, folder)), agent)
+    surely_found(&ask_and_keep(false, folder), agent)
 }
 
 fn surely_found(check: &Check, agent: &str) -> bool {
@@ -611,7 +626,7 @@ pub fn ready(agent: &str, folder: Option<&Path>, fresh_one: bool) -> (bool, Chec
     if let Some(check) = kept_for(kept, agent, folder, fresh_one) {
         return (true, check);
     }
-    let check = remember(folder, fresh(false, folder));
+    let check = ask_and_keep(false, folder);
     (check.ready(agent), check)
 }
 
@@ -625,7 +640,7 @@ pub fn installed() -> Option<Vec<&'static str>> {
     let check = if cfg!(test) {
         kept()?
     } else {
-        kept().or_else(|| Some(remember(None, fresh(false, None))).filter(|c| c.checked == Checked::Done))?
+        kept().or_else(|| Some(ask_and_keep(false, None)).filter(|c| c.checked == Checked::Done))?
     };
     offered_from(&check)
 }
@@ -681,6 +696,17 @@ pub fn missing_text(agent: &str, exit: &serde_json::Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Review r22: an earlier question that finishes last never replaces a later one's answer
+    #[test]
+    fn only_a_newer_question_replaces_the_kept_answer() {
+        let first = Instant::now();
+        let later = first + Duration::from_millis(5);
+        assert!(replaces(None, first));
+        assert!(replaces(Some(first), later));
+        assert!(replaces(Some(first), first));
+        assert!(!replaces(Some(later), first), "the stalled earlier check finishes last and is not kept");
+    }
+
     use super::*;
 
     #[test]

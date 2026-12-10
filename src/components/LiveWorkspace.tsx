@@ -354,10 +354,13 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const supervisorMissing = !!status?.supervisorAgent && Array.isArray(foundAgents) && !foundAgents.includes(status.supervisorAgent);
   // Which agents are installed, for the start menus: kept for minutes, so a focus asks no shell
   // again; asked again when an install here ended well, which checked afresh (MCR-406 review r1)
+  // Each ask is numbered: a reply, or a failure, of an ask a later one overtook changes nothing (review r22, 3)
+  const lookups = useRef(0);
   const lookForAgents = useCallback(() => {
+    const mine = ++lookups.current;
     Promise.resolve().then(() => harnessApi.installedAgents())
-      .then(ids => { if (mounted.current) setFoundAgents(held => ids && held && ids.join() === held.join() ? held : ids ?? undefined); })
-      .catch(() => { if (mounted.current) setFoundAgents(undefined); });
+      .then(ids => { if (mounted.current && mine === lookups.current) setFoundAgents(held => ids && held && ids.join() === held.join() ? held : ids ?? undefined); })
+      .catch(() => { if (mounted.current && mine === lookups.current) setFoundAgents(undefined); });
   }, []);
   // A check that Settings → Agents completed is this page's too: an agent found there is offered at once (review r19, 3)
   useEffect(() => {

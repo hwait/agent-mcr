@@ -606,6 +606,18 @@ describe('Live workspace', () => {
       await act(async () => { window.dispatchEvent(new Event(AGENTS_CHECKED)); }); await flush();
       expect((await plus()).map(i => i.text)).toEqual(['Claude Code', 'Codex', 'Terminal']);
     });
+    // Review r22, 3: an ask that a later one overtook changes nothing when it answers last
+    it('keeps the newest ask of the installed list when an older one answers last', async () => {
+      await withAgents();
+      vi.mocked(harnessApi.installedAgents).mockResolvedValue(['claude']);
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+      let old: (ids: string[]) => void = () => {};
+      vi.mocked(harnessApi.installedAgents).mockReturnValueOnce(new Promise(r => { old = r; })).mockResolvedValueOnce(['claude', 'codex']);
+      await act(async () => { window.dispatchEvent(new Event('focus')); }); await flush();
+      await act(async () => { window.dispatchEvent(new Event(AGENTS_CHECKED)); }); await flush();
+      await act(async () => old(['claude'])); await flush();
+      expect((await plus()).map(i => i.text)).toEqual(['Claude Code', 'Codex', 'Terminal']);
+    });
     it('offers every agent when the shell could not tell, and the start checks its own', async () => {
       await withAgents();
       vi.mocked(harnessApi.installedAgents).mockResolvedValue(null);

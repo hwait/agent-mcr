@@ -172,8 +172,9 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
     const mine = ++answers.current;
     Promise.resolve().then(() => harnessApi.agentCheck())
       .then(c => { if (mounted.current && mine === answers.current) { setCheck(c ?? UNCHECKED); onCheckedRef.current?.(); } })
-      .catch(() => { if (mounted.current) setCheck(UNCHECKED); })
-      .finally(() => { if (mounted.current) setChecking(false); });
+      // A failure or the end of a request a newer answer replaced changes nothing (review r22, 5)
+      .catch(() => { if (mounted.current && mine === answers.current) setCheck(UNCHECKED); })
+      .finally(() => { if (mounted.current && mine === answers.current) setChecking(false); });
   }, []);
   // Asked once while the card shows, and again on Check again; never later
   const asked = useRef(false);
@@ -185,7 +186,7 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
   useEffect(() => { if (installed > 0 && asked.current) runCheck(true); }, [installed, runCheck]);
   // A check Settings → Agents completed is the card's answer too, so its starts match Live's menus (review r20, 2)
   useEffect(() => {
-    const took = (e: Event) => { const c = (e as CustomEvent<AgentCheck>).detail; if (c?.checked === 'done' && asked.current) { answers.current++; setCheck(c); } };
+    const took = (e: Event) => { const c = (e as CustomEvent<AgentCheck>).detail; if (c?.checked === 'done' && asked.current) { answers.current++; setCheck(c); setChecking(false); } };
     window.addEventListener(AGENTS_CHECKED, took);
     return () => window.removeEventListener(AGENTS_CHECKED, took);
   }, []);
@@ -267,7 +268,8 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
     ? <p className="hs-welcome-note" role="status">Next, macOS asks whether Agent MCR may send notifications. It sends one when a session needs you or reports that it finished.</p>
     : null;
 
-  if (result && !found.length) {
+  // Nothing found shows the install help, unless Live's newer list has an agent: then the starts show (review r22, 1)
+  if (result && !found.length && !(offered && offered.some(id => checked.some(a => a.id === id)))) {
     const shell = result.shell || 'not POSIX';
     const terminalInstead = async () => { const dir = await pick(); if (dir && terminal) onStart(terminal.id, dir); };
     return <div className="hs-gate hs-welcome" role="region" aria-label="Welcome" aria-busy={checking}>

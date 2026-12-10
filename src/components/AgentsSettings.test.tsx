@@ -75,6 +75,18 @@ describe('Settings → Agents (MCR-406)', () => {
     expect(heard).toHaveBeenCalledTimes(1);
   });
 
+  it('a tab closed before its check answered tells nobody (review r22, 4)', async () => {
+    const heard = vi.fn();
+    window.addEventListener('agents-checked', heard);
+    let answerLate: (c: AgentCheck) => void = () => {};
+    vi.mocked(harnessApi.agentCheck).mockReturnValue(new Promise(r => { answerLate = r; }));
+    await act(async () => root.render(<AgentsSettings/>)); await flush();
+    await act(async () => root.render(<div/>)); await flush();
+    await act(async () => answerLate(answer([found('claude')]))); await flush();
+    window.removeEventListener('agents-checked', heard);
+    expect(heard).not.toHaveBeenCalled();
+  });
+
   it('says where to set a PATH the check does not see', async () => {
     vi.mocked(harnessApi.agentCheck).mockResolvedValue({ ...answer([found('claude'), missing('opencode')]), profile: '~/.zshrc' });
     await act(async () => root.render(<AgentsSettings/>)); await flush();
