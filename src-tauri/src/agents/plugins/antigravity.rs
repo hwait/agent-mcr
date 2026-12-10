@@ -19,7 +19,7 @@ pub static ENVELOPE: Envelope = Envelope {
     kind: Kind::Agent,
     optional: true,
     seat: true,
-    signals: Signals { state: State::None, prompt: Prompt::Screen, conversation: Conversation::None, empty_box: false, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
+    signals: Signals { state: State::None, prompt: Prompt::Screen, conversation: Conversation::None, empty_box: false, faint_placeholder: false, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
     intake: Intake { mcp: Mcp::None, note: Note::Prompt },
     surface: Surface { expresses: Expresses::NONE, bare_mode: Some("auto"), under_root: UnderRoot::Nothing, private_tmp: false, supervision: false },
     history: History { store: Store::None, resume: true },
