@@ -530,6 +530,29 @@ describe('Live workspace', () => {
         pluginRegistry.unregister('mcr-406-dialog-pi');
       }
     });
+    it('New agent\'s default follows the offers until the person picks (review r28)', async () => {
+      let controller: LiveControllerContext | undefined;
+      pluginRegistry.register(createPlugin({ id: 'mcr-406-dialog-follow', name: 'Dialog', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
+      try {
+        await withAgents();
+        vi.mocked(harnessApi.installedAgents).mockResolvedValue(['pi']);
+        await act(async () => root.render(<LiveWorkspace active recentDirectories={['/Users/me/new']}/>)); await flush();
+        // OpenCode installed meanwhile; Settings' check makes Live ask again
+        vi.mocked(harnessApi.installedAgents).mockResolvedValue(['pi', 'opencode']);
+        await act(async () => { window.dispatchEvent(new Event(AGENTS_CHECKED)); }); await flush();
+        await act(async () => controller!.sidebarState!.openNewAgentInDir('/Users/me/new')); await flush();
+        const start = () => ([...document.querySelectorAll('button')].find(b => b.textContent?.trim().startsWith('Start ')) as HTMLButtonElement).textContent?.trim();
+        expect(start()).toBe('Start OpenCode');
+        // The person picks Pi: a later change of the offers keeps it
+        const pill = [...document.querySelectorAll('.hs-pill')].find(b => b.textContent?.includes('Pi')) as HTMLButtonElement;
+        await act(async () => pill.click()); await flush();
+        vi.mocked(harnessApi.installedAgents).mockResolvedValue(['pi', 'opencode', 'claude']);
+        await act(async () => { window.dispatchEvent(new Event(AGENTS_CHECKED)); }); await flush();
+        expect(start()).toBe('Start Pi');
+      } finally {
+        pluginRegistry.unregister('mcr-406-dialog-follow');
+      }
+    });
     it('New agent starts on an installed agent and offers no conversation of a missing one (review r1)', async () => {
       let controller: LiveControllerContext | undefined;
       pluginRegistry.register(createPlugin({ id: 'mcr-406-dialog', name: 'Dialog', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
