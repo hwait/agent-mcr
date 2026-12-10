@@ -80,6 +80,11 @@ export const AgentsSettings: React.FC = () => {
           description={agentFacts(a)}
           control={state(a)}/>)}
       </div>}
+      {/* The check asks your login shell as a session's line does, but with no terminal attached: PATH set only for
+          a terminal (`[[ -t 0 ]]`) is not seen, and the agent is hidden from the menus (review r18) */}
+      {done && check?.posix && agents.some(a => a.program && !check.agents.some(f => f.id === a.id && (f.path || f.function || f.elsewhere))) && <p className="settings-section-description">
+        Installed, but shown as not installed? Agent MCR looks for agents with your login shell ({check.shell}), without a terminal attached. A PATH that your shell profile sets only inside a terminal is not seen: set it in ~/.zprofile or ~/.zshenv instead, then open this tab again.
+      </p>}
     </SettingsSection>
   );
 };

@@ -1255,6 +1255,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
           <div className="hs-modal-label">Harness</div>
           <div className="hs-pills" role="radiogroup" aria-label="Launch profile">
             {lookingForAgents && <p className="hs-modal-hint">Looking for agents…</p>}
+            {/* An older service that outlived the update may start none of them with this build's line (review r18) */}
+            {!lookingForAgents && status?.legacyService && !startable.some(p => p.id !== 'shell') && <p className="hs-modal-hint">The running harness service starts none of your agents with this build. Restart it from Settings → Harnesses → Background processes.</p>}
             {startable.map(p => (
               <button key={p.id} type="button" role="radio" aria-checked={profile === p.id} className={`hs-pill${profile === p.id ? ' active' : ''}`} onClick={() => setProfile(p.id)}
                 // The line as the start will be: in plan mode while the box below is checked (MCR-318)

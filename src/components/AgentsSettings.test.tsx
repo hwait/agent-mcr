@@ -65,6 +65,14 @@ describe('Settings → Agents (MCR-406)', () => {
     expect(openExternal).toHaveBeenCalledWith(agentInfo('opencode')!.installDocs);
   });
 
+  // Review r18: the check runs without a terminal, so a PATH set only inside one is missed; the tab says where to set it
+  it('says where to set a PATH the check does not see', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(answer([found('claude'), missing('opencode')]));
+    await act(async () => root.render(<AgentsSettings/>)); await flush();
+    expect(host.textContent).toContain('without a terminal attached');
+    expect(host.textContent).toContain('~/.zprofile or ~/.zshenv');
+  });
+
   it('says where an agent off PATH is, and links no installer for it (review r4)', async () => {
     const offPath: AgentFound = { ...missing('claude'), elsewhere: { path: '/Users/me/.local/bin/claude', line: 'export PATH="$HOME/.local/bin:$PATH"' } };
     vi.mocked(harnessApi.agentCheck).mockResolvedValue({ ...answer([offPath]), profile: '~/.zshrc' });

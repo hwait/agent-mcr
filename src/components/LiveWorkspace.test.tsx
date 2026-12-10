@@ -543,6 +543,21 @@ describe('Live workspace', () => {
         pluginRegistry.unregister('mcr-406-dialog');
       }
     });
+    // Review r18: an older service that starts none of them with this build's line says what to do in the dialog
+    it('says to restart an older service that starts none of the agents', async () => {
+      let controller: LiveControllerContext | undefined;
+      pluginRegistry.register(createPlugin({ id: 'mcr-406-legacy-empty', name: 'Dialog', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
+      try {
+        const status = await harnessApi.status();
+        vi.mocked(harnessApi.status).mockResolvedValue({ ...status, agents: agents(), agentProfiles: [], legacyService: true, profiles: [] });
+        vi.mocked(harnessApi.installedAgents).mockResolvedValue(['antigravity']);
+        await act(async () => root.render(<LiveWorkspace active recentDirectories={['/Users/me/new']}/>)); await flush();
+        await act(async () => controller!.sidebarState!.openNewAgentInDir('/Users/me/new')); await flush();
+        expect(document.body.textContent).toContain('The running harness service starts none of your agents with this build.');
+      } finally {
+        pluginRegistry.unregister('mcr-406-legacy-empty');
+      }
+    });
     // Review r16, 2: a folder whose past sessions are all of agents not installed says so, not that none were recorded
     it('says a folder has past sessions of agents not installed', async () => {
       let controller: LiveControllerContext | undefined;
