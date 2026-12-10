@@ -3,14 +3,15 @@ export { tildePath } from './paths';
 import { Channel, invoke } from '@tauri-apps/api/core';
 import type { Platform } from './platform';
 import type { TileColour } from './tileColours';
+import { agentInfo, setAgents, type AgentInfo } from './agents';
 
-/** A launch profile held by the backend; the webview can only pick one by id. */
+/** A launch profile held by the backend; the webview can only pick one by id. Every agent is on (MCR-406). */
 export interface Profile {
-  id: string; label: string; command: string; optional: boolean; canSupervise: boolean; taskTracking: boolean;
+  id: string; label: string; command: string; canSupervise: boolean; taskTracking: boolean;
   /** A session of it that the person starts by hand starts in plan mode unless they say otherwise (MCR-318) */
   planFirst?: boolean;
 }
-export interface HarnessPreferences { profiles: Profile[]; enabledProfiles: string[]; supervisorProfile: string | null }
+/** Something the start menus depend on changed (features, roles, the background processes): status is asked again */
 export const HARNESS_PREFERENCES_CHANGED = 'harness-preferences-changed';
 /**
  * The local OpenAI-compatible model server (`local_model.rs`), and the agents (`agents`: today only
@@ -50,7 +51,7 @@ export interface RolesFile { roles: Record<string, RoleDef>; skills?: Record<str
 export interface RolesView { roles: { name: string; id?: string; fault?: string; deliversWithoutAsking?: boolean }[]; file: RolesFile }
 /** An agent a role can run on, and what it takes */
 export interface RoleAgent {
-  id: string; label: string; enabled: boolean; supervises: boolean; takesTasks: boolean;
+  id: string; label: string; supervises: boolean; takesTasks: boolean;
   model: boolean; fallbackModel: boolean; efforts: string[]; modes: string[]; tools: boolean; planFirst: boolean;
 }
 /** Whether Homebrew has a newer Agent MCR (MCR-401): `via` null when Homebrew did not install this app */
@@ -169,9 +170,10 @@ export interface SessionWait {
   /** Who was told that it runs late */
   escalated: 'supervisor' | 'operator' | null;
 }
-/** An earlier Claude Code, Codex or Qwen Code session that can continue in the harness. */
+/** An earlier session of an agent whose conversations the harness reads, that can continue in the harness. */
 export interface Resumable {
-  agent: 'claude' | 'codex' | 'qwen';
+  /** The agent's id (`agents[]`) */
+  agent: string;
   id: string;
   cwd: string;
   modified: number;
@@ -209,11 +211,14 @@ export function agentProfileTitle(p: AgentProfileChoice): string {
 
 export interface HarnessStatus {
   runner: { protocol: number; pid: number; version: string; exe: string }; profiles: Profile[]; home: string;
+  /** Every agent and terminal program (MCR-406); absent from an older build */
+  agents?: AgentInfo[];
   /** Agent profiles for the start menu; absent from an older build */
   agentProfiles?: AgentProfileChoice[];
   /** Each agent's channel, for its badge only: every installed agent is offered (features.rs) */
   agentChannels?: Record<string, 'stable' | 'beta' | 'alpha'>;
-  supervisorProfile?: string | null;
+  /** The agent of the roles file's supervisor role (MCR-406); null when it has no usable one */
+  supervisorAgent?: string | null;
   /** Run once in a terminal to give an outside agent the supervisor tools */
   supervisorCommand?: string;
   /** The operator lets agents outside the harness use the supervisor tools */
@@ -693,13 +698,13 @@ export const vaultApi = {
 };
 
 export const harnessApi = {
-  status: () => invoke<HarnessStatus>('harness_status'),
-  preferences: () => invoke<HarnessPreferences>('harness_preferences'),
-  savePreferences: async (preferences: Omit<HarnessPreferences, 'profiles'>) => {
-    const result = await invoke<HarnessPreferences>('harness_preferences', { preferences });
-    window.dispatchEvent(new Event(HARNESS_PREFERENCES_CHANGED));
-    return result;
+  status: async () => {
+    const status = await invoke<HarnessStatus>('harness_status');
+    setAgents(status?.agents);
+    return status;
   },
+  /** The programs the login shell finds: the kept answer, else one check without versions. Null: the shell did not answer */
+  installedAgents: () => invoke<string[] | null>('harness_agents_installed'),
   /** The local model server and the agents it is given to; null when none is set */
   localModelServer: async () => (await invoke<{ server: LocalModelServer | null }>('harness_local_model_server', {})).server,
   /** Saves it (validated by the service), or takes it away with null */
@@ -711,8 +716,14 @@ export const harnessApi = {
   parseRoles: (text: string) => invoke<{ view?: RolesView; error?: string }>('roles_parse', { text }),
   /** The form's roles as the file's text */
   renderRoles: (file: RolesFile) => invoke<{ text: string; view: RolesView }>('roles_render', { file }),
-  /** Writes roles.yaml; refused when the text does not parse or has no Supervisor */
-  saveRoles: (text: string) => invoke<void>('roles_save', { text }),
+  /**
+   * Writes roles.yaml; refused when the text does not parse or has no Supervisor, and when the person
+   * cancels the question a new Supervisor agent asks (MCR-406). The start menus read the roles again
+   */
+  saveRoles: async (text: string) => {
+    await invoke<void>('roles_save', { text });
+    window.dispatchEvent(new Event(HARNESS_PREFERENCES_CHANGED));
+  },
   /** The operator takes roles.yaml as it is now: the changed-outside notice goes */
   acceptRoles: () => invoke<void>('roles_accept'),
   /** The background processes and the person's decision about them; starts nothing */
@@ -735,7 +746,7 @@ export const harnessApi = {
   /** The welcome card's "On this Mac" line: the login shell's PATH searched for the agents, at most about 7 s */
   agentCheck: () => invoke<AgentCheck>('harness_agent_check'),
   /**
-   * Whether a Claude Code, Codex or Qwen Code session may start in `folder`: false only when the check ran there and found the
+   * Whether a session of an agent program may start in `folder`: false only when the check ran there and found the
    * agent nowhere (MCR-281). The login shell runs in that folder, as the session's line will
    */
   agentReady: (agent: string, folder: string, fresh = false) => invoke<{ ready: boolean; check: AgentCheck }>('harness_agent_ready', { agent, folder: folder || null, fresh }),
@@ -1062,7 +1073,7 @@ export function sessionReference(h: Hosted, titles: Record<string, string> = {})
 }
 
 /** A session whose agent can be ended and started again on the same conversation. */
-export const canRestart = (h: Hosted) => !h.exit && ['claude', 'codex', 'qwen'].includes(h.harness?.profile || h.meta.profile || '');
+export const canRestart = (h: Hosted) => !h.exit && !!agentInfo(h.harness?.profile || h.meta.profile || '')?.isAgent;
 
 /** How long something has been running, short: 40s, 12m, 3h 5m. */
 export function runningFor(started: number, now: number): string {

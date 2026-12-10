@@ -3,7 +3,7 @@ import type { RoleAgent, RoleDef } from './harness';
 import { clean, inShort, lineupText, newName, onAgent, parseList, renamed, validName } from './roles';
 
 const agent = (id: string, over: Partial<RoleAgent> = {}): RoleAgent => ({
-  id, label: id === 'claude' ? 'Claude Code' : id === 'codex' ? 'Codex' : id, enabled: true, supervises: id === 'claude', takesTasks: ['claude', 'codex', 'qwen'].includes(id),
+  id, label: id === 'claude' ? 'Claude Code' : id === 'codex' ? 'Codex' : id, supervises: id === 'claude', takesTasks: ['claude', 'codex', 'qwen'].includes(id),
   model: ['claude', 'codex', 'qwen'].includes(id), fallbackModel: ['claude', 'qwen'].includes(id),
   efforts: id === 'claude' ? ['low', 'medium', 'high', 'xhigh', 'max'] : id === 'codex' ? ['low', 'medium', 'high', 'xhigh'] : [],
   modes: id === 'claude' ? ['plan', 'manual', 'acceptEdits', 'auto'] : id === 'codex' ? ['read-only', 'workspace-write'] : [],
@@ -55,6 +55,7 @@ describe('roles form', () => {
       'Asks you before every edit and every command.',
       'No rule of it denies git push and gh pr merge: it asks you first, as for any command.',
     ]);
-    expect(inShort('notes', { agent: 'pi' }, agent('pi', { enabled: false }), false)).toContain('pi is off in Settings → Harnesses: the role is not offered until it is on.');
+    // Every agent is on (MCR-406): no note says one is off
+    expect(inShort('notes', { agent: 'codex' }, agent('codex'), false).join(' ')).not.toContain('Settings → Harnesses');
   });
 });

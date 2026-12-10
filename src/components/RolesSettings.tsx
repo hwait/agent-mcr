@@ -81,7 +81,7 @@ export default function RolesSettings() {
   const add = () => {
     if (!file) return;
     const name = newName(file);
-    const claude = agents.find(a => a.id === 'claude' && a.enabled) ?? agents.find(a => a.enabled) ?? agents[0];
+    const claude = agents.find(a => a.id === 'claude') ?? agents[0];
     const mode = claude?.modes.includes('manual') ? 'manual' : claude?.modes[0];
     const def = clean({ label: 'New role', agent: claude?.id ?? 'claude', permissions: { mode, deny_sets: claude?.tools ? ['push-and-merge'] : undefined } });
     setSelected(name); setCleared(''); setView('form');
@@ -237,7 +237,7 @@ function RoleForm({ name, def, info, agents, file, busy, cleared, onChange, onRe
     </Field>
 
     <h4>Agent</h4>
-    <Field label="Agent" hint="The agents turned on in Settings → Harnesses.">
+    <Field label="Agent" hint="Every agent Agent MCR runs; Settings → Agents shows which are installed.">
       <select aria-label="Agent" value={def.agent} disabled={busy} onChange={e => {
         const next = agents.find(x => x.id === e.target.value);
         if (!next) return;
@@ -245,8 +245,8 @@ function RoleForm({ name, def, info, agents, file, busy, cleared, onChange, onRe
         onChange(r.def, r.cleared.length ? `Cleared, because ${next.label} does not take it: ${r.cleared.join(', ')}.` : '');
       }}>
         {!a && <option value={def.agent}>{def.agent} (not in this app)</option>}
-        {agents.map(x => <option key={x.id} value={x.id} disabled={x.id !== def.agent && (!x.enabled || (supervisor && !x.supervises))}>
-          {x.label}{!x.enabled ? ' (off in Harnesses)' : supervisor && !x.supervises ? ' (cannot supervise)' : ''}
+        {agents.map(x => <option key={x.id} value={x.id} disabled={x.id !== def.agent && supervisor && !x.supervises}>
+          {x.label}{supervisor && !x.supervises ? ' (cannot supervise)' : ''}
         </option>)}
       </select>
     </Field>

@@ -105,6 +105,5 @@ export function inShort(name: string, def: RoleDef, a: RoleAgent | undefined, de
   if (a.tools && p.push !== 'delivery' && !denied) out.push('No rule of it denies git push and gh pr merge: it asks you first, as for any command.');
   if (!a.tools) out.push(`${a.label} takes no deny rules from a role.`);
   if (def.model) out.push(`The model name "${def.model}" is passed to ${a.label} as written.`);
-  if (!a.enabled) out.push(`${a.label} is off in Settings → Harnesses: the role is not offered until it is on.`);
   return out;
 }

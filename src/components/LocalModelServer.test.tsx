@@ -3,11 +3,11 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import LocalModelServerSettings, { parseModelIds } from './LocalModelServer';
-import { harnessApi, type HarnessPreferences, type LocalModelServer } from '../utils/harness';
+import { harnessApi, type LocalModelServer } from '../utils/harness';
 
 vi.mock('../utils/harness', async importOriginal => ({
   ...await importOriginal<object>(),
-  harnessApi: { localModelServer: vi.fn(), saveLocalModelServer: vi.fn(), preferences: vi.fn() },
+  harnessApi: { localModelServer: vi.fn(), saveLocalModelServer: vi.fn() },
 }));
 let root: Root; let host: HTMLDivElement;
 const flush = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); }); };
@@ -29,7 +29,6 @@ beforeEach(() => {
   host = document.createElement('div'); document.body.append(host); root = createRoot(host);
   vi.mocked(harnessApi.localModelServer).mockResolvedValue(null);
   vi.mocked(harnessApi.saveLocalModelServer).mockImplementation(async m => m);
-  vi.mocked(harnessApi.preferences).mockResolvedValue({ profiles: [], enabledProfiles: ['claude', 'opencode'], supervisorProfile: null } as HarnessPreferences);
 });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
 
@@ -76,10 +75,9 @@ it('says what is missing before Save, instead of a refusal after it', async () =
   expect(host.textContent).toContain('Give the server a name to save it.');
 });
 
-it('says when OpenCode is off in Harnesses', async () => {
-  vi.mocked(harnessApi.preferences).mockResolvedValue({ profiles: [], enabledProfiles: ['claude'], supervisorProfile: null } as HarnessPreferences);
+it('never says OpenCode is off: every agent is on (MCR-406)', async () => {
   await act(async () => root.render(<LocalModelServerSettings/>)); await flush();
-  expect(host.textContent).toContain('OpenCode is off in Settings → Harnesses');
+  expect(host.textContent).not.toContain('is off in Settings');
 });
 
 it('shows what the service refused and removes a saved server', async () => {

@@ -1,3 +1,4 @@
+/// <reference types="vitest/config" />
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { resolve } from 'path';
@@ -16,6 +17,10 @@ export default defineConfig({
     watch: {
       ignored: ['**/src-tauri/**'],
     },
+  },
+  // Every test starts with the backend's list of agents, as the app does at start (MCR-406)
+  test: {
+    setupFiles: ['src/testSetup.ts'],
   },
   build: {
     outDir: 'dist',

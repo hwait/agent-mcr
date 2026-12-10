@@ -5,7 +5,7 @@ import { runningFor, type Hosted } from '../utils/harness';
 import { estimatedCost } from '../utils/sessionCost';
 import { keepSame } from '@lambda-house/ui';
 
-/** The index keys of the listed conversations of indexed agents (`INDEXED_AGENTS`), running or ended, in one order */
+/** The index keys of the listed conversations of indexed agents (`isIndexedAgent`), running or ended, in one order */
 export function hostedKeys(hosted: Hosted[]): string[] {
   const keys = new Set<string>();
   for (const h of hosted) {

@@ -279,21 +279,20 @@ pub async fn harness_status() -> Result<Value, String> {
         // What the user runs once to give an outside agent the supervisor tools
         let supervisor = format!("claude mcp add --scope user agent-mcr-supervisor -- '{}' --supervise", exe.replace('\'', "'\\''"));
         let settings = service(json!({"op": "settings"}))?;
-        // The service can outlive an app update and return an older settings shape.
-        let preferences = crate::harness_preferences::HarnessPreferences::load(&config_dir()?)?;
         // Agent profiles for the start menu (MCR-126 P2): ids only reach the service, which loads and checks them itself.
         // Offered while the feature channel has supervision on (features.rs; previews.json can still turn it off, MCR-251),
         // and delivering roles only while delivering leads are on: what is offered, not what the service allows
         let dir = config_dir()?;
         let agent_profiles = if crate::features::on(&dir, Some(&settings), crate::features::SUPERVISION) {
             let delivering = crate::features::on(&dir, Some(&settings), crate::features::DELIVERING_LEAD);
-            crate::profiles::picker(&dir, &preferences).into_iter().filter(|p| delivering || p["deliversWithoutAsking"] != json!(true)).collect()
+            crate::profiles::picker(&dir).into_iter().filter(|p| delivering || p["deliversWithoutAsking"] != json!(true)).collect()
         } else {
             Vec::new()
         };
         let agent_channels: serde_json::Map<String, Value> =
             crate::agents::profiles().iter().map(|p| (p.id.to_string(), json!(crate::features::agent_channel(p.id)))).collect();
-        Ok(json!({ "runner": hello, "service": service_info, "profiles": preferences.profiles(), "agentProfiles": agent_profiles, "agentChannels": agent_channels, "supervisorProfile": preferences.supervisor_profile, "home": home, "supervisorCommand": supervisor, "outsideSupervisors": settings["outsideSupervisors"], "codexHooks": settings["codexHooks"], "codexHooksReporting": settings["codexHooksReporting"], "programQuery": settings["programQuery"], "turnWaitSeconds": settings["turnWaitSeconds"], "storeNotice": settings["storeNotice"] }))
+        // Every agent is on (MCR-406): `profiles` is every adapter's, `agents` what the page needs of each
+        Ok(json!({ "runner": hello, "service": service_info, "profiles": crate::agents::profiles(), "agents": crate::agents::for_page(), "agentProfiles": agent_profiles, "agentChannels": agent_channels, "supervisorAgent": crate::profiles::supervisor(&dir).ok().map(|l| l.profile.adapter), "home": home, "supervisorCommand": supervisor, "outsideSupervisors": settings["outsideSupervisors"], "codexHooks": settings["codexHooks"], "codexHooksReporting": settings["codexHooksReporting"], "programQuery": settings["programQuery"], "turnWaitSeconds": settings["turnWaitSeconds"], "storeNotice": settings["storeNotice"] }))
     })
     .await
 }
@@ -325,30 +324,18 @@ pub async fn features_set(change: crate::features::Change) -> Result<Value, Stri
     .await
 }
 
+/// Every agent and terminal program as the page needs it (`agents::for_page`,
+/// MCR-406): asked at start, before any status; no shell, no service
 #[tauri::command]
-pub async fn harness_preferences(app: tauri::AppHandle, preferences: Option<crate::harness_preferences::HarnessPreferences>) -> Result<Value, String> {
-    blocking(move || {
-        if let Some(next) = &preferences {
-            let current = crate::harness_preferences::HarnessPreferences::load(&config_dir()?)?;
-            if next.supervisor_profile != current.supervisor_profile {
-                if let Some(profile) = next.supervisor_profile.as_deref() {
-                    let label = crate::agents::profiles().into_iter().find(|p| p.id == profile).map(|p| p.label).unwrap_or(profile);
-                    let message = format!(
-                        "Use {label} for the next Supervisor session?\n\nThe Supervisor session can create, inspect, and manage agent sessions in Agent MCR. Only choose a harness you trust with those tools."
-                    );
-                    if !confirmed(&app, "Change Supervisor harness?", message, "Change Supervisor", true) {
-                        return Ok(json!({
-                            "profiles": crate::agents::profiles(),
-                            "enabledProfiles": current.enabled_profiles,
-                            "supervisorProfile": current.supervisor_profile,
-                        }));
-                    }
-                }
-            }
-        }
-        service(json!({"op": "harness_preferences", "preferences": preferences}))
-    })
-    .await
+pub fn harness_agents() -> Vec<Value> {
+    crate::agents::for_page()
+}
+
+/// The programs the login shell finds (`agent_check::installed`): the kept
+/// answer, else one check without versions. Null: the shell did not answer
+#[tauri::command]
+pub async fn harness_agents_installed() -> Result<Option<Vec<&'static str>>, String> {
+    blocking(|| Ok(crate::agent_check::installed())).await
 }
 
 /// Settings → Roles (MCR-400): the roles file as text, with what the form
@@ -359,9 +346,8 @@ pub async fn harness_preferences(app: tauri::AppHandle, preferences: Option<crat
 pub async fn roles_read() -> Result<Value, String> {
     blocking(|| {
         let dir = config_dir()?;
-        let prefs = crate::harness_preferences::HarnessPreferences::load(&dir)?;
         let read = crate::roles::read(&dir);
-        let agents = crate::roles::agents(&prefs);
+        let agents = crate::roles::agents();
         // Whether the file changed outside this screen: the service keeps what was saved here
         let outside = service(json!({"op": "roles_changed"})).unwrap_or_else(|e| json!({ "unknown": e }));
         Ok(match (&read.text, &read.roles) {
@@ -391,12 +377,27 @@ pub async fn roles_render(file: crate::roles::RolesFile) -> Result<Value, String
     blocking(move || Ok(json!({ "text": crate::roles::render(&file)?, "view": crate::roles::view(&file) }))).await
 }
 
-/// Writes the roles file on the person's Save. No dialog and no approval (the
-/// owner's decision of 2026-12-08); the file must parse and keep the Supervisor
+/// Writes the roles file on the person's Save. No approval (the owner's
+/// decision of 2026-12-08); the file must parse and keep the Supervisor. The
+/// one question: a save that gives the Supervisor's tools to another agent
+/// asks first, as the Supervisor choice in Harnesses did (MCR-406). Nothing
+/// writes this file but this Save
 #[tauri::command]
-pub async fn roles_save(text: String) -> Result<(), String> {
+pub async fn roles_save(app: tauri::AppHandle, text: String) -> Result<(), String> {
     blocking(move || {
-        crate::roles::save(&config_dir()?, &text)?;
+        let dir = config_dir()?;
+        if let (now, Some(next)) = crate::roles::supervisor_agents(&dir, &text) {
+            if now.as_deref() != Some(next.as_str()) {
+                let label = crate::agents::profiles().into_iter().find(|p| p.id == next).map(|p| p.label).unwrap_or(next.as_str());
+                let message = format!(
+                    "Use {label} for the next Supervisor session?\n\nThe Supervisor session can create, inspect, and manage agent sessions in Agent MCR. Only choose an agent you trust with those tools."
+                );
+                if !confirmed(&app, "Change the Supervisor's agent?", message, "Change Supervisor", true) {
+                    return Err(format!("Not saved: the Supervisor stays on {}", now.as_deref().unwrap_or("its agent")));
+                }
+            }
+        }
+        crate::roles::save(&dir, &text)?;
         service(json!({"op": "roles_saved"})).map(|_| ()).map_err(|e| format!("Saved; the service did not note it, so the screen may say the file changed outside it: {e}"))
     })
     .await

@@ -1,0 +1,77 @@
+// @vitest-environment happy-dom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AgentsSettings, GAP_TEXT, agentFacts } from './AgentsSettings';
+import { harnessApi, type AgentCheck, type AgentFound } from '../utils/harness';
+import { agentInfo, agents } from '../utils/agents';
+import { openExternal } from '../utils/tauri';
+
+vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { agentCheck: vi.fn() } }));
+vi.mock('../utils/tauri', () => ({ openExternal: vi.fn() }));
+
+const found = (id: string, version: string | null = null): AgentFound => ({ id, path: `/usr/local/bin/${id}`, function: false, version });
+const missing = (id: string): AgentFound => ({ id, path: null, function: false, version: null });
+const answer = (agents: AgentFound[]): AgentCheck => ({ checked: 'done', shell: 'zsh', posix: true, agents });
+
+let host: HTMLDivElement;
+let root: Root;
+const flush = () => act(async () => { await new Promise(r => setTimeout(r, 0)); });
+
+beforeEach(() => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  host = document.createElement('div');
+  document.body.appendChild(host);
+  root = createRoot(host);
+  vi.mocked(openExternal).mockResolvedValue(undefined);
+});
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  vi.clearAllMocks();
+});
+
+describe('Settings → Agents (MCR-406)', () => {
+  it('lists every agent and terminal of the backend with no switch', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(answer([found('claude', '2.1.326')]));
+    await act(async () => root.render(<AgentsSettings/>)); await flush();
+    for (const a of agents()) expect(host.textContent).toContain(a.label);
+    expect(host.querySelector('input[type="checkbox"], [role="switch"]')).toBeNull();
+    expect(host.textContent).toContain('Installed 2.1.326');
+    expect(host.textContent).toContain('Always there');
+  });
+
+  it('says each level and what an agent still lacks', () => {
+    const agy = agentInfo('antigravity')!;
+    expect(agentFacts(agy)).toContain(`level ${agy.level}`);
+    for (const gap of agy.gaps) expect(agentFacts(agy)).toContain(GAP_TEXT[gap]);
+    expect(agentFacts(agentInfo('claude')!)).toContain('can be the Supervisor');
+    expect(agentFacts(agentInfo('codex')!)).not.toContain('Supervisor');
+    expect(agentFacts(agentInfo('pi')!)).toMatch(/^Terminal: .*no tasks, roles or supervisor seat/);
+    // Every gap the backend can name has a sentence
+    for (const a of agents()) for (const gap of a.gaps) expect(GAP_TEXT[gap]).toBeTruthy();
+  });
+
+  it('links the install guide of an agent that is not installed, opened only on a click', async () => {
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(answer([found('claude'), missing('opencode')]));
+    await act(async () => root.render(<AgentsSettings/>)); await flush();
+    const links = [...host.querySelectorAll('a')].filter(a => a.textContent === 'Install guide');
+    // Every program the check did not find, OpenCode among them; never Claude Code or the shell
+    expect(links.length).toBe(agents().filter(a => a.program && a.id !== 'claude').length);
+    expect(openExternal).not.toHaveBeenCalled();
+    const opencode = links.find(l => l.getAttribute('href') === agentInfo('opencode')!.installDocs)!;
+    await act(async () => opencode.click());
+    expect(openExternal).toHaveBeenCalledWith(agentInfo('opencode')!.installDocs);
+  });
+
+  it('says it is checking, and could not check, rather than not installed', async () => {
+    let resolve: (c: AgentCheck) => void = () => {};
+    vi.mocked(harnessApi.agentCheck).mockReturnValue(new Promise(r => { resolve = r; }));
+    await act(async () => root.render(<AgentsSettings/>)); await flush();
+    expect(host.textContent).toContain('Checking…');
+    expect(host.textContent).not.toContain('Not installed');
+    await act(async () => resolve({ ...answer([]), checked: 'timeout' })); await flush();
+    expect(host.textContent).toContain('Could not check');
+    expect(host.textContent).not.toContain('Not installed');
+  });
+});

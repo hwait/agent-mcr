@@ -19,6 +19,7 @@ import '@lambda-house/reader/reader.css';
 import '@lambda-house/agents/agents.css';
 import './styles/index.css';
 import { watchWindowActivity } from './utils/motion';
+import { loadAgents } from './utils/agents';
 
 // Apply the persisted theme before the first paint (no dark flash in light
 // mode), and follow later changes
@@ -33,6 +34,10 @@ useStore.subscribe((state, prev) => {
 });
 // Animations pause while the window is in the background (MCR-139)
 watchWindowActivity();
+
+// Every agent and terminal program, from the backend (MCR-406): the start
+// menus, History and the install panel read this list, not names of their own
+if ('__TAURI_INTERNALS__' in window) void loadAgents().catch(() => {});
 
 // Local images in documents are served by the backend's localfile protocol
 if ('__TAURI_INTERNALS__' in window) setImageUrl((path) => convertFileSrc(path, 'localfile'));

@@ -4986,7 +4986,8 @@ impl Harness {
     }
 
     /// The hosted supervisor session: the one already running, or a new one.
-    /// The selected harness in its own folder with the supervisor tools wired in.
+    /// The `roles.yaml` supervisor role (`profiles::supervisor`) in its own
+    /// folder with the supervisor tools wired in (MCR-406).
     fn supervisor(&self, req: &Value) -> Result<Value, String> {
         // Before anything is asked: a Supervisor started after this moment
         // was started for a request that ran beside this one
@@ -4998,8 +4999,7 @@ impl Harness {
             return Ok(found);
         }
         let folder = self.dir.join("supervisor");
-        let prefs = crate::harness_preferences::HarnessPreferences::load(&self.dir)?;
-        let profile = prefs.supervisor_profile.ok_or("Choose a supervisor in Settings → Harnesses")?;
+        let role = crate::profiles::supervisor(&self.dir)?;
         std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
         // Then the look again and the start under the one lock every start
         // takes: of two requests at once the second finds the first one's
@@ -5016,7 +5016,7 @@ impl Harness {
             let listed = self.runner(json!({"op": "list"}))?;
             match supervisor_listed(&listed, asked) {
                 Some(id) => Err(id),
-                None => Ok(self.launch_as(&json!({"profile": profile, "cwd": folder.display().to_string(), "name": "Supervisor", "cols": req["cols"], "rows": req["rows"]}), true, None, None, Origin::Operator)?),
+                None => Ok(self.launch_as(&json!({"profile": role.profile.id, "cwd": folder.display().to_string(), "name": "Supervisor", "cols": req["cols"], "rows": req["rows"]}), true, Some(role), None, Origin::Operator)?),
             }
         };
         match started {
@@ -5076,7 +5076,11 @@ impl Harness {
     fn restart_plan(&self, id: &str, force: bool, refresh: bool) -> Result<Resume, String> {
         let old = self.session(id)?;
         let recorded = lock(&self.store).sessions.get(id).and_then(|t| t.agent_profile.clone());
+        // A Supervisor started bare by an earlier build restarts as the
+        // supervisor role: no Supervisor is a bare launch (MCR-406)
+        let bare_root = recorded.is_none() && old["meta"]["role"] == "supervisor";
         let launch = match recorded {
+            None if bare_root => Some(crate::profiles::supervisor(&self.dir)?),
             None => None,
             Some(r) if refresh => Some(crate::profiles::refreshed(&self.dir, &r)?),
             Some(r) => Some(crate::profiles::pinned(&self.dir, &r)?),
@@ -5096,8 +5100,8 @@ impl Harness {
             None => None,
         };
         let profile = old["harness"]["profile"].as_str().unwrap_or("").to_string();
-        crate::harness_preferences::HarnessPreferences::load(&self.dir)?.require_enabled(&profile)?;
-        if !adapter(&profile).is_agent() {
+        // A bare root of any program restarts as the role (a Pi one too)
+        if !bare_root && !adapter(&profile).is_agent() {
             return Err("Only an agent session can be restarted; a shell has no conversation to continue".into());
         }
         // A plan's mark set ahead of its dialog (MCR-318): the session shows
@@ -5107,7 +5111,9 @@ impl Harness {
             return Err("The session is in the middle of a turn; restarting would cut it off. Wait for it, or restart with force".into());
         }
         let home = self.launch_home()?;
-        let resume = old["harness"]["agentSession"].as_str().filter(|c| find_resumable(&home, c).is_some()).map(str::to_owned);
+        // A bare root of another agent than the role's starts a new conversation
+        let same_agent = launch.as_ref().is_none_or(|l| l.profile.adapter == profile);
+        let resume = old["harness"]["agentSession"].as_str().filter(|c| same_agent && find_resumable(&home, c).is_some()).map(str::to_owned);
         let mut req = json!({"cwd": old["cwd"], "cols": old["cols"], "rows": old["rows"]});
         if old["harness"]["named"] == true {
             req["name"] = old["harness"]["name"].clone();
@@ -5357,7 +5363,6 @@ impl Harness {
             (None, None) => asked.to_string(),
         };
         let label = profiles().iter().find(|p| p.id == profile).ok_or_else(|| format!("Unknown profile {profile:?}"))?.label;
-        crate::harness_preferences::HarnessPreferences::load(&self.dir)?.require_enabled(&profile)?;
         let worktree = if req["worktree"].is_null() {
             None
         } else {
@@ -7955,23 +7960,13 @@ impl Harness {
                     let seconds = seconds.ok_or_else(|| format!("turnWaitSeconds: 0 (the default, {TURN_WAIT_DEFAULT_S}) or {} to {}", TURN_WAIT_RANGE_S.start(), TURN_WAIT_RANGE_S.end()))?;
                     self.update(|s| s.turn_wait_seconds = seconds);
                 }
-                let prefs = crate::harness_preferences::HarnessPreferences::load(&self.dir)?;
                 // The operator has seen what the load left out. Not while
                 // the service writes nothing: that must stay said
                 if req["storeNoticeSeen"] == true && !self.frozen {
                     self.update(|s| s.notice = None);
                 }
                 let s = lock(&self.store);
-                Ok(json!({ "outsideSupervisors": s.outside_supervisors, "codexHooks": s.codex_hooks, "codexHooksReporting": s.codex_hooks_seen == this_program(), "programQuery": s.program_query, "turnWaitSeconds": s.turn_wait_ms() / 1000, "storeNotice": s.notice, "profiles": prefs.profiles(), "supervisorProfile": prefs.supervisor_profile }))
-            }
-            "harness_preferences" => {
-                let _store = lock(&self.store);
-                if !req["preferences"].is_null() {
-                    let prefs: crate::harness_preferences::HarnessPreferences = serde_json::from_value(req["preferences"].clone()).map_err(|e| e.to_string())?;
-                    prefs.save(&self.dir)?;
-                }
-                let prefs = crate::harness_preferences::HarnessPreferences::load(&self.dir)?;
-                Ok(json!({"profiles": profiles(), "enabledProfiles": prefs.enabled_profiles, "supervisorProfile": prefs.supervisor_profile}))
+                Ok(json!({ "outsideSupervisors": s.outside_supervisors, "codexHooks": s.codex_hooks, "codexHooksReporting": s.codex_hooks_seen == this_program(), "programQuery": s.program_query, "turnWaitSeconds": s.turn_wait_ms() / 1000, "storeNotice": s.notice }))
             }
             // The local model server and the agents it is given to: read, set
             // (`server`) or taken away (`clear`)
@@ -8134,11 +8129,10 @@ impl Harness {
                 let days = req["days"].as_u64().unwrap_or(3).clamp(1, 90);
                 let listed = self.sessions()?;
                 let running = lock(&self.store).taken_conversations(&listed);
-                let prefs = crate::harness_preferences::HarnessPreferences::load(&self.dir)?;
                 let allowed = has_session_workspace(&self.dir);
                 let list: Vec<Resumable> = resumable(&home, now_ms().saturating_sub(days * 86_400_000), 200)
                     .into_iter()
-                    .filter(|r| !running.contains(&r.id) && prefs.require_enabled(r.agent).is_ok())
+                    .filter(|r| !running.contains(&r.id))
                     .map(|mut r| {
                         if !allowed {
                             r.title = None;
@@ -10851,7 +10845,8 @@ mod tests {
                 mcp: "C:\\cfg\\claude-mcp.json",
                 plugin: "C:\\cfg\\claude-plugin",
                 note: true,
-                supervisor: true,
+                // Only Claude takes the seat (MCR-406)
+                supervisor: adapter(profile).can_supervise(),
                 agent_session: Some(id),
                 task: Some("ignored on windows"),
                 ..Launch::default()
@@ -11030,16 +11025,21 @@ mod tests {
     }
 
     #[test]
-    fn disabled_profiles_are_refused_before_launch_and_cli_never_bypasses_approval() {
+    fn every_agent_is_on_and_cli_never_bypasses_approval() {
         let dir = Path::new("/tmp").join(format!("mcr-disabled-{}", runner::random_id()));
         std::fs::create_dir_all(&dir).unwrap();
         let harness = Harness::open(&dir);
-        assert!(harness.create(&json!({"profile": "pi", "cwd": "/tmp"}), Origin::Operator).unwrap_err().contains("disabled"));
-        assert!(!harness.tool("profiles_list", &json!({})).unwrap()["profiles"].as_array().unwrap().iter().any(|p| p["id"] == "pi"));
-        let saved = harness.control(&json!({"op": "harness_preferences", "preferences": {"enabledProfiles": ["pi"], "supervisorProfile": "pi"}})).unwrap();
-        assert_eq!(saved["supervisorProfile"], "pi");
-        assert_eq!(harness.tool("profiles_list", &json!({})).unwrap()["profiles"][0]["id"], "pi");
-        assert!(harness.create(&json!({"profile": "claude", "cwd": "/tmp"}), Origin::Operator).unwrap_err().contains("disabled"));
+        // No switch stands before a launch (MCR-406): what refuses one here is the missing runner, never an on/off
+        for profile in ["pi", "opencode", "antigravity", "claude"] {
+            let refused = harness.create(&json!({"profile": profile, "cwd": "/tmp"}), Origin::Operator).unwrap_err();
+            assert!(!refused.contains("disabled") && !refused.contains("Settings"), "{profile}: {refused}");
+        }
+        let listed = harness.tool("profiles_list", &json!({})).unwrap();
+        assert!(listed["profiles"].as_array().unwrap().iter().any(|p| p["id"] == "pi"));
+        assert!(listed["adapters"].as_array().unwrap().iter().all(|a| a["enabled"] == true && a.get("installed").is_some()));
+        assert!(harness.control(&json!({"op": "harness_preferences"})).is_err(), "the preferences op is gone");
+        let settings = harness.control(&json!({"op": "settings"})).unwrap();
+        assert!(settings.get("profiles").is_none() && settings.get("supervisorProfile").is_none());
         assert!(tool_cli(&dir, "terminal_write", None, true).unwrap_err().contains("approval"));
         assert!(tool_cli(&dir, "session_list", Some("[]".into()), true).unwrap_err().contains("JSON object"));
         std::fs::remove_dir_all(dir).unwrap();
@@ -11060,7 +11060,7 @@ mod tests {
         assert_eq!(adapter("claude")["level"], "C3");
         assert_eq!(adapter("claude")["supervisorSafe"], true);
         assert_eq!(adapter("codex")["level"], "C2");
-        assert_eq!(adapter("pi")["enabled"], false);
+        assert_eq!(adapter("pi")["enabled"], true, "every agent is on (MCR-406)");
         let implementer = out["agentProfiles"].as_array().unwrap().iter().find(|p| p["id"] == "implementer@implementer").unwrap().clone();
         assert_eq!(implementer["usable"], true);
         assert_eq!(implementer["origin"], "operator", "from the roles file");
@@ -11071,12 +11071,9 @@ mod tests {
         assert!(out["compare"]["differences"].as_array().unwrap().iter().any(|d| d["field"] == "adapter"));
         assert!(harness.tool("profiles_list", &json!({"compare": ["validator@codex"]})).unwrap_err().contains("two"));
         assert!(harness.tool("profiles_list", &json!({"compare": ["validator@codex", "implementer@bad"]})).unwrap_err().contains("no valid agent profile"));
-        // A disabled adapter makes its profiles unusable, with the reason
-        harness.control(&json!({"op": "harness_preferences", "preferences": {"enabledProfiles": ["claude", "shell"], "supervisorProfile": "claude"}})).unwrap();
-        let out = harness.tool("profiles_list", &json!({})).unwrap();
+        // No switch makes a profile unusable (MCR-406)
         let codex = out["agentProfiles"].as_array().unwrap().iter().find(|p| p["id"] == "validator@validator").unwrap().clone();
-        assert_eq!(codex["usable"], false);
-        assert!(codex["why"].as_str().unwrap().contains("disabled"));
+        assert_eq!(codex["usable"], true);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

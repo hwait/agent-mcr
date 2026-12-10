@@ -1,5 +1,5 @@
 == claude
-profile: id=claude label="Claude Code" command="claude --permission-mode acceptEdits" optional=false can_supervise=true task_tracking=true plan_first=true
+profile: id=claude label="Claude Code" command="claude --permission-mode acceptEdits" can_supervise=true task_tracking=true plan_first=true
 signals: is_agent=true plain_terminal=false names_conversation=true reports_from_start=true silent_until_first_turn=false detects_prompt=false sees_prompt=false shows_empty_input_box=true child_dialogs_outlive_turn=false
 intake: takes_mcp=true takes_note=true nested_marker=None conversation_hook=None title_prefix=None file_names=("claude-hooks.json", "claude-mcp.json")/("claude-supervisor-hooks-no-memory.json", "claude-supervisor-mcp-no-memory.json")
 permissions: asks_before_terminal_write=true private_tmpdir=false expresses: model=true fallback=true efforts=["low", "medium", "high", "xhigh", "max"] modes=["plan", "manual", "acceptEdits", "auto"] tools=true plan_first=true
@@ -135,7 +135,7 @@ history: records=Some(Claude) transcripts=Some((".claude/projects", 1)) interrup
     env: []
     mode: macos=Some("auto (root ~/work)") linux=Some("auto (root ~/work)")
 == codex
-profile: id=codex label="Codex" command="codex --sandbox workspace-write --ask-for-approval on-request" optional=false can_supervise=true task_tracking=true plan_first=false
+profile: id=codex label="Codex" command="codex --sandbox workspace-write --ask-for-approval on-request" can_supervise=false task_tracking=true plan_first=false
 signals: is_agent=true plain_terminal=false names_conversation=false reports_from_start=false silent_until_first_turn=true detects_prompt=true sees_prompt=true shows_empty_input_box=false child_dialogs_outlive_turn=false
 intake: takes_mcp=true takes_note=true nested_marker=None conversation_hook=None title_prefix=None file_names=("", "")/("", "")
 permissions: asks_before_terminal_write=false private_tmpdir=true expresses: model=true fallback=false efforts=["low", "medium", "high", "xhigh"] modes=["read-only", "workspace-write"] tools=false plan_first=false
@@ -156,8 +156,8 @@ history: records=Some(Codex) transcripts=Some((".codex/sessions", 3)) interrupt=
     env: []
     mode: macos=Some("workspace-write (adapter default)") linux=Some("workspace-write (adapter default)")
   [supervisor]
-    unix: Ok("exec codex --sandbox workspace-write --ask-for-approval on-request -c 'notify=[\"/x/mcr\",\"--harness-hook\",\"codex-notify\"]' -c tui.notifications=true -c 'mcp_servers.mcr.command=\"/x/mcr\"' -c 'mcp_servers.mcr.args=[\"--harness-mcp\"]' -c 'mcp_servers.mcr-memory.command=\"/x/mcr\"' -c 'mcp_servers.mcr-memory.args=[\"--memory-mcp\"]' -c 'mcp_servers.supervisor.command=\"/x/mcr\"' -c 'mcp_servers.supervisor.args=[\"--supervise\"]' -c 'developer_instructions=\"<PEER_NOTE>\"' -- 'fix '\\''quoted'\\'' input'")
-    windows: Ok(["codex", "--sandbox", "workspace-write", "--ask-for-approval", "on-request", "-c", "notify=['/x/mcr','--harness-hook','codex-notify']", "-c", "tui.notifications=true", "-c", "mcp_servers.mcr.command='/x/mcr'", "-c", "mcp_servers.mcr.args=['--harness-mcp']", "-c", "mcp_servers.mcr-memory.command='/x/mcr'", "-c", "mcp_servers.mcr-memory.args=['--memory-mcp']", "-c", "mcp_servers.supervisor.command='/x/mcr'", "-c", "mcp_servers.supervisor.args=['--supervise']", "-c", "developer_instructions='<PEER_NOTE>'"])
+    unix: Err("This harness cannot supervise agents")
+    windows: Err("This harness cannot supervise agents")
     env: []
     mode: macos=Some("workspace-write (adapter default)") linux=Some("workspace-write (adapter default)")
   [own hooks]
@@ -231,7 +231,7 @@ history: records=Some(Codex) transcripts=Some((".codex/sessions", 3)) interrupt=
     env: []
     mode: macos=Some("workspace-write + unix sockets (root ~/work, no ports: not checked)") linux=Some("workspace-write (root ~/work, unix sockets are passed on macos only)")
 == qwen
-profile: id=qwen label="Qwen Code" command="qwen --approval-mode auto-edit" optional=false can_supervise=false task_tracking=true plan_first=false
+profile: id=qwen label="Qwen Code" command="qwen --approval-mode auto-edit" can_supervise=false task_tracking=true plan_first=false
 signals: is_agent=true plain_terminal=false names_conversation=true reports_from_start=true silent_until_first_turn=false detects_prompt=false sees_prompt=false shows_empty_input_box=false child_dialogs_outlive_turn=true
 intake: takes_mcp=true takes_note=true nested_marker=Some("QWEN_CODE") conversation_hook=None title_prefix=Some("Qwen - ") file_names=("qwen-hooks.json", "qwen-mcp.json")/("qwen-hooks.json", "qwen-mcp-no-memory.json")
 permissions: asks_before_terminal_write=false private_tmpdir=false expresses: model=true fallback=true efforts=[] modes=["plan", "default", "auto-edit"] tools=false plan_first=false
@@ -301,7 +301,7 @@ history: records=Some(Qwen) transcripts=Some((".qwen/projects", 2)) interrupt=ke
     env: ["QWEN_CODE_SYSTEM_DEFAULTS_PATH=qwen-hooks.json", "QWEN_CODE="]
     mode: macos=Some("auto-edit (profile)") linux=Some("auto-edit (profile)")
 == shell
-profile: id=shell label="Terminal" command="" optional=false can_supervise=false task_tracking=false plan_first=false
+profile: id=shell label="Terminal" command="" can_supervise=false task_tracking=false plan_first=false
 signals: is_agent=false plain_terminal=true names_conversation=false reports_from_start=false silent_until_first_turn=false detects_prompt=false sees_prompt=false shows_empty_input_box=false child_dialogs_outlive_turn=false
 intake: takes_mcp=false takes_note=true nested_marker=None conversation_hook=None title_prefix=None file_names=("", "")/("", "")
 permissions: asks_before_terminal_write=false private_tmpdir=false expresses: model=false fallback=false efforts=[] modes=[] tools=false plan_first=false
@@ -362,68 +362,68 @@ history: records=None transcripts=None interrupt=signal INT working=signal INT i
     env: []
     mode: macos=None linux=None
 == antigravity
-profile: id=antigravity label="Antigravity" command="agy --mode auto" optional=true can_supervise=true task_tracking=false plan_first=false
+profile: id=antigravity label="Antigravity" command="agy --mode accept-edits" can_supervise=false task_tracking=false plan_first=false
 signals: is_agent=false plain_terminal=false names_conversation=false reports_from_start=false silent_until_first_turn=false detects_prompt=true sees_prompt=true shows_empty_input_box=false child_dialogs_outlive_turn=false
 intake: takes_mcp=false takes_note=true nested_marker=None conversation_hook=None title_prefix=None file_names=("", "")/("", "")
 permissions: asks_before_terminal_write=false private_tmpdir=false expresses: model=false fallback=false efforts=[] modes=[] tools=false plan_first=false
 history: records=None transcripts=None interrupt=key "\u{1b}" working=key "\u{1b}" idle=key "\u{1b}" level=C1
   [bare]
-    unix: Ok("exec agy --mode auto --prompt-interactive '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
-    windows: Ok(["agy", "--mode", "auto"])
+    unix: Ok("exec agy --mode accept-edits --prompt-interactive '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
+    windows: Ok(["agy", "--mode", "accept-edits"])
     env: []
-    mode: macos=Some("auto (adapter default)") linux=Some("auto (adapter default)")
+    mode: macos=Some("accept-edits (adapter default)") linux=Some("accept-edits (adapter default)")
   [no task, no note, memory off]
-    unix: Ok("exec agy --mode auto")
-    windows: Ok(["agy", "--mode", "auto"])
+    unix: Ok("exec agy --mode accept-edits")
+    windows: Ok(["agy", "--mode", "accept-edits"])
     env: []
-    mode: macos=Some("auto (adapter default)") linux=Some("auto (adapter default)")
+    mode: macos=Some("accept-edits (adapter default)") linux=Some("accept-edits (adapter default)")
   [resume]
-    unix: Ok("exec agy --mode auto --conversation 11111111-2222-3333-4444-555555555555 --prompt-interactive '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
-    windows: Ok(["agy", "--mode", "auto", "--conversation", "11111111-2222-3333-4444-555555555555"])
+    unix: Ok("exec agy --mode accept-edits --conversation 11111111-2222-3333-4444-555555555555 --prompt-interactive '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
+    windows: Ok(["agy", "--mode", "accept-edits", "--conversation", "11111111-2222-3333-4444-555555555555"])
     env: []
-    mode: macos=Some("auto (adapter default)") linux=Some("auto (adapter default)")
+    mode: macos=Some("accept-edits (adapter default)") linux=Some("accept-edits (adapter default)")
   [supervisor]
-    unix: Ok("exec agy --mode auto --prompt-interactive '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nYou are the Supervisor. Read '\\''/x/mcr'\\'' --supervisor-tool tools_list for your management tools. Call them with '\\''/x/mcr'\\'' --supervisor-tool <name> '\\''<JSON object>'\\''. Raw terminal_write is unavailable through this CLI: ask the operator to use the terminal. Never answer another session'\\''s permission prompts; only the operator may do that.\nfix '\\''quoted'\\'' input'")
-    windows: Ok(["agy", "--mode", "auto"])
+    unix: Err("This harness cannot supervise agents")
+    windows: Err("This harness cannot supervise agents")
     env: []
-    mode: macos=Some("auto (adapter default)") linux=Some("auto (adapter default)")
+    mode: macos=Some("accept-edits (adapter default)") linux=Some("accept-edits (adapter default)")
   [own hooks]
-    unix: Ok("exec agy --mode auto --prompt-interactive '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
-    windows: Ok(["agy", "--mode", "auto"])
+    unix: Ok("exec agy --mode accept-edits --prompt-interactive '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
+    windows: Ok(["agy", "--mode", "accept-edits"])
     env: []
-    mode: macos=Some("auto (adapter default)") linux=Some("auto (adapter default)")
+    mode: macos=Some("accept-edits (adapter default)") linux=Some("accept-edits (adapter default)")
   [plan first]
-    unix: Ok("exec agy --mode auto --prompt-interactive '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
-    windows: Ok(["agy", "--mode", "auto"])
+    unix: Ok("exec agy --mode accept-edits --prompt-interactive '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
+    windows: Ok(["agy", "--mode", "accept-edits"])
     env: []
-    mode: macos=Some("auto (adapter default)") linux=Some("auto (adapter default)")
+    mode: macos=Some("accept-edits (adapter default)") linux=Some("accept-edits (adapter default)")
   [root]
-    unix: Ok("exec agy --mode auto --prompt-interactive '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
-    windows: Ok(["agy", "--mode", "auto"])
+    unix: Ok("exec agy --mode accept-edits --prompt-interactive '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
+    windows: Ok(["agy", "--mode", "accept-edits"])
     env: []
-    mode: macos=Some("auto (profile mode kept under root ~/work)") linux=Some("auto (profile mode kept under root ~/work)")
+    mode: macos=Some("accept-edits (profile mode kept under root ~/work)") linux=Some("accept-edits (profile mode kept under root ~/work)")
   [root, ports]
-    unix: Ok("exec agy --mode auto --prompt-interactive '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
-    windows: Ok(["agy", "--mode", "auto"])
+    unix: Ok("exec agy --mode accept-edits --prompt-interactive '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
+    windows: Ok(["agy", "--mode", "accept-edits"])
     env: []
-    mode: macos=Some("auto (profile mode kept under root ~/work)") linux=Some("auto (profile mode kept under root ~/work)")
+    mode: macos=Some("accept-edits (profile mode kept under root ~/work)") linux=Some("accept-edits (profile mode kept under root ~/work)")
   [root, sockets refused]
-    unix: Ok("exec agy --mode auto --prompt-interactive '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
-    windows: Ok(["agy", "--mode", "auto"])
+    unix: Ok("exec agy --mode accept-edits --prompt-interactive '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
+    windows: Ok(["agy", "--mode", "accept-edits"])
     env: []
-    mode: macos=Some("auto (profile mode kept under root ~/work)") linux=Some("auto (profile mode kept under root ~/work)")
+    mode: macos=Some("accept-edits (profile mode kept under root ~/work)") linux=Some("accept-edits (profile mode kept under root ~/work)")
   [tmpdir]
-    unix: Ok("exec agy --mode auto --prompt-interactive '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
-    windows: Ok(["agy", "--mode", "auto"])
+    unix: Ok("exec agy --mode accept-edits --prompt-interactive '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
+    windows: Ok(["agy", "--mode", "accept-edits"])
     env: []
-    mode: macos=Some("auto (adapter default)") linux=Some("auto (adapter default)")
+    mode: macos=Some("accept-edits (adapter default)") linux=Some("accept-edits (adapter default)")
   [local model]
-    unix: Ok("exec agy --mode auto --prompt-interactive '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
-    windows: Ok(["agy", "--mode", "auto"])
+    unix: Ok("exec agy --mode accept-edits --prompt-interactive '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nfix '\\''quoted'\\'' input'")
+    windows: Ok(["agy", "--mode", "accept-edits"])
     env: []
-    mode: macos=Some("auto (adapter default)") linux=Some("auto (adapter default)")
+    mode: macos=Some("accept-edits (adapter default)") linux=Some("accept-edits (adapter default)")
 == pi
-profile: id=pi label="Pi" command="pi" optional=true can_supervise=true task_tracking=false plan_first=false
+profile: id=pi label="Pi" command="pi" can_supervise=false task_tracking=false plan_first=false
 signals: is_agent=false plain_terminal=false names_conversation=false reports_from_start=false silent_until_first_turn=false detects_prompt=false sees_prompt=false shows_empty_input_box=false child_dialogs_outlive_turn=false
 intake: takes_mcp=false takes_note=true nested_marker=None conversation_hook=None title_prefix=None file_names=("", "")/("", "")
 permissions: asks_before_terminal_write=false private_tmpdir=false expresses: model=false fallback=false efforts=[] modes=[] tools=false plan_first=false
@@ -444,8 +444,8 @@ history: records=None transcripts=None interrupt=key "\u{1b}" working=key "\u{1b
     env: []
     mode: macos=None linux=None
   [supervisor]
-    unix: Ok("exec pi --append-system-prompt '<PEER_NOTE>\nUse the shell to call Agent MCR tools: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nYou are the Supervisor. Read '\\''/x/mcr'\\'' --supervisor-tool tools_list for your management tools. Call them with '\\''/x/mcr'\\'' --supervisor-tool <name> '\\''<JSON object>'\\''. Raw terminal_write is unavailable through this CLI: ask the operator to use the terminal. Never answer another session'\\''s permission prompts; only the operator may do that.' 'Task:\nfix '\\''quoted'\\'' input'")
-    windows: Ok(["pi"])
+    unix: Err("This harness cannot supervise agents")
+    windows: Err("This harness cannot supervise agents")
     env: []
     mode: macos=None linux=None
   [own hooks]
@@ -484,7 +484,7 @@ history: records=None transcripts=None interrupt=key "\u{1b}" working=key "\u{1b
     env: []
     mode: macos=None linux=None
 == opencode
-profile: id=opencode label="OpenCode" command="opencode" optional=true can_supervise=true task_tracking=false plan_first=false
+profile: id=opencode label="OpenCode" command="opencode" can_supervise=false task_tracking=false plan_first=false
 signals: is_agent=false plain_terminal=false names_conversation=false reports_from_start=false silent_until_first_turn=false detects_prompt=false sees_prompt=false shows_empty_input_box=false child_dialogs_outlive_turn=false
 intake: takes_mcp=true takes_note=true nested_marker=Some("OPENCODE_SESSION_ID") conversation_hook=Some("opencode-session") title_prefix=None file_names=("opencode-plugin/index.js", "")/("opencode-plugin/index.js", "")
 permissions: asks_before_terminal_write=false private_tmpdir=false expresses: model=false fallback=false efforts=[] modes=[] tools=false plan_first=false
@@ -509,8 +509,8 @@ history: records=None transcripts=None interrupt=signal INT working=signal INT i
     env: ["OPENCODE_CONFIG_CONTENT={\"$schema\":\"https://opencode.ai/config.json\",\"mcp\":{\"servers\":{\"mcr\":{\"command\":[\"/x/mcr\",\"--harness-mcp\"],\"enabled\":true,\"type\":\"local\"},\"mcr-memory\":{\"command\":[\"/x/mcr\",\"--memory-mcp\"],\"enabled\":true,\"type\":\"local\"}}},\"plugins\":[\"opencode-plugin\"]}"]
     mode: macos=None linux=None
   [supervisor]
-    unix: Ok("exec opencode --standalone --prompt '<PEER_NOTE>\nIf the mcr MCP tools are not loaded, use the shell to call them: '\\''/x/mcr'\\'' --harness-tool <name> '\\''<JSON object>'\\''. Read '\\''/x/mcr'\\'' --harness-tool guide and '\\''/x/mcr'\\'' --harness-tool tools_list for instructions and schemas.\nYou are the Supervisor. Read '\\''/x/mcr'\\'' --supervisor-tool tools_list for your management tools. Call them with '\\''/x/mcr'\\'' --supervisor-tool <name> '\\''<JSON object>'\\''. Raw terminal_write is unavailable through this CLI: ask the operator to use the terminal. Never answer another session'\\''s permission prompts; only the operator may do that.\nfix '\\''quoted'\\'' input'")
-    windows: Ok(["opencode", "--standalone"])
+    unix: Err("This harness cannot supervise agents")
+    windows: Err("This harness cannot supervise agents")
     env: ["OPENCODE_CONFIG_CONTENT={\"$schema\":\"https://opencode.ai/config.json\",\"mcp\":{\"servers\":{\"mcr\":{\"command\":[\"/x/mcr\",\"--harness-mcp\"],\"enabled\":true,\"type\":\"local\"},\"mcr-memory\":{\"command\":[\"/x/mcr\",\"--memory-mcp\"],\"enabled\":true,\"type\":\"local\"}}},\"plugins\":[\"opencode-plugin\"]}"]
     mode: macos=None linux=None
   [own hooks]

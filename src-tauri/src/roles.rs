@@ -400,6 +400,16 @@ pub fn save(config_dir: &Path, text: &str) -> Result<(), String> {
     profiles::write_private(config_dir, FILE, text.as_bytes())
 }
 
+/// The agent the Supervisor role names in this roles text, and in the file
+/// as it is now (the seed's when there is none): Settings → Roles asks before
+/// a save gives the Supervisor's tools to another agent (MCR-406). None where
+/// the text does not parse
+pub fn supervisor_agents(config_dir: &Path, next: &str) -> (Option<String>, Option<String>) {
+    let agent = |file: &RolesFile| file.roles.get(SUPERVISOR).map(|r| r.agent.clone());
+    let now = read(config_dir).roles.ok().as_ref().and_then(agent);
+    (now, parse(next).ok().as_ref().and_then(agent))
+}
+
 /// The role an old built-in id became, if the file has it
 pub fn renamed(old_id: &str) -> Option<&'static str> {
     OLD_IDS.iter().find(|(id, _)| *id == old_id).map(|(_, name)| *name)
@@ -412,17 +422,16 @@ pub fn render(file: &RolesFile) -> Result<String, String> {
 }
 
 /// The agents a role can run on, as the role form needs them: what each
-/// takes, whether it is on in Settings → Harnesses, and whether it may be the
-/// Supervisor's
-pub fn agents(prefs: &crate::harness_preferences::HarnessPreferences) -> Vec<serde_json::Value> {
+/// takes, and whether it may be the Supervisor's. Every agent is on (MCR-406)
+pub fn agents() -> Vec<serde_json::Value> {
     crate::agents::adapters()
         .filter(|a| a.is_agent())
         .map(|a| {
             let can = a.expresses();
             let level = profiles::level(a);
             serde_json::json!({
-                "id": a.id(), "label": a.profile().label, "enabled": prefs.require_enabled(a.id()).is_ok(),
-                "supervises": level == profiles::Level::C3 && a.asks_before_terminal_write(), "takesTasks": level >= profiles::Level::C2,
+                "id": a.id(), "label": a.profile().label,
+                "supervises": a.can_supervise(), "takesTasks": level >= profiles::Level::C2,
                 "model": can.model, "fallbackModel": can.fallback_model, "efforts": can.efforts, "modes": can.modes, "tools": can.tools, "planFirst": can.plan_first,
             })
         })
@@ -605,12 +614,12 @@ mod tests {
         assert_eq!(role("lead-codex")["deliversWithoutAsking"], false);
         assert!(role("sre")["fault"].as_str().unwrap().starts_with("permissions.mode"));
         assert_eq!(v["file"]["roles"]["lead"]["permissions"]["deny_sets"], serde_json::json!(["force-push"]));
-        let prefs = crate::harness_preferences::HarnessPreferences { enabled_profiles: vec!["claude".into()], supervisor_profile: None };
-        let all = agents(&prefs);
+        let all = agents();
         let agent = |id: &str| all.iter().find(|a| a["id"] == id).unwrap().clone();
-        assert_eq!((agent("claude")["enabled"].as_bool(), agent("claude")["supervises"].as_bool()), (Some(true), Some(true)));
-        assert_eq!((agent("codex")["enabled"].as_bool(), agent("codex")["supervises"].as_bool(), agent("codex")["takesTasks"].as_bool()), (Some(false), Some(false), Some(true)));
-        assert!(all.iter().all(|a| a["id"] != "shell"), "a shell runs no role");
+        assert_eq!(agent("claude")["supervises"].as_bool(), Some(true));
+        assert_eq!((agent("codex")["supervises"].as_bool(), agent("codex")["takesTasks"].as_bool()), (Some(false), Some(true)));
+        assert!(all.iter().all(|a| a.get("enabled").is_none()), "every agent is on");
+        assert!(all.iter().all(|a| a["id"] != "shell" && a["id"] != "pi"), "a terminal runs no role");
     }
 
     #[test]

@@ -11,8 +11,8 @@ vi.mock('../utils/harness', async importOriginal => ({
 }));
 
 const agents: RoleAgent[] = [
-  { id: 'claude', label: 'Claude Code', enabled: true, supervises: true, takesTasks: true, model: true, fallbackModel: true, efforts: ['low', 'medium', 'high', 'xhigh', 'max'], modes: ['plan', 'manual', 'acceptEdits', 'auto'], tools: true, planFirst: true },
-  { id: 'codex', label: 'Codex', enabled: true, supervises: false, takesTasks: true, model: true, fallbackModel: false, efforts: ['low', 'medium', 'high', 'xhigh'], modes: ['read-only', 'workspace-write'], tools: false, planFirst: false },
+  { id: 'claude', label: 'Claude Code', supervises: true, takesTasks: true, model: true, fallbackModel: true, efforts: ['low', 'medium', 'high', 'xhigh', 'max'], modes: ['plan', 'manual', 'acceptEdits', 'auto'], tools: true, planFirst: true },
+  { id: 'codex', label: 'Codex', supervises: false, takesTasks: true, model: true, fallbackModel: false, efforts: ['low', 'medium', 'high', 'xhigh'], modes: ['read-only', 'workspace-write'], tools: false, planFirst: false },
 ];
 const file: RolesFile = { roles: {
   supervisor: { label: 'Supervisor', agent: 'claude', model: 'opus', permissions: { mode: 'acceptEdits' } },

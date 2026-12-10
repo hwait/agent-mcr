@@ -19,8 +19,8 @@ vi.mock('../utils/harness', async importOriginal => ({
 vi.mock('../utils/tauri', () => ({ isTauri: () => true, pickDirectory: vi.fn() }));
 vi.mock('../utils/sessions', async importOriginal => { const real = await importOriginal<typeof import('../utils/sessions')>(); return { ...real, sessionApi: { ...real.sessionApi, enable: vi.fn() } }; });
 
-const profile = (id: string, label: string) => ({ id, label, command: id, optional: false, canSupervise: id !== 'shell', taskTracking: id !== 'shell' });
-const status: HarnessStatus = { runner: { protocol: 1, pid: 7, version: '0.2.0', exe: '/x' }, profiles: [profile('claude', 'Claude Code'), profile('codex', 'Codex'), profile('shell', 'Terminal')], home: '/Users/me', supervisorProfile: 'claude' };
+const profile = (id: string, label: string) => ({ id, label, command: id, canSupervise: id !== 'shell', taskTracking: id !== 'shell' });
+const status: HarnessStatus = { runner: { protocol: 1, pid: 7, version: '0.2.0', exe: '/x' }, profiles: [profile('claude', 'Claude Code'), profile('codex', 'Codex'), profile('shell', 'Terminal')], home: '/Users/me', supervisorAgent: 'claude' };
 const checked = (claude: boolean, codex: boolean, more: Partial<AgentCheck> = {}): AgentCheck => ({
   checked: 'done', shell: 'zsh', posix: true,
   agents: [

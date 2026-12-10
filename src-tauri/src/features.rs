@@ -127,14 +127,9 @@ pub const FEATURES: &[Feature] = &[
 ];
 
 /// An agent's maturity, for its badge only: every installed agent is offered.
-/// Taken from the adapter's envelope once it says so (MCR-405); an agent not
-/// named here is new, so alpha.
+/// Its envelope says it (MCR-406)
 pub fn agent_channel(adapter: &str) -> Channel {
-    match adapter {
-        "claude" | "codex" | "shell" => Channel::Stable,
-        "qwen" | "opencode" => Channel::Beta,
-        _ => Channel::Alpha,
-    }
+    crate::agents::adapter(adapter).envelope().channel
 }
 
 /// What the person chose, as kept in `features.json`. `preset` None: never

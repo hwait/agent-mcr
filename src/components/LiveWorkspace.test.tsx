@@ -2,6 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { agents } from '../utils/agents';
 import LiveWorkspace, { EARLIER_RETRY_MS } from './LiveWorkspace';
 import { HARNESS_PREFERENCES_CHANGED, SESSIONS_MOVED, harnessApi, memoryApi, type AgentCheck, type Cockpit, type Hosted } from '../utils/harness';
 import { resetMemoryConnection } from '../memoryConnection';
@@ -16,7 +17,7 @@ import { hostedDetail } from './SessionRow';
 import { useSessionsLayout } from '../sessionsLayout';
 import { closeLeaf, leaves } from '@lambda-house/workbench';
 
-vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), spawn: vi.fn(), signal: vi.fn(), forget: vi.fn(), restart: vi.fn(), resumable: vi.fn(), storeNoticeSeen: vi.fn(), ack: vi.fn(), supervisor: vi.fn(), cockpit: vi.fn(), cockpitAct: vi.fn(), background: vi.fn(), allowBackground: vi.fn(), stopBackground: vi.fn(), agentCheck: vi.fn(), agentReady: vi.fn(), install: vi.fn(), askNotifications: vi.fn(), copyText: vi.fn() }, memoryApi: { status: vi.fn(), connect: vi.fn(), disconnect: vi.fn() } }));
+vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), spawn: vi.fn(), signal: vi.fn(), forget: vi.fn(), restart: vi.fn(), resumable: vi.fn(), storeNoticeSeen: vi.fn(), ack: vi.fn(), supervisor: vi.fn(), cockpit: vi.fn(), cockpitAct: vi.fn(), background: vi.fn(), allowBackground: vi.fn(), stopBackground: vi.fn(), agentCheck: vi.fn(), agentReady: vi.fn(), installedAgents: vi.fn(), install: vi.fn(), askNotifications: vi.fn(), copyText: vi.fn() }, memoryApi: { status: vi.fn(), connect: vi.fn(), disconnect: vi.fn() } }));
 vi.mock('./SessionRow', async importOriginal => {
   const original = await importOriginal<typeof import('./SessionRow')>();
   return { ...original, hostedDetail: vi.fn(original.hostedDetail) };
@@ -101,7 +102,7 @@ beforeEach(() => {
   useSessionsLayout.getState().reset('live');
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   host = document.createElement('div'); document.body.appendChild(host); root = createRoot(host);
-  vi.mocked(harnessApi.status).mockResolvedValue({ runner: { protocol: 1, pid: 7, version: '0.1.0', exe: '/x' }, profiles: [{ id: 'claude', label: 'Claude Code', command: 'claude', optional: false, canSupervise: true, taskTracking: true }, { id: 'codex', label: 'Codex', command: 'codex', optional: false, canSupervise: true, taskTracking: true }, { id: 'antigravity', label: 'Antigravity', command: 'agy --mode auto', optional: true, canSupervise: true, taskTracking: false }, { id: 'pi', label: 'Pi', command: 'pi', optional: true, canSupervise: true, taskTracking: false }, { id: 'opencode', label: 'OpenCode', command: 'opencode', optional: true, canSupervise: true, taskTracking: false }, { id: 'shell', label: 'Terminal', command: '', optional: false, canSupervise: false, taskTracking: false }], supervisorProfile: 'claude', home: '/Users/me' });
+  vi.mocked(harnessApi.status).mockResolvedValue({ runner: { protocol: 1, pid: 7, version: '0.1.0', exe: '/x' }, profiles: [{ id: 'claude', label: 'Claude Code', command: 'claude', canSupervise: true, taskTracking: true }, { id: 'codex', label: 'Codex', command: 'codex', canSupervise: true, taskTracking: true }, { id: 'antigravity', label: 'Antigravity', command: 'agy --mode accept-edits', canSupervise: true, taskTracking: false }, { id: 'pi', label: 'Pi', command: 'pi', canSupervise: true, taskTracking: false }, { id: 'opencode', label: 'OpenCode', command: 'opencode', canSupervise: true, taskTracking: false }, { id: 'shell', label: 'Terminal', command: '', canSupervise: false, taskTracking: false }], supervisorAgent: 'claude', home: '/Users/me' });
   vi.mocked(harnessApi.list).mockResolvedValue([ended, running]);
   vi.mocked(harnessApi.listSince).mockImplementation(async held => {
     const sessions = (await harnessApi.list()).map(({ lastOutput: _, ...row }) => row);
@@ -443,20 +444,57 @@ describe('Live workspace', () => {
     expect(button('Add project')).not.toBeNull();
   });
 
-  it('refreshes every launch choice after preferences change and keeps running sessions visible', async () => {
+  it('refreshes every launch choice after a change and keeps running sessions visible', async () => {
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
     const status = await vi.mocked(harnessApi.status).mock.results[0].value;
-    vi.mocked(harnessApi.status).mockResolvedValue({ ...status, profiles: [{ id: 'pi', label: 'Pi', command: 'pi', optional: true, canSupervise: true, taskTracking: false }], supervisorProfile: 'pi' });
+    vi.mocked(harnessApi.status).mockResolvedValue({ ...status, profiles: [{ id: 'pi', label: 'Pi', command: 'pi', canSupervise: false, taskTracking: false }], supervisorAgent: 'claude' });
     await act(async () => window.dispatchEvent(new Event(HARNESS_PREFERENCES_CHANGED))); await flush();
     await act(async () => button('Start a session in /work/repo').click());
     expect([...host.querySelectorAll('[role="menuitem"]')].map(b => b.textContent?.trim())).toEqual(['Pi']);
     expect(host.textContent).toContain('Fixing tests');
-    expect(host.querySelector('.hs-supervisor-open')?.getAttribute('title')).toContain('Supervisor harness: pi');
-    vi.mocked(harnessApi.status).mockResolvedValue({ ...status, profiles: [], supervisorProfile: null });
+    // The Supervisor's agent is its role's (MCR-406)
+    expect(host.querySelector('.hs-supervisor-open')?.getAttribute('title')).toContain('Supervisor: Claude Code');
+    vi.mocked(harnessApi.status).mockResolvedValue({ ...status, profiles: [], supervisorAgent: null });
     await act(async () => window.dispatchEvent(new Event(HARNESS_PREFERENCES_CHANGED))); await flush();
     expect(button('Start a session in /work/repo').disabled).toBe(true);
     expect((host.querySelector('.hs-supervisor-open') as HTMLButtonElement).disabled).toBe(true);
     expect(host.textContent).toContain('Fixing tests');
+  });
+
+  // Owner, 10 Dec 2026 (MCR-406): the "+" menu offers what is installed, and only the terminal when nothing is
+  describe('offers only installed agents', () => {
+    const plus = async () => {
+      await act(async () => button('Start a session in /work/repo').click());
+      return [...host.querySelectorAll('[role="menuitem"]')].map(b => ({ text: b.textContent?.trim(), disabled: (b as HTMLButtonElement).disabled }));
+    };
+    const withAgents = async () => {
+      const status = await harnessApi.status();
+      vi.mocked(harnessApi.status).mockResolvedValue({ ...status, agents: agents(), agentProfiles: [] });
+    };
+    it('lists the installed agents and the terminal', async () => {
+      await withAgents();
+      vi.mocked(harnessApi.installedAgents).mockResolvedValue(['claude', 'pi']);
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+      expect((await plus()).map(i => i.text)).toEqual(['Claude Code', 'Pi', 'Terminal']);
+    });
+    it('offers only the terminal when no agent is installed', async () => {
+      await withAgents();
+      vi.mocked(harnessApi.installedAgents).mockResolvedValue([]);
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+      expect((await plus()).map(i => i.text)).toEqual(['Terminal']);
+    });
+    it('says it is looking while the check has not answered', async () => {
+      await withAgents();
+      vi.mocked(harnessApi.installedAgents).mockReturnValue(new Promise(() => {}));
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+      expect(await plus()).toEqual([{ text: 'Terminal', disabled: false }, { text: 'Looking for agents…', disabled: true }]);
+    });
+    it('offers every agent when the shell could not tell, and the start checks its own', async () => {
+      await withAgents();
+      vi.mocked(harnessApi.installedAgents).mockResolvedValue(null);
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+      expect((await plus()).map(i => i.text)).toEqual(['Claude Code', 'Codex', 'Antigravity', 'Pi', 'OpenCode', 'Terminal']);
+    });
   });
 
   it('says on a delivering profile in the "+" menu that it pushes and merges without asking (MCR-251 17755)', async () => {

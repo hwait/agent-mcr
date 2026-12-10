@@ -1,0 +1,79 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { SettingRow } from '@lambda-house/ui';
+import { SettingsSection } from '@lambda-house/workbench';
+import { harnessApi, type AgentCheck } from '../utils/harness';
+import { useAgents, type AgentInfo } from '../utils/agents';
+import { openExternal } from '../utils/tauri';
+import { ChannelBadge } from './ChannelBadge';
+import AgentMark from './AgentMark';
+
+/** What each gap of the agent contract (`envelope::Gap`) means for the person */
+export const GAP_TEXT: Record<string, string> = {
+  turns: 'cannot tell a turn from an idle prompt, so it takes no tasks',
+  prompt: 'its questions are seen only on its screen, by you',
+  conversation: 'its conversation is not linked to the session',
+  mcp: 'gets no Agent MCR tools as MCP',
+  permissions: 'no permission mode a role can set',
+  history: 'its conversations are not in History or Usage',
+  resume: 'cannot continue a conversation',
+};
+
+const HISTORY: Record<AgentInfo['history'], string> = { jsonl: 'its transcripts', database: 'its own database', none: 'none Agent MCR reads' };
+
+/** One agent's facts in a line: kind and level, modes, history, gaps */
+export function agentFacts(a: AgentInfo): string {
+  if (a.kind === 'terminal') return a.program ? `Terminal: Agent MCR hosts it, and gives it no tasks, roles or supervisor seat. Runs ${a.program}.` : 'Terminal: your login shell.';
+  const parts = [
+    `Agent, level ${a.level}${a.takesTasks ? ', takes tasks' : ''}${a.canSupervise ? ', can be the Supervisor' : ''}`,
+    a.rungs.length ? `modes ${a.rungs.join(', ')}${a.bareMode ? ` (starts in ${a.bareMode})` : ''}` : 'no modes a role can set',
+    `history: ${HISTORY[a.history]}${a.resume ? ', resumable' : ''}`,
+  ];
+  if (a.inference.length) parts.push(`inference: ${a.inference.join(', ')}`);
+  const line = `${parts.join('; ')}.`;
+  return a.gaps.length ? `${line} Not yet: ${a.gaps.map(g => GAP_TEXT[g] ?? g).join('; ')}.` : line;
+}
+
+/**
+ * Settings → Agents (MCR-406): every agent and terminal program Agent MCR runs, read-only. There is
+ * no switch: an installed agent is offered in every new-session menu. One that is not installed links
+ * its maker's install guide, opened in the browser on a click only.
+ */
+export const AgentsSettings: React.FC = () => {
+  const agents = useAgents();
+  const [check, setCheck] = useState<AgentCheck | null>(null);
+  const [checking, setChecking] = useState(true);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    Promise.resolve().then(() => harnessApi.agentCheck())
+      .then(c => { if (mounted.current) setCheck(c ?? null); })
+      .catch(() => {})
+      .finally(() => { if (mounted.current) setChecking(false); });
+    return () => { mounted.current = false; };
+  }, []);
+  const done = check?.checked === 'done';
+  const state = (a: AgentInfo) => {
+    if (!a.program) return <span>Always there</span>;
+    const found = check?.agents.find(f => f.id === a.id);
+    if (found && (found.path || found.function)) return <span title={found.path ?? 'a zsh function'}>Installed{found.version ? ` ${found.version}` : ''}</span>;
+    if (checking) return <span role="status">Checking…</span>;
+    if (!done) return <span>Could not check</span>;
+    return <span>Not installed{a.installDocs && <> · <a href={a.installDocs} onClick={e => { e.preventDefault(); void openExternal(a.installDocs!).catch(() => {}); }}>Install guide</a></>}</span>;
+  };
+  return (
+    <SettingsSection title="Agents">
+      <p className="settings-section-description">
+        Every agent Agent MCR runs, and what it can rely on from each. There is nothing to turn on: an agent you have installed is offered in every new-session menu. The Supervisor's agent is its role's, in Settings → Roles.
+      </p>
+      {!agents.length && <p role="status">Loading agents…</p>}
+      {agents.length > 0 && <div className="settings-card">
+        {agents.map(a => <SettingRow key={a.id}
+          label={<span className="hs-agent-name"><AgentMark profile={a.id} size={13}/> {a.label} <ChannelBadge channel={a.channel}/></span>}
+          description={agentFacts(a)}
+          control={state(a)}/>)}
+      </div>}
+    </SettingsSection>
+  );
+};
+
+export default AgentsSettings;

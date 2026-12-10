@@ -43,7 +43,6 @@ mod bounded;
 mod agent_check;
 mod agent_install;
 mod agent_plugin;
-mod harness_preferences;
 mod local_model;
 mod profiles;
 mod roles;
@@ -1377,9 +1376,10 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             harness_commands::harness_status,
+            harness_commands::harness_agents,
+            harness_commands::harness_agents_installed,
             harness_commands::features_status,
             harness_commands::features_set,
-            harness_commands::harness_preferences,
             harness_commands::harness_local_model_server,
             harness_commands::roles_read,
             harness_commands::roles_parse,

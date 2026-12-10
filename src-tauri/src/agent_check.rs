@@ -41,10 +41,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// The agents the check knows, by their launch profile ids. The welcome
-/// card names the first three; Antigravity is an optional harness and is
-/// asked about before one of its sessions starts (MCR-320)
-pub const AGENTS: [&str; 4] = ["claude", "codex", "qwen", "antigravity"];
+/// The programs the check knows, by their launch profile ids: every adapter
+/// whose line runs a program, so every agent and a hosted terminal program
+/// such as Pi, never the shell (MCR-406). Every installed one is offered
+pub static AGENTS: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| {
+    crate::agents::adapters().filter(|a| !a.envelope().command.is_empty()).map(|a| a.id()).collect()
+});
 
 /// The program an agent's line runs: the first word of its adapter's
 /// command. Antigravity's is `agy`, the others' is their id
@@ -52,17 +54,16 @@ pub fn program(agent: &str) -> &'static str {
     crate::agents::adapter(agent).profile().command.split(' ').next().unwrap_or_default()
 }
 
-/// Whether the check runs an agent's `--version`: only for an agent that is
-/// on by default, which the welcome card names. An optional harness's
-/// program is found and never run by a check: the card would wait up to
-/// `VERSION_DEADLINE` for a program it does not show (MCR-320 review, 2)
+/// Whether the check runs an agent's `--version`: only where its envelope
+/// says the program answers it at once. Another program is found and never
+/// run by a check (MCR-320 review, 2)
 fn versioned(agent: &str) -> bool {
-    !crate::agents::adapter(agent).profile().optional
+    crate::agents::adapter(agent).envelope().install.version
 }
 
 /// The shell's time to print its PATH: startup files can be slow (nvm, conda)
 pub const SHELL_DEADLINE: Duration = Duration::from_secs(4);
-/// Each `--version`'s time; they run at once
+/// Each `--version`'s own time; they run at once, each against its own deadline
 pub const VERSION_DEADLINE: Duration = Duration::from_secs(3);
 /// PATH entries looked at, at most
 const MAX_ENTRIES: usize = 256;
@@ -222,7 +223,7 @@ fn find_elsewhere(agents: &mut [Found], place: impl Fn(&str) -> Option<(PathBuf,
 /// programs are shell functions. The leading newline keeps the line apart from
 /// a startup file's output that did not end its line.
 pub fn script(nonce: &str) -> String {
-    let names = AGENTS.map(program).join(" ");
+    let names = AGENTS.iter().map(|a| program(a)).collect::<Vec<_>>().join(" ");
     format!("printf '\\n{PATH_TAG} %s %s\\n' {nonce} \"$PATH\"; for a in {names}; do typeset -f \"$a\" >/dev/null 2>&1 && printf '{FUNCTION_TAG} %s %s\\n' {nonce} \"$a\"; done; :")
 }
 
@@ -378,7 +379,6 @@ pub fn check_in(argv: &[String], nonce: &str, shell: &str, home: Option<&Path>, 
     let home = home.filter(|_| line_shell == "bash");
     answer.profile = profile_file(line_shell).to_owned();
     answer.installs = offers(System::Unix, |needs| search(&path, needs.program(), home).is_some());
-    let until = version_deadline.map(|d| Instant::now() + d);
     let functions = &functions;
     std::thread::scope(|scope| {
         let runs: Vec<_> = answer
@@ -388,6 +388,8 @@ pub fn check_in(argv: &[String], nonce: &str, shell: &str, home: Option<&Path>, 
                 let program = search_in(&path, program(found.id), home, folder);
                 let path = &path;
                 scope.spawn(move || {
+                    // Its own deadline, from its own start: one slow program holds back no other
+                    let until = version_deadline.map(|d| Instant::now() + d);
                     found.function = zsh && functions.contains(&found.id);
                     if let Some(program) = program {
                         let argv = [program.display().to_string(), "--version".to_owned()];
@@ -565,6 +567,38 @@ pub fn ready(agent: &str, folder: Option<&Path>, fresh_one: bool) -> (bool, Chec
     (check.ready(agent), check)
 }
 
+/// The programs of `AGENTS` the login shell finds, from the kept answer
+/// while it is younger than `READY_FOR`, else from a check without versions
+/// (one login shell, at most `SHELL_DEADLINE`). None: the shell did not answer
+pub fn installed() -> Option<Vec<&'static str>> {
+    // No test runs the person's login shell
+    if cfg!(test) {
+        return kept();
+    }
+    kept().or_else(|| {
+        let check = remember(None, fresh(false, None));
+        (check.checked == Checked::Done).then(|| here(&check))
+    })
+}
+
+/// What the kept answer (asked for no folder, younger than `READY_FOR`)
+/// says is installed, with each version it read; never asks the shell
+pub fn kept_versions() -> Option<Vec<(&'static str, Option<String>)>> {
+    let kept = LAST.lock().ok().and_then(|last| last.clone());
+    match kept {
+        Some((at, None, check)) if at.elapsed() < READY_FOR && check.checked == Checked::Done => Some(check.agents.iter().filter(|f| f.here()).map(|f| (f.id, f.version.clone())).collect()),
+        _ => None,
+    }
+}
+
+fn kept() -> Option<Vec<&'static str>> {
+    kept_versions().map(|found| found.into_iter().map(|(id, _)| id).collect())
+}
+
+fn here(check: &Check) -> Vec<&'static str> {
+    check.agents.iter().filter(|f| f.here()).map(|f| f.id).collect()
+}
+
 /// The agent whose program was missing, for a session of `profile` (its
 /// adapter) that started at `started` and ended as `exit` says (the
 /// runner's `{code, signal, at}`): ended by itself with "not found" within
@@ -581,13 +615,7 @@ pub fn missing_agent(profile: &str, started: u64, exit: &serde_json::Value) -> O
 /// result of its failed task. 127 says only that a command was not found,
 /// most likely the agent itself; the terminal says which
 pub fn missing_text(agent: &str, exit: &serde_json::Value) -> String {
-    let name = match agent {
-        "claude" => "Claude Code",
-        "codex" => "Codex",
-        "qwen" => "Qwen Code",
-        "antigravity" => "Antigravity",
-        other => other,
-    };
+    let name = crate::agents::adapter(agent).envelope().label;
     let program = program(agent);
     let code = exit["code"].as_i64().unwrap_or_default();
     format!("The session ended at once with exit {code}: a command was not found, most likely `{program}` itself, so {name} is probably not installed or not on the login shell's PATH. The operator can install it from the session's pane in Agent MCR; its terminal shows which command was missing.")
@@ -620,16 +648,16 @@ mod tests {
     /// MCR-320: Antigravity's program is not its id; the others' is
     #[test]
     fn an_agents_program_is_the_first_word_of_its_adapters_command() {
-        assert_eq!(AGENTS.map(program), ["claude", "codex", "qwen", "agy"]);
+        assert_eq!(AGENTS.iter().map(|a| program(a)).collect::<Vec<_>>(), ["claude", "codex", "qwen", "agy", "pi", "opencode"]);
         // Each is a bare name, so the shell line and the PATH search take it as one word
         assert!(AGENTS.iter().all(|a| !program(a).is_empty() && program(a).chars().all(|c| c.is_ascii_alphanumeric())));
     }
 
     #[test]
-    fn the_script_is_one_posix_line_naming_both_agents() {
+    fn the_script_is_one_posix_line_naming_every_agent() {
         let s = script("0123abcd");
         assert!(s.starts_with("printf '\\nAMCR-PATH %s %s\\n' 0123abcd \"$PATH\";"), "{s}");
-        assert!(s.contains("for a in claude codex qwen agy;"), "{s}");
+        assert!(s.contains("for a in claude codex qwen agy pi opencode;"), "{s}");
         assert!(!s.contains('\n') && !s.contains('\r'));
     }
 
@@ -842,7 +870,7 @@ mod tests {
             let argv = fake_shell(dir.path(), &format!("relative:{}:/usr/bin:/bin", bin.display()), "");
             let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_secs(4), Some(Duration::from_secs(3)));
             assert_eq!(check.checked, Checked::Done);
-            assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", false, None), ("qwen", false, None), ("antigravity", false, None)]);
+            assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", false, None), ("qwen", false, None), ("antigravity", false, None), ("pi", false, None), ("opencode", false, None)]);
             assert_eq!(check.agents[0].path.as_deref(), Some(bin.join("claude").display().to_string().as_str()));
             assert_eq!((check.shell.as_str(), check.posix), ("zsh", true));
         }
@@ -893,7 +921,7 @@ mod tests {
             let argv = fake_shell(dir.path(), "/usr/bin", "exit 0");
             let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_secs(4), Some(Duration::from_secs(3)));
             assert_eq!(check.checked, Checked::NoAnswer);
-            assert_eq!(ids(&check), [("claude", false, None), ("codex", false, None), ("qwen", false, None), ("antigravity", false, None)]);
+            assert_eq!(ids(&check), [("claude", false, None), ("codex", false, None), ("qwen", false, None), ("antigravity", false, None), ("pi", false, None), ("opencode", false, None)]);
             let gone = check_with(&["/nonexistent/shell".to_owned()], "n0nce", "/bin/zsh", None, Duration::from_secs(1), Some(Duration::from_secs(1)));
             assert_eq!(gone.checked, Checked::NoAnswer);
         }
@@ -936,7 +964,7 @@ mod tests {
             let argv = fake_shell_named(dir.path(), "zsh", &bin.display().to_string(), "", "/bin/sleep 30");
             let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_millis(600), Some(Duration::from_secs(3)));
             assert_eq!(check.checked, Checked::Done);
-            assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", false, None), ("qwen", false, None), ("antigravity", false, None)]);
+            assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", false, None), ("qwen", false, None), ("antigravity", false, None), ("pi", false, None), ("opencode", false, None)]);
         }
 
         #[test]
@@ -954,11 +982,11 @@ mod tests {
             let path = "~/.local/bin:~:/usr/bin";
             let bash = fake_shell_named(dir.path(), "bash", path, "", "");
             let check = check_with(&bash, "n0nce", "/bin/bash", Some(&home), Duration::from_secs(4), Some(Duration::from_secs(3)));
-            assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", true, Some("0.172.0")), ("qwen", false, None), ("antigravity", false, None)]);
+            assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", true, Some("0.172.0")), ("qwen", false, None), ("antigravity", false, None), ("pi", false, None), ("opencode", false, None)]);
             // zsh's exec reads "~" in PATH as a folder named "~": nothing is found there
             let zsh = fake_shell_named(dir.path(), "zsh", path, "", "");
             let check = check_with(&zsh, "n0nce", "/bin/zsh", Some(&home), Duration::from_secs(4), Some(Duration::from_secs(3)));
-            assert_eq!(ids(&check), [("claude", false, None), ("codex", false, None), ("qwen", false, None), ("antigravity", false, None)]);
+            assert_eq!(ids(&check), [("claude", false, None), ("codex", false, None), ("qwen", false, None), ("antigravity", false, None), ("pi", false, None), ("opencode", false, None)]);
         }
 
         #[test]
@@ -972,7 +1000,7 @@ mod tests {
             let started = Instant::now();
             let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_secs(4), Some(Duration::from_millis(500)));
             assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
-            assert_eq!(ids(&check), [("claude", true, None), ("codex", true, None), ("qwen", false, None), ("antigravity", false, None)]);
+            assert_eq!(ids(&check), [("claude", true, None), ("codex", true, None), ("qwen", false, None), ("antigravity", false, None), ("pi", false, None), ("opencode", false, None)]);
         }
 
         #[test]
