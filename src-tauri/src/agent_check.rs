@@ -1011,7 +1011,10 @@ mod tests {
             let mine = script_file(dir.path(), "claude", "echo 2.1.326");
             assert!(executable(&mine));
             std::fs::set_permissions(&mine, std::fs::Permissions::from_mode(0o614)).unwrap();
-            assert!(!executable(&mine), "only the group and others may run it, not its owner");
+            // SAFETY: geteuid only reads the process's id. Root may run any file with an execute bit (review r5)
+            if unsafe { libc::geteuid() } != 0 {
+                assert!(!executable(&mine), "only the group and others may run it, not its owner");
+            }
             assert!(!executable(dir.path()), "a folder is no program");
         }
 

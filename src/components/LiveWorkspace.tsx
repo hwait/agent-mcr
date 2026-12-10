@@ -773,24 +773,27 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   /**
    * Whether the running service starts `p` (or resumes `res`) with this build's line, asked when the
    * start is sent (MCR-406 review r4). A current service does; an older one that outlived the update
-   * lists only the bare agents it starts so and the roles on them. So no path (a retry whose role
-   * moved to another agent since, a plugin's start, a resume) asks it for Antigravity in `auto`
+   * starts only the bare agents it lists, never a role (it reads a role from its own files when it
+   * starts it, so what was checked here is not what it would start: review r5). So no path (a retry, a
+   * plugin's start, a resume) asks it for Antigravity in `auto`. Before the status, nothing is sent.
+   * `agent` is a resume's agent where the caller knows it (the Journal's, older than Live's list)
    */
-  const offeredNow = (p: string, res = '') => {
-    if (!status?.legacyService) return true;
+  const offeredNow = (p: string, res = '', agent?: string) => {
+    if (!status) return false;
+    if (!status.legacyService) return true;
     const bare = (id: string) => status.profiles.some(x => x.id === id);
-    if (res) { const agent = resumable.find(r => r.id === res)?.agent; return !!agent && bare(agent); }
-    return bare(p) || (status.agentProfiles ?? []).some(x => x.id === p);
+    if (res) { const of = agent ?? resumable.find(r => r.id === res)?.agent; return !!of && bare(of); }
+    return bare(p);
   };
   const notOffered = (what: string) => `${agentShort(what)} is not started by the running harness service. Restart it from Settings → Harnesses → Background processes, then start again.`;
-  const start = async (overrideProfile?: string, overrideCwd?: string, overrideResume?: string, from: 'app' | 'plugin' = 'app', check = true, plan?: boolean) => {
+  const start = async (overrideProfile?: string, overrideCwd?: string, overrideResume?: string, from: 'app' | 'plugin' = 'app', check = true, plan?: boolean, resumeAgent?: string) => {
     const p = overrideProfile ?? profile;
     const dir = overrideCwd ?? cwd;
     const res = overrideResume ?? resume;
     if (!status || (!dir && !res) || starting) return;
     setStarting(true); setError('');
     try {
-      if (!offeredNow(p, res)) throw new (from === 'plugin' ? AgentMissing : Error)(notOffered(agentToCheck(p, res, status.agentProfiles ?? [], resumable) ?? p));
+      if (!offeredNow(p, res, resumeAgent)) throw new (from === 'plugin' ? AgentMissing : Error)(notOffered(resumeAgent ?? agentToCheck(p, res, status.agentProfiles ?? [], resumable) ?? p));
       const agent = check ? agentToCheck(p, res, status.agentProfiles ?? [], resumable) : null;
       if (agent) {
         // In the folder the session runs in: a resumed one's own
@@ -855,7 +858,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
    * outlived the update lists only agents it starts with this build's line, so a retry never starts
    * Antigravity in `auto`, as the menus never do
    */
-  const launchable = (target: MissingStart) => target.root ? !!status?.supervisorAgent : (status?.profiles ?? []).some(p => p.id === target.agent) && offeredNow(target.profile, target.resume);
+  const launchable = (target: MissingStart) => target.root ? !!status?.supervisorAgent : (status?.profiles ?? []).some(p => p.id === target.agent) && offeredNow(target.profile, target.resume, target.agent);
   /** The start the panel was for; `check` false is Start anyway */
   const startAgain = (target: MissingStart, check = true) => {
     if (!launchable(target)) { setError(notOffered(target.agent)); return; }
@@ -863,7 +866,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     // The Supervisor starts as the Supervisor, in its own folder and seat, never as a plain session there (r2, 4)
     if (target.root) void openSupervisor();
     else if (target.supervisor) void startExecutor(target.cwd, target.supervisor, target.profile, check);
-    else void start(target.profile, target.cwd, target.resume, 'app', check, target.plan);
+    else void start(target.profile, target.cwd, target.resume, 'app', check, target.plan, target.resume ? target.agent : undefined);
   };
   const supervisor = hosted.find(h => !h.exit && isSupervisor(h));
   // The one read of the cockpit (MCR-219): its panel over the Supervisor's terminal, and the need links in every terminal
@@ -908,7 +911,9 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const openSupervisor = async () => {
     if (supervisor) { select(supervisor.id); return; }
     if (openingSupervisor.current) return;
-    if (status?.legacyService && !status.supervisorAgent) { setError('The running harness service starts no Supervisor with this build. Restart it from Settings → Harnesses → Background processes.'); return; }
+    // Nothing before the status says what the running service starts (review r5)
+    if (!status) { setError('The harness service has not answered yet. Try again in a moment.'); return; }
+    if (status.legacyService && !status.supervisorAgent) { setError('The running harness service starts no Supervisor with this build. Restart it from Settings → Harnesses → Background processes.'); return; }
     openingSupervisor.current = true;
     setStarting(true); setError('');
     try { const h = await harnessApi.supervisor(120, 32); await refresh(); select(h.id); }

@@ -70,7 +70,11 @@ describe('Settings → Agents (MCR-406)', () => {
     await act(async () => root.render(<AgentsSettings/>)); await flush();
     const row = [...host.querySelectorAll('span')].find(x => x.textContent === 'Not on PATH: /Users/me/.local/bin/claude')!;
     expect(row.getAttribute('title')).toBe('Add this line to ~/.zshrc: export PATH="$HOME/.local/bin:$PATH"');
-    expect([...host.querySelectorAll('a')].some(a => a.getAttribute('href') === agentInfo('claude')!.installDocs)).toBe(false);
+    expect([...host.querySelectorAll('a')].some(a => a.getAttribute('href') === agentInfo('claude')!.installDocs)).toBe(false);    // Windows: no profile; the line is run once, not put in a profile
+    act(() => root.unmount()); root = createRoot(host);
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue({ ...answer([{ ...offPath, elsewhere: { path: 'C:\\Users\\me\\.local\\bin\\claude.exe', line: 'setx PATH x' } }]), profile: '' });
+    await act(async () => root.render(<AgentsSettings/>)); await flush();
+    expect([...host.querySelectorAll('span')].find(x => x.textContent?.startsWith('Not on PATH'))!.getAttribute('title')).toBe('Run this once in PowerShell: setx PATH x');
   });
 
   it('says it is checking, and could not check, rather than not installed', async () => {

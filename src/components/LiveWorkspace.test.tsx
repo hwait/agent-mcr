@@ -1909,7 +1909,7 @@ describe('a missing agent (MCR-281)', () => {
 
   // MCR-406 review r4: asked when the start is sent, so neither a plugin nor a role that moved to another agent reaches
   // an older service with what it starts in `auto`
-  it('sends no start the running older service does not offer, from a plugin or a role', async () => {
+  it('sends no start the running older service does not offer, from a plugin or a role (and no role at all: r5)', async () => {
     const status = await harnessApi.status();
     vi.mocked(harnessApi.status).mockResolvedValue({ ...status, legacyService: true, profiles: status.profiles.filter(p => p.id !== 'antigravity'),
       agentProfiles: [{ id: 'dev@dev', label: 'dev', adapter: 'claude', role: 'dev', usable: true } as never] });
@@ -1918,17 +1918,28 @@ describe('a missing agent (MCR-281)', () => {
     try {
       vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: true, check: withClaude });
       await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
-      for (const id of ['antigravity', 'ops@ops']) {
+      for (const id of ['antigravity', 'ops@ops', 'dev@dev']) {
         let failure: unknown;
         await act(async () => { await controller!.sidebarState!.startSession(id, '/work/repo').catch(e => { failure = e; }); }); await flush();
         expect((failure as Error).message, id).toContain('is not started by the running harness service');
       }
       expect(harnessApi.spawn).not.toHaveBeenCalled();
-      // What it does offer still starts
+      // What it does offer, a bare agent on this build's line, still starts
       vi.mocked(harnessApi.spawn).mockResolvedValue(running);
-      await act(async () => { await controller!.sidebarState!.startSession('dev@dev', '/work/repo'); }); await flush();
-      expect(harnessApi.spawn).toHaveBeenCalledWith('dev@dev', '/work/repo', 120, 32);
+      await act(async () => { await controller!.sidebarState!.startSession('claude', '/work/repo'); }); await flush();
+      expect(harnessApi.spawn).toHaveBeenCalledWith('claude', '/work/repo', 120, 32);
     } finally { pluginRegistry.unregister('mcr-406-legacy'); }
+  });
+
+  // Review r5: the Journal knows a conversation's agent though Live's list (14 days) does not hold it
+  it('a Journal retry under an older service keeps Start for an agent it offers', async () => {
+    const status = await harnessApi.status();
+    vi.mocked(harnessApi.status).mockResolvedValue({ ...status, legacyService: true, profiles: status.profiles.filter(p => p.id !== 'antigravity') });
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    await act(async () => useSessionsView.getState().openMissing({ agent: 'claude', cwd: '/work/repo', resume: 'old-1', check: without })); await flush();
+    vi.mocked(harnessApi.spawn).mockResolvedValue(running);
+    await act(async () => byText('Start anyway').click()); await flush();
+    expect(harnessApi.spawn).toHaveBeenCalledWith('', '', 120, 32, 'old-1');
   });
 
   it('Install for me on the welcome card keeps the card: its terminal is not a first session (review 17904 P2-2)', async () => {
