@@ -4422,6 +4422,12 @@ pub struct Harness {
     /// Screens for tests, in place of the runner's
     #[cfg(test)]
     shown: Mutex<BTreeMap<String, String>>,
+    /// The runner's `inputMark` a screen proof ended a hold at, with the
+    /// hold's `typed` stamp as it ended (`check_drafts`, MCR-355 review r10):
+    /// the harness's next write there goes only onto that input
+    /// (`type_into`), while nothing has stamped the hold since. Taken by
+    /// that write. A leaf lock: never held while another is taken
+    proof_marks: Mutex<BTreeMap<String, (u64, u64)>>,
     /// Test screens drawn before the last input their session was given (`marked_box_screen`)
     #[cfg(test)]
     shown_stale: Mutex<BTreeSet<String>>,
@@ -4654,7 +4660,7 @@ impl Harness {
         store.sessions.values_mut().for_each(|t| t.tools = false);
         // Who asked whom is not in the file: the questions kept there tell it again (MCR-291, review 17940)
         store.asked = store.messages.values().filter(|m| m.expects_reply).map(|m| (m.id.clone(), Asked { asker: m.from.clone(), peer: m.to.clone(), created: m.created })).collect();
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
+        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), proof_marks: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
         // What the first update is compared with (MCR-330): the store as read
         // and set up above, serialised as it would be written, so an update
         // that changes nothing after a start is no change. Before anything
@@ -5958,8 +5964,26 @@ impl Harness {
     }
 
     /// One write to a session's terminal, and when it was.
+    /// A hold ended on a screen proof (`proof_marks`): the first write after
+    /// goes only onto the input that proof saw. Refused (a key went in since,
+    /// its word not here yet), the box is the operator's again: the hold
+    /// comes back and nothing is written
     fn type_into(&self, session: &str, data: &str) -> Result<(), String> {
-        self.type_into_at(session, data, None)
+        let proof = lock(&self.proof_marks).remove(session);
+        // Only while nothing has stamped the hold since: a word, an Enter or a placement drops it
+        let mark = proof.filter(|(_, at)| lock(&self.store).sessions.get(session).is_some_and(|t| !t.draft && t.typed == *at)).map(|(mark, _)| mark);
+        let wrote = self.type_into_at(session, data, mark);
+        if mark.is_some() && wrote.as_ref().is_err_and(|e| e.contains(runner::INPUT_MOVED)) {
+            self.update(|s| {
+                if let Some(t) = s.sessions.get_mut(session) {
+                    (t.draft, t.typed, t.held_told) = (true, now_ms(), false);
+                    t.draft_generation = None;
+                }
+            });
+            // A held line: a task goes back into the queue, as for a hold the store knew
+            return Err(HELD_LINE.to_string());
+        }
+        wrote
     }
 
     /// `type_into`; with `mark`, only onto the input the runner had at that
@@ -6472,13 +6496,17 @@ impl Harness {
             }
             lock(&self.drafts_checked).insert(id.clone(), now);
             let before = word(&id);
-            if !self.box_screen(&id, &profile).is_some_and(|screen| adapter(&profile).empty_input_box(&screen)) {
+            let Some((_, mark)) = self.box_screen_at(&id, &profile).filter(|(screen, _)| adapter(&profile).empty_input_box(screen)) else {
                 continue;
-            }
+            };
             // Asked again: a word told while the screen was read is a line begun since
             self.update(|s| {
                 if let Some(t) = s.sessions.get_mut(&id).filter(|t| t.draft && word(&id) == before && now_ms().saturating_sub(t.typed.max(before)) >= DRAFT_CHECK_MS) {
                     clear_draft(t, now_ms());
+                    // A key that went in after the proof, whose word has not come yet, refuses the next write
+                    if let Some(mark) = mark {
+                        lock(&self.proof_marks).insert(id.clone(), (mark, t.typed));
+                    }
                 }
             });
         }
@@ -7698,7 +7726,8 @@ impl Harness {
         if !answers_program_query(&lock(&self.store), id, now_ms()) {
             return;
         }
-        let _ = self.type_into(id, crate::program::QUERY_REPLY);
+        // A terminal's answer, not a line: it waits for no proof (`proof_marks`)
+        let _ = self.type_into_at(id, crate::program::QUERY_REPLY, None);
     }
 
     /// A Claude session that printed something, went quiet and never reported
@@ -7767,13 +7796,9 @@ impl Harness {
     /// The screen an empty input box is proved on (`Adapter::empty_input_box`).
     /// For an agent that draws its placeholder faint (`Signals::faint_placeholder`,
     /// MCR-355): `marked_box_screen`, else as `screen`. A test's screen is
-    /// taken as it is (it is written marked), unless `shown_stale` holds it
-    fn box_screen(&self, id: &str, profile: &str) -> Option<String> {
-        self.box_screen_at(id, profile).map(|(text, _)| text)
-    }
-
-    /// `box_screen`, with the runner's `inputMark` the proof was taken at,
-    /// for a write that may go only onto that input (`type_into_at`)
+    /// taken as it is (it is written marked), unless `shown_stale` holds it.
+    /// With the runner's `inputMark` the proof was taken at, for a write that
+    /// may go only onto that input (`type_into_at`)
     fn box_screen_at(&self, id: &str, profile: &str) -> Option<(String, Option<u64>)> {
         if !adapter(profile).faint_placeholder() {
             return self.screen(id).map(|text| (text, None));
@@ -15217,7 +15242,11 @@ mod tests {
         // stalled before it read the keys (`marked_box_screen_needs_output_after_the_last_input`)
         lock(&harness.shown_stale).insert("codex_stalled".into());
         let draft = |id: &str| lock(&harness.store).sessions[id].draft;
+        lock(&harness.shown_mark).insert("codex_empty".into(), 5);
         harness.check_drafts();
+        // Review r10: the proof's mark waits for the harness's next write there
+        let stamp = lock(&harness.store).sessions["codex_empty"].typed;
+        assert_eq!(lock(&harness.proof_marks).get("codex_empty"), Some(&(5, stamp)));
         // Only an empty box ends its hold: text, a menu, a key just typed, and screens that prove nothing keep theirs.
         // Codex's box proves itself empty by its faint placeholder alone after the mark (MCR-355)
         assert_eq!(["empty", "text", "menu", "fresh", "codex", "codex_empty", "codex_text", "codex_stalled", "shell"].map(draft), [false, true, true, true, true, false, true, true, true]);
@@ -15239,6 +15268,20 @@ mod tests {
         // What waited for the line is no longer held once the quiet time is over
         let empty = lock(&harness.store).sessions["empty"].clone();
         assert!(held(&empty, now_ms()) && !held(&empty, now_ms() + DRAFT_QUIET_MS));
+        // Review r10: a key went in after the proof and its word has not come: the harness's next
+        // write is refused on the proof's mark, nothing is typed, the hold comes back, and a task
+        // that was refused so is queued again (`HELD_LINE`)
+        *lock(&harness.typed) = Some(Vec::new());
+        lock(&harness.moved_marks).insert(5);
+        assert_eq!(harness.type_into("codex_empty", "a task"), Err(HELD_LINE.to_string()));
+        assert!(draft("codex_empty") && !lock(&harness.proof_marks).contains_key("codex_empty"));
+        assert!(lock(&harness.typed).as_ref().unwrap().is_empty());
+        // A hold stamped since the proof (a word, an Enter) drops its mark: the write goes in as before
+        harness.update(|s| clear_draft(s.sessions.get_mut("codex_empty").unwrap(), now_ms()));
+        lock(&harness.proof_marks).insert("codex_empty".into(), (5, 1));
+        harness.type_into("codex_empty", "a task").unwrap();
+        assert_eq!(lock(&harness.typed).as_ref().unwrap().len(), 1);
+        assert!(!lock(&harness.proof_marks).contains_key("codex_empty"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -19394,12 +19437,12 @@ mod tests {
         assert_eq!(h.marked_box_screen("x", "codex"), Err("No session x".to_string()));
         // An agent that does not say what its box holds proves nothing this way
         assert_eq!(h.marked_box_screen("drawn", "claude").unwrap(), None);
-        assert_eq!(h.box_screen("drawn", "codex").map(|s| s.trim_end().to_string()), Some(marked));
-        assert_eq!(h.box_screen("stalled", "codex"), None);
+        assert_eq!(h.box_screen_at("drawn", "codex").map(|(text, _)| text).map(|s| s.trim_end().to_string()), Some(marked));
+        assert_eq!(h.box_screen_at("stalled", "codex").map(|(text, _)| text), None);
         let _ = Client::connect(&dir.join("runner.sock")).and_then(|mut c| c.call(json!({"op": "stop-test"})));
         server.join().unwrap();
         // No runner: no screen
-        assert_eq!(h.box_screen("drawn", "codex"), None);
+        assert_eq!(h.box_screen_at("drawn", "codex").map(|(text, _)| text), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
