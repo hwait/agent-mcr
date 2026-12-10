@@ -2305,29 +2305,33 @@ mod tests {
                 assert!(!codex.empty_input_box(&marked), "{marked}");
             }
         }
-        // A draft whose first line is empty: its second line sits above the status line
-        let two = "\u{203a}\n  second line\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n  GPT-6.2-Sol high \u{b7} ~/work/repo\n  ? for shortcuts\n";
-        assert!(!codex.empty_input_box(two));
-        // A menu choice with the mark, an overlay in place of the hint, a frame cut short, nothing
-        assert!(!codex.empty_input_box("\u{203a} 1. Trust and continue\n  2. Back\n  ? for shortcuts\n"));
-        assert!(!codex.empty_input_box("\u{203a}\n  GPT-6.2-Sol high\n  /  for commands     !  for shell commands\n  esc again to edit previous message\n"));
-        assert!(!codex.empty_input_box("\u{203a}\n") && !codex.empty_input_box("  ? for shortcuts\n") && !codex.empty_input_box(""));
-        // Too much between the box and the hint: not the box's own frame
-        assert!(!codex.empty_input_box("\u{203a}\n\n\n\n\n\n  ? for shortcuts\n"));
-        // Review r1, P1: a folder or a title that says "for shortcuts" is no hint, and a draft's
-        // second line is no status line (the hint hidden, as Codex hides it while the box holds text)
+        // The frame's own guards (review r3, P2): each screen below carries the faint placeholder after
+        // the mark, so only the frame can refuse it. First the frame whole, at the very top of the screen
         let r = "\u{2500}".repeat(40);
+        let ph = format!("\u{203a} {}", faint(24));
+        let status = "  GPT-6.2 high \u{b7} ~/work/repo";
+        assert!(codex.empty_input_box(&format!("{ph}\n{r}\n{status}\n  ? for shortcuts\n")));
+        assert!(codex.empty_input_box(&format!("{ph}\n\n{r}\n{status}\n  ? for shortcuts\n")));
+        // A line between the mark and the rule; three gap lines; none; a frame cut short; nothing
+        assert!(!codex.empty_input_box(&format!("{ph}\n  second line\n{r}\n{status}\n  ? for shortcuts\n")));
+        assert!(!codex.empty_input_box(&format!("{ph}\n\n{r}\n\n{status}\n  ? for shortcuts\n")));
+        assert!(!codex.empty_input_box(&format!("{ph}\n{status}\n  ? for shortcuts\n")));
+        assert!(!codex.empty_input_box(&format!("{ph}\n")) && !codex.empty_input_box(&format!("{ph}\n{r}\n{status}\n")));
+        assert!(!codex.empty_input_box(&format!("{r}\n{status}\n  ? for shortcuts\n")) && !codex.empty_input_box(""));
+        // No status line: a menu's second choice, an overlay, a draft's second line in its place
+        assert!(!codex.empty_input_box(&format!("{ph}\n{r}\n  2. Back to Agent Command Center\n  ? for shortcuts\n")));
+        assert!(!codex.empty_input_box(&format!("{ph}\n{r}\n  second line\n  ? for shortcuts\n")));
+        assert!(!codex.empty_input_box(&format!("{ph}\n{r}\n{status}\n  /  for commands     !  for shell commands\n  esc again to edit previous message\n")));
+        // Review r1, P1: a folder or a title that says "for shortcuts" is no hint (the hint hidden, as
+        // Codex hides it while the box holds text), and the hint is matched from its start
         for title in ["~/work/for shortcuts", "~/work/repo \u{b7} ? for shortcuts", "~/work/repo \u{b7} \u{2190} for agents \u{b7} ? for shortcuts"] {
-            assert!(!codex.empty_input_box(&format!("\u{203a}\n  second line\n{r}\n  GPT-6.2 high \u{b7} {title}\n")), "{title}");
-            assert!(!codex.empty_input_box(&format!("\u{203a}\n{r}\n  GPT-6.2 high \u{b7} {title}\n")), "{title}");
+            assert!(!codex.empty_input_box(&format!("{ph}\n{r}\n  GPT-6.2 high \u{b7} {title}\n")), "{title}");
+            assert!(!codex.empty_input_box(&format!("{ph}\n  second line\n{r}\n  GPT-6.2 high \u{b7} {title}\n")), "{title}");
         }
-        // A draft's second line where the status line would stand, or right under the mark
-        assert!(!codex.empty_input_box(&format!("\u{203a}\n{r}\n  second line\n  ? for shortcuts\n")));
-        assert!(!codex.empty_input_box("\u{203a}\n  GPT-6.2 high \u{b7} ~/work/repo\n  ? for shortcuts\n"));
-        // The frame at the very top of the screen, and one line short of it: no panic, no proof
-        assert!(codex.empty_input_box(&format!("\u{203a} {}\n{r}\n  GPT-6.2 high \u{b7} ~/work/repo\n  ? for shortcuts\n", faint(3))));
-        assert!(!codex.empty_input_box(&format!("{r}\n  GPT-6.2 high \u{b7} ~/work/repo\n  ? for shortcuts\n")));
-        assert!(!codex.empty_input_box("  GPT-6.2 high \u{b7} ~/work/repo\n  ? for shortcuts\n"));
+        assert!(!codex.empty_input_box(&format!("{ph}\n{r}\n{status}\n  press ? for shortcuts\n")));
+        assert!(codex.empty_input_box(&format!("{ph}\n{r}\n{status}\n  \u{2190} for agents \u{b7} ? for shortcuts      \u{26a0} 2 warnings \u{b7} f2 to view\n")));
+        // A menu choice that carries the mark itself
+        assert!(!codex.empty_input_box(&format!("\u{203a} 1. Trust and continue\n{r}\n{status}\n  ? for shortcuts\n")));
     }
 
     #[test]

@@ -3566,6 +3566,14 @@ const HELD_SHOW_MS: u64 = 30_000;
 /// the screen cannot tell (MCR-122). Short: a line typed ahead just before a
 /// prompt is a line, and would otherwise lose its hold at the answer
 const ANSWER_LEAD_MS: u64 = 3_000;
+/// How much earlier than the last word of the operator's line the terminal
+/// may have last drawn output, for a screen that proves an empty box from a
+/// faint placeholder (MCR-355 review r3). The agent redraws within a few
+/// milliseconds of a key, and the app's word about it arrives in about as
+/// long, in either order; an agent that stalled before the keys drew nothing
+/// since. Left open: a stall that begins within this lead after a key and
+/// outlasts `DRAFT_CHECK_MS`
+const OUTPUT_LEAD_MS: u64 = 300;
 /// A draft unchanged this long is looked for on screen, at most this often
 /// per session: an empty input box there ends it (MCR-122)
 const DRAFT_CHECK_MS: u64 = 15_000;
@@ -4404,6 +4412,9 @@ pub struct Harness {
     /// Screens for tests, in place of the runner's
     #[cfg(test)]
     shown: Mutex<BTreeMap<String, String>>,
+    /// When a test's screen was last drawn, in place of the runner's `lastOutput` (none: just now)
+    #[cfg(test)]
+    shown_output: Mutex<BTreeMap<String, u64>>,
     /// The files a session's process holds open, for tests, in place of the system's
     #[cfg(test)]
     open: Mutex<BTreeMap<String, Vec<PathBuf>>>,
@@ -4624,7 +4635,7 @@ impl Harness {
         store.sessions.values_mut().for_each(|t| t.tools = false);
         // Who asked whom is not in the file: the questions kept there tell it again (MCR-291, review 17940)
         store.asked = store.messages.values().filter(|m| m.expects_reply).map(|m| (m.id.clone(), Asked { asker: m.from.clone(), peer: m.to.clone(), created: m.created })).collect();
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
+        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_output: Mutex::new(BTreeMap::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
         // What the first update is compared with (MCR-330): the store as read
         // and set up above, serialised as it would be written, so an update
         // that changes nothing after a start is no change. Before anything
@@ -7684,18 +7695,29 @@ impl Harness {
     /// `screen_lines`, keeping a failed read apart from a screen: a caller
     /// that would take "nothing found" as an answer asks this (MCR-362).
     fn screen_read(&self, id: &str, lines: usize) -> Result<String, String> {
-        self.screen_read_as(id, lines, false)
+        self.screen_read_as(id, lines, false).map(|(text, _)| text)
     }
 
-    /// The screen an empty input box is proved on (`Adapter::empty_input_box`):
-    /// with faint cells marked for an agent that draws its placeholder faint
-    /// (`screen_text_marked`, `Signals::faint_placeholder`, MCR-355), else as
-    /// `screen`. A test's screen is taken as it is: it is written marked
+    /// The screen an empty input box is proved on (`Adapter::empty_input_box`).
+    /// For an agent that draws its placeholder faint (`Signals::faint_placeholder`,
+    /// MCR-355): with faint cells marked (`screen_text_marked`), and only when
+    /// the terminal drew output no earlier than `OUTPUT_LEAD_MS` before the
+    /// last word of the operator's line. An agent that stalled while keys
+    /// were typed into it still shows the box from before them, which proves
+    /// nothing (review r3). Else as `screen`. A test's screen is taken as it
+    /// is: it is written marked
     fn box_screen(&self, id: &str, profile: &str) -> Option<String> {
-        self.screen_read_as(id, LOOK_LINES, adapter(profile).faint_placeholder()).ok()
+        if !adapter(profile).faint_placeholder() {
+            return self.screen(id);
+        }
+        // The order is store, then words, as in `check_drafts`
+        let word = lock(&self.store).sessions.get(id).map_or(0, |t| t.typed).max(lock(&self.draft_words).get(id).copied().unwrap_or(0));
+        let (text, output) = self.screen_read_as(id, LOOK_LINES, true).ok()?;
+        (output.saturating_add(OUTPUT_LEAD_MS) >= word).then_some(text)
     }
 
-    fn screen_read_as(&self, id: &str, lines: usize, marked: bool) -> Result<String, String> {
+    /// A screen, and when the terminal last drew output (ms; 0 when the runner does not say)
+    fn screen_read_as(&self, id: &str, lines: usize, marked: bool) -> Result<(String, u64), String> {
         #[cfg(test)]
         {
             let during = lock(&self.on_screen).take();
@@ -7705,7 +7727,7 @@ impl Harness {
         }
         #[cfg(test)]
         if let Some(text) = lock(&self.shown).get(id) {
-            return Ok(text.clone());
+            return Ok((text.clone(), lock(&self.shown_output).get(id).copied().unwrap_or(u64::MAX)));
         }
         self.read_terminal_as(id, lines, marked)
     }
@@ -7949,16 +7971,18 @@ impl Harness {
     }
 
     fn read_terminal(&self, id: &str, lines: usize) -> Result<String, String> {
-        self.read_terminal_as(id, lines, false)
+        self.read_terminal_as(id, lines, false).map(|(text, _)| text)
     }
 
-    fn read_terminal_as(&self, id: &str, lines: usize, marked: bool) -> Result<String, String> {
+    /// The screen, and the runner's `lastOutput` as the list gave it before the snapshot was taken
+    fn read_terminal_as(&self, id: &str, lines: usize, marked: bool) -> Result<(String, u64), String> {
         // The size is the runner's, which the full row copies unchanged: a
         // screen read builds no session list (MCR-333)
         let info = self.runner_sessions()?.into_iter().find(|s| s["id"] == id).ok_or_else(|| format!("No session {id}"))?;
         let bytes = self.snapshot(id)?;
         let (rows, cols, lines) = (info["rows"].as_u64().unwrap_or(32) as u16, info["cols"].as_u64().unwrap_or(120) as u16, lines.clamp(1, 2000));
-        Ok(if marked { screen_text_marked(&bytes, rows, cols, lines) } else { screen_text(&bytes, rows, cols, lines) })
+        let text = if marked { screen_text_marked(&bytes, rows, cols, lines) } else { screen_text(&bytes, rows, cols, lines) };
+        Ok((text, info["lastOutput"].as_u64().unwrap_or(0)))
     }
 
     /// Requests from the app and from hooks.
@@ -15092,20 +15116,24 @@ mod tests {
         let harness = Harness::open(&dir);
         let old = now_ms() - DRAFT_CHECK_MS;
         harness.update(|s| {
-            for (id, profile, typed) in [("empty", "claude", old), ("text", "claude", old), ("menu", "claude", old), ("fresh", "claude", now_ms()), ("codex", "codex", old), ("codex_empty", "codex", old), ("codex_text", "codex", old), ("shell", "shell", old)] {
+            for (id, profile, typed) in [("empty", "claude", old), ("text", "claude", old), ("menu", "claude", old), ("fresh", "claude", now_ms()), ("codex", "codex", old), ("codex_empty", "codex", old), ("codex_text", "codex", old), ("codex_stalled", "codex", old), ("codex_lead", "codex", old), ("shell", "shell", old)] {
                 s.sessions.insert(id.into(), Tracked { profile: profile.into(), state: "working".into(), draft: true, typed, ..Tracked::default() });
             }
             s.post(Message { to: "empty".into(), text: "hello".into(), ..Message::default() });
         });
         let menu = "(text)\n Do you want to proceed?\n \u{276f} 1. Yes\n   2. Yes, and switch to auto mode\n   3. No\n".to_string();
-        for (id, screen) in [("empty", claude_idle_screen()), ("text", claude_idle_screen().replace("\u{276f}\n", "\u{276f} half a line\n")), ("menu", menu), ("fresh", claude_idle_screen()), ("codex", claude_idle_screen()), ("codex_empty", codex_marked_screen(&codex_placeholder())), ("codex_text", codex_marked_screen(" half a line")), ("shell", claude_idle_screen())] {
+        for (id, screen) in [("empty", claude_idle_screen()), ("text", claude_idle_screen().replace("\u{276f}\n", "\u{276f} half a line\n")), ("menu", menu), ("fresh", claude_idle_screen()), ("codex", claude_idle_screen()), ("codex_empty", codex_marked_screen(&codex_placeholder())), ("codex_text", codex_marked_screen(" half a line")), ("codex_stalled", codex_marked_screen(&codex_placeholder())), ("codex_lead", codex_marked_screen(&codex_placeholder())), ("shell", claude_idle_screen())] {
             lock(&harness.shown).insert(id.into(), screen);
         }
+        // Review r3: an empty box drawn well before the last word of the line is a Codex that stalled
+        // before the keys were read; one drawn within the lead is the redraw the keys made
+        lock(&harness.shown_output).insert("codex_stalled".into(), old - OUTPUT_LEAD_MS - 1_000);
+        lock(&harness.shown_output).insert("codex_lead".into(), old - OUTPUT_LEAD_MS);
         let draft = |id: &str| lock(&harness.store).sessions[id].draft;
         harness.check_drafts();
         // Only an empty box ends its hold: text, a menu, a key just typed, and screens that prove nothing keep theirs.
         // Codex's box proves itself empty by its faint placeholder alone after the mark (MCR-355)
-        assert_eq!(["empty", "text", "menu", "fresh", "codex", "codex_empty", "codex_text", "shell"].map(draft), [false, true, true, true, true, false, true, true]);
+        assert_eq!(["empty", "text", "menu", "fresh", "codex", "codex_empty", "codex_text", "codex_stalled", "codex_lead", "shell"].map(draft), [false, true, true, true, true, false, true, true, false, true]);
         // Read at most once per check time: a line typed in the meantime is not looked for again at once
         assert!(lock(&harness.drafts_checked).contains_key("text") && !lock(&harness.drafts_checked).contains_key("fresh"));
         lock(&harness.shown).insert("text".into(), claude_idle_screen());
@@ -15345,6 +15373,12 @@ mod tests {
         });
         lock(&harness.draft_words).insert("ex".into(), now_ms() - DRAFT_QUIET_MS - 1_000);
         lock(&harness.shown).insert("ex".into(), codex_marked_screen(&codex_placeholder()));
+        // Drawn before the keys of the line were read (review r3): the hold stays, nothing typed
+        lock(&harness.shown_output).insert("ex".into(), now_ms() - DRAFT_QUIET_MS - 1_000 - OUTPUT_LEAD_MS - 1_000);
+        let err = harness.cockpit_act(None, "lead", "word", stamp, cockpit::Act::Place).unwrap_err();
+        assert!(err.starts_with("Refused: an unsent line is in its input box. "), "{err}");
+        assert!(typed_so_far(&harness).is_empty() && lock(&harness.store).sessions["ex"].draft);
+        lock(&harness.shown_output).remove("ex");
         assert_eq!(harness.cockpit_act(None, "lead", "word", stamp, cockpit::Act::Place).unwrap(), json!({"placed": "ex"}));
         assert_eq!(typed_so_far(&harness), [("ex".to_string(), "\x1b[200~merge MCR-97\x1b[201~".to_string())]);
         let _ = std::fs::remove_dir_all(&dir);
