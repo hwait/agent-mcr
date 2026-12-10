@@ -82,6 +82,12 @@ pub struct Info {
     pub rows: u16,
     pub title: String,
     pub last_output: u64,
+    /// When input was last written into the terminal whole (ms), whoever
+    /// typed it: the app's view or a `write` (MCR-355). Output read later
+    /// than this was drawn after the program could read that input. 0: none
+    /// since the session started. A runner of an earlier build sends none
+    #[serde(default)]
+    pub last_input: u64,
     pub exit: Option<Exit>,
     /// Opaque labels from the caller (profile, group); the runner doesn't interpret them.
     #[serde(default)]
@@ -382,6 +388,15 @@ impl Session {
     /// cannot hold the writer's lock, and with it the end of the session
     /// (review 17215).
     fn type_in(&self, bytes: &[u8]) -> std::io::Result<()> {
+        let wrote = self.write_in(bytes);
+        // After the write, not before: output read since then was drawn after the input was there
+        if wrote.is_ok() && !bytes.is_empty() {
+            lock(&self.info).last_input = now_ms();
+        }
+        wrote
+    }
+
+    fn write_in(&self, bytes: &[u8]) -> std::io::Result<()> {
         let ended = || std::io::Error::new(std::io::ErrorKind::BrokenPipe, "The session has ended");
         let mut writer = lock(&self.writer);
         let Some(writer) = writer.as_mut() else {
@@ -679,6 +694,7 @@ impl Runner {
             rows,
             title: String::new(),
             last_output: 0,
+            last_input: 0,
             exit: None,
             meta: req.meta,
             program: Program::default(),
@@ -2209,6 +2225,7 @@ mod tests {
                 rows: 24,
                 title: String::new(),
                 last_output: 0,
+                last_input: 0,
                 exit: None,
                 meta: BTreeMap::new(),
                 program: Program::default(),
@@ -2262,6 +2279,14 @@ mod tests {
         };
 
         let session = Arc::new(bare_session(master));
+        // A whole write is stamped after it is in (MCR-355); an empty one is no input
+        assert_eq!(lock(&session.info).last_input, 0);
+        session.type_in(b"").unwrap();
+        assert_eq!(lock(&session.info).last_input, 0);
+        session.type_in(b"a").unwrap();
+        let typed = lock(&session.info).last_input;
+        assert!(typed > 0 && typed <= now_ms());
+        drain(&mut slave);
         let typing = {
             let session = session.clone();
             std::thread::spawn(move || session.type_in(&vec![b'x'; 1 << 20]))
@@ -2281,6 +2306,8 @@ mod tests {
         assert_eq!(drain(&mut slave), 0, "bytes were typed after the end was published");
         // And a write that starts after the end types nothing at all
         assert!(session.type_in(b"late").is_err());
+        // Neither a write cut short nor one refused is stamped
+        assert_eq!(lock(&session.info).last_input, typed);
         assert_eq!(drain(&mut slave), 0);
     }
 
