@@ -2045,15 +2045,18 @@ describe('a missing agent (MCR-281)', () => {
 
   // Review r14, 1 and 4: a role's retry starts the role, so only while the role is still on the agent the panel
   // checked; asked with Codex found (Start) and missing (Start anyway), so neither button can hide behind the check
+  // Review r15: an earlier name the list does not hold (validator@codex) is the service's to resolve, so it is offered;
+  // every role retry sends the agent it expects, and the service refuses a role that now resolves to another
   it.each([
-    ['still on Codex', 'codex', true, true],
-    ['still on Codex', 'codex', true, false],
-    ['moved to Claude', 'claude', false, true],
-    ['moved to Claude', 'claude', false, false],
-  ])('a role session that ended with "not found" offers its start again only while the role is %s', async (_, adapter, offered, found) => {
+    ['still on Codex', 'dev@dev', 'codex', true, true],
+    ['still on Codex', 'dev@dev', 'codex', true, false],
+    ['moved to Claude', 'dev@dev', 'claude', false, true],
+    ['moved to Claude', 'dev@dev', 'claude', false, false],
+    ['known to the service by an earlier name', 'validator@codex', 'codex', true, true],
+  ])('a role session that ended with "not found" offers its start again only while the role is %s', async (_, id, adapter, offered, found) => {
     const status = await harnessApi.status();
     vi.mocked(harnessApi.status).mockResolvedValue({ ...status, agentProfiles: [{ id: 'dev@dev', label: 'dev', adapter, role: 'dev', usable: true } as never] });
-    const dev = { ...running, meta: { ...running.meta, profile: 'codex' }, harness: { ...running.harness!, profile: 'codex', agentProfile: { id: 'dev@dev', version: 1 } } } as Hosted;
+    const dev = { ...running, meta: { ...running.meta, profile: 'codex' }, harness: { ...running.harness!, profile: 'codex', agentProfile: { id, version: 1 } } } as Hosted;
     vi.mocked(harnessApi.list).mockResolvedValue([dev]);
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
     await act(async () => rows().find(r => r.textContent?.includes('Fixing tests'))!.querySelector('button')!.click()); await flush();
@@ -2065,6 +2068,10 @@ describe('a missing agent (MCR-281)', () => {
     expect(host.querySelector('[aria-label="Install Codex"]')).not.toBeNull();
     expect(!!byText(button), button).toBe(offered);
     expect(harnessApi.spawn).not.toHaveBeenCalled();
+    if (!offered) return;
+    vi.mocked(harnessApi.spawn).mockResolvedValue(running);
+    await act(async () => byText(button).click()); await flush();
+    expect(harnessApi.spawn).toHaveBeenCalledWith(id, '/work/repo', 120, 32, undefined, undefined, false, 'codex');
   });
 
   it('shows the panel in the pane of an agent session that ended at once with "not found"', async () => {
