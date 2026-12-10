@@ -4431,6 +4431,9 @@ pub struct Harness {
     /// Marks a test's runner refuses a write at, as if a key went in since (`type_into_at`)
     #[cfg(test)]
     moved_marks: Mutex<BTreeSet<u64>>,
+    /// Marks a test's runner does not answer a write at in time (`type_into_at`)
+    #[cfg(test)]
+    timed_out_marks: Mutex<BTreeSet<u64>>,
     /// The files a session's process holds open, for tests, in place of the system's
     #[cfg(test)]
     open: Mutex<BTreeMap<String, Vec<PathBuf>>>,
@@ -4651,7 +4654,7 @@ impl Harness {
         store.sessions.values_mut().for_each(|t| t.tools = false);
         // Who asked whom is not in the file: the questions kept there tell it again (MCR-291, review 17940)
         store.asked = store.messages.values().filter(|m| m.expects_reply).map(|m| (m.id.clone(), Asked { asker: m.from.clone(), peer: m.to.clone(), created: m.created })).collect();
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
+        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
         // What the first update is compared with (MCR-330): the store as read
         // and set up above, serialised as it would be written, so an update
         // that changes nothing after a start is no change. Before anything
@@ -5967,6 +5970,9 @@ impl Harness {
         if mark.is_some_and(|m| lock(&self.moved_marks).contains(&m)) {
             return Err(runner::INPUT_MOVED.to_string());
         }
+        if mark.is_some_and(|m| lock(&self.timed_out_marks).contains(&m)) {
+            return Err("Timed out waiting for the runner".to_string());
+        }
         #[cfg(test)]
         if let Some(typed) = lock(&self.typed).as_mut() {
             typed.push((session.to_string(), data.to_string()));
@@ -6160,8 +6166,10 @@ impl Harness {
             return refuse(&why);
         }
         if let Err(e) = self.type_into_at(session, &format!("\x1b[200~{text}\x1b[201~"), mark) {
-            // A key went in since the proof (MCR-355 review r8): the box is the operator's again
-            if e.contains(runner::INPUT_MOVED) {
+            // A click that ended a stale hold gives it back on any failure (MCR-355 reviews r8, r9):
+            // a key went in since the proof, or the write's end is not known (a reply that timed out
+            // while a paste of the operator's held the writer), and a line may be in the box
+            if stale.is_some() {
                 self.update(|s| {
                     if let Some(t) = s.sessions.get_mut(session) {
                         (t.draft, t.typed, t.held_told) = (true, now_ms(), false);
@@ -6169,7 +6177,10 @@ impl Harness {
                         t.placed = None;
                     }
                 });
-                return refuse("a key reached that session as the line was placed; nothing was placed");
+                if e.contains(runner::INPUT_MOVED) {
+                    return refuse("a key reached that session as the line was placed; nothing was placed");
+                }
+                return Err(e);
             }
             self.update(|s| {
                 if let Some(t) = s.sessions.get_mut(session) {
@@ -15462,8 +15473,17 @@ mod tests {
         assert!(err.contains("a key reached that session as the line was placed"), "{err}");
         let t = lock(&harness.store).sessions["ex"].clone();
         assert!(typed_so_far(&harness).is_empty() && t.draft && t.placed.is_none(), "{t:?}");
-        // On a mark nothing has moved since, the line is placed
+        // Review r9: a write whose end is not known (the reply timed out) gives the hold back too
         lock(&harness.moved_marks).clear();
+        lock(&harness.timed_out_marks).insert(42);
+        lock(&harness.wrote).clear();
+        harness.update(stale);
+        lock(&harness.draft_words).insert("ex".into(), now_ms() - DRAFT_QUIET_MS - 1_000);
+        assert_eq!(harness.cockpit_act(None, "lead", "word", stamp, cockpit::Act::Place).unwrap_err(), "Timed out waiting for the runner");
+        let t = lock(&harness.store).sessions["ex"].clone();
+        assert!(typed_so_far(&harness).is_empty() && t.draft && t.placed.is_none(), "{t:?}");
+        lock(&harness.timed_out_marks).clear();
+        // On a mark nothing has moved since, the line is placed
         lock(&harness.wrote).clear();
         harness.update(stale);
         lock(&harness.draft_words).insert("ex".into(), now_ms() - DRAFT_QUIET_MS - 1_000);
