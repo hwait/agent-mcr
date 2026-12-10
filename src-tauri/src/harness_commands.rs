@@ -427,13 +427,15 @@ pub async fn roles_save(app: tauri::AppHandle, text: String) -> Result<(), Strin
             // the compiled Claude Supervisor stands in (review r30, 1)
             let label = |id: &str| crate::agents::profiles().into_iter().find(|p| p.id == id).map(|p| p.label.to_string()).unwrap_or_else(|| id.to_string());
             let (next, refused, changes) = crate::roles::seat_change(now.as_deref(), &asked);
+            // Every not-saved message names the Supervisor that keeps running (review r33, 1)
+            let stays = label(crate::roles::seat_agent(now.as_deref().unwrap_or("claude")));
             if refused {
                 let message = format!(
                     "{} cannot be the Supervisor. The supervisor role will be refused, and the built-in {} Supervisor starts instead.\n\nSave anyway?",
                     label(&asked), label(next)
                 );
                 if !confirmed(&app, "The Supervisor cannot use this agent", message, "Save anyway", false) {
-                    return Err(format!("Not saved: {} cannot be the Supervisor", label(&asked)));
+                    return Err(format!("Not saved: {} cannot be the Supervisor; it stays on {stays}", label(&asked)));
                 }
             }
             if changes {
@@ -442,7 +444,7 @@ pub async fn roles_save(app: tauri::AppHandle, text: String) -> Result<(), Strin
                     label(next)
                 );
                 if !confirmed(&app, "Change the Supervisor's agent?", message, "Change Supervisor", true) {
-                    return Err(format!("Not saved: the Supervisor stays on {}", label(crate::roles::seat_agent(now.as_deref().unwrap_or("claude")))));
+                    return Err(format!("Not saved: the Supervisor stays on {stays}"));
                 }
             }
         }
