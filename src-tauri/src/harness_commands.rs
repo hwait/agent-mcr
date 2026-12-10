@@ -426,8 +426,8 @@ pub async fn roles_save(app: tauri::AppHandle, text: String) -> Result<(), Strin
             // The question is about the agent that really starts: one that may not hold the seat is refused, and
             // the compiled Claude Supervisor stands in (review r30, 1)
             let label = |id: &str| crate::agents::profiles().into_iter().find(|p| p.id == id).map(|p| p.label.to_string()).unwrap_or_else(|| id.to_string());
-            let next = crate::roles::seat_agent(&asked);
-            if next != asked {
+            let (next, refused, changes) = crate::roles::seat_change(now.as_deref(), &asked);
+            if refused {
                 let message = format!(
                     "{} cannot be the Supervisor. The supervisor role will be refused, and the built-in {} Supervisor starts instead.\n\nSave anyway?",
                     label(&asked), label(next)
@@ -436,13 +436,13 @@ pub async fn roles_save(app: tauri::AppHandle, text: String) -> Result<(), Strin
                     return Err(format!("Not saved: {} cannot be the Supervisor", label(&asked)));
                 }
             }
-            if now.as_deref().map(crate::roles::seat_agent) != Some(next) {
+            if changes {
                 let message = format!(
                     "Use {} for the next Supervisor session?\n\nThe Supervisor session can create, inspect, and manage agent sessions in Agent MCR. Only choose an agent you trust with those tools.",
                     label(next)
                 );
                 if !confirmed(&app, "Change the Supervisor's agent?", message, "Change Supervisor", true) {
-                    return Err(format!("Not saved: the Supervisor stays on {}", now.as_deref().unwrap_or("its agent")));
+                    return Err(format!("Not saved: the Supervisor stays on {}", label(crate::roles::seat_agent(now.as_deref().unwrap_or("claude")))));
                 }
             }
         }
