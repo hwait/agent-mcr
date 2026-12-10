@@ -186,6 +186,19 @@ A terminal is the minimum. Adapters add precision.
 
 Nothing is written into the user's own agent config files. MCP servers and hooks are passed per launch.
 
+**The envelope (MCR-404, MCR-405).** Since MCR-405 every adapter declares this contract as data: one static `Envelope` per agent (`src-tauri/src/agents/envelope.rs`), and the harness reads every fact it decides by from it through `Facts`, never from code an adapter could answer differently. `conform` lists what an agent lacks; the test holds today's list, and the slices of MCR-404 close it (permissions MCR-407, OpenCode MCR-410, Antigravity MCR-319; Pi becomes a plain terminal in MCR-406).
+
+| | Claude Code | Codex | Qwen Code | Antigravity | OpenCode | Pi | Terminal |
+|---|---|---|---|---|---|---|---|
+| Kind | agent | agent | agent | agent | agent | agent | terminal |
+| State | hooks from start | after first turn (`notify`) | hooks from start | none | none | none | — |
+| Prompt seen | hooks | screen | hooks | screen | none | none | — |
+| Conversation | named at launch | reported | named at launch | none | its plugin's hook | none | — |
+| MCP | file | `-c` words | file | none | environment | none | — |
+| Permission modes a profile names | plan, manual, acceptEdits (auto refused) | read-only, workspace-write | plan, default, auto-edit | none (bare `--mode auto`) | none | none | — |
+| History | JSONL | JSONL | JSONL | none | its database | none | — |
+| Gaps | — | — | — | turns, conversation, MCP, permissions, history | turns, prompt, permissions | turns, prompt, conversation, MCP, permissions, history | — |
+
 Qwen Code (MCR-285) is a third adapter with Claude Code's column: `qwen --session-id <uuid> --mcp-config <file>`, the same five hooks (passed in a file named by `QWEN_CODE_SYSTEM_DEFAULTS_PATH`, because it has no `--settings` flag), `qwen --resume <id>`, Ctrl-C to stop a running turn. Its wake-up is the fixed notice typed when idle. Its details are in `docs/ARCHITECTURE.md`, "Qwen Code (MCR-285)".
 
 ### MCP surfaces
