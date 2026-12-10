@@ -107,7 +107,7 @@ function OnThisMac({ check, checked }: { check: AgentCheck | null; checked: Agen
  * Install for me (MCR-281) runs a command of the fixed table in a terminal
  * pane on the person's click; the others are copied.
  */
-export function Welcome({ consent, sessions, status, starting, onAllowed, onFolder, onStart, installing = false, installed = 0, onInstall, onChecked, offered }: {
+export function Welcome({ consent, sessions, status, starting, onAllowed, onFolder, onStart, installing = false, installed = 0, onInstall, onChecked, offered: live }: {
   consent: Consent;
   /** Whether the last list read shows any hosted session; null before the first read */
   sessions: boolean | null;
@@ -126,7 +126,7 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
   /** A check of the card answered: the start menus ask again which agents are installed (MCR-406 review r2) */
   onChecked?: () => void;
   /** The installed agents Live's menus offer, when its check is sure (an array); otherwise the card's own check decides */
-  offered?: string[] | null;
+  offered?: string[] | 'any' | null;
 }) {
   const progress = useStore(s => s.liveList.welcome);
   const setLiveList = useStore(s => s.setLiveList);
@@ -272,6 +272,10 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
   const found = result ? foundIds(result, checked) : [];
   // Live's own list, when it has one, decides the starts, as it decides its menus: asked again on focus, after an
   // install and after a check in Settings, so the card never offers other agents than the + menu (review r21)
+  // 'any': Live asked and could not tell (a PATH that depends on the folder), so its menus offer every agent; the
+  // card does the same until its own check says more (review r26, 2)
+  const offered = Array.isArray(live) ? live : null;
+  const liveAnswered = offered !== null || live === 'any';
   const startable = offered ? agents.filter(p => offered.includes(p.id)) : result ? agents.filter(p => found.includes(p.id)) : agents;
   const unfinished = check?.checked === 'timeout' || check?.checked === 'no_answer';
   const notifications = allowedNow && PLATFORM === 'macos'
@@ -305,9 +309,9 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
             })}
           </ul>
         </>
-        // The commands below are macOS's: with no answer of the check to give Windows' own, Windows gets each
-        // vendor's guide (review r25, 1)
-        : PLATFORM === 'windows' ? <>
+        // The commands below are macOS's: with no answer of the check to give another system's own, Windows and
+        // Linux get each vendor's guide (review r25, 1; r26, 1)
+        : PLATFORM !== 'macos' ? <>
           <p>Agent MCR runs the coding agents you install yourself. Install one with its guide, then click Check again:</p>
           <ul className="hs-welcome-install">
             {checked.map(a => <li key={a.id}>{a.label}: <GuideLink docs={a.installDocs}/></li>)}
@@ -343,9 +347,9 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
       : <>
         <p className="hs-welcome-folder"><b title={folder}>{tildePath(folder, status?.home ?? '')}</b> <Button variant="ghost" size="xs" onClick={() => void pick()}>Change…</Button></p>
         {/* Either answer shows the starts: Live's list may come before the card's own check (review r25, 2) */}
-        {!check && !offered && <p>Looking for {nameList(names)}…</p>}
+        {!check && !liveAnswered && <p>Looking for {nameList(names)}…</p>}
         <div className="hs-welcome-go">
-          {(check || offered) && startable.map((p, i) => <Button key={p.id} variant={i === 0 ? 'primary' : 'secondary'} size="sm" disabled={starting} onClick={() => onStart(p.id, folder)}>Start {p.label}<ChannelBadge channel={status?.agentChannels?.[p.id]}/></Button>)}
+          {(check || liveAnswered) && startable.map((p, i) => <Button key={p.id} variant={i === 0 ? 'primary' : 'secondary'} size="sm" disabled={starting} onClick={() => onStart(p.id, folder)}>Start {p.label}<ChannelBadge channel={status?.agentChannels?.[p.id]}/></Button>)}
           {terminal && <Button variant="secondary" size="sm" disabled={starting} onClick={() => onStart(terminal.id, folder)}>Open a terminal</Button>}
         </div>
         {unfinished && <p>Agent MCR could not check which agents are installed. If the one you start is missing, its terminal says so.</p>}

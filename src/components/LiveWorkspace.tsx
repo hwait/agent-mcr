@@ -1332,7 +1332,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
       {/* A newer Agent MCR, and a runner of another build (MCR-401) */}
       <UpdateBar home={status?.home} ready={!!status && !gate} onStarted={id => { void refresh().then(() => select(id)); }}/>
       {/* An install's own terminal is not a first session: the card goes on to step 2 after it (review 17904 P2-2) */}
-      <Welcome consent={gate ?? (status ? 'allowed' : null)} sessions={listed ? hosted.some(h => !h.meta.install) : null} status={status} starting={starting} onAllowed={connect} onFolder={addFolder} onStart={(p, dir) => void start(p, dir, undefined, 'app', true, quickPlan(p))} installing={installing} installed={installed} onInstall={id => void runInstall(id, null)} onChecked={lookForAgents} offered={Array.isArray(foundAgents) ? foundAgents : null}/>
+      <Welcome consent={gate ?? (status ? 'allowed' : null)} sessions={listed ? hosted.some(h => !h.meta.install) : null} status={status} starting={starting} onAllowed={connect} onFolder={addFolder} onStart={(p, dir) => void start(p, dir, undefined, 'app', true, quickPlan(p))} installing={installing} installed={installed} onInstall={id => void runInstall(id, null)} onChecked={lookForAgents} offered={Array.isArray(foundAgents) ? foundAgents : foundAgents === undefined ? 'any' : null}/>
       {status && <EarlierOffer refused={resumableRefused} granted={sessionAccess} error={earlierError}/>}
       {/* Memory is a service's: no card while the background is not allowed or the service cannot be asked */}
       {!gate && status && <MemoryCard/>}

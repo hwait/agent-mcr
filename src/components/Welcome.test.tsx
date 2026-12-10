@@ -206,6 +206,29 @@ describe('the card', () => {
     expect(card()!.querySelectorAll('.hs-welcome-install a').length).toBeGreaterThan(0);
   });
 
+  // Review r26, 1: Linux too gets the vendor guides, never macOS's brew lines
+  it('gives Linux the vendor guides when its own check gave nothing', async () => {
+    platform.value = 'linux';
+    vi.mocked(harnessApi.agentCheck).mockRejectedValue(new Error('gone'));
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, welcome: 'shown' } });
+    await act(async () => root.render(<Welcome consent="allowed" sessions={false} status={status} starting={false} onAllowed={calls.allowed} onFolder={calls.folder} onStart={calls.start} offered={[]}/>));
+    await flush();
+    expect(card()!.textContent).not.toContain('brew');
+    expect(card()!.querySelectorAll('.hs-welcome-install a').length).toBeGreaterThan(0);
+  });
+
+  // Review r26, 2: Live could not tell (a PATH that depends on the folder) and offers every agent: so does the card
+  it('offers every start when Live could not tell, before its own check answers', async () => {
+    vi.mocked(harnessApi.agentCheck).mockReturnValue(new Promise(() => {}));
+    vi.mocked(pickDirectory).mockResolvedValue('/Users/me/work/app');
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, welcome: 'shown' } });
+    await act(async () => root.render(<Welcome consent="allowed" sessions={false} status={status} starting={false} onAllowed={calls.allowed} onFolder={calls.folder} onStart={calls.start} offered="any"/>));
+    await flush();
+    await act(async () => button('Choose folder…')!.click()); await flush();
+    expect(labels()).toEqual(['Change…', 'Start Claude Code', 'Start Codex', 'Open a terminal']);
+    expect(card()!.textContent).not.toContain('Looking for');
+  });
+
   // Review r25, 2: Live's list came first, the card's own check is still out: the starts show from Live's
   it('shows the starts from Live\'s list before its own check answers', async () => {
     vi.mocked(harnessApi.agentCheck).mockReturnValue(new Promise(() => {}));
