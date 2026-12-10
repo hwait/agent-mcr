@@ -1858,6 +1858,21 @@ describe('a missing agent (MCR-281)', () => {
     expect(harnessApi.spawn).not.toHaveBeenCalled();
   });
 
+  it('offers no start in the panel of a Supervisor that ended on another agent than its role names (review r13, 2)', async () => {
+    const boss: Hosted = { ...running, id: 'sup1', started: 1, meta: { profile: 'codex', name: 'Supervisor', role: 'supervisor' } };
+    vi.mocked(harnessApi.list).mockResolvedValue([boss]);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    await act(async () => (host.querySelector('.hs-supervisor-open') as HTMLButtonElement).click()); await flush();
+    // It ends at once; the check finds Codex, but the role names Claude
+    vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: true, check: withClaude });
+    vi.mocked(harnessApi.list).mockResolvedValue([{ ...boss, exit: { code: 127, signal: null, at: 900 }, missingAgent: 'codex' }]);
+    await focus();
+    expect(host.querySelector('[aria-label="Install Codex"]')).not.toBeNull();
+    expect(byText('Start Codex here')).toBeUndefined();
+    expect(byText('Start anyway')).toBeUndefined();
+    expect(harnessApi.supervisor).not.toHaveBeenCalled();
+  });
+
   it('starts the Supervisor again as the Supervisor after it ended with "not found" (MCR-320 review r2, 4)', async () => {
     const boss: Hosted = { ...running, id: 'sup1', started: 1, meta: { profile: 'claude', name: 'Supervisor', role: 'supervisor' } };
     vi.mocked(harnessApi.list).mockResolvedValue([]);

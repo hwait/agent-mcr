@@ -861,7 +861,9 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
    * outlived the update lists only agents it starts with this build's line, so a retry never starts
    * Antigravity in `auto`, as the menus never do
    */
-  const launchable = (target: MissingStart) => target.root ? !!status?.supervisorAgent : (status?.profiles ?? []).some(p => p.id === target.agent) && offeredNow(target.profile, target.resume, target.agent);
+  // A Supervisor's panel starts the Supervisor's current agent only: one that ended on another agent (a bare
+  // Codex Supervisor of an earlier build) offers no start there, whose check proves nothing (review r13, 2)
+  const launchable = (target: MissingStart) => target.root ? !!status?.supervisorAgent && target.agent === status.supervisorAgent : (status?.profiles ?? []).some(p => p.id === target.agent) && offeredNow(target.profile, target.resume, target.agent);
   /** The start the panel was for; `check` false is Start anyway */
   const startAgain = (target: MissingStart, check = true) => {
     if (!launchable(target)) { setError(notOffered(target.agent)); return; }

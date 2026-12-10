@@ -190,8 +190,8 @@ function RoleForm({ name, def, info, agents, file, busy, cleared, onChange, onRe
   const [nameError, setNameError] = useState('');
   const supervisor = name === SUPERVISOR;
   const a = agents.find(x => x.id === def.agent);
-  // The Supervisor never starts in plan mode (MCR-318; review r12): the file check refuses it
-  const modes = (a?.modes ?? []).filter(m => !(supervisor && m === 'plan'));
+  // The Supervisor is never in plan mode (MCR-318; review r12) or auto (MCR-126 M8; review r13): the file check refuses both
+  const modes = (a?.modes ?? []).filter(m => !(supervisor && (m === 'plan' || m === 'auto')));
   const p = def.permissions ?? {};
   const set = (patch: Partial<RoleDef>) => onChange(clean({ ...def, ...patch }));
   const perm = (patch: Partial<NonNullable<RoleDef['permissions']>>) => set({ permissions: { ...p, ...patch } });
@@ -278,6 +278,7 @@ function RoleForm({ name, def, info, agents, file, busy, cleared, onChange, onRe
             {modes.map(m => <option key={m} value={m}>{m}</option>)}
           </select>
           {supervisor && p.mode === 'plan' && <small className="roles-hint">The Supervisor acts on your requests, so it never starts in plan mode; the file check refuses it. Choose another mode.</small>}
+          {supervisor && p.mode === 'auto' && <small className="roles-hint">The Supervisor never runs in auto mode; the file check refuses it. Choose another mode.</small>}
         </Field>
       : <Field label="Mode"><small className="roles-hint">{a.label} is started as its own settings say. A role cannot set how it asks.</small></Field>)}
     {/* The Supervisor never starts in plan mode: it acts on your requests (MCR-318). Not offered for it; a file that sets it is told so (review r11) */}
