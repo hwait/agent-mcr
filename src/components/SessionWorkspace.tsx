@@ -17,7 +17,7 @@ import PanesView from './PanesView';
 import { setSlackWaiting, useSlack } from './SlackView';
 import { ChannelBadge } from './ChannelBadge';
 import { FeatureGate } from './FeaturesSettings';
-import { FEATURE } from '../utils/features';
+import { FEATURE, useFeature } from '../utils/features';
 
 /** How often the snapshot of the index is read while Live is shown: it names earlier sessions there, nothing more (MCR-139) */
 export const LIVE_SNAPSHOT_MS = 60_000;
@@ -95,14 +95,17 @@ export default function SessionWorkspace({ active = true }: { active?: boolean }
   const { show, openLive, openMissing } = useSessionsView.getState();
   // Posts that wait for the person's approval: shown on the Integrations tab from every view; Slack's panes read them while shown
   const showingSlack = view === 'slack';
+  // While Slack is off nothing waits to be shown: no count, and no asking (features.rs)
+  const slackOn = useFeature(FEATURE.slack);
   useEffect(() => {
+    if (!slackOn) { setSlackWaiting(0); return; }
     if (!active || showingSlack || !isTauri()) return;
     let live = true;
     const look = () => { if (!document.hidden) slackApi.waiting().then(count => { if (live) setSlackWaiting(count); }).catch(() => {}); };
     look();
     const timer = setInterval(look, 4000);
     return () => { live = false; clearInterval(timer); };
-  }, [active, showingSlack]);
+  }, [active, showingSlack, slackOn]);
 
   const { store } = journal;
   const enabled = useZustand(store, s => s.enabled);

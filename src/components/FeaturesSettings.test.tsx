@@ -132,3 +132,13 @@ it('sends writes one at a time and keeps the answer of the last', async () => {
   await second;
   expect(useFeatures.getState().status!.preset).toBe('alpha');
 });
+
+it('reads the features again when its window is looked at, opened straight to Features', async () => {
+  vi.mocked(invoke).mockResolvedValue(status());
+  await act(async () => root.render(<FeaturesSettings/>));
+  vi.mocked(invoke).mockClear();
+  vi.mocked(invoke).mockResolvedValue(status({ preset: 'beta' }));
+  await act(async () => { window.dispatchEvent(new Event('focus')); await Promise.resolve(); });
+  expect(invoke).toHaveBeenCalledWith('features_status');
+  expect(useFeatures.getState().status!.preset).toBe('beta');
+});
