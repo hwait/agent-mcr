@@ -1293,6 +1293,11 @@ export interface LiveListPrefs {
    * question before this build (`nextWelcome` in Welcome.tsx)
    */
   welcome?: 'shown' | 'done';
+  /**
+   * This window showed the welcome card while features were not chosen: a new install, which is never
+   * written down as an earlier one (features.ts), even when its own Stable could not be kept
+   */
+  newInstall?: true;
   /** A Supervisor was started from this window once: the tile's line about its folder's trust question goes */
   supervisorStarted: boolean;
   /**

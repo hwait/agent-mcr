@@ -53,14 +53,22 @@ export const PRESET_SUMMARY: Record<Channel, string> = {
 
 export const featuresApi = {
   status: () => invoke<FeaturesStatus>('features_status'),
-  set: async (change: FeaturesChange) => {
+  /** One write at a time, in the order asked: each answer is the state its write left, read under the backend's lock */
+  set: (change: FeaturesChange) => {
+    const next = writing.then(() => write(change));
+    writing = next.catch(() => {});
+    return next;
+  },
+};
+
+let writing: Promise<unknown> = Promise.resolve();
+const write = async (change: FeaturesChange) => {
     const s = await invoke<FeaturesStatus>('features_set', { change });
     useFeatures.getState().loaded(s);
     // The start menu's roles depend on it: Live asks the harness status again
     window.dispatchEvent(new Event(FEATURES_CHANGED));
     window.dispatchEvent(new Event(HARNESS_PREFERENCES_CHANGED));
     return s;
-  },
 };
 
 interface FeaturesStore {
@@ -102,7 +110,12 @@ let asked = false;
 export function useFeature(id: FeatureId): boolean {
   const status = useFeatures(s => s.status);
   useEffect(() => {
-    if (!asked) { asked = true; void useFeatures.getState().refresh(); }
+    if (!asked) {
+      asked = true;
+      void useFeatures.getState().refresh();
+      // A change made in another window (Settings in a memory reader) reaches this one when it is looked at again
+      window.addEventListener('focus', () => void useFeatures.getState().refresh());
+    }
   }, []);
   return featureOn(status, id);
 }

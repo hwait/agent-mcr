@@ -117,3 +117,18 @@ it('drops a read that started before a newer write answered', async () => {
   await reading;
   expect(useFeatures.getState().status!.preset).toBe('beta');
 });
+
+it('sends writes one at a time and keeps the answer of the last', async () => {
+  const answers: ((s: FeaturesStatus) => void)[] = [];
+  vi.mocked(invoke).mockImplementation(() => new Promise(res => { answers.push(res as (s: FeaturesStatus) => void); }));
+  const first = featuresApi.set({ preset: 'stable' });
+  const second = featuresApi.set({ preset: 'alpha' });
+  await Promise.resolve(); await Promise.resolve();
+  expect(answers.length).toBe(1);
+  answers[0](status({ preset: 'stable' }));
+  await first;
+  await vi.waitFor(() => expect(answers.length).toBe(2));
+  answers[1](status({ preset: 'alpha' }));
+  await second;
+  expect(useFeatures.getState().status!.preset).toBe('alpha');
+});

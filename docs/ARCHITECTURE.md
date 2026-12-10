@@ -224,8 +224,8 @@ Feature channels (owner's decisions of 10 Dec 2026). `docs/FEATURES.md` gives ea
 - The person's choice is kept in `features.json` in the config dir: `{"preset": "stable"|"beta"|"alpha", "on": {"<id>": bool}}`.
 - The reader is lenient: a file that is not an object, a part it cannot read, or an unknown id counts as no choice.
 - Reads go through `read_capped`: never through a link, the opened handle checked again, at most the cap read from it. `features.json` is capped at 64 KiB, the features' own state files at 64 MiB, since Slack keeps its history there.
-- `features::set` merges into what is there in one write, so a later build's keys stay, and writes with `atomic_write`. One `set` runs at a time (a lock around the whole read-modify-write). A file that is there but cannot be read is never written over, and a write larger than the reader's cap is not made: `set` refuses and says so.
-- `onlyIfUnset` applies a change only while the kept file has no preset, checked under the lock. The welcome card's writes use it, so a page that read an older status can never undo a newer choice.
+- `features::set` merges into what is there in one write, so a later build's keys stay, and writes with `atomic_write`. One `set` runs at a time (a lock around the whole read-modify-write), and it answers the status read before the lock is let go. The page sends its writes one after another, so answers arrive in the order of the writes. A file that is there but cannot be read is never written over, and a write larger than the reader's cap is not made: `set` refuses and says so.
+- `onlyIfUnset` applies a change only while the kept file has no preset, checked under the lock, and never over a switch the person set. The welcome card's writes use it, so a page that read an older status can never undo a newer choice.
 - `pending: true` beside a preset: a new install whose card has not asked yet. Its preset holds, but `chosen` stays false.
 
 **How a feature resolves** (`resolve`, pure):
@@ -266,11 +266,11 @@ Feature channels (owner's decisions of 10 Dec 2026). `docs/FEATURES.md` gives ea
 
 A new install's Allow writes Stable as `pending` (`holdStableUntilAsked`) before the card moves on. The write is tried again while the card shows, should it have failed. A card left without an answer, for example when the first session is started from the list, keeps Stable.
 
-An install that finished the card before channels existed is written down once, in one write, by `keepEarlierInstall`: preset Beta, with `delivering-lead` on, because the built-in Lead delivered before. It counts as earlier only when its progress was already `done` when the window opened, and the file had no preset.
+An install that finished the card before channels existed is written down once, in one write, by `keepEarlierInstall`: preset Beta, with `delivering-lead` on, because the built-in Lead delivered before. It counts as earlier only when its progress was already `done` when the window opened, the file had no preset, and the window never marked it `newInstall`. `newInstall` is kept in the Live list's choices, beside `welcome`, as soon as the card shows while features are unchosen. A new install whose Stable could not be written keeps trying, also after the card.
 
-The store drops a status read that started before a newer write answered (`writes`).
+The store drops a status read that started before a newer write answered (`writes`), and reads again when its window is focused, so a change made in another window reaches it.
 
-**Gate points** are in `docs/FEATURES.md`. Running sessions keep their surfaces: a Supervisor that runs keeps its tile and Cockpit, **Detach from supervisor** stays, and a session's board shows whatever was published. Settings → Harnesses keeps an experimental row while its setting is on, as `harness_status` says, whatever the cached feature status. Slack's panes are gated wherever they are mounted (`SlackPane`), not only in Integrations: the pane keeps its frame, title and controls, and only its body becomes the off note. The Supervisor harness selector follows supervision, and the outside supervisor's setup command follows outside supervisors. While `previews.json` turns supervision off, its gate names the file and offers no switch.
+**Gate points** are in `docs/FEATURES.md`. Running sessions keep their surfaces: a Supervisor that runs keeps its tile and Cockpit, **Detach from supervisor** stays, and a session's board shows whatever was published. Settings → Harnesses keeps an experimental row while its setting is on, as `harness_status` says, whatever the cached feature status. Slack's panes are gated wherever they are mounted (`SlackPane`), not only in Integrations: the pane keeps its frame, title and controls, and only its body becomes the off note. A pane that shows the note does not poll Slack. The Supervisor harness selector follows supervision, and the outside supervisor's setup command follows outside supervisors. While `previews.json` turns supervision off, its gate names the file and offers no switch.
 
 #### Update history
 

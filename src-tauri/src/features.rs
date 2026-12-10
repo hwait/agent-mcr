@@ -310,13 +310,20 @@ pub struct Change {
     pub clear: bool,
 }
 
-/// Applies a change to the kept file. Parts this build does not know are
-/// kept as they were. A feature in use cannot be switched off here: it is
-/// turned off in its own settings.
-pub fn set(dir: &Path, change: &Change, settings: Option<&Value>) -> Result<(), String> {
+/// Applies a change to the kept file and answers the status as it then is,
+/// read before the next change may start, so answers come in the order of
+/// the writes. Parts this build does not know are kept as they were. A
+/// feature in use cannot be switched off here: it is turned off in its own
+/// settings.
+pub fn set(dir: &Path, change: &Change, settings: Option<&Value>) -> Result<Value, String> {
     // One read-modify-write at a time: two changes at once would each start from the same file
     static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    write(dir, change, settings)?;
+    Ok(status(dir, settings))
+}
+
+fn write(dir: &Path, change: &Change, settings: Option<&Value>) -> Result<(), String> {
     let path = dir.join(FILE);
     // A file that is there but cannot be read is not written over: its switches and a later build's parts would go
     let mut v = read_object(&path, MAX_BYTES)
@@ -343,7 +350,10 @@ pub fn set(dir: &Path, change: &Change, settings: Option<&Value>) -> Result<(), 
         if !v["on"].is_object() {
             v["on"] = Value::Object(Map::new());
         }
-        v["on"][id] = json!(on);
+        // The welcome card's writes never undo a switch the person set themselves
+        if !(change.only_if_unset && v["on"].get(id).is_some()) {
+            v["on"][id] = json!(on);
+        }
     }
     let bytes = serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?;
     // Never write what the reader would refuse
@@ -404,6 +414,12 @@ mod tests {
         let other = tempfile::tempdir().unwrap();
         set(other.path(), &legacy, None).unwrap();
         assert_eq!(read(other.path()).preset, Some(Channel::Beta));
+        // A switch the person set before the earlier install was written down stays as they set it
+        let switched = tempfile::tempdir().unwrap();
+        set(switched.path(), &Change { id: Some(DELIVERING_LEAD.into()), on: Some(false), ..Default::default() }, None).unwrap();
+        let answer = set(switched.path(), &legacy, None).unwrap();
+        assert_eq!(read(switched.path()), choice(Some(Channel::Beta), &[(DELIVERING_LEAD, false)]));
+        assert_eq!(answer["preset"], "beta");
     }
 
     #[test]

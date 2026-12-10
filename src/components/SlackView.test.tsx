@@ -67,6 +67,8 @@ describe('Slack view', () => {
     expect(host.querySelectorAll('.hs-feature-off').length).toBe(4);
     expect(host.querySelector('.hs-slack-waiting textarea')).toBeNull();
     expect(host.querySelector('form[aria-label="Connect Slack"]')).toBeNull();
+    // A pane that shows the off note asks nothing
+    expect(slackApi.status).not.toHaveBeenCalled();
   });
 
   it('shows the post that waits with its exact text and approves it unchanged', async () => {

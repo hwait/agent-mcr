@@ -8,6 +8,7 @@ import { pickDirectory } from '../utils/tauri';
 import { sessionApi } from '../utils/sessions';
 import { journal } from '../journal';
 import { useStore } from '../store';
+import { featuresApi, useFeatures, type FeaturesStatus } from '../utils/features';
 
 const platform = vi.hoisted(() => ({ value: 'macos' }));
 vi.mock('../utils/platform', async importOriginal => ({ ...await importOriginal<object>(), get PLATFORM() { return platform.value; } }));
@@ -278,6 +279,28 @@ describe('the card', () => {
     expect(card()).toBeNull();
     await show('allowed', false);
     expect(card()).toBeNull();
+  });
+
+  it('a new install whose Stable could not be kept is never written down as an earlier one', async () => {
+    const unchosen: FeaturesStatus = { preset: 'beta', chosen: false, features: [] };
+    const read = vi.spyOn(featuresApi, 'status').mockResolvedValue(unchosen);
+    const set = vi.spyOn(featuresApi, 'set').mockRejectedValue(new Error('disk full'));
+    useFeatures.setState({ status: unchosen });
+    vi.mocked(harnessApi.agentCheck).mockResolvedValue(checked(true, true));
+    useStore.setState({ liveList: { ...DEFAULT_LIVE_LIST, welcome: 'shown' } });
+    await show('allowed', false);
+    expect(useStore.getState().liveList.newInstall).toBe(true);
+    // A first session started from the list while the card still asked
+    await show('allowed', true);
+    expect(progress()).toBe('done');
+    // The next launch: the card was done before this window opened
+    await act(async () => root.unmount()); root = createRoot(host);
+    await show('allowed', true);
+    expect(set).toHaveBeenCalled();
+    expect(set.mock.calls.some(([c]) => c.preset === 'beta')).toBe(false);
+    expect(set.mock.calls.every(([c]) => c.preset === 'stable' && c.pending && c.onlyIfUnset)).toBe(true);
+    useFeatures.setState({ status: null });
+    read.mockRestore(); set.mockRestore();
   });
 
   it('an install that answered before this build sees no card; a new person who quit before a session sees step 2', async () => {

@@ -98,6 +98,7 @@ export function normalizeLiveList(stored: unknown): LiveListPrefs {
     hideNoise: typeof v.hideNoise === 'boolean' ? v.hideNoise : DEFAULT_LIVE_LIST.hideNoise,
     memoryCardDismissed: typeof v.memoryCardDismissed === 'boolean' ? v.memoryCardDismissed : DEFAULT_LIVE_LIST.memoryCardDismissed,
     ...(v.welcome === 'shown' || v.welcome === 'done' ? { welcome: v.welcome } : {}),
+    ...(v.newInstall === true ? { newInstall: true as const } : {}),
     supervisorStarted: v.supervisorStarted === true,
     ...(v.earlierOffer === 'granted' || v.earlierOffer === 'dismissed' ? { earlierOffer: v.earlierOffer } : {}),
     colours: v.colours && typeof v.colours === 'object' && !Array.isArray(v.colours)

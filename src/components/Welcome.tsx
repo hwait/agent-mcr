@@ -125,12 +125,19 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
   // Only an install whose card was finished before this window opened can be an earlier one: a card finished
   // now (a first session started from the list) belongs to a new install
   const doneAtStart = useRef(progress === 'done');
-  // An install that finished this card before channels existed keeps what it had (written once)
-  useEffect(() => { if (features && doneAtStart.current) void keepEarlierInstall(features, 'done').catch(() => {}); }, [features]);
-  // A new install holds Stable until the card asks; tried again while the card shows, should the write at Allow have failed
+  const newInstall = useStore(s => s.liveList.newInstall === true);
+  // Kept with the card's own progress before anything else: a card shown while features are unchosen is a new install's
   useEffect(() => {
-    if (consent === 'allowed' && progress === 'shown' && features && !features.chosen && !features.pending) void holdStableUntilAsked(features).catch(() => {});
-  }, [consent, progress, features]);
+    if (progress === 'shown' && features && !features.chosen && !newInstall) setLiveList(prefs => ({ ...prefs, newInstall: true }));
+  }, [progress, features, newInstall, setLiveList]);
+  // An install that finished this card before channels existed keeps what it had (written once)
+  useEffect(() => {
+    if (features && doneAtStart.current && !newInstall) void keepEarlierInstall(features, 'done').catch(() => {});
+  }, [features, newInstall]);
+  // A new install holds Stable until the card asks; tried again, also after the card, should the write at Allow have failed
+  useEffect(() => {
+    if (consent === 'allowed' && (progress === 'shown' || newInstall) && features && !features.chosen && !features.pending) void holdStableUntilAsked(features).catch(() => {});
+  }, [consent, progress, newInstall, features]);
   const step = welcomeStep(consent, progress, sessions, features ? features.chosen : null);
   const [preset, setPreset] = useState<Channel>('stable');
 
@@ -171,6 +178,7 @@ export function Welcome({ consent, sessions, status, starting, onAllowed, onFold
       if (!ok || !mounted.current) return;
       setAllowedNow(true);
       // Kept before the card moves on, so no first session can come before it; a failure is said, and tried again
+      if (progress === 'shown') setLiveList(prefs => ({ ...prefs, newInstall: true }));
       if (progress === 'shown') await holdStableUntilAsked(useFeatures.getState().status).catch(e => setError(err(e)));
       // macOS asks once per app; a later call gets the stored answer
       if (PLATFORM === 'macos') Promise.resolve().then(() => harnessApi.askNotifications()).catch(() => {});

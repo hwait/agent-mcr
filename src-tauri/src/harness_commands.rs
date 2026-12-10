@@ -320,8 +320,7 @@ pub async fn features_set(change: crate::features::Change) -> Result<Value, Stri
     blocking(move || {
         let dir = config_dir()?;
         let settings = settings_if_running();
-        crate::features::set(&dir, &change, settings.as_ref())?;
-        Ok(crate::features::status(&dir, settings.as_ref()))
+        crate::features::set(&dir, &change, settings.as_ref())
     })
     .await
 }
