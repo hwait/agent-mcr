@@ -9,7 +9,8 @@
 //! (Codex's socket profile is passed on macOS only, MCR-162) and the hook
 //! files on its quoting, so the test runs on macOS, where Agent MCR's launches
 //! are made and the gate runs. The Windows lines are made for Windows on any
-//! system (`windows_args`), so they are in the record too.
+//! system (`windows_args`), so they are in the record too. The module is
+//! built on macOS only (`agents.rs`).
 
 use super::*;
 use std::fmt::Write as _;
@@ -158,7 +159,6 @@ fn record() -> String {
     out
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn golden_record_of_every_adapter_is_unchanged() {
     let now = record();

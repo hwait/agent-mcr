@@ -15,7 +15,8 @@ pub mod envelope;
 mod plugins;
 pub use envelope::{Envelope, Facts};
 use envelope::{Conversation, History, Intake, Kind, Mcp, Note, Prompt, Signals, State, Store, Surface, UnderRoot};
-#[cfg(test)]
+// The golden record is macOS's launches (golden.rs)
+#[cfg(all(test, target_os = "macos"))]
 mod golden;
 
 #[derive(Serialize, Clone, Debug)]
