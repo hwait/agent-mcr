@@ -44,7 +44,7 @@ fn interrupt(i: Interrupt) -> String {
 fn facts(out: &mut String, a: &dyn Adapter) {
     let p = a.profile();
     let e = a.expresses();
-    let _ = writeln!(out, "profile: id={} label={:?} command={:?} optional={} can_supervise={} task_tracking={} plan_first={}", p.id, p.label, p.command, p.optional, p.can_supervise, p.task_tracking, p.plan_first);
+    let _ = writeln!(out, "profile: id={} label={:?} command={:?} can_supervise={} task_tracking={} plan_first={}", p.id, p.label, p.command, p.can_supervise, p.task_tracking, p.plan_first);
     let _ = writeln!(
         out,
         "signals: is_agent={} plain_terminal={} names_conversation={} reports_from_start={} silent_until_first_turn={} detects_prompt={} sees_prompt={} shows_empty_input_box={} faint_placeholder={} child_dialogs_outlive_turn={}",
@@ -176,4 +176,25 @@ fn golden_record_of_every_adapter_is_unchanged() {
             GOLDEN.lines().nth(first)
         );
     }
+}
+
+/// The page's list of agents (`for_page`) as the frontend tests take it,
+/// `src/utils/agents.fixture.json`: the tests of the start menus, Welcome and
+/// Settings → Agents read the backend's own list, never one of their own
+/// (MCR-406). Install state is left out: it is the person's Mac's
+#[test]
+fn the_frontends_agent_fixture_is_the_page_list() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../src/utils/agents.fixture.json");
+    let mut list = serde_json::Value::Array(for_page());
+    for a in list.as_array_mut().unwrap() {
+        a["installed"] = serde_json::Value::Null;
+        a["version"] = serde_json::Value::Null;
+    }
+    let now = serde_json::to_string_pretty(&list).unwrap() + "\n";
+    if std::env::var("AGENT_GOLDEN").as_deref() == Ok("update") {
+        std::fs::write(path, &now).unwrap();
+        return;
+    }
+    let kept = std::fs::read_to_string(path).unwrap_or_default();
+    assert!(kept == now, "src/utils/agents.fixture.json is not the page's list: run AGENT_GOLDEN=update cargo test golden and commit the diff");
 }

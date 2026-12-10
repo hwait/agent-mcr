@@ -45,13 +45,15 @@ Some features change what the service does: memory, Slack, Codex hooks, program 
 
 ## Agents (badge only)
 
+Every agent is on (MCR-406): an installed one is offered, and Settings → Agents lists them all. The badge comes from each adapter's envelope (`Envelope.channel`).
+
 | Agent | Badge | Why |
 |---|---|---|
 | Claude Code, Codex, Terminal | none (stable) | |
 | Qwen Code | Beta | A live run with the real `qwen` is still owed (MCR-286). Open: MCR-303 and MCR-312. Not a Supervisor. |
 | OpenCode | Beta | Usage has no cost or context limit, and there is no restart. |
-| Antigravity | Experimental | Read from the screen only, with no hooks, MCP or tasks. Slices 5–6 are unmerged (MCR-319). |
-| Pi | Experimental | No turn-end hooks, so no task tracking. To become a plain Terminal (agent contract). |
+| Antigravity | Experimental | Read from the screen only, with no hooks, MCP or tasks; starts in `accept-edits`. Slices 5–6 are unmerged (MCR-319). |
+| Pi | Experimental | A terminal (MCR-406): hosted, with no tasks, roles or supervisor seat. |
 
 ## Beta
 

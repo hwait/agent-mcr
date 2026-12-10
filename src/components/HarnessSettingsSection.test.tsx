@@ -3,20 +3,18 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import HarnessSettingsSection, { turnWaitDescription } from './HarnessSettingsSection';
-import { harnessApi, type HarnessPreferences, type Hosted } from '../utils/harness';
+import { harnessApi, type Hosted, type Profile } from '../utils/harness';
 import { useFeatures } from '../utils/features';
 
 vi.mock('../utils/harness', async importOriginal => ({
   ...await importOriginal<object>(),
-  harnessApi: { status: vi.fn(), list: vi.fn(), forget: vi.fn(), preferences: vi.fn(), savePreferences: vi.fn(), outsideSupervisors: vi.fn(), codexHooks: vi.fn(), programQuery: vi.fn(), turnWait: vi.fn(), background: vi.fn(), stopBackground: vi.fn() },
+  harnessApi: { status: vi.fn(), list: vi.fn(), forget: vi.fn(), outsideSupervisors: vi.fn(), codexHooks: vi.fn(), programQuery: vi.fn(), turnWait: vi.fn(), background: vi.fn(), stopBackground: vi.fn() },
 }));
-const prefs: HarnessPreferences = {
-  profiles: ['claude', 'codex', 'antigravity', 'pi', 'opencode', 'shell'].map(id => ({ id, label: id === 'shell' ? 'Terminal' : id, command: id === 'shell' ? '' : id, optional: ['antigravity', 'pi', 'opencode'].includes(id), canSupervise: id !== 'shell', taskTracking: ['claude', 'codex'].includes(id) })),
-  enabledProfiles: ['claude', 'shell'], supervisorProfile: 'claude',
+const prefs: { profiles: Profile[] } = {
+  profiles: ['claude', 'codex', 'antigravity', 'pi', 'opencode', 'shell'].map(id => ({ id, label: id === 'shell' ? 'Terminal' : id, command: id === 'shell' ? '' : id, canSupervise: id === 'claude', taskTracking: ['claude', 'codex'].includes(id) })),
 };
 let root: Root; let host: HTMLDivElement;
 const flush = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); }); };
-const toggle = (id: string) => host.querySelector(`input[aria-label="Enable ${id}"]`) as HTMLInputElement;
 beforeEach(() => {
   // Every feature on, as with the Experimental preset: the experimental rows are offered (features.rs)
   useFeatures.setState({ status: { preset: 'alpha', chosen: true, features: [] } });
@@ -25,33 +23,16 @@ beforeEach(() => {
   host = document.createElement('div'); document.body.append(host); root = createRoot(host);
   vi.mocked(harnessApi.status).mockResolvedValue({ runner: { protocol: 1, pid: 7, version: '0.1.0', exe: '/x' }, profiles: prefs.profiles, home: '/Users/me' });
   vi.mocked(harnessApi.list).mockResolvedValue([]);
-  vi.mocked(harnessApi.preferences).mockResolvedValue(prefs);
-  vi.mocked(harnessApi.savePreferences).mockImplementation(async next => ({ ...prefs, ...next }));
 });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
 
-it('enables Pi and OpenCode and allows either to supervise', async () => {
+// Every agent is on (MCR-406): no switch per agent, and the Supervisor's agent is its role's
+it('has no agent switches and no Supervisor choice', async () => {
   await act(async () => root.render(<HarnessSettingsSection/>)); await flush();
-  const select = host.querySelector('select') as HTMLSelectElement;
-  expect([...select.options].map(o => o.value)).toEqual(['', 'claude']);
-  for (const id of ['pi', 'opencode']) {
-    await act(async () => toggle(id).click()); await flush();
-    expect([...select.options].map(o => o.value)).toContain(id);
-    await act(async () => { select.value = id; select.dispatchEvent(new Event('change', { bubbles: true })); }); await flush();
-    expect(harnessApi.savePreferences).toHaveBeenLastCalledWith({ enabledProfiles: expect.arrayContaining([id, 'shell']), supervisorProfile: id });
-  }
-  expect([...select.options].map(o => o.value)).not.toContain('shell');
-});
-
-it('clears supervisor when its harness is disabled and retains state if saving fails', async () => {
-  await act(async () => root.render(<HarnessSettingsSection/>)); await flush();
-  await act(async () => toggle('claude').click()); await flush();
-  expect(harnessApi.savePreferences).toHaveBeenLastCalledWith({ enabledProfiles: ['shell'], supervisorProfile: null });
-  expect((host.querySelector('select') as HTMLSelectElement).value).toBe('');
-  vi.mocked(harnessApi.savePreferences).mockRejectedValue(new Error('Disk is full'));
-  await act(async () => toggle('pi').click()); await flush();
-  expect(host.querySelector('[role="alert"]')?.textContent).toContain('Disk is full');
-  expect(toggle('pi').checked).toBe(false);
+  expect(host.querySelector('input[aria-label^="Enable "]')).toBeNull();
+  expect(host.querySelector('select[aria-label="Supervisor harness"]')).toBeNull();
+  expect(host.textContent).toContain('Every installed agent is offered in the new-session menus');
+  expect(host.textContent).toContain('Settings → Roles');
 });
 
 it('turns Codex hooks on only when the native question was answered yes, and says where the trust step stands', async () => {
@@ -136,23 +117,11 @@ it('says that Codex hooks report once a session has used them', async () => {
   expect(host.textContent).not.toContain('Trust all and continue');
 });
 
-it('shows preference load failures', async () => {
-  vi.mocked(harnessApi.preferences).mockRejectedValue('Cannot read preferences');
+it('shows a status load failure', async () => {
+  vi.mocked(harnessApi.status).mockRejectedValue('Cannot reach the service');
   await act(async () => root.render(<HarnessSettingsSection/>)); await flush();
-  expect(host.querySelector('[role="alert"]')?.textContent).toBe('Cannot read preferences');
-  expect(host.querySelector('input')).toBeNull();
-});
-
-it('uses adapter capabilities for supervisor choices and labels optional plugins', async () => {
-  const pi = prefs.profiles.find(p => p.id === 'pi')!;
-  vi.mocked(harnessApi.preferences).mockResolvedValue({
-    profiles: [{ ...pi, canSupervise: false }, prefs.profiles.find(p => p.id === 'claude')!],
-    enabledProfiles: ['pi', 'claude'], supervisorProfile: 'claude',
-  });
-  await act(async () => root.render(<HarnessSettingsSection/>)); await flush();
-  expect(host.textContent).toContain('Optional plugin · pi');
-  expect(host.textContent).toContain('Built in · claude');
-  expect([...(host.querySelector('select') as HTMLSelectElement).options].map(o => o.value)).toEqual(['', 'claude']);
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe('Cannot reach the service');
+  expect(host.querySelector('input[aria-label="Use Codex hooks"]')).toBeNull();
 });
 
 it('forgets already-ended sessions without open reports and leaves failures available to retry', async () => {
@@ -207,6 +176,9 @@ it('shows background processes and stops all of them from Settings', async () =>
   await act(async () => stop.click()); await flush();
   expect(harnessApi.stopBackground).toHaveBeenCalledWith(false);
   expect(host.querySelector('.hs-background')).toBeNull();
+  // The card stays, Manage with it, though the status is gone (MCR-406 review r1)
+  expect(host.textContent).not.toContain('Loading harnesses…');
+  expect([...host.querySelectorAll('button')].some(b => b.textContent === 'Manage…')).toBe(true);
 });
 
 it('keeps an experimental row while its setting is on, though the feature is off', async () => {

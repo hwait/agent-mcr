@@ -10,7 +10,8 @@ import '@lambda-house/journal/journal.css';
 import '../styles/sessions.css';
 import { ShellViews, useViews, type WorkbenchView } from '@lambda-house/workbench';
 import { HostedByConversation, JournalRow, useHostedByConversation } from './SessionRow';
-import { harnessApi, slackApi, type Hosted } from '../utils/harness';
+import { agentLabel } from '../utils/agents';
+import { LEGACY_SERVICE_HINT, harnessApi, slackApi, type Hosted } from '../utils/harness';
 import { SESSIONS_VIEWS, useSessionsView } from '../sessionsView';
 import LiveWorkspace from './LiveWorkspace';
 import PanesView from './PanesView';
@@ -122,6 +123,12 @@ export default function SessionWorkspace({ active = true }: { active?: boolean }
   const withResume = useMemo<Journal>(() => ({
     store,
     host: { ...journal.host, resume: async (s) => {
+      // What the running service starts, asked first, as Live asks (MCR-406 review r10): an older service that
+      // outlived the update starts only the agents it lists, so a continue never reaches it with another
+      const status = await harnessApi.status();
+      if (status.legacyService && !status.profiles.some(p => p.id === s.provider)) {
+        throw new Error(`${agentLabel(s.provider)} is not started by the running harness service, which is from an earlier build. ${LEGACY_SERVICE_HINT}`);
+      }
       // A check that cannot be asked never stops a continue
       const asked = await Promise.resolve().then(() => harnessApi.agentReady(s.provider, s.cwd)).catch(() => null);
       if (asked && !asked.ready) { openMissing({ agent: s.provider, cwd: s.cwd, resume: s.id, check: asked.check }); return; }

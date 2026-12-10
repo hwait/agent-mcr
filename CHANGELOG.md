@@ -14,6 +14,15 @@
 - Every agent you have installed is offered whatever you choose. Its badge says how far its support is: Qwen Code and OpenCode are Beta, and Antigravity and Pi are Experimental.
 - `previews.json`'s `{"supervision": false}` still turns roles and supervision off.
 
+### Every agent is on
+
+- There is no switch per agent any more: every agent you have installed is offered. A folder's **+** menu and New agent list the installed agents, and only Terminal when none is; while Agent MCR looks, the menu says so.
+- The welcome card checks every agent, Antigravity and OpenCode too, and links the install guide of one it has no command for.
+- Settings → **Agents** lists every agent with what Agent MCR can rely on from it: its level, permission modes, history and what it still lacks, and the install guide of one that is not installed.
+- The Supervisor's agent is its role's, in Settings → Roles (Claude Code today). Saving a role that changes it asks first. The Supervisor choice in Settings → Harnesses is gone, and a Supervisor runs on Codex, Antigravity, OpenCode or Pi no more.
+- Pi is a terminal: Agent MCR hosts it, and gives it no tasks, roles or supervisor seat.
+- Antigravity starts in `accept-edits`, not `auto`.
+
 ### Update history
 
 - Settings → About → **Update history** shows what changed in each version, newest first.

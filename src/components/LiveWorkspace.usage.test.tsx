@@ -50,7 +50,7 @@ beforeEach(() => {
   useSessionsLayout.getState().reset('live');
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   host = document.createElement('div'); document.body.appendChild(host); root = createRoot(host);
-  vi.mocked(harnessApi.status).mockResolvedValue({ runner: { protocol: 1, pid: 7, version: '0.1.0', exe: '/x' }, profiles: [{ id: 'claude', label: 'Claude Code', command: 'claude', optional: false, canSupervise: true, taskTracking: true }], supervisorProfile: 'claude', home: '/Users/me' });
+  vi.mocked(harnessApi.status).mockResolvedValue({ runner: { protocol: 1, pid: 7, version: '0.1.0', exe: '/x' }, profiles: [{ id: 'claude', label: 'Claude Code', command: 'claude', canSupervise: true, taskTracking: true }], supervisorAgent: 'claude', home: '/Users/me' });
   vi.mocked(harnessApi.list).mockResolvedValue([running]);
   vi.mocked(harnessApi.listSince).mockImplementation(async held => {
     const sessions = (await harnessApi.list()).map(({ lastOutput: _, ...row }) => row);

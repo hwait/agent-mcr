@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Button } from '@lambda-house/ui';
 import { SettingsSection } from '@lambda-house/workbench';
 import { harnessApi, type RoleAgent, type RoleDef, type RolesFile, type RolesRead, type RolesView } from '../utils/harness';
-import { DONE_FIELDS, RULES, SUPERVISOR, clean, inShort, lineupText, newName, onAgent, parseList, renamed, validName } from '../utils/roles';
+import { DONE_FIELDS, RULES, SUPERVISOR, clean, inShort, lineupText, newName, onAgent, parseList, renamed, roleModes, validName } from '../utils/roles';
 
 export const ROLES_DESCRIPTION = 'Every role the app offers, in one file, roles.yaml, in its config folder. Each role runs on one agent and is checked before a session starts with it. There is always a Supervisor. Saving needs no approval: any program you run can change the file too, so read a role before you start it. A running session keeps the role it was started with until it is restarted.';
 
@@ -81,7 +81,7 @@ export default function RolesSettings() {
   const add = () => {
     if (!file) return;
     const name = newName(file);
-    const claude = agents.find(a => a.id === 'claude' && a.enabled) ?? agents.find(a => a.enabled) ?? agents[0];
+    const claude = agents.find(a => a.id === 'claude') ?? agents[0];
     const mode = claude?.modes.includes('manual') ? 'manual' : claude?.modes[0];
     const def = clean({ label: 'New role', agent: claude?.id ?? 'claude', permissions: { mode, deny_sets: claude?.tools ? ['push-and-merge'] : undefined } });
     setSelected(name); setCleared(''); setView('form');
@@ -190,6 +190,8 @@ function RoleForm({ name, def, info, agents, file, busy, cleared, onChange, onRe
   const [nameError, setNameError] = useState('');
   const supervisor = name === SUPERVISOR;
   const a = agents.find(x => x.id === def.agent);
+  // The Supervisor is never in plan mode or auto: the file check refuses both (review r12, r13)
+  const modes = roleModes(name, a);
   const p = def.permissions ?? {};
   const set = (patch: Partial<RoleDef>) => onChange(clean({ ...def, ...patch }));
   const perm = (patch: Partial<NonNullable<RoleDef['permissions']>>) => set({ permissions: { ...p, ...patch } });
@@ -237,7 +239,7 @@ function RoleForm({ name, def, info, agents, file, busy, cleared, onChange, onRe
     </Field>
 
     <h4>Agent</h4>
-    <Field label="Agent" hint="The agents turned on in Settings → Harnesses.">
+    <Field label="Agent" hint="Every agent Agent MCR runs; Settings → Agents shows which are installed.">
       <select aria-label="Agent" value={def.agent} disabled={busy} onChange={e => {
         const next = agents.find(x => x.id === e.target.value);
         if (!next) return;
@@ -245,8 +247,8 @@ function RoleForm({ name, def, info, agents, file, busy, cleared, onChange, onRe
         onChange(r.def, r.cleared.length ? `Cleared, because ${next.label} does not take it: ${r.cleared.join(', ')}.` : '');
       }}>
         {!a && <option value={def.agent}>{def.agent} (not in this app)</option>}
-        {agents.map(x => <option key={x.id} value={x.id} disabled={x.id !== def.agent && (!x.enabled || (supervisor && !x.supervises))}>
-          {x.label}{!x.enabled ? ' (off in Harnesses)' : supervisor && !x.supervises ? ' (cannot supervise)' : ''}
+        {agents.map(x => <option key={x.id} value={x.id} disabled={x.id !== def.agent && supervisor && !x.supervises}>
+          {x.label}{supervisor && !x.supervises ? ' (cannot supervise)' : ''}
         </option>)}
       </select>
     </Field>
@@ -272,14 +274,18 @@ function RoleForm({ name, def, info, agents, file, busy, cleared, onChange, onRe
       ? <Field label="Mode">
           <select aria-label="Mode" value={p.mode ?? ''} disabled={busy} onChange={e => perm({ mode: e.target.value })}>
             {!p.mode && <option value="">Choose</option>}
-            {p.mode && !a.modes.includes(p.mode) && <option value={p.mode}>{p.mode}</option>}
-            {a.modes.map(m => <option key={m} value={m}>{m}</option>)}
+            {p.mode && !modes.includes(p.mode) && <option value={p.mode}>{p.mode}</option>}
+            {modes.map(m => <option key={m} value={m}>{m}</option>)}
           </select>
+          {supervisor && p.mode === 'plan' && <small className="roles-hint">The Supervisor acts on your requests, so it never starts in plan mode; the file check refuses it. Choose another mode.</small>}
+          {supervisor && p.mode === 'auto' && <small className="roles-hint">The Supervisor never runs in auto mode; the file check refuses it. Choose another mode.</small>}
         </Field>
       : <Field label="Mode"><small className="roles-hint">{a.label} is started as its own settings say. A role cannot set how it asks.</small></Field>)}
-    {a?.planFirst && <Field label="Start">
+    {/* The Supervisor never starts in plan mode: it acts on your requests (MCR-318). Not offered for it; a file that sets it is told so (review r11) */}
+    {a?.planFirst && !supervisor && <Field label="Start">
       <label className="roles-check"><input type="checkbox" checked={!!p.plan_first} disabled={busy} onChange={e => perm({ plan_first: e.target.checked })}/> Show me its plan first</label>
     </Field>}
+    {supervisor && p.plan_first && <Field label="Start"><small className="roles-hint">The Supervisor never starts with a plan: it acts on your requests. Its plan_first is not used. </small><Button variant="ghost" size="sm" disabled={busy} onClick={() => perm({ plan_first: undefined })}>Take it out</Button></Field>}
     {(def.rules === 'lead' || p.push === 'delivery') && <Field label="Push">
       <select aria-label="Push" value={p.push ?? 'none'} disabled={busy} onChange={e => {
         const push = e.target.value as 'none' | 'delivery';

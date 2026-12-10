@@ -92,11 +92,11 @@ pub struct Install {
     pub docs: &'static str,
 }
 
-const CLAUDE_DOCS: &str = "https://code.claude.com/docs/en/setup";
-const CODEX_DOCS: &str = "https://github.com/openai/codex#quickstart";
-const QWEN_DOCS: &str = "https://github.com/QwenLM/qwen-code#installation";
+pub const CLAUDE_DOCS: &str = "https://code.claude.com/docs/en/setup";
+pub const CODEX_DOCS: &str = "https://github.com/openai/codex#quickstart";
+pub const QWEN_DOCS: &str = "https://github.com/QwenLM/qwen-code#installation";
 const QWEN_NODE: &str = "It needs Node.js 22 or newer.";
-const AGY_DOCS: &str = "https://antigravity.google/docs/getting-started/";
+pub const AGY_DOCS: &str = "https://antigravity.google/docs/getting-started/";
 const AGY_SIGN_IN: &str = "Its first start asks you to sign in with your Google account in the browser.";
 
 /// The table. For each agent and system the first entry that runs and
@@ -295,10 +295,18 @@ mod tests {
                 assert!(!i.runs && !i.note.is_empty(), "{}", i.id);
             }
         }
-        // Each agent has something that runs on each system, but the ones
-        // named as copy-only there, which still have a line to copy
+        // Each agent offered here has something that runs on each system, but
+        // the ones named as copy-only there, which still have a line to copy.
+        // The others the check finds have no one-click line: the welcome card
+        // and Settings → Agents link their maker's guide (MCR-406)
+        let offered = ["claude", "codex", "qwen", "antigravity"];
+        for agent in crate::agent_check::AGENTS.iter().copied().filter(|a| !offered.contains(a)) {
+            assert!(TABLE.iter().all(|i| i.agent != agent), "{agent}");
+            assert!(crate::agents::adapter(agent).envelope().install.docs.is_some_and(|d| d.starts_with("https://")), "{agent}");
+        }
         for system in [System::Unix, System::Windows] {
-            for agent in crate::agent_check::AGENTS {
+            for agent in offered {
+                assert!(crate::agent_check::AGENTS.contains(&agent), "{agent}");
                 let runs = for_system(system).any(|i| i.agent == agent && i.runs);
                 assert_eq!(runs, !COPY_ONLY.contains(&(agent, system)), "{agent} {system:?}");
                 assert!(for_system(system).any(|i| i.agent == agent), "{agent} {system:?}");

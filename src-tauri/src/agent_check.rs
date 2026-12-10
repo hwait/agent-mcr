@@ -38,13 +38,16 @@ use crate::agents::Facts;
 use crate::agent_install::{Install, Needs, System};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// The agents the check knows, by their launch profile ids. The welcome
-/// card names the first three; Antigravity is an optional harness and is
-/// asked about before one of its sessions starts (MCR-320)
-pub const AGENTS: [&str; 4] = ["claude", "codex", "qwen", "antigravity"];
+/// The programs the check knows, by their launch profile ids: every adapter
+/// whose line runs a program, so every agent and a hosted terminal program
+/// such as Pi, never the shell (MCR-406). Every installed one is offered
+pub static AGENTS: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| {
+    crate::agents::adapters().filter(|a| !a.envelope().command.is_empty()).map(|a| a.id()).collect()
+});
 
 /// The program an agent's line runs: the first word of its adapter's
 /// command. Antigravity's is `agy`, the others' is their id
@@ -52,17 +55,16 @@ pub fn program(agent: &str) -> &'static str {
     crate::agents::adapter(agent).profile().command.split(' ').next().unwrap_or_default()
 }
 
-/// Whether the check runs an agent's `--version`: only for an agent that is
-/// on by default, which the welcome card names. An optional harness's
-/// program is found and never run by a check: the card would wait up to
-/// `VERSION_DEADLINE` for a program it does not show (MCR-320 review, 2)
+/// Whether the check runs an agent's `--version`: only where its envelope
+/// says the program answers it at once. Another program is found and never
+/// run by a check (MCR-320 review, 2)
 fn versioned(agent: &str) -> bool {
-    !crate::agents::adapter(agent).profile().optional
+    crate::agents::adapter(agent).envelope().install.version
 }
 
 /// The shell's time to print its PATH: startup files can be slow (nvm, conda)
 pub const SHELL_DEADLINE: Duration = Duration::from_secs(4);
-/// Each `--version`'s time; they run at once
+/// Each `--version`'s own time; they run at once, each against its own deadline
 pub const VERSION_DEADLINE: Duration = Duration::from_secs(3);
 /// PATH entries looked at, at most
 const MAX_ENTRIES: usize = 256;
@@ -152,17 +154,37 @@ pub struct Check {
     pub profile: String,
     /// This system's install commands, in the table's order
     pub installs: Vec<Offer>,
+    /// The login shell's PATH has an entry that is not absolute (a project's
+    /// `node_modules/.bin`, or empty: the working folder): what it finds
+    /// depends on the folder, so a check for no folder cannot say what a
+    /// folder lacks (MCR-406 review r1). The page reads it too: Welcome takes
+    /// such an answer as no answer, as the menus do (review r6, 4)
+    #[serde(rename = "byFolder")]
+    pub by_folder: bool,
+    /// The shell ended by itself after its answer; a PATH line read before a
+    /// deadline (a startup that left a process holding stdout) is `Done` for
+    /// the menus but no proof for a step that stops what runs (review r4)
+    #[serde(skip)]
+    pub ended: bool,
+    /// PATH is longer than the search reads: a miss may sit past its end, so
+    /// it stops no start, in a folder or not (review r9); `by_folder` is set too
+    #[serde(skip)]
+    pub cut: bool,
+    /// The order of the question this answers, strictly increasing in this
+    /// process (0: never kept). The cache and the page keep the answer with
+    /// the highest order, whatever order the answers arrive in (review r23)
+    pub order: u64,
 }
 
 impl Check {
     fn unchecked(checked: Checked, shell: String, posix: bool) -> Check {
-        Check { checked, shell, posix, agents: AGENTS.iter().map(|&id| Found::none(id)).collect(), profile: String::new(), installs: offers(System::here(), |_| false) }
+        Check { checked, shell, posix, agents: AGENTS.iter().map(|&id| Found::none(id)).collect(), profile: String::new(), installs: offers(System::here(), |_| false), by_folder: false, ended: false, cut: false, order: 0 }
     }
     /// Whether a session of `agent` should start: not when the check ran
     /// and found it nowhere a session's line looks. A check that did not
     /// finish never stops a start (the 127 backstop still catches it)
     pub fn ready(&self, agent: &str) -> bool {
-        self.checked != Checked::Done || self.agents.iter().any(|f| f.id == agent && f.here())
+        self.checked != Checked::Done || self.cut || self.agents.iter().any(|f| f.id == agent && f.here())
     }
 }
 
@@ -173,7 +195,8 @@ pub fn offers(system: System, found: impl Fn(Needs) -> bool) -> Vec<Offer> {
 
 /// The known places an agent's installers put it (sources in `agent_install`):
 /// Claude Code's native installer `~/.local/bin`, Homebrew's `bin` folders,
-/// and Codex's and Antigravity's standalone installers `~/.local/bin`. The
+/// Codex's and Antigravity's standalone installers `~/.local/bin`, and
+/// OpenCode's install script `~/.opencode/bin` (MCR-406 review r31). The
 /// file there is the agent's program (`program`). Unix only, like the
 /// two below: they build a POSIX shell profile line, which Windows never
 /// shows (its line is PowerShell's, from `windows_check_in`), and their
@@ -183,6 +206,9 @@ pub fn known_places(agent: &str, home: Option<&Path>) -> Vec<PathBuf> {
     let mut places: Vec<PathBuf> = Vec::new();
     if let Some(home) = home.filter(|h| h.is_absolute()) {
         places.push(home.join(".local/bin"));
+        if agent == "opencode" {
+            places.push(home.join(".opencode/bin"));
+        }
     }
     places.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
     places.into_iter().map(|dir| dir.join(program(agent))).collect()
@@ -222,7 +248,7 @@ fn find_elsewhere(agents: &mut [Found], place: impl Fn(&str) -> Option<(PathBuf,
 /// programs are shell functions. The leading newline keeps the line apart from
 /// a startup file's output that did not end its line.
 pub fn script(nonce: &str) -> String {
-    let names = AGENTS.map(program).join(" ");
+    let names = AGENTS.iter().map(|a| program(a)).collect::<Vec<_>>().join(" ");
     format!("printf '\\n{PATH_TAG} %s %s\\n' {nonce} \"$PATH\"; for a in {names}; do typeset -f \"$a\" >/dev/null 2>&1 && printf '{FUNCTION_TAG} %s %s\\n' {nonce} \"$a\"; done; :")
 }
 
@@ -269,10 +295,15 @@ pub fn search_in(path: &str, name: &str, home: Option<&Path>, folder: Option<&Pa
         .find(|file| executable(file))
 }
 
+/// A file this account may run: `access(X_OK)` asks as the launching user,
+/// so a program another user keeps to itself (mode 0700) is not found
+/// (review r4); a folder is never a program
 #[cfg(unix)]
 fn executable(file: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(file).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(file.as_os_str().as_bytes()) else { return false };
+    // SAFETY: a NUL-terminated path; access only reads it
+    std::fs::metadata(file).is_ok_and(|m| m.is_file()) && unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0
 }
 
 #[cfg(not(unix))]
@@ -355,7 +386,10 @@ pub fn check_in(argv: &[String], nonce: &str, shell: &str, home: Option<&Path>, 
     let mut answer = Check::unchecked(Checked::NoAnswer, name, posix);
     let env: Vec<(String, String)> = crate::runner::pty_env().into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
     let said = match run(argv, Some(folder.unwrap_or(Path::new("/"))), &env, Instant::now() + shell_deadline, MAX_OUTPUT) {
-        Ok(ran) => parse(&ran.out, nonce),
+        Ok(ran) => {
+            answer.ended = true;
+            parse(&ran.out, nonce)
+        }
         // The PATH line may have come before the deadline, from a shell whose
         // startup left a process holding stdout: a whole line with this nonce counts
         Err(Fault::Timeout { out }) => match parse(&out, nonce) {
@@ -376,9 +410,12 @@ pub fn check_in(argv: &[String], nonce: &str, shell: &str, home: Option<&Path>, 
     // Known places are looked at with the real HOME; PATH's `~` only where bash reads it
     let real_home = home;
     let home = home.filter(|_| line_shell == "bash");
+    // Read from the folder the line runs in: an entry that is not absolute (or empty), and `~` but in bash
+    // A PATH longer than the search reads is no answer either: a miss may sit past its end (review r8, r9)
+    answer.cut = path.split(':').count() > MAX_ENTRIES;
+    answer.by_folder = answer.cut || path.split(':').any(|entry| !entry.starts_with('/') && !(line_shell == "bash" && entry.starts_with('~')));
     answer.profile = profile_file(line_shell).to_owned();
     answer.installs = offers(System::Unix, |needs| search(&path, needs.program(), home).is_some());
-    let until = version_deadline.map(|d| Instant::now() + d);
     let functions = &functions;
     std::thread::scope(|scope| {
         let runs: Vec<_> = answer
@@ -388,6 +425,8 @@ pub fn check_in(argv: &[String], nonce: &str, shell: &str, home: Option<&Path>, 
                 let program = search_in(&path, program(found.id), home, folder);
                 let path = &path;
                 scope.spawn(move || {
+                    // Its own deadline, from its own start: one slow program holds back no other
+                    let until = version_deadline.map(|d| Instant::now() + d);
                     found.function = zsh && functions.contains(&found.id);
                     if let Some(program) = program {
                         let argv = [program.display().to_string(), "--version".to_owned()];
@@ -415,7 +454,7 @@ pub fn check_in(argv: &[String], nonce: &str, shell: &str, home: Option<&Path>, 
 /// The check as the welcome card and the install panel ask it, with each
 /// agent's version
 pub fn check() -> Check {
-    remember(None, fresh(true, None))
+    ask_and_keep(true, None)
 }
 
 #[cfg(unix)]
@@ -451,6 +490,12 @@ pub fn windows_check(path: &str, pathext: &str, places: impl Fn(&str) -> Vec<Pat
 #[cfg(any(windows, test))]
 pub fn windows_check_in(path: &str, pathext: &str, folder: Option<&Path>, places: impl Fn(&str) -> Vec<PathBuf>, is_file: impl Fn(&Path) -> bool + Copy) -> Check {
     let mut answer = Check::unchecked(Checked::Done, "cmd".to_owned(), true);
+    // No shell runs: the answer is whole
+    answer.ended = true;
+    // An entry that is not a whole path (`node_modules\.bin`) is read from
+    // the folder the line runs in (review r2, 3)
+    answer.cut = path.split(';').count() > MAX_ENTRIES;
+    answer.by_folder = answer.cut || path.split(';').map(|e| e.trim().trim_matches('"')).filter(|e| !e.is_empty()).any(|e| !windows_absolute(e));
     for found in &mut answer.agents {
         found.path = windows_search_in(path, pathext, program(found.id), folder, is_file).map(|p| p.display().to_string());
     }
@@ -468,7 +513,8 @@ pub fn windows_check_in(path: &str, pathext: &str, folder: Option<&Path>, places
 /// `%APPDATA%\npm` and its standalone installer's
 /// `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe`; Qwen Code's
 /// npm shim in `%APPDATA%\npm`; Antigravity's installers
-/// `%LOCALAPPDATA%\agy\bin\agy.exe`
+/// `%LOCALAPPDATA%\agy\bin\agy.exe`; OpenCode's and Pi's npm shims in
+/// `%APPDATA%\npm` (MCR-406 review r27)
 #[cfg(any(windows, test))]
 pub fn windows_places(agent: &str, profile: Option<&Path>, appdata: Option<&Path>, local: Option<&Path>) -> Vec<PathBuf> {
     let mut places = Vec::new();
@@ -479,6 +525,8 @@ pub fn windows_places(agent: &str, profile: Option<&Path>, appdata: Option<&Path
             places.extend(local.map(|p| p.join("Programs").join("OpenAI").join("Codex").join("bin").join("codex.exe")));
         }
         "qwen" => places.extend(appdata.map(|p| p.join("npm").join("qwen.cmd"))),
+        "opencode" => places.extend(appdata.map(|p| p.join("npm").join("opencode.cmd"))),
+        "pi" => places.extend(appdata.map(|p| p.join("npm").join("pi.cmd"))),
         "antigravity" => places.extend(local.map(|p| p.join("agy").join("bin").join("agy.exe"))),
         _ => {}
     }
@@ -526,9 +574,31 @@ fn windows_absolute(dir: &str) -> bool {
 type Kept = (Instant, Option<PathBuf>, Check);
 static LAST: Mutex<Option<Kept>> = Mutex::new(None);
 
-fn remember(folder: Option<&Path>, check: Check) -> Check {
+/// The order of the last question asked; each question takes the next (review r23)
+static ASKED: AtomicU64 = AtomicU64::new(0);
+
+/// Ask the shell now and keep the answer, numbered in the order the questions
+/// were asked and timed from then. An answer to an earlier question that
+/// finishes after a later one (a version read that stalled) is returned to
+/// its caller but never replaces the later one: the kept answer is always the
+/// newest asked (review r22). The order is strictly increasing, so two
+/// questions asked in the same instant are still told apart (review r23)
+fn ask_and_keep(versions: bool, folder: Option<&Path>) -> Check {
+    let order = ASKED.fetch_add(1, Ordering::Relaxed) + 1;
+    let asked = Instant::now();
+    remember(folder, asked, Check { order, ..fresh(versions, folder) })
+}
+
+/// Whether an answer to question `asked` replaces the kept one, to question `kept`: only a later question's does
+fn replaces(kept: Option<u64>, asked: u64) -> bool {
+    kept.is_none_or(|kept| kept < asked)
+}
+
+fn remember(folder: Option<&Path>, asked: Instant, check: Check) -> Check {
     if let Ok(mut last) = LAST.lock() {
-        *last = Some((Instant::now(), folder.map(Path::to_path_buf), check.clone()));
+        if replaces(last.as_ref().map(|(_, _, kept)| kept.order), check.order) {
+            *last = Some((asked, folder.map(Path::to_path_buf), check.clone()));
+        }
     }
     check
 }
@@ -550,6 +620,20 @@ fn kept_for(kept: Option<Kept>, agent: &str, folder: Option<&Path>, fresh: bool)
     kept.filter(|k| !fresh && reusable(k, agent, folder)).map(|k| k.2)
 }
 
+/// Whether `agent` is surely in `folder` now, for a step that stops what
+/// runs before it starts the agent (a Supervisor moving to its role,
+/// MCR-406 review r3): a fresh check there, which finished and found it. A
+/// shell that did not answer, or an answer kept from before, is no proof
+#[cfg_attr(test, expect(dead_code, reason = "tests answer through harness::AGENTS_MISSING; surely_found is tested"))]
+pub fn found_now(agent: &str, folder: &Path) -> bool {
+    let folder = Some(folder).filter(|f| f.is_absolute());
+    surely_found(&ask_and_keep(false, folder), agent)
+}
+
+fn surely_found(check: &Check, agent: &str) -> bool {
+    check.checked == Checked::Done && check.ended && check.agents.iter().any(|f| f.id == agent && f.here())
+}
+
 /// Whether a session of `agent` may start in `folder`, and the answer it
 /// rests on. An answer that found it, younger than `READY_FOR`, is used
 /// again unless a `fresh` one is asked for; any other case asks again in
@@ -561,8 +645,50 @@ pub fn ready(agent: &str, folder: Option<&Path>, fresh_one: bool) -> (bool, Chec
     if let Some(check) = kept_for(kept, agent, folder, fresh_one) {
         return (true, check);
     }
-    let check = remember(folder, fresh(false, folder));
+    let check = ask_and_keep(false, folder);
     (check.ready(agent), check)
+}
+
+/// The programs of `AGENTS` the login shell finds, from the kept answer
+/// while it is younger than `READY_FOR`, else from a check without versions
+/// (one login shell, at most `SHELL_DEADLINE`). None: the shell did not answer
+/// None also when the PATH depends on the folder (`Check::by_folder`):
+/// then every agent is offered, and the start's own check in its folder decides
+pub fn installed() -> Option<Vec<&'static str>> {
+    // No test runs the person's login shell
+    let check = if cfg!(test) {
+        kept()?
+    } else {
+        kept().or_else(|| Some(ask_and_keep(false, None)).filter(|c| c.checked == Checked::Done))?
+    };
+    offered_from(&check)
+}
+
+/// What a check for no folder says every folder's menu may offer
+fn offered_from(check: &Check) -> Option<Vec<&'static str>> {
+    (!check.by_folder).then(|| here(check))
+}
+
+/// The agents the kept check found, each with its version, and whether its
+/// PATH reads the working folder (`Check::by_folder`): then a miss is unknown
+pub type KeptFound = (Vec<(&'static str, Option<String>)>, bool);
+
+/// What the kept answer (asked for no folder, younger than `READY_FOR`)
+/// says is installed, with each version it read; never asks the shell
+pub fn kept_versions() -> Option<KeptFound> {
+    kept().map(|check| (check.agents.iter().filter(|f| f.here()).map(|f| (f.id, f.version.clone())).collect(), check.by_folder))
+}
+
+fn kept() -> Option<Check> {
+    let kept = LAST.lock().ok().and_then(|last| last.clone());
+    match kept {
+        Some((at, None, check)) if at.elapsed() < READY_FOR && check.checked == Checked::Done => Some(check),
+        _ => None,
+    }
+}
+
+fn here(check: &Check) -> Vec<&'static str> {
+    check.agents.iter().filter(|f| f.here()).map(|f| f.id).collect()
 }
 
 /// The agent whose program was missing, for a session of `profile` (its
@@ -581,13 +707,7 @@ pub fn missing_agent(profile: &str, started: u64, exit: &serde_json::Value) -> O
 /// result of its failed task. 127 says only that a command was not found,
 /// most likely the agent itself; the terminal says which
 pub fn missing_text(agent: &str, exit: &serde_json::Value) -> String {
-    let name = match agent {
-        "claude" => "Claude Code",
-        "codex" => "Codex",
-        "qwen" => "Qwen Code",
-        "antigravity" => "Antigravity",
-        other => other,
-    };
+    let name = crate::agents::adapter(agent).envelope().label;
     let program = program(agent);
     let code = exit["code"].as_i64().unwrap_or_default();
     format!("The session ended at once with exit {code}: a command was not found, most likely `{program}` itself, so {name} is probably not installed or not on the login shell's PATH. The operator can install it from the session's pane in Agent MCR; its terminal shows which command was missing.")
@@ -595,6 +715,16 @@ pub fn missing_text(agent: &str, exit: &serde_json::Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Review r22: an earlier question that finishes last never replaces a later one's answer
+    #[test]
+    fn only_a_newer_question_replaces_the_kept_answer() {
+        assert!(replaces(None, 1));
+        assert!(replaces(Some(1), 2));
+        assert!(!replaces(Some(2), 1), "the stalled earlier check finishes last and is not kept");
+        // Review r23: questions asked in the same instant still have distinct orders; the same one never replaces itself
+        assert!(!replaces(Some(2), 2));
+    }
+
     use super::*;
 
     #[test]
@@ -620,16 +750,16 @@ mod tests {
     /// MCR-320: Antigravity's program is not its id; the others' is
     #[test]
     fn an_agents_program_is_the_first_word_of_its_adapters_command() {
-        assert_eq!(AGENTS.map(program), ["claude", "codex", "qwen", "agy"]);
+        assert_eq!(AGENTS.iter().map(|a| program(a)).collect::<Vec<_>>(), ["claude", "codex", "qwen", "agy", "pi", "opencode"]);
         // Each is a bare name, so the shell line and the PATH search take it as one word
         assert!(AGENTS.iter().all(|a| !program(a).is_empty() && program(a).chars().all(|c| c.is_ascii_alphanumeric())));
     }
 
     #[test]
-    fn the_script_is_one_posix_line_naming_both_agents() {
+    fn the_script_is_one_posix_line_naming_every_agent() {
         let s = script("0123abcd");
         assert!(s.starts_with("printf '\\nAMCR-PATH %s %s\\n' 0123abcd \"$PATH\";"), "{s}");
-        assert!(s.contains("for a in claude codex qwen agy;"), "{s}");
+        assert!(s.contains("for a in claude codex qwen agy pi opencode;"), "{s}");
         assert!(!s.contains('\n') && !s.contains('\r'));
     }
 
@@ -699,9 +829,24 @@ mod tests {
         assert_eq!(offer("claude-windows"), Some((true, true)));
         assert_eq!(offer("codex-windows-script"), Some((true, false)));
         assert_eq!(offer("claude-native"), None);
+        // A relative entry is read from the folder the line runs in: the folder-free answer cannot tell (review r2, 3)
+        assert!(!windows_check("C:\\Tools;\\\\srv\\bin", ".EXE", |_| Vec::new(), |_: &Path| false).by_folder);
+        let project = windows_check("C:\\Tools;node_modules\\.bin", ".EXE", |_| Vec::new(), |_: &Path| false);
+        assert!(project.by_folder && offered_from(&project).is_none());
+        // A PATH longer than the search reads: a miss may sit past its end (review r8)
+        let long = vec!["C:\\T"; MAX_ENTRIES + 1].join(";");
+        let cut = windows_check(&long, ".EXE", |_| Vec::new(), |_: &Path| false);
+        assert!(cut.by_folder && cut.cut);
+        // ... and a start in a folder is not stopped by such a miss either, though nothing proves the agent (review r9)
+        let in_folder = windows_check_in(&long, ".EXE", Some(Path::new("C:\\w")), |_| Vec::new(), |_: &Path| false);
+        assert!(in_folder.ready("codex") && !surely_found(&in_folder, "codex"));
+        assert!(!windows_check(&vec!["C:\\T"; MAX_ENTRIES].join(";"), ".EXE", |_| Vec::new(), |_: &Path| false).by_folder);
         let none = windows_check("", "", |_| Vec::new(), |_: &Path| false);
         assert_eq!(none.installs.iter().find(|o| o.install.id == "codex-npm-windows").map(|o| o.ready), Some(false));
         assert_eq!(windows_places("codex", None, Some(Path::new("C:\\A")), Some(Path::new("C:\\L"))), [Path::new("C:\\A").join("npm").join("codex.cmd"), Path::new("C:\\L").join("Programs").join("OpenAI").join("Codex").join("bin").join("codex.exe")]);
+        // Review r27: OpenCode's and Pi's npm shims are looked for off PATH too
+        assert_eq!(windows_places("opencode", None, Some(Path::new("C:\\A")), None), [Path::new("C:\\A").join("npm").join("opencode.cmd")]);
+        assert_eq!(windows_places("pi", None, Some(Path::new("C:\\A")), None), [Path::new("C:\\A").join("npm").join("pi.cmd")]);
         // MCR-320: Antigravity is looked up as `agy`, on PATH and in its installer's folder
         let agy = Path::new("C:\\L").join("agy").join("bin").join("agy.exe");
         assert_eq!(windows_places("antigravity", None, Some(Path::new("C:\\A")), Some(Path::new("C:\\L"))), std::slice::from_ref(&agy));
@@ -800,6 +945,9 @@ mod tests {
         assert_eq!(known_places("codex", None), [PathBuf::from("/opt/homebrew/bin/codex"), PathBuf::from("/usr/local/bin/codex")]);
         // MCR-320: Antigravity's file in those folders is `agy`
         assert_eq!(known_places("antigravity", Some(home)), [home.join(".local/bin/agy"), PathBuf::from("/opt/homebrew/bin/agy"), PathBuf::from("/usr/local/bin/agy")]);
+        // Review r31: OpenCode's install script puts it in ~/.opencode/bin
+        assert!(known_places("opencode", Some(home)).contains(&home.join(".opencode/bin/opencode")));
+        assert!(!known_places("claude", Some(home)).iter().any(|p| p.starts_with(home.join(".opencode"))));
     }
 
     #[cfg(unix)]
@@ -842,7 +990,7 @@ mod tests {
             let argv = fake_shell(dir.path(), &format!("relative:{}:/usr/bin:/bin", bin.display()), "");
             let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_secs(4), Some(Duration::from_secs(3)));
             assert_eq!(check.checked, Checked::Done);
-            assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", false, None), ("qwen", false, None), ("antigravity", false, None)]);
+            assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", false, None), ("qwen", false, None), ("antigravity", false, None), ("pi", false, None), ("opencode", false, None)]);
             assert_eq!(check.agents[0].path.as_deref(), Some(bin.join("claude").display().to_string().as_str()));
             assert_eq!((check.shell.as_str(), check.posix), ("zsh", true));
         }
@@ -893,7 +1041,7 @@ mod tests {
             let argv = fake_shell(dir.path(), "/usr/bin", "exit 0");
             let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_secs(4), Some(Duration::from_secs(3)));
             assert_eq!(check.checked, Checked::NoAnswer);
-            assert_eq!(ids(&check), [("claude", false, None), ("codex", false, None), ("qwen", false, None), ("antigravity", false, None)]);
+            assert_eq!(ids(&check), [("claude", false, None), ("codex", false, None), ("qwen", false, None), ("antigravity", false, None), ("pi", false, None), ("opencode", false, None)]);
             let gone = check_with(&["/nonexistent/shell".to_owned()], "n0nce", "/bin/zsh", None, Duration::from_secs(1), Some(Duration::from_secs(1)));
             assert_eq!(gone.checked, Checked::NoAnswer);
         }
@@ -927,6 +1075,20 @@ mod tests {
         }
 
         #[test]
+        fn a_program_counts_only_where_this_account_may_run_it() {
+            // Review r4: an execute bit for others is not this account's; access(X_OK) asks as the user
+            let dir = tempfile::tempdir().unwrap();
+            let mine = script_file(dir.path(), "claude", "echo 2.1.326");
+            assert!(executable(&mine));
+            std::fs::set_permissions(&mine, std::fs::Permissions::from_mode(0o614)).unwrap();
+            // SAFETY: geteuid only reads the process's id. Root may run any file with an execute bit (review r5)
+            if unsafe { libc::geteuid() } != 0 {
+                assert!(!executable(&mine), "only the group and others may run it, not its owner");
+            }
+            assert!(!executable(dir.path()), "a folder is no program");
+        }
+
+        #[test]
         fn a_path_line_read_before_the_deadline_counts() {
             let dir = tempfile::tempdir().unwrap();
             let bin = dir.path().join("bin");
@@ -936,7 +1098,9 @@ mod tests {
             let argv = fake_shell_named(dir.path(), "zsh", &bin.display().to_string(), "", "/bin/sleep 30");
             let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_millis(600), Some(Duration::from_secs(3)));
             assert_eq!(check.checked, Checked::Done);
-            assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", false, None), ("qwen", false, None), ("antigravity", false, None)]);
+            assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", false, None), ("qwen", false, None), ("antigravity", false, None), ("pi", false, None), ("opencode", false, None)]);
+            // Good for the menus, but no proof for stopping a running Supervisor (review r4)
+            assert!(!check.ended && check.ready("claude") && !surely_found(&check, "claude"));
         }
 
         #[test]
@@ -954,11 +1118,15 @@ mod tests {
             let path = "~/.local/bin:~:/usr/bin";
             let bash = fake_shell_named(dir.path(), "bash", path, "", "");
             let check = check_with(&bash, "n0nce", "/bin/bash", Some(&home), Duration::from_secs(4), Some(Duration::from_secs(3)));
-            assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", true, Some("0.172.0")), ("qwen", false, None), ("antigravity", false, None)]);
+            assert_eq!(ids(&check), [("claude", true, Some("2.1.326")), ("codex", true, Some("0.172.0")), ("qwen", false, None), ("antigravity", false, None), ("pi", false, None), ("opencode", false, None)]);
+            // Every entry is absolute where bash reads it: the menus offer what it found
+            assert_eq!(offered_from(&check), Some(vec!["claude", "codex"]));
             // zsh's exec reads "~" in PATH as a folder named "~": nothing is found there
             let zsh = fake_shell_named(dir.path(), "zsh", path, "", "");
             let check = check_with(&zsh, "n0nce", "/bin/zsh", Some(&home), Duration::from_secs(4), Some(Duration::from_secs(3)));
-            assert_eq!(ids(&check), [("claude", false, None), ("codex", false, None), ("qwen", false, None), ("antigravity", false, None)]);
+            assert_eq!(ids(&check), [("claude", false, None), ("codex", false, None), ("qwen", false, None), ("antigravity", false, None), ("pi", false, None), ("opencode", false, None)]);
+            // ... a folder below the one the line runs in, so the menus cannot tell
+            assert!(offered_from(&check).is_none());
         }
 
         #[test]
@@ -972,7 +1140,7 @@ mod tests {
             let started = Instant::now();
             let check = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_secs(4), Some(Duration::from_millis(500)));
             assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
-            assert_eq!(ids(&check), [("claude", true, None), ("codex", true, None), ("qwen", false, None), ("antigravity", false, None)]);
+            assert_eq!(ids(&check), [("claude", true, None), ("codex", true, None), ("qwen", false, None), ("antigravity", false, None), ("pi", false, None), ("opencode", false, None)]);
         }
 
         #[test]
@@ -1036,9 +1204,13 @@ mod tests {
             let card = check_with(&argv, "n0nce", "/bin/zsh", None, Duration::from_secs(4), None);
             assert_eq!(card.checked, Checked::Done);
             assert!(!card.ready("claude"));
+            // ... so the menus' check, for no folder, does not say Claude Code is missing: it cannot tell (MCR-406 review r1)
+            assert!(card.by_folder && offered_from(&card).is_none());
+            // A step that stops what runs first wants proof: found, from a check that finished (review r3)
+            assert!(!surely_found(&card, "claude") && !surely_found(&Check::unchecked(Checked::Timeout, "zsh".into(), true), "claude"));
             assert_eq!(std::fs::read_to_string(format!("{}.cwd", argv[0])).unwrap().trim(), "/");
             let here = check_in(&argv, "n0nce", "/bin/zsh", None, Some(&project), Duration::from_secs(4), None);
-            assert!(here.ready("claude"), "{here:?}");
+            assert!(here.ready("claude") && surely_found(&here, "claude"), "{here:?}");
             assert_eq!(here.agents[0].path.as_deref(), Some(project.join("node_modules/.bin/claude").display().to_string().as_str()));
             assert_eq!(std::fs::read_to_string(format!("{}.cwd", argv[0])).unwrap().trim(), project.display().to_string());
             // A folder that is gone gives no answer, which never stops a start

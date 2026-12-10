@@ -186,18 +186,21 @@ A terminal is the minimum. Adapters add precision.
 
 Nothing is written into the user's own agent config files. MCP servers and hooks are passed per launch.
 
-**The envelope (MCR-404, MCR-405).** Since MCR-405 every adapter declares this contract as data: one static `Envelope` per agent (`src-tauri/src/agents/envelope.rs`), and the harness reads every fact it decides by from it through `Facts`, never from code an adapter could answer differently. `conform` lists what an agent lacks; the test holds today's list, and the slices of MCR-404 close it (permissions MCR-407, OpenCode MCR-410, Antigravity MCR-319; Pi becomes a plain terminal in MCR-406).
+**The envelope (MCR-404, MCR-405).** Since MCR-405 every adapter declares this contract as data: one static `Envelope` per agent (`src-tauri/src/agents/envelope.rs`), and the harness reads every fact it decides by from it through `Facts`, never from code an adapter could answer differently. `conform` lists what an agent lacks; the test holds today's list, and the slices of MCR-404 close it (permissions MCR-407, OpenCode MCR-410, Antigravity MCR-319).
+
+**Every agent is on (MCR-406, owner 10 Dec 2026).** No agent has an on/off: `harness-preferences.json` is no longer read, and an agent is offered where the install check finds it. The new-session menus list the installed agents and terminals, and the shell alone when none is; Welcome checks every agent; Settings → Agents shows each adapter's kind, level, modes, history, gaps and install guide, read-only. The Supervisor seat is derived, `Agent ∧ C3 ∧ supervision` (today Claude alone), and the Supervisor is started from the `roles.yaml` supervisor role through `profiles::check`, never bare; a Roles save that changes its agent asks first. Pi is a terminal: no tasks, roles or seat. Antigravity's bare line starts at the edit rung, `--mode accept-edits`.
 
 | | Claude Code | Codex | Qwen Code | Antigravity | OpenCode | Pi | Terminal |
 |---|---|---|---|---|---|---|---|
-| Kind | agent | agent | agent | agent | agent | agent | terminal |
+| Kind | agent | agent | agent | agent | agent | terminal (its own screen) | terminal (a shell line) |
 | State | hooks from start | after first turn (`notify`) | hooks from start | none | none | none | — |
 | Prompt seen | hooks | screen | hooks | screen | none | none | — |
 | Conversation | named at launch | reported | named at launch | none | its plugin's hook | none | — |
 | MCP | file | `-c` words | file | none | environment | none | — |
-| Permission modes a profile names | plan, manual, acceptEdits (auto refused) | read-only, workspace-write | plan, default, auto-edit | none (bare `--mode auto`) | none | none | — |
+| Permission modes a profile names | plan, manual, acceptEdits (auto refused) | read-only, workspace-write | plan, default, auto-edit | none (bare `--mode accept-edits`) | none | none | — |
 | History | JSONL | JSONL | JSONL | none | its database | none | — |
-| Gaps | — | — | — | turns, conversation, MCP, permissions, history | turns, prompt, permissions | turns, prompt, conversation, MCP, permissions, history | — |
+| Supervisor seat | yes | no | no | no | no | no | no |
+| Gaps | — | — | — | turns, conversation, MCP, permissions, history | turns, prompt, permissions | — (a terminal owes none) | — |
 
 Qwen Code (MCR-285) is a third adapter with Claude Code's column: `qwen --session-id <uuid> --mcp-config <file>`, the same five hooks (passed in a file named by `QWEN_CODE_SYSTEM_DEFAULTS_PATH`, because it has no `--settings` flag), `qwen --resume <id>`, Ctrl-C to stop a running turn. Its wake-up is the fixed notice typed when idle. Its details are in `docs/ARCHITECTURE.md`, "Qwen Code (MCR-285)".
 
@@ -602,7 +605,7 @@ roles:
       Lead one track. Give each task to an implementer and have a
       validator check the commit before you merge.
     skills: [main-line, discovered-work, close-out]
-    agent: claude           # one agent per role, one of those turned on in Settings → Harnesses
+    agent: claude           # one agent per role; every agent is on (MCR-406)
     model: opus             # what the session starts with
     effort: high
     permissions:            # the choices are the chosen agent's own
@@ -635,7 +638,7 @@ skills:                     # skills written in the role dialog; a role names th
 | `definition` | The role in the person's words, at most 16 KB | After `ROLE_COMMON` and the rules' part, which win. Read through `guide` and, in Claude Code, the skill `agent-mcr:role`; never typed into a terminal |
 | `skills` | Names, at most 16 | Each one written in this file (the top-level `skills:`) or installed for the agent by its own means. See "Skills" |
 | top-level `skills:` | Per skill: `description` (one line: when to load it), `text` (Markdown, at most 64 KB) | Shared: a skill named by two roles is one entry |
-| `agent` | One agent | One of the agents turned on in Settings → Harnesses. The Supervisor's is one that can supervise (`can_supervise`) |
+| `agent` | One agent | Any agent (MCR-406: none is turned off). The Supervisor's is one that can supervise (`can_supervise`: C3 and supervision); a save that changes it asks first |
 | `model`, `effort` | What the session starts with | Only what the agent takes; see "Models and efforts from the agents" |
 | `permissions` | `mode`, `plan_first`, `push`, `deny_sets`, `deny`, `only`, `worktree` | `deny_sets` names sets of rules the harness holds (`push-and-merge` is `NO_DELIVERY_DENIES`, `force-push` is the fourteen `FORCE_PUSH_DENIES`), so a fix to a set reaches every role; `deny` is the role's own rules. The chosen agent's own modes. No bypass mode, no `auto`, no allow list, no extra arguments: `profiles::check` decides, as today |
 
@@ -680,7 +683,7 @@ The detail of the form view, the same for a new role and an existing one, read f
 2. **Harness rules:** none, or one of the kinds. Fixed for the Supervisor.
 3. **Definition**, a text box.
 4. **Skills:** the skills the role loads, each marked as written in the file, installed for the chosen agent, or missing. "Add a skill" picks one of the file's, one installed for the agent, or a new one; a written skill opens in an editor of its name, description and text, which says which other roles use it.
-5. **Agent:** one of the provided agents that are turned on in Settings → Harnesses. An agent that is turned off is listed as off, with where to turn it on. There is no way to add an agent of one's own here.
+5. **Agent:** one of the provided agents; every agent is on (MCR-406), and Settings → Agents says which are installed. A role is offered in a start menu while its agent is installed. There is no way to add an agent of one's own here.
 6. **Model and effort** for that agent: a picker where the agent lists its models, free text always.
 7. **Permissions** for that agent: its own modes, "Show me its plan first" where it can, push for a role with a lead's rules, the deny presets and "More rules" where it takes tool rules. A change of agent clears what the new agent cannot take and says which.
 8. A short **"In short"** block says in fixed sentences what the role may do (the sentences of "The approval dialog" below, now shown in the form instead of a dialog).

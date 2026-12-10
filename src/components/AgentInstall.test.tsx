@@ -40,7 +40,7 @@ beforeEach(() => {
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); });
 
 describe('what is checked and offered', () => {
-  it('checks the agent a start would run, and only Claude Code, Codex, Qwen Code and Antigravity', () => {
+  it('checks the program a start would run, every agent and Pi (MCR-406)', () => {
     const resumable = [{ agent: 'codex', id: 'r-1', cwd: '/w', modified: 0 } as Resumable];
     const profiles = [{ id: 'implementer@claude-opus', adapter: 'claude' }, { id: 'x@pi', adapter: 'pi' }];
     expect(agentToCheck('claude', '', profiles, resumable)).toBe('claude');
@@ -49,7 +49,10 @@ describe('what is checked and offered', () => {
     expect(agentToCheck('', 'r-2', profiles, [...resumable, { agent: 'qwen', id: 'r-2', cwd: '/w', modified: 0 } as Resumable])).toBe('qwen');
     expect(agentToCheck('implementer@claude-opus', '', profiles, resumable)).toBe('claude');
     expect(agentToCheck('', 'r-1', profiles, resumable)).toBe('codex');
-    for (const p of ['shell', 'pi', 'x@pi', 'unknown@nothing']) expect(agentToCheck(p, '', profiles, resumable)).toBeNull();
+    // Every program the harness runs is checked before a start, Pi too (MCR-406); never the shell or what it does not know
+    expect(agentToCheck('pi', '', profiles, resumable)).toBe('pi');
+    expect(agentToCheck('x@pi', '', profiles, resumable)).toBe('pi');
+    for (const p of ['shell', 'unknown@nothing']) expect(agentToCheck(p, '', profiles, resumable)).toBeNull();
     expect(agentToCheck('', 'r-unknown', profiles, resumable)).toBeNull();
     expect(installAgent('codex-npm-windows')).toBe('codex');
     expect(installAgent('qwen-brew')).toBe('qwen');
@@ -99,6 +102,16 @@ describe('the panel', () => {
   });
 
   // MCR-320: the owner's requirement of 6 Dec 2026. A missing `agy` gives the person enough to act on
+  it('a missing OpenCode, with no command to give: the guide, never "Run one in Terminal" (review r30, 2)', async () => {
+    const missing = check(null, { installs, agents: [...check(null).agents, { id: 'opencode', path: null, function: false, version: null }] });
+    await act(async () => root.render(<AgentInstall agent="opencode" why="before" folder="~/work/app" initial={missing} onInstall={vi.fn()} onStart={vi.fn()}/>)); await flush();
+    const panel = host.querySelector('[aria-label="Install OpenCode"]')!;
+    expect(panel.textContent).not.toContain('Run one in');
+    expect(panel.textContent).toContain('Install it with its install guide, then click Check again.');
+    await act(async () => (panel.querySelector('a') as HTMLAnchorElement).click());
+    expect(openExternal).toHaveBeenCalledWith('https://opencode.ai/docs/');
+  });
+
   it('a missing agy: the brew command to run, the script to copy, and the link to Google\'s guide', async () => {
     const agy: InstallOffer[] = [
       { ...offer('antigravity-brew', 'antigravity', 'brew install --cask antigravity-cli', 'brew', true, true, 'Its first start asks you to sign in with your Google account in the browser.'), docs: 'https://antigravity.google/docs/getting-started/' },

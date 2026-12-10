@@ -3,15 +3,18 @@ export { tildePath } from './paths';
 import { Channel, invoke } from '@tauri-apps/api/core';
 import type { Platform } from './platform';
 import type { TileColour } from './tileColours';
+import { agentInfo, setAgents, type AgentInfo } from './agents';
 
-/** A launch profile held by the backend; the webview can only pick one by id. */
+/** A launch profile held by the backend; the webview can only pick one by id. Every agent is on (MCR-406). */
 export interface Profile {
-  id: string; label: string; command: string; optional: boolean; canSupervise: boolean; taskTracking: boolean;
+  id: string; label: string; command: string; canSupervise: boolean; taskTracking: boolean;
   /** A session of it that the person starts by hand starts in plan mode unless they say otherwise (MCR-318) */
   planFirst?: boolean;
 }
-export interface HarnessPreferences { profiles: Profile[]; enabledProfiles: string[]; supervisorProfile: string | null }
+/** Something the start menus depend on changed (features, roles, the background processes): status is asked again */
 export const HARNESS_PREFERENCES_CHANGED = 'harness-preferences-changed';
+/** A completed install check in Settings → Agents, its answer as `detail`: Live asks again which agents are installed (MCR-406 review r19, 3), and the welcome card takes it (review r20, 2) */
+export const AGENTS_CHECKED = 'agents-checked';
 /**
  * The local OpenAI-compatible model server (`local_model.rs`), and the agents (`agents`: today only
  * `opencode`, as the provider `mcr-local`) whose new sessions get it. Keyless: there is no key field,
@@ -50,7 +53,7 @@ export interface RolesFile { roles: Record<string, RoleDef>; skills?: Record<str
 export interface RolesView { roles: { name: string; id?: string; fault?: string; deliversWithoutAsking?: boolean }[]; file: RolesFile }
 /** An agent a role can run on, and what it takes */
 export interface RoleAgent {
-  id: string; label: string; enabled: boolean; supervises: boolean; takesTasks: boolean;
+  id: string; label: string; supervises: boolean; takesTasks: boolean;
   model: boolean; fallbackModel: boolean; efforts: string[]; modes: string[]; tools: boolean; planFirst: boolean;
 }
 /** Whether Homebrew has a newer Agent MCR (MCR-401): `via` null when Homebrew did not install this app */
@@ -169,9 +172,10 @@ export interface SessionWait {
   /** Who was told that it runs late */
   escalated: 'supervisor' | 'operator' | null;
 }
-/** An earlier Claude Code, Codex or Qwen Code session that can continue in the harness. */
+/** An earlier session of an agent whose conversations the harness reads, that can continue in the harness. */
 export interface Resumable {
-  agent: 'claude' | 'codex' | 'qwen';
+  /** The agent's id (`agents[]`) */
+  agent: string;
   id: string;
   cwd: string;
   modified: number;
@@ -191,6 +195,13 @@ export interface AgentProfileChoice {
 }
 
 /** What the tooltip says of a profile that pushes and merges without the operator's prompt (MCR-251, owner's decision 17755) */
+/**
+ * What to do about a harness service of an earlier build (MCR-406 review r19). The app restarts one of its
+ * own once when it opens; Background processes says why it did not (another copy of the app, a failed
+ * restart). No button there restarts the service alone, and the runner's restart would end sessions
+ */
+export const LEGACY_SERVICE_HINT = 'Settings → Harnesses → Background processes says why it was not updated; quitting Agent MCR and opening it again tries once more.';
+
 export const DELIVERS_WITHOUT_ASKING = 'Pushes branches and merges pull requests without asking.';
 
 /** A profile's name in a start menu: its label from roles.yaml, else its id */
@@ -209,11 +220,16 @@ export function agentProfileTitle(p: AgentProfileChoice): string {
 
 export interface HarnessStatus {
   runner: { protocol: number; pid: number; version: string; exe: string }; profiles: Profile[]; home: string;
+  /** Every agent and terminal program (MCR-406); absent from an older build */
+  agents?: AgentInfo[];
   /** Agent profiles for the start menu; absent from an older build */
   agentProfiles?: AgentProfileChoice[];
   /** Each agent's channel, for its badge only: every installed agent is offered (features.rs) */
   agentChannels?: Record<string, 'stable' | 'beta' | 'alpha'>;
-  supervisorProfile?: string | null;
+  /** The agent of the roles file's supervisor role (MCR-406); null when it has no usable one */
+  supervisorAgent?: string | null;
+  /** An older service that outlived the update: `profiles` and `supervisorAgent` are its own switches (MCR-406) */
+  legacyService?: boolean;
   /** Run once in a terminal to give an outside agent the supervisor tools */
   supervisorCommand?: string;
   /** The operator lets agents outside the harness use the supervisor tools */
@@ -309,6 +325,15 @@ export interface AgentCheck {
   profile?: string;
   /** This system's install commands, in the table's order */
   installs?: InstallOffer[];
+  /** PATH has an entry read from the working folder: a check for no folder cannot say what a folder lacks (MCR-406) */
+  byFolder?: boolean;
+  /** The order of the question this answers, strictly increasing in the app; the highest wins, whenever it arrives (review r23) */
+  order?: number;
+}
+
+/** Whether `next` is an answer to a question asked no earlier than `held`'s, so it may replace it (MCR-406 review r23) */
+export function laterAnswer(next: AgentCheck, held: AgentCheck | null): boolean {
+  return !held || (next.order ?? 0) >= (held.order ?? 0);
 }
 /** The backend's answer while the background processes are not allowed (`runner::NOT_ALLOWED`). */
 export const notAllowed = (e: unknown) => String(e instanceof Error ? e.message : e).includes('Background processes are not allowed');
@@ -693,13 +718,13 @@ export const vaultApi = {
 };
 
 export const harnessApi = {
-  status: () => invoke<HarnessStatus>('harness_status'),
-  preferences: () => invoke<HarnessPreferences>('harness_preferences'),
-  savePreferences: async (preferences: Omit<HarnessPreferences, 'profiles'>) => {
-    const result = await invoke<HarnessPreferences>('harness_preferences', { preferences });
-    window.dispatchEvent(new Event(HARNESS_PREFERENCES_CHANGED));
-    return result;
+  status: async () => {
+    const status = await invoke<HarnessStatus>('harness_status');
+    setAgents(status?.agents);
+    return status;
   },
+  /** The programs the login shell finds: the kept answer, else one check without versions. Null: the shell did not answer */
+  installedAgents: () => invoke<string[] | null>('harness_agents_installed'),
   /** The local model server and the agents it is given to; null when none is set */
   localModelServer: async () => (await invoke<{ server: LocalModelServer | null }>('harness_local_model_server', {})).server,
   /** Saves it (validated by the service), or takes it away with null */
@@ -711,8 +736,14 @@ export const harnessApi = {
   parseRoles: (text: string) => invoke<{ view?: RolesView; error?: string }>('roles_parse', { text }),
   /** The form's roles as the file's text */
   renderRoles: (file: RolesFile) => invoke<{ text: string; view: RolesView }>('roles_render', { file }),
-  /** Writes roles.yaml; refused when the text does not parse or has no Supervisor */
-  saveRoles: (text: string) => invoke<void>('roles_save', { text }),
+  /**
+   * Writes roles.yaml; refused when the text does not parse or has no Supervisor, and when the person
+   * cancels the question a new Supervisor agent asks (MCR-406). The start menus read the roles again
+   */
+  saveRoles: async (text: string) => {
+    await invoke<void>('roles_save', { text });
+    window.dispatchEvent(new Event(HARNESS_PREFERENCES_CHANGED));
+  },
   /** The operator takes roles.yaml as it is now: the changed-outside notice goes */
   acceptRoles: () => invoke<void>('roles_accept'),
   /** The background processes and the person's decision about them; starts nothing */
@@ -735,7 +766,7 @@ export const harnessApi = {
   /** The welcome card's "On this Mac" line: the login shell's PATH searched for the agents, at most about 7 s */
   agentCheck: () => invoke<AgentCheck>('harness_agent_check'),
   /**
-   * Whether a Claude Code, Codex or Qwen Code session may start in `folder`: false only when the check ran there and found the
+   * Whether a session of an agent program may start in `folder`: false only when the check ran there and found the
    * agent nowhere (MCR-281). The login shell runs in that folder, as the session's line will
    */
   agentReady: (agent: string, folder: string, fresh = false) => invoke<{ ready: boolean; check: AgentCheck }>('harness_agent_ready', { agent, folder: folder || null, fresh }),
@@ -750,7 +781,8 @@ export const harnessApi = {
   banner: () => invoke<{ at: number; held: boolean; session: string | null }>('harness_banner'),
   /** `supervisor`: the session the new one works for, as its executor */
   /** `plan`: start in plan mode or not, where the agent can; left out, the service decides (MCR-318) */
-  spawn: (profile: string, cwd: string, cols: number, rows: number, resume?: string, supervisor?: string, plan?: boolean) => invoke<Hosted>('harness_spawn', { profile, cwd, cols, rows, resume, supervisor: supervisor ?? null, ...(plan === undefined ? {} : { plan }) }),
+  /** `agent`: the agent a role's retry expects; the service refuses the start if the role now resolves to another (review r15) */
+  spawn: (profile: string, cwd: string, cols: number, rows: number, resume?: string, supervisor?: string, plan?: boolean, agent?: string) => invoke<Hosted>('harness_spawn', { profile, cwd, cols, rows, resume, supervisor: supervisor ?? null, ...(plan === undefined ? {} : { plan }), ...(agent ? { agent } : {}) }),
   /** Connect a session to a supervising one (asked in a native dialog; null when the person said no), or detach it */
   bind: (id: string, supervisor: string | null) => invoke<Hosted | null>('harness_bind', { id, supervisor }),
   /** The hosted supervisor session: the running one, or a new one */
@@ -766,7 +798,8 @@ export const harnessApi = {
   turnWait: (seconds: number) => invoke<number>('harness_turn_wait', { seconds }),
   supervisor: (cols: number, rows: number) => invoke<Hosted>('harness_supervisor', { cols, rows }),
   /** End the agent and continue its conversation in a new process; the session id changes */
-  restart: (id: string) => invoke<Hosted & { replaced: string; resumed: boolean }>('harness_restart', { id }),
+  /** `movedAgent`: it started fresh on another agent (a bare Supervisor of an earlier build into its role); absent from an older service */
+  restart: (id: string) => invoke<Hosted & { replaced: string; resumed: boolean; movedAgent?: boolean }>('harness_restart', { id }),
   resumable: () => invoke<{ sessions: Resumable[] }>('harness_resumable').then(r => r.sessions),
   /** What sessions reported to the person, and the live notes of the bulletin board */
   board: () => invoke<Board>('harness_board'),
@@ -1062,7 +1095,20 @@ export function sessionReference(h: Hosted, titles: Record<string, string> = {})
 }
 
 /** A session whose agent can be ended and started again on the same conversation. */
-export const canRestart = (h: Hosted) => !h.exit && ['claude', 'codex', 'qwen'].includes(h.harness?.profile || h.meta.profile || '');
+/**
+ * Restart is for an agent, and for the Supervisor whatever it runs on: a bare
+ * Supervisor of an earlier build (on Pi, say) restarts as its role (MCR-406).
+ * Not under an older service that outlived the update (`legacyService`): its
+ * restart refuses what is not an agent (review r2)
+ */
+export const canRestart = (h: Hosted, legacyService = false) => {
+  if (h.exit) return false;
+  const agent = agentInfo(h.harness?.profile || h.meta.profile || '');
+  // A Supervisor: this build restarts it as its role; an older service restarts it bare on its own agent,
+  // so there only on one this build seats, never a new bare Codex or Pi Supervisor (review r6, 2)
+  if (h.meta.role === 'supervisor') return !legacyService || !!agent?.canSupervise;
+  return !!agent?.isAgent;
+};
 
 /** How long something has been running, short: 40s, 12m, 3h 5m. */
 export function runningFor(started: number, now: number): string {

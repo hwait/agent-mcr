@@ -12,15 +12,39 @@
 use super::{Adapter, Expresses, Interrupt, Profile, Records};
 use serde::Serialize;
 
-/// What a session of the program is to the harness.
+/// What a session of the program is to the harness. A terminal takes no
+/// tasks, roles or supervisor seat, and owes the contract nothing (MCR-406).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Kind {
     /// An agent: a program with an input box that takes prompts
     Agent,
-    /// A plain terminal: the program that reads its input is whatever the
-    /// person runs in it, not an agent's screen (MCR-115)
+    /// A terminal: a shell, or a program the harness only hosts (Pi)
     Terminal,
+}
+
+/// Whose screen the session shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Screen {
+    /// A shell line: the program that reads its input is whatever the person
+    /// runs in it, so a program's status query may be answered (MCR-115)
+    Shell,
+    /// The program's own screen and input box: nothing is typed into it as
+    /// an answer to what it drew (MCR-85)
+    Own,
+}
+
+/// How the program is found, installed and asked for its version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Install {
+    /// Its maker's install guide, linked in Settings → Agents while it is
+    /// not installed; opened only on the person's click
+    pub docs: Option<&'static str>,
+    /// The install check runs its `--version` (`agent_check`). Not for a
+    /// program whose `--version` is not known to answer at once
+    pub version: bool,
 }
 
 /// How the harness learns that a turn runs and ends.
@@ -194,10 +218,10 @@ pub struct Envelope {
     /// The bare line run in the login shell (D7); its first word is the program
     pub command: &'static str,
     pub kind: Kind,
-    /// Off unless the operator turns it on (until MCR-406)
-    pub optional: bool,
-    /// May take the bare Supervisor seat (until MCR-406 derives it)
-    pub seat: bool,
+    pub screen: Screen,
+    pub install: Install,
+    /// Its maturity, for its badge only: every installed agent is offered
+    pub channel: crate::features::Channel,
     pub signals: Signals,
     pub intake: Intake,
     pub surface: Surface,
@@ -218,6 +242,10 @@ pub trait Facts {
     /// Takes prompts and ends turns (a shell does neither)
     fn is_agent(&self) -> bool;
     fn is_plain_terminal(&self) -> bool;
+    /// May hold the Supervisor seat: an agent with hooks from its first
+    /// moment (C3) that asks before `terminal_write` (MCR-76, MCR-406). The
+    /// rule `profiles::check` applies to the supervisor role
+    fn can_supervise(&self) -> bool;
     fn names_conversation(&self) -> bool;
     fn reports_from_start(&self) -> bool;
     fn silent_until_first_turn(&self) -> bool;
@@ -247,8 +275,7 @@ impl<T: Adapter + ?Sized> Facts for T {
             id: e.id,
             label: e.label,
             command: e.command,
-            optional: e.optional,
-            can_supervise: e.seat,
+            can_supervise: self.can_supervise(),
             task_tracking: self.is_agent(),
             plan_first: e.surface.expresses.plan_first,
         }
@@ -258,7 +285,11 @@ impl<T: Adapter + ?Sized> Facts for T {
         e.kind == Kind::Agent && e.signals.state != State::None
     }
     fn is_plain_terminal(&self) -> bool {
-        self.envelope().kind == Kind::Terminal
+        let e = self.envelope();
+        e.kind == Kind::Terminal && e.screen == Screen::Shell
+    }
+    fn can_supervise(&self) -> bool {
+        self.is_agent() && self.reports_from_start() && self.envelope().surface.supervision
     }
     fn names_conversation(&self) -> bool {
         self.envelope().signals.conversation == Conversation::AtLaunch
@@ -326,10 +357,8 @@ impl<T: Adapter + ?Sized> Facts for T {
     }
 }
 
-/// Where an agent falls short of the contract: what it lacks.
-/// Served to the page with each agent in MCR-406; until then the test
-/// alone reads it
-#[cfg_attr(not(test), allow(dead_code))]
+/// Where an agent falls short of the contract: what it lacks. Served to the
+/// page with each agent (Settings → Agents)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Gap {
@@ -350,7 +379,6 @@ pub enum Gap {
     Resume,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 /// The gaps of one envelope. A plain terminal owes the contract nothing: it
 /// takes no tasks, roles or supervisor seat.
 pub fn conform(e: &Envelope) -> Vec<Gap> {
@@ -396,7 +424,7 @@ mod tests {
         ("qwen", &[]),
         ("shell", &[]),
         ("antigravity", &[Gap::Turns, Gap::Conversation, Gap::Mcp, Gap::Permissions, Gap::History]),
-        ("pi", &[Gap::Turns, Gap::Prompt, Gap::Conversation, Gap::Mcp, Gap::Permissions, Gap::History]),
+        ("pi", &[]),
         ("opencode", &[Gap::Turns, Gap::Prompt, Gap::Permissions]),
     ];
 
@@ -422,7 +450,34 @@ mod tests {
     #[test]
     fn a_terminal_takes_no_tasks_mcp_or_seat() {
         for a in adapters().filter(|a| a.envelope().kind == Kind::Terminal) {
-            assert!(!a.is_agent() && !a.takes_mcp() && !a.envelope().seat, "{}", a.id());
+            assert!(!a.is_agent() && !a.takes_mcp() && !a.can_supervise(), "{}", a.id());
+        }
+    }
+
+    /// Only a shell line answers a program's status query: Pi is a terminal
+    /// with its own input box, where an answer would be sent with the
+    /// operator's next Enter (MCR-85, MCR-406)
+    #[test]
+    fn only_a_shell_line_is_a_plain_terminal() {
+        let plain: Vec<_> = adapters().filter(|a| a.is_plain_terminal()).map(|a| a.id()).collect();
+        assert_eq!(plain, ["shell"]);
+        assert_eq!(crate::agents::adapter("pi").envelope().kind, Kind::Terminal);
+    }
+
+    /// The seat is derived, never declared: today Claude alone holds it
+    #[test]
+    fn the_seat_is_c3_and_supervision() {
+        let seats: Vec<_> = adapters().filter(|a| a.can_supervise()).map(|a| a.id()).collect();
+        assert_eq!(seats, ["claude"]);
+    }
+
+    /// A program the person installs has an install guide; the shell has none
+    #[test]
+    fn every_program_links_its_install_guide() {
+        for a in adapters() {
+            let e = a.envelope();
+            assert_eq!(e.install.docs.is_some(), !e.command.is_empty(), "{}", e.id);
+            assert!(e.install.docs.is_none_or(|d| d.starts_with("https://")), "{}", e.id);
         }
     }
 }

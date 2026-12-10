@@ -252,7 +252,9 @@ pub fn expand(name: &str, r: &RoleDef) -> Result<AgentProfile, String> {
         summary: r.summary.clone(),
         definition: r.definition.trim_end().to_string(),
         inference: Inference { source: Default::default(), model: r.model.clone(), fallback_model: r.fallback_model.clone(), effort: r.effort.clone() },
-        permissions: Permissions { mode: r.permissions.mode.clone(), start: r.permissions.plan_first.then(|| "plan".to_string()), push: r.permissions.push, worktree: r.permissions.worktree },
+        // The Supervisor never starts with a plan (MCR-318): its plan_first is not used, so it
+        // cannot make the role fail its check either; the file keeps it, the screen says so (review r12)
+        permissions: Permissions { mode: r.permissions.mode.clone(), start: r.permissions.plan_first.then(|| "plan".to_string()).filter(|_| role != Role::Supervisor), push: r.permissions.push, worktree: r.permissions.worktree },
         tools: Tools { deny, only: r.permissions.only.clone() },
         context: Context { skills: r.skills.clone(), mcp: Mcp { require: r.mcp.clone() } },
         contract: Contract { done: r.contract.done.clone(), report_status_every_min: r.contract.report_status_every_min, owner_words: r.contract.owner_words.clone(), independent: role == Role::Validator },
@@ -400,6 +402,36 @@ pub fn save(config_dir: &Path, text: &str) -> Result<(), String> {
     profiles::write_private(config_dir, FILE, text.as_bytes())
 }
 
+/// The agent the Supervisor role names in this roles text, and in the file
+/// as it is now (the seed's when there is none): Settings → Roles asks before
+/// a save gives the Supervisor's tools to another agent (MCR-406). None where
+/// the text does not parse
+pub fn supervisor_agents(config_dir: &Path, next: &str) -> (Option<String>, Option<String>) {
+    let agent = |file: &RolesFile| file.roles.get(SUPERVISOR).map(|r| r.agent.clone());
+    let now = read(config_dir).roles.ok().as_ref().and_then(agent);
+    (now, parse(next).ok().as_ref().and_then(agent))
+}
+
+/// The agent a Supervisor role on `agent` really starts: its own when that
+/// agent may hold the seat (`can_supervise`, the rule `profiles::check`
+/// applies), else the compiled Claude Supervisor that stands in for a
+/// refused role (MCR-406 review r30)
+pub fn seat_agent(agent: &str) -> &str {
+    use crate::agents::envelope::Facts;
+    if crate::agents::adapter(agent).can_supervise() { agent } else { "claude" }
+}
+
+/// What a save naming `asked` for the Supervisor does, against the agent the
+/// file names `now` (none: the file is missing, unreadable or has no
+/// supervisor role, and the compiled Claude Supervisor stands in): the agent
+/// the next Supervisor starts, whether `asked` is refused, and whether the
+/// agent that starts changes. A repair to the agent that already starts asks
+/// nothing (MCR-406 review r30, r32)
+pub fn seat_change<'a>(now: Option<&str>, asked: &'a str) -> (&'a str, bool, bool) {
+    let next = seat_agent(asked);
+    (next, next != asked, seat_agent(now.unwrap_or("claude")) != next)
+}
+
 /// The role an old built-in id became, if the file has it
 pub fn renamed(old_id: &str) -> Option<&'static str> {
     OLD_IDS.iter().find(|(id, _)| *id == old_id).map(|(_, name)| *name)
@@ -412,17 +444,19 @@ pub fn render(file: &RolesFile) -> Result<String, String> {
 }
 
 /// The agents a role can run on, as the role form needs them: what each
-/// takes, whether it is on in Settings → Harnesses, and whether it may be the
-/// Supervisor's
-pub fn agents(prefs: &crate::harness_preferences::HarnessPreferences) -> Vec<serde_json::Value> {
+/// takes, and whether it may be the Supervisor's. Every agent is on
+/// (MCR-406): every adapter of the agent kind, also one without a turn
+/// signal (OpenCode, Antigravity), which may run a custom role; what a role
+/// kind needs of it (`takesTasks`, `supervises`) is checked by role
+pub fn agents() -> Vec<serde_json::Value> {
     crate::agents::adapters()
-        .filter(|a| a.is_agent())
+        .filter(|a| a.envelope().kind == crate::agents::envelope::Kind::Agent)
         .map(|a| {
             let can = a.expresses();
             let level = profiles::level(a);
             serde_json::json!({
-                "id": a.id(), "label": a.profile().label, "enabled": prefs.require_enabled(a.id()).is_ok(),
-                "supervises": level == profiles::Level::C3 && a.asks_before_terminal_write(), "takesTasks": level >= profiles::Level::C2,
+                "id": a.id(), "label": a.profile().label,
+                "supervises": a.can_supervise(), "takesTasks": level >= profiles::Level::C2,
                 "model": can.model, "fallbackModel": can.fallback_model, "efforts": can.efforts, "modes": can.modes, "tools": can.tools, "planFirst": can.plan_first,
             })
         })
@@ -445,6 +479,26 @@ pub fn view(file: &RolesFile) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
+    /// Review r30: the save asks about the agent that really starts; one that may not hold the seat gives way to Claude
+    #[test]
+    fn a_supervisor_role_starts_its_agent_only_where_it_may_hold_the_seat() {
+        assert_eq!(seat_agent("claude"), "claude");
+        for refused in ["codex", "qwen", "antigravity", "opencode", "pi", "shell", "unknown"] {
+            assert_eq!(seat_agent(refused), "claude", "{refused}");
+        }
+    }
+
+    /// Review r32: a file with no readable supervisor role already starts the compiled Claude one: repairing it
+    /// to Claude asks nothing; to a refused agent it is named refused and changes nothing; a real change asks
+    #[test]
+    fn a_save_asks_only_when_the_agent_that_starts_changes() {
+        assert_eq!(seat_change(None, "claude"), ("claude", false, false));
+        assert_eq!(seat_change(Some("claude"), "claude"), ("claude", false, false));
+        assert_eq!(seat_change(None, "codex"), ("claude", true, false));
+        assert_eq!(seat_change(Some("codex"), "claude"), ("claude", false, false));
+        assert_eq!(seat_change(Some("claude"), "codex"), ("claude", true, false));
+    }
+
     use super::*;
 
     #[test]
@@ -487,6 +541,27 @@ mod tests {
         let mut second = lead.clone();
         second.rules = Some("supervisor".into());
         assert!(expand("boss", &second).unwrap_err().contains("one Supervisor"));
+    }
+
+    /// Review r12: the Supervisor never starts with a plan (MCR-318). Its plan_first is not
+    /// used and fails nothing, so a role that denies the plan tool still stands; plan mode is refused
+    #[test]
+    fn the_supervisor_ignores_plan_first_and_is_never_in_plan_mode() {
+        let file = parse(SEED).unwrap();
+        let mut r = file.roles[SUPERVISOR].clone();
+        r.permissions.plan_first = true;
+        r.permissions.deny.push(crate::harness::PLAN_TOOL.into());
+        r.limits = Limits { max_executors: Some(0), ..Default::default() };
+        let p = expand(SUPERVISOR, &r).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((p.permissions.start, p.limits.max_executors), (None, Some(0)));
+        let mut r = file.roles[SUPERVISOR].clone();
+        r.permissions.mode = Some("plan".into());
+        assert!(expand(SUPERVISOR, &r).unwrap_err().starts_with("permissions.mode: never plan"));
+        // Another role keeps both
+        let mut r = file.roles["lead"].clone();
+        r.permissions.mode = Some("plan".into());
+        r.permissions.plan_first = true;
+        assert_eq!(expand("lead", &r).unwrap().permissions.start.as_deref(), Some("plan"));
     }
 
     #[test]
@@ -605,12 +680,16 @@ mod tests {
         assert_eq!(role("lead-codex")["deliversWithoutAsking"], false);
         assert!(role("sre")["fault"].as_str().unwrap().starts_with("permissions.mode"));
         assert_eq!(v["file"]["roles"]["lead"]["permissions"]["deny_sets"], serde_json::json!(["force-push"]));
-        let prefs = crate::harness_preferences::HarnessPreferences { enabled_profiles: vec!["claude".into()], supervisor_profile: None };
-        let all = agents(&prefs);
+        let all = agents();
         let agent = |id: &str| all.iter().find(|a| a["id"] == id).unwrap().clone();
-        assert_eq!((agent("claude")["enabled"].as_bool(), agent("claude")["supervises"].as_bool()), (Some(true), Some(true)));
-        assert_eq!((agent("codex")["enabled"].as_bool(), agent("codex")["supervises"].as_bool(), agent("codex")["takesTasks"].as_bool()), (Some(false), Some(false), Some(true)));
-        assert!(all.iter().all(|a| a["id"] != "shell"), "a shell runs no role");
+        assert_eq!(agent("claude")["supervises"].as_bool(), Some(true));
+        assert_eq!((agent("codex")["supervises"].as_bool(), agent("codex")["takesTasks"].as_bool()), (Some(false), Some(true)));
+        assert!(all.iter().all(|a| a.get("enabled").is_none()), "every agent is on");
+        assert!(all.iter().all(|a| a["id"] != "shell" && a["id"] != "pi"), "a terminal runs no role");
+        // An agent without a turn signal may run a custom role, so the form offers it (review r3)
+        for id in ["opencode", "antigravity"] {
+            assert_eq!((agent(id)["takesTasks"].as_bool(), agent(id)["supervises"].as_bool()), (Some(false), Some(false)), "{id}");
+        }
     }
 
     #[test]

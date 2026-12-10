@@ -14,7 +14,8 @@ use std::path::Path;
 pub mod envelope;
 mod plugins;
 pub use envelope::{Envelope, Facts};
-use envelope::{Conversation, History, Intake, Kind, Mcp, Note, Prompt, Signals, State, Store, Surface, UnderRoot};
+use envelope::{Conversation, History, Install, Intake, Kind, Mcp, Note, Prompt, Screen, Signals, State, Store, Surface, UnderRoot};
+use crate::features::Channel;
 // The golden record is macOS's launches (golden.rs)
 #[cfg(all(test, target_os = "macos"))]
 mod golden;
@@ -25,7 +26,6 @@ pub struct Profile {
     pub id: &'static str,
     pub label: &'static str,
     pub command: &'static str,
-    pub optional: bool,
     pub can_supervise: bool,
     pub task_tracking: bool,
     /// A bare session of it the operator starts by hand starts in plan mode
@@ -701,8 +701,9 @@ pub static CLAUDE_ENVELOPE: Envelope = Envelope {
     label: "Claude Code",
     command: "claude --permission-mode acceptEdits",
     kind: Kind::Agent,
-    optional: false,
-    seat: true,
+    screen: Screen::Own,
+    install: Install { docs: Some(crate::agent_install::CLAUDE_DOCS), version: true },
+    channel: Channel::Stable,
     signals: Signals { state: State::HooksFromStart, prompt: Prompt::Hooks, conversation: Conversation::AtLaunch, empty_box: true, faint_placeholder: false, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
     intake: Intake { mcp: Mcp::File, note: Note::SystemPrompt },
     surface: Surface {
@@ -727,8 +728,9 @@ pub static CODEX_ENVELOPE: Envelope = Envelope {
     label: "Codex",
     command: "codex --sandbox workspace-write --ask-for-approval on-request",
     kind: Kind::Agent,
-    optional: false,
-    seat: true,
+    screen: Screen::Own,
+    install: Install { docs: Some(crate::agent_install::CODEX_DOCS), version: true },
+    channel: Channel::Stable,
     signals: Signals { state: State::AfterFirstTurn, prompt: Prompt::Screen, conversation: Conversation::Reported, empty_box: true, faint_placeholder: true, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
     intake: Intake { mcp: Mcp::Flags, note: Note::Developer },
     surface: Surface {
@@ -758,8 +760,9 @@ pub static QWEN_ENVELOPE: Envelope = Envelope {
     label: "Qwen Code",
     command: "qwen --approval-mode auto-edit",
     kind: Kind::Agent,
-    optional: false,
-    seat: false,
+    screen: Screen::Own,
+    install: Install { docs: Some(crate::agent_install::QWEN_DOCS), version: true },
+    channel: Channel::Beta,
     signals: Signals { state: State::HooksFromStart, prompt: Prompt::Hooks, conversation: Conversation::AtLaunch, empty_box: false, faint_placeholder: false, child_dialogs_outlive_turn: true, nested: Some(QWEN_NESTED), title_prefix: Some("Qwen - ") },
     intake: Intake { mcp: Mcp::File, note: Note::SystemPrompt },
     surface: Surface {
@@ -779,8 +782,9 @@ pub static SHELL_ENVELOPE: Envelope = Envelope {
     label: "Terminal",
     command: "",
     kind: Kind::Terminal,
-    optional: false,
-    seat: false,
+    screen: Screen::Shell,
+    install: Install { docs: None, version: false },
+    channel: Channel::Stable,
     signals: Signals { state: State::None, prompt: Prompt::None, conversation: Conversation::None, empty_box: false, faint_placeholder: false, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
     intake: Intake { mcp: Mcp::None, note: Note::Prompt },
     surface: Surface { expresses: Expresses::NONE, bare_mode: None, under_root: UnderRoot::Nothing, private_tmp: false, supervision: false },
@@ -1812,6 +1816,47 @@ pub fn profiles() -> Vec<Profile> {
     adapters().map(|a| a.profile()).collect()
 }
 
+/// Every adapter as the page needs it (MCR-406): the one list the start
+/// menus, Welcome, the install panel, History and Settings → Agents read, in
+/// place of lists of names of their own. `installed` and `version` are what
+/// the kept install check says, null while it has not answered: this never
+/// asks the shell
+pub fn for_page() -> Vec<serde_json::Value> {
+    let kept = crate::agent_check::kept_versions();
+    adapters()
+        .map(|a| {
+            let e = a.envelope();
+            let program = !e.command.is_empty();
+            let found = kept.as_ref().map(|(k, _)| k.iter().find(|(id, _)| *id == e.id));
+            // A miss from a check whose PATH reads the working folder is no answer (review r7, 3)
+            let by_folder = kept.as_ref().is_some_and(|(_, b)| *b);
+            let level = crate::profiles::level(a);
+            serde_json::json!({
+                "id": e.id,
+                "label": e.label,
+                "program": e.command.split(' ').next().filter(|p| !p.is_empty()),
+                "kind": e.kind,
+                "level": level.as_str(),
+                "rungs": e.surface.expresses.modes,
+                "bareMode": e.surface.bare_mode,
+                // Wire APIs it can be pointed at: none until MCR-408
+                "inference": Vec::<&str>::new(),
+                "history": match e.history.store { Store::Jsonl { .. } => "jsonl", Store::Database => "database", Store::None => "none" },
+                "resume": e.history.resume,
+                "isAgent": a.is_agent(),
+                "takesTasks": a.is_agent() && level >= crate::profiles::Level::C2,
+                "canSupervise": a.can_supervise(),
+                "channel": e.channel,
+                "gaps": envelope::conform(e),
+                "installDocs": e.install.docs,
+                // The shell is always there; a program as the kept check found it
+                "installed": if program { found.and_then(|f| if f.is_some() { Some(true) } else if by_folder { None } else { Some(false) }) } else { Some(true) },
+                "version": found.flatten().and_then(|(_, v)| v.clone()),
+            })
+        })
+        .collect()
+}
+
 /// Whether a session of this profile is a plain terminal (`is_plain_terminal`).
 /// Only for a profile this build knows: an unknown one is a shell elsewhere,
 /// but it may be an agent a later build added, so here it is not.
@@ -2419,12 +2464,13 @@ mod tests {
     }
 
     #[test]
-    fn registry_describes_built_ins_and_optional_plugins() {
+    fn registry_describes_built_ins_and_plugins() {
         let all = profiles();
         let ids: std::collections::BTreeSet<_> = all.iter().map(|p| p.id).collect();
         assert_eq!(ids.len(), all.len(), "each adapter is registered once");
-        assert_eq!(all.iter().filter(|p| !p.optional).map(|p| p.id).collect::<Vec<_>>(), ["claude", "codex", "qwen", "shell"]);
-        assert_eq!(all.iter().filter(|p| p.optional).map(|p| p.id).collect::<Vec<_>>(), ["antigravity", "pi", "opencode"]);
+        // Every agent is on (MCR-406): no adapter is optional
+        assert_eq!(all.iter().map(|p| p.id).collect::<Vec<_>>(), ["claude", "codex", "qwen", "shell", "antigravity", "pi", "opencode"]);
+        assert!(all.iter().all(|p| serde_json::to_value(p).unwrap().get("optional").is_none()));
         for p in all {
             assert_eq!(p.task_tracking, adapter(p.id).is_agent());
             let serialized = serde_json::to_value(&p).unwrap();
@@ -2624,7 +2670,7 @@ mod tests {
     fn qwen_reports_from_its_start_and_is_stopped_by_what_its_state_allows() {
         let qwen = adapter("qwen");
         assert!(qwen.is_agent() && qwen.takes_mcp() && qwen.names_conversation() && qwen.reports_from_start());
-        assert!(!qwen.asks_before_terminal_write() && !qwen.profile().can_supervise && !qwen.profile().optional);
+        assert!(!qwen.asks_before_terminal_write() && !qwen.profile().can_supervise);
         // Ctrl+C at an idle prompt would empty the operator's line; Escape with a line in the box stops nothing
         assert!(matches!(qwen.interrupt_in("working"), Interrupt::Key("\x03")));
         for state in ["idle", "waiting", "starting", ""] {
@@ -2643,21 +2689,20 @@ mod tests {
     }
 
     #[test]
-    fn every_agent_harness_can_receive_supervisor_tools() {
+    /// The seat is C3 and supervision (MCR-406): no reduced bare Supervisor
+    /// on an agent that cannot ask before `terminal_write`, and no seat for a
+    /// terminal. A worker never gets the supervisor tools
+    fn only_a_supervising_agent_takes_the_seat() {
         let id = "11111111-2222-3333-4444-555555555555";
-        for profile in ["pi", "opencode", "antigravity"] {
+        for profile in ["codex", "qwen", "pi", "opencode", "antigravity", "shell"] {
             let launch = Launch { profile, exe: "/Apps/Agent MCR's.app/mcr", note: true, supervisor: true, task: Some("fix 'quoted' input"), resume: Some(id), ..Default::default() };
-            let cmd = command_line(&launch).unwrap();
-            assert!(cmd.contains("--supervisor-tool tools_list") && cmd.contains("--harness-tool guide"), "{cmd}");
-            assert!(cmd.contains(id) && cmd.contains("fix '\\''quoted'\\'' input"), "{cmd}");
-            assert!(!adapter(profile).is_agent(), "no task queue without turn-end hooks");
-            let worker = command_line(&Launch { supervisor: false, ..launch }).unwrap();
-            assert!(!worker.contains("--supervisor-tool"));
+            assert_eq!(command_line(&launch).unwrap_err(), "This harness cannot supervise agents", "{profile}");
+            if profile != "shell" {
+                let worker = command_line(&Launch { supervisor: false, ..launch }).unwrap();
+                assert!(!worker.contains("--supervisor-tool") && !worker.contains("mcp_servers.supervisor"), "{worker}");
+            }
         }
-        let supervisor = command_line(&Launch { profile: "codex", exe: "/x/mcr", supervisor: true, ..Default::default() }).unwrap();
-        assert!(supervisor.contains("mcp_servers.supervisor.command=\"/x/mcr\"") && supervisor.contains("--supervise"));
-        let worker = command_line(&Launch { profile: "codex", exe: "/x/mcr", ..Default::default() }).unwrap();
-        assert!(!worker.contains("mcp_servers.supervisor"));
+        assert!(command_line(&Launch { profile: "claude", exe: "/x/mcr", supervisor: true, ..Default::default() }).is_ok());
     }
 
     #[test]
@@ -2711,10 +2756,10 @@ mod tests {
         }).unwrap();
         assert!(claude_resume.contains(&"--resume".to_string()) && claude_resume.contains(&id.to_string()));
 
+        // No Codex Supervisor (MCR-406): a worker line, with the supervisor server never on it
         let codex = windows_args(&Launch {
             profile: "codex",
             exe: "C:\\Program Files\\Agent MCR\\agent-mcr.exe",
-            supervisor: true,
             note: true,
             resume: Some(id),
             task: Some("never in argv"),
@@ -2723,8 +2768,8 @@ mod tests {
         }).unwrap();
         assert_eq!(&codex[..2], &["codex", "resume"]);
         assert!(codex.contains(&"notify=['C:\\Program Files\\Agent MCR\\agent-mcr.exe','--harness-hook','codex-notify']".to_string()));
-        assert!(codex.contains(&"mcp_servers.supervisor.command='C:\\Program Files\\Agent MCR\\agent-mcr.exe'".to_string()));
-        assert!(codex.contains(&"mcp_servers.supervisor.args=['--supervise']".to_string()));
+        assert!(!codex.iter().any(|a| a.contains("mcp_servers.supervisor")), "{codex:?}");
+        assert!(windows_args(&Launch { profile: "codex", supervisor: true, ..Default::default() }).is_err());
         // While memory is on the memory server comes with a Windows launch too, and not while it is off (MCR-246)
         assert!(codex.contains(&"mcp_servers.mcr-memory.command='C:\\Program Files\\Agent MCR\\agent-mcr.exe'".to_string()));
         assert!(codex.contains(&"mcp_servers.mcr-memory.args=['--memory-mcp']".to_string()));
@@ -2740,7 +2785,7 @@ mod tests {
             resume: Some(id),
             ..Default::default()
         }).unwrap();
-        assert_eq!(agy, vec!["agy", "--mode", "auto", "--conversation", id]);
+        assert_eq!(agy, vec!["agy", "--mode", "accept-edits", "--conversation", id]);
         assert!(cmd_line(&agy).is_ok());
     }
 

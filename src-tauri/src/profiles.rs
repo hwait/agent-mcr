@@ -638,6 +638,10 @@ pub fn check(p: &AgentProfile, origin: Origin) -> Result<(), String> {
         return Err("definition: at most 16 KB of text".into());
     }
     let a = adapters().find(|a| a.id() == p.adapter).ok_or_else(|| format!("adapter: no adapter {:?} in this build", p.adapter))?;
+    // A terminal (the shell, Pi) takes no role: the harness only hosts it (MCR-406)
+    if a.envelope().kind == crate::agents::envelope::Kind::Terminal {
+        return Err(format!("adapter: {} is a terminal, and a terminal takes no role", a.envelope().label));
+    }
     let can = a.expresses();
     let lvl = level(a);
 
@@ -692,6 +696,10 @@ pub fn check(p: &AgentProfile, origin: Origin) -> Result<(), String> {
             return Err(format!("permissions.mode: {} takes {}; bypass and danger modes are never allowed", p.adapter, choices(can.modes)));
         }
         _ => {}
+    }
+    // The Supervisor acts on the operator's requests: never in plan mode, which only plans (review r12)
+    if mode == Some("plan") && p.role == Role::Supervisor {
+        return Err("permissions.mode: never plan for the supervisor: it acts on your requests".into());
     }
     if mode == Some("auto") {
         return Err(match p.role {
@@ -787,9 +795,11 @@ fn choices(list: &[&str]) -> String {
     }
 }
 
-/// One adapter as the profiles see it.
-pub fn adapter_facts(a: &dyn Adapter, enabled: bool) -> Value {
-    json!({ "id": a.id(), "level": level(a).as_str(), "supervisorSafe": supervisor_safe(a), "mcp": a.takes_mcp(), "enabled": enabled })
+/// One adapter as the profiles see it. `enabled` is always true: every
+/// agent is on (MCR-406); kept for one release for supervisors that read it.
+/// `installed`: what the install check found, null when it could not tell
+pub fn adapter_facts(a: &dyn Adapter, installed: Option<bool>) -> Value {
+    json!({ "id": a.id(), "level": level(a).as_str(), "supervisorSafe": supervisor_safe(a), "mcp": a.takes_mcp(), "enabled": true, "installed": installed })
 }
 
 /// One profile in `profiles_list`.
@@ -883,6 +893,19 @@ pub fn choose(config_dir: &Path, id: &str) -> Result<Launchable, String> {
         return Err(format!("The role of {id} is refused: {}", bad.error));
     }
     Err(format!("No usable agent profile {id:?}: profiles_list shows the roles there are, and why one is refused"))
+}
+
+/// The Supervisor as the roles file has it: its `supervisor` role (`agent`,
+/// `model`, `effort`), checked by `check` for C3 and supervision, or the
+/// compiled one when the file has no usable Supervisor (MCR-400). Every
+/// Supervisor starts from it; none is a bare launch (MCR-406)
+pub fn supervisor(config_dir: &Path) -> Result<Launchable, String> {
+    let loaded = load(config_dir);
+    let found = loaded.profiles.iter().find(|e| e.profile.role == Role::Supervisor);
+    found.map(Launchable::of).ok_or_else(|| {
+        let why: Vec<_> = loaded.invalid.iter().map(|i| format!("{}: {}", i.file, i.error)).collect();
+        format!("No usable Supervisor role: {}", why.join("; "))
+    })
 }
 
 /// A folder of the pins, made when missing; never through a link
@@ -1250,13 +1273,14 @@ pub fn guide_for(p: &AgentProfile) -> String {
     format!("{guide}\n## {name}, as the operator defined it\nThe operator wrote this for your role. Where it and the rules above differ, the rules above hold.\n\n{}\n", p.definition.trim_end())
 }
 
-/// The profiles the app offers in a folder's start menu (16647 L7): usable
-/// ones only (their adapter is on), never the root Supervisor's role.
-pub fn picker(config_dir: &Path, prefs: &crate::harness_preferences::HarnessPreferences) -> Vec<Value> {
+/// The profiles the app offers in a folder's start menu (16647 L7), never the
+/// root Supervisor's role. The page offers one only while its agent is
+/// installed (MCR-406)
+pub fn picker(config_dir: &Path) -> Vec<Value> {
     load(config_dir)
         .profiles
         .iter()
-        .filter(|e| e.profile.role != Role::Supervisor && prefs.require_enabled(&e.profile.adapter).is_ok())
+        .filter(|e| e.profile.role != Role::Supervisor)
         .map(|e| {
             let p = &e.profile;
             let unasked = crate::agents::adapter(&p.adapter).delivers_unasked(p);
@@ -1329,16 +1353,18 @@ pub fn details(l: &Launchable) -> Value {
 
 
 /// The supervisor tool `profiles_list` (v2). `profiles` stays the launch
-/// profiles it always was; the rest is new: every adapter with its level, the
-/// agent profiles with whether their adapter is turned on, the files that
-/// were refused and why, and with `compare: [a, b]` the fields that differ.
+/// profiles it always was; the rest is new: every adapter with its level and
+/// whether it is installed, the agent profiles, the files that were refused
+/// and why, and with `compare: [a, b]` the fields that differ. Every agent
+/// is on (MCR-406).
 pub fn list_tool(config_dir: &Path, args: &Value) -> Result<Value, String> {
-    let prefs = crate::harness_preferences::HarnessPreferences::load(config_dir)?;
     let loaded = load(config_dir);
+    let installed = crate::agent_check::installed();
+    let found = |id: &str| installed.as_ref().filter(|_| crate::agent_check::AGENTS.contains(&id)).map(|ids| ids.contains(&id));
     let mut out = json!({
-        "profiles": prefs.profiles(),
-        "adapters": adapters().map(|a| adapter_facts(a, prefs.require_enabled(a.id()).is_ok())).collect::<Vec<_>>(),
-        "agentProfiles": loaded.profiles.iter().map(|e| summary(e, prefs.require_enabled(&e.profile.adapter))).collect::<Vec<_>>(),
+        "profiles": crate::agents::profiles(),
+        "adapters": adapters().map(|a| adapter_facts(a, if a.envelope().command.is_empty() { Some(true) } else { found(a.id()) })).collect::<Vec<_>>(),
+        "agentProfiles": loaded.profiles.iter().map(|e| summary(e, Ok(()))).collect::<Vec<_>>(),
         "invalid": loaded.invalid,
         "rolesNote": "Every profile is a role of roles.yaml in the config folder, which the operator edits in the app. A role that fails the check is listed under invalid with its reason and is not offered.",
         "ceiling": CEILING_NOTE,
@@ -1548,11 +1574,16 @@ mod tests {
     fn the_role_needs_its_level() {
         assert!(refused(&base("codex", "supervisor", "workspace-write")).contains("supervisor needs C3"));
         assert!(parse(&base("codex", "lead", "workspace-write"), Origin::Operator).is_ok());
-        assert!(refused(&base("pi", "lead", "x")).contains("lead needs C2"));
-        assert!(refused(&base("pi", "implementer", "x")).contains("needs C2"));
+        assert!(refused(&base("opencode", "lead", "x")).contains("lead needs C2"));
+        assert!(refused(&base("opencode", "implementer", "x")).contains("needs C2"));
         assert!(refused(&base("antigravity", "validator", "x")).contains("needs C2"));
         // An agent below C2 can only be custom, and a profile cannot set its mode
-        assert!(refused(&base("pi", "custom", "x")).contains("cannot set its mode"));
+        assert!(refused(&base("opencode", "custom", "x")).contains("cannot set its mode"));
+        // A terminal takes no role at all (MCR-406)
+        for role in ["custom", "implementer", "supervisor"] {
+            assert!(refused(&base("pi", role, "x")).contains("Pi is a terminal"), "{role}");
+            assert!(refused(&base("shell", role, "x")).contains("Terminal is a terminal"), "{role}");
+        }
         assert!(refused(&base("nonesuch", "custom", "x")).contains("no adapter"));
     }
 
@@ -2132,7 +2163,7 @@ mod tests {
         assert_eq!(parse(&mine.text, Origin::Operator).unwrap(), mine.profile, "the pinned text is the profile");
         let errors: BTreeMap<&str, &str> = loaded.invalid.iter().map(|i| (i.file.as_str(), i.error.as_str())).collect();
         assert!(errors["roles.yaml: bad"].starts_with("permissions.mode"), "{errors:?}");
-        assert!(errors["roles.yaml: odd"].starts_with("rules:") || errors["roles.yaml: odd"].contains("C2"), "{errors:?}");
+        assert_eq!(errors["roles.yaml: odd"], "agent: Terminal is a terminal, and a terminal takes no role", "{errors:?}");
         assert_eq!(errors.len(), 2, "{errors:?}");
         assert_eq!(loaded.profiles.len(), 10);
         // An old id names the role it was seeded as, while the file has it
@@ -2223,9 +2254,9 @@ mod tests {
     #[test]
     fn custom_profiles_fit_agents_below_c2() {
         // L1 (review 16715): an adapter without modes takes a profile without permissions
-        let pi = "id = \"custom@pi\"\nversion = 1\nrole = \"custom\"\nadapter = \"pi\"\nsummary = \"Pi as a terminal agent\"\n";
+        let pi = "id = \"custom@oc\"\nversion = 1\nrole = \"custom\"\nadapter = \"opencode\"\nsummary = \"OpenCode with no modes\"\n";
         assert!(parse(pi, Origin::Operator).is_ok());
-        let agy = pi.replace("custom@pi", "custom@agy").replace("adapter = \"pi\"", "adapter = \"antigravity\"");
+        let agy = pi.replace("custom@oc", "custom@agy").replace("adapter = \"opencode\"", "adapter = \"antigravity\"");
         assert!(parse(&agy, Origin::Operator).is_ok());
         // ... and nothing it cannot pass
         assert!(refused(&format!("{pi}[permissions]\nmode = \"manual\"\n")).contains("cannot set its mode"));
@@ -2437,18 +2468,32 @@ mod tests {
     }
 
     #[test]
-    fn the_picker_offers_usable_profiles_and_never_the_supervisor() {
+    fn the_picker_offers_every_role_but_the_supervisor() {
         let dir = Path::new("/nonexistent-config-dir");
-        let ids = |enabled: &[&str]| -> Vec<String> {
-            let prefs = crate::harness_preferences::HarnessPreferences { enabled_profiles: enabled.iter().map(|s| s.to_string()).collect(), supervisor_profile: None };
-            picker(dir, &prefs).iter().map(|p| p["id"].as_str().unwrap().to_string()).collect()
-        };
-        let both = ids(&["claude", "codex"]);
-        assert!(both.contains(&"implementer@implementer".to_string()) && both.contains(&"validator@validator".to_string()));
-        assert!(!both.iter().any(|id| id.starts_with("supervisor@")));
-        let claude = ids(&["claude"]);
-        assert!(!claude.is_empty() && claude.iter().all(|id| !id.ends_with("codex")));
-        assert!(ids(&[]).is_empty());
+        // Every agent is on (MCR-406): the page leaves out a role whose agent is not installed
+        let ids: Vec<String> = picker(dir).iter().map(|p| p["id"].as_str().unwrap().to_string()).collect();
+        assert!(ids.contains(&"implementer@implementer".to_string()) && ids.contains(&"validator@validator".to_string()));
+        assert!(ids.contains(&"implementer@implementer-codex".to_string()));
+        assert!(!ids.iter().any(|id| id.starts_with("supervisor@")));
+    }
+
+    /// The Supervisor is its role's, checked for C3 and supervision; a file
+    /// whose supervisor role is refused leaves the compiled one (MCR-406)
+    #[test]
+    fn the_supervisor_comes_from_its_role() {
+        let dir = std::env::temp_dir().join(format!("mcr-sup-role-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = supervisor(&dir).unwrap();
+        assert_eq!((s.profile.id.as_str(), s.profile.adapter.as_str(), s.profile.role), ("supervisor@supervisor", "claude", Role::Supervisor));
+        assert_eq!((s.profile.inference.model.as_deref(), s.profile.inference.effort.as_deref()), (Some("opus"), Some("high")));
+        // A supervisor role on Codex is refused (C3 and supervision): the compiled Claude one stands in
+        let seed = crate::roles::SEED.replacen("agent: claude", "agent: codex", 1);
+        crate::roles::save(&dir, &seed).unwrap_or_else(|e| panic!("{e}"));
+        let s = supervisor(&dir).unwrap();
+        assert_eq!((s.profile.adapter.as_str(), s.profile.role), ("claude", Role::Supervisor));
+        assert!(load(&dir).invalid.iter().any(|i| i.file.ends_with("supervisor") && i.error.contains("C3")), "{:?}", load(&dir).invalid);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// MCR-251 17755: the start menu says which profile pushes and merges
@@ -2458,8 +2503,7 @@ mod tests {
     #[test]
     fn the_picker_says_which_profile_delivers_without_asking() {
         let dir = Path::new("/nonexistent-config-dir");
-        let prefs = crate::harness_preferences::HarnessPreferences { enabled_profiles: vec!["claude".into(), "codex".into()], supervisor_profile: None };
-        let offered = picker(dir, &prefs);
+        let offered = picker(dir);
         let flag = |id: &str| offered.iter().find(|p| p["id"] == id).unwrap_or_else(|| panic!("{id} offered"))["deliversWithoutAsking"].clone();
         assert_eq!(flag("lead@lead"), true);
         assert_eq!(flag("lead@lead-codex"), false, "Codex keeps its on-request approvals");
@@ -2512,14 +2556,10 @@ mod tests {
         // The Claude implementer's contract, owner words and summary, on another adapter
         let claude = &loaded.get("implementer@claude-opus").unwrap().profile;
         assert_eq!((&p.contract.done, &p.context.skills, p.owner_words(), &p.summary), (&claude.contract.done, &claude.context.skills, claude.owner_words(), &claude.summary));
-        // Usable where Codex is on, as profiles_list says it
-        let prefs = |enabled: &[&str]| crate::harness_preferences::HarnessPreferences { enabled_profiles: enabled.iter().map(|s| s.to_string()).collect(), supervisor_profile: None };
-        let listed = summary(e, prefs(&["claude", "codex"]).require_enabled(&p.adapter));
+        // Usable, as profiles_list says it: every agent is on (MCR-406)
+        let listed = summary(e, Ok(()));
         assert_eq!((listed["origin"].as_str(), listed["usable"].as_bool()), (Some("builtin"), Some(true)));
-        assert_eq!(summary(e, prefs(&["claude"]).require_enabled(&p.adapter))["usable"], false);
-        let offered = |enabled: &[&str]| picker(dir, &prefs(enabled)).iter().any(|x| x["id"] == "implementer@implementer-codex");
-        assert!(offered(&["codex"]) && offered(&["claude", "codex"]));
-        assert!(!offered(&["claude"]) && !offered(&[]));
+        assert!(picker(dir).iter().any(|x| x["id"] == "implementer@implementer-codex"));
         // Below a lead@claude-opus: no error, still workspace-write, and the
         // lead's push denies are named as not passed rather than dropped silently
         let (low, notes) = lower_of(&choose(dir, "implementer@codex").unwrap(), &choose(dir, "lead@claude-opus").unwrap().profile).unwrap();

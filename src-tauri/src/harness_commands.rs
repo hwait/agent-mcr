@@ -279,23 +279,58 @@ pub async fn harness_status() -> Result<Value, String> {
         // What the user runs once to give an outside agent the supervisor tools
         let supervisor = format!("claude mcp add --scope user agent-mcr-supervisor -- '{}' --supervise", exe.replace('\'', "'\\''"));
         let settings = service(json!({"op": "settings"}))?;
-        // The service can outlive an app update and return an older settings shape.
-        let preferences = crate::harness_preferences::HarnessPreferences::load(&config_dir()?)?;
         // Agent profiles for the start menu (MCR-126 P2): ids only reach the service, which loads and checks them itself.
         // Offered while the feature channel has supervision on (features.rs; previews.json can still turn it off, MCR-251),
         // and delivering roles only while delivering leads are on: what is offered, not what the service allows
         let dir = config_dir()?;
-        let agent_profiles = if crate::features::on(&dir, Some(&settings), crate::features::SUPERVISION) {
+        let picker = if crate::features::on(&dir, Some(&settings), crate::features::SUPERVISION) {
             let delivering = crate::features::on(&dir, Some(&settings), crate::features::DELIVERING_LEAD);
-            crate::profiles::picker(&dir, &preferences).into_iter().filter(|p| delivering || p["deliversWithoutAsking"] != json!(true)).collect()
+            crate::profiles::picker(&dir).into_iter().filter(|p| delivering || p["deliversWithoutAsking"] != json!(true)).collect()
         } else {
             Vec::new()
         };
         let agent_channels: serde_json::Map<String, Value> =
             crate::agents::profiles().iter().map(|p| (p.id.to_string(), json!(crate::features::agent_channel(p.id)))).collect();
-        Ok(json!({ "runner": hello, "service": service_info, "profiles": preferences.profiles(), "agentProfiles": agent_profiles, "agentChannels": agent_channels, "supervisorProfile": preferences.supervisor_profile, "home": home, "supervisorCommand": supervisor, "outsideSupervisors": settings["outsideSupervisors"], "codexHooks": settings["codexHooks"], "codexHooksReporting": settings["codexHooksReporting"], "programQuery": settings["programQuery"], "turnWaitSeconds": settings["turnWaitSeconds"], "storeNotice": settings["storeNotice"] }))
+        // Every agent is on (MCR-406): `profiles` is every adapter's, `agents` what the page needs of each;
+        // an older service that outlived the update still decides by its own switches
+        let choices = launch_choices(&settings, crate::profiles::supervisor(&dir).ok().map(|l| l.profile.adapter), picker);
+        Ok(json!({ "runner": hello, "service": service_info, "profiles": choices.profiles, "agents": crate::agents::for_page(), "agentProfiles": choices.agent_profiles, "agentChannels": agent_channels, "supervisorAgent": choices.supervisor_agent, "legacyService": choices.legacy, "home": home, "supervisorCommand": supervisor, "outsideSupervisors": settings["outsideSupervisors"], "codexHooks": settings["codexHooks"], "codexHooksReporting": settings["codexHooksReporting"], "programQuery": settings["programQuery"], "turnWaitSeconds": settings["turnWaitSeconds"], "storeNotice": settings["storeNotice"] }))
     })
     .await
+}
+
+/// What the start menus and Open supervisor may offer: what the running
+/// service will launch (MCR-406 review r1, P1)
+struct LaunchChoices {
+    profiles: Value,
+    supervisor_agent: Value,
+    agent_profiles: Vec<Value>,
+    legacy: bool,
+}
+
+/// An older service outlives an app update while it keeps sessions (the app
+/// speaks N−1). Its `settings` still name its switches, `profiles` (the agents
+/// turned on) and `supervisorProfile` (the agent it starts bare): those are
+/// what it launches and refuses, so the page offers them, not this build's
+/// every agent and its role's Supervisor. Of those, only an agent it starts
+/// with this build's line: not Antigravity in `auto`, which this build starts
+/// in `accept-edits` (review r2, 2); no role, since that service reads a
+/// role from its own files when it starts it; and a new Supervisor only on an
+/// agent this build gives the seat (review r5). All return once the service
+/// is this build's
+fn launch_choices(settings: &Value, role_agent: Option<String>, picker: Vec<Value>) -> LaunchChoices {
+    // Its `supervisorProfile` marks an older service; what it names is not offered (review r8)
+    if settings.get("supervisorProfile").is_none() {
+        return LaunchChoices { profiles: json!(crate::agents::profiles()), supervisor_agent: json!(role_agent), agent_profiles: picker, legacy: false };
+    }
+    let now = crate::agents::profiles();
+    let same_line = |p: &Value| now.iter().any(|n| p["id"] == n.id && p["command"] == n.command);
+    let enabled: Vec<Value> = settings["profiles"].as_array().into_iter().flatten().filter(|p| same_line(p)).cloned().collect();
+    // No role: that service reads a role from its own files when it starts one, so what this page
+    // checked is not what it would start (review r5). And no new Supervisor: that service starts one
+    // bare, outside its role's rules (its executor limit among them), so only a service that starts
+    // the role creates one (review r8). A Supervisor already running stays reachable on the page
+    LaunchChoices { profiles: Value::Array(enabled), supervisor_agent: Value::Null, agent_profiles: Vec::new(), legacy: true }
 }
 
 /// The service's settings when it runs: what decides which features are in
@@ -325,30 +360,18 @@ pub async fn features_set(change: crate::features::Change) -> Result<Value, Stri
     .await
 }
 
+/// Every agent and terminal program as the page needs it (`agents::for_page`,
+/// MCR-406): asked at start, before any status; no shell, no service
 #[tauri::command]
-pub async fn harness_preferences(app: tauri::AppHandle, preferences: Option<crate::harness_preferences::HarnessPreferences>) -> Result<Value, String> {
-    blocking(move || {
-        if let Some(next) = &preferences {
-            let current = crate::harness_preferences::HarnessPreferences::load(&config_dir()?)?;
-            if next.supervisor_profile != current.supervisor_profile {
-                if let Some(profile) = next.supervisor_profile.as_deref() {
-                    let label = crate::agents::profiles().into_iter().find(|p| p.id == profile).map(|p| p.label).unwrap_or(profile);
-                    let message = format!(
-                        "Use {label} for the next Supervisor session?\n\nThe Supervisor session can create, inspect, and manage agent sessions in Agent MCR. Only choose a harness you trust with those tools."
-                    );
-                    if !confirmed(&app, "Change Supervisor harness?", message, "Change Supervisor", true) {
-                        return Ok(json!({
-                            "profiles": crate::agents::profiles(),
-                            "enabledProfiles": current.enabled_profiles,
-                            "supervisorProfile": current.supervisor_profile,
-                        }));
-                    }
-                }
-            }
-        }
-        service(json!({"op": "harness_preferences", "preferences": preferences}))
-    })
-    .await
+pub fn harness_agents() -> Vec<Value> {
+    crate::agents::for_page()
+}
+
+/// The programs the login shell finds (`agent_check::installed`): the kept
+/// answer, else one check without versions. Null: the shell did not answer
+#[tauri::command]
+pub async fn harness_agents_installed() -> Result<Option<Vec<&'static str>>, String> {
+    blocking(|| Ok(crate::agent_check::installed())).await
 }
 
 /// Settings → Roles (MCR-400): the roles file as text, with what the form
@@ -359,9 +382,8 @@ pub async fn harness_preferences(app: tauri::AppHandle, preferences: Option<crat
 pub async fn roles_read() -> Result<Value, String> {
     blocking(|| {
         let dir = config_dir()?;
-        let prefs = crate::harness_preferences::HarnessPreferences::load(&dir)?;
         let read = crate::roles::read(&dir);
-        let agents = crate::roles::agents(&prefs);
+        let agents = crate::roles::agents();
         // Whether the file changed outside this screen: the service keeps what was saved here
         let outside = service(json!({"op": "roles_changed"})).unwrap_or_else(|e| json!({ "unknown": e }));
         Ok(match (&read.text, &read.roles) {
@@ -391,12 +413,43 @@ pub async fn roles_render(file: crate::roles::RolesFile) -> Result<Value, String
     blocking(move || Ok(json!({ "text": crate::roles::render(&file)?, "view": crate::roles::view(&file) }))).await
 }
 
-/// Writes the roles file on the person's Save. No dialog and no approval (the
-/// owner's decision of 2026-12-08); the file must parse and keep the Supervisor
+/// Writes the roles file on the person's Save. No approval (the owner's
+/// decision of 2026-12-08); the file must parse and keep the Supervisor. The
+/// one question: a save that gives the Supervisor's tools to another agent
+/// asks first, as the Supervisor choice in Harnesses did (MCR-406). Nothing
+/// writes this file but this Save
 #[tauri::command]
-pub async fn roles_save(text: String) -> Result<(), String> {
+pub async fn roles_save(app: tauri::AppHandle, text: String) -> Result<(), String> {
     blocking(move || {
-        crate::roles::save(&config_dir()?, &text)?;
+        let dir = config_dir()?;
+        if let (now, Some(asked)) = crate::roles::supervisor_agents(&dir, &text) {
+            // The question is about the agent that really starts: one that may not hold the seat is refused, and
+            // the compiled Claude Supervisor stands in (review r30, 1)
+            let label = |id: &str| crate::agents::profiles().into_iter().find(|p| p.id == id).map(|p| p.label.to_string()).unwrap_or_else(|| id.to_string());
+            let (next, refused, changes) = crate::roles::seat_change(now.as_deref(), &asked);
+            // Every not-saved message names the agent the next Supervisor starts on: the file's, not a Supervisor
+            // still running from before an update, which may be another (review r33, 1; r34)
+            let stays = label(crate::roles::seat_agent(now.as_deref().unwrap_or("claude")));
+            if refused {
+                let message = format!(
+                    "{} cannot be the Supervisor. The supervisor role will be refused, and the built-in {} Supervisor starts instead.\n\nSave anyway?",
+                    label(&asked), label(next)
+                );
+                if !confirmed(&app, "The Supervisor cannot use this agent", message, "Save anyway", false) {
+                    return Err(format!("Not saved: {} cannot be the Supervisor; the next Supervisor starts on {stays}", label(&asked)));
+                }
+            }
+            if changes {
+                let message = format!(
+                    "Use {} for the next Supervisor session?\n\nThe Supervisor session can create, inspect, and manage agent sessions in Agent MCR. Only choose an agent you trust with those tools.",
+                    label(next)
+                );
+                if !confirmed(&app, "Change the Supervisor's agent?", message, "Change Supervisor", true) {
+                    return Err(format!("Not saved: the next Supervisor starts on {stays}"));
+                }
+            }
+        }
+        crate::roles::save(&dir, &text)?;
         service(json!({"op": "roles_saved"})).map(|_| ()).map_err(|e| format!("Saved; the service did not note it, so the screen may say the file changed outside it: {e}"))
     })
     .await
@@ -1029,6 +1082,7 @@ pub async fn harness_spawn(
     supervisor: Option<String>,
     install: Option<String>,
     plan: Option<bool>,
+    agent: Option<String>,
     access: State<'_, AccessState>,
     sessions: State<'_, SessionState>,
 ) -> Result<Value, String> {
@@ -1068,6 +1122,10 @@ pub async fn harness_spawn(
     // The operator's choice in the New agent dialog (MCR-318); left out, the service decides
     if let Some(plan) = plan {
         create["plan"] = json!(plan);
+    }
+    // The agent a role's retry expects: the service refuses a role that now resolves to another (review r15)
+    if let Some(agent) = agent.filter(|a| !a.is_empty()) {
+        create["agent"] = json!(agent);
     }
     blocking(move || service(create)).await
 }
@@ -1725,6 +1783,36 @@ mod tests {
         assert!(memory_address(&json!({"on": false, "address": "https://kept.example.com/mcp"}), None).unwrap_err().contains("turned off"));
         let earlier = json!({"state": "disconnected", "endpoint": "https://memory.example.com/mcp"});
         assert_eq!(memory_address(&earlier, Some("https://new.example.com/mcp".into())).unwrap_err(), EARLIER_MEMORY);
+    }
+
+    /// MCR-406 review r1, P1: a service of this build offers every agent and
+    /// the role's Supervisor; an older one that outlived the update offers
+    /// what it launches: its own switches and its own Supervisor
+    #[test]
+    fn the_page_offers_what_the_running_service_launches() {
+        let picker = vec![json!({"id": "implementer@implementer", "adapter": "claude"}), json!({"id": "implementer@implementer-codex", "adapter": "codex"})];
+        let now = launch_choices(&json!({"codexHooks": false}), Some("claude".into()), picker.clone());
+        assert!(!now.legacy);
+        assert_eq!(now.supervisor_agent, "claude");
+        assert_eq!(now.profiles.as_array().unwrap().len(), crate::agents::profiles().len());
+        assert_eq!(now.agent_profiles.len(), 2);
+        // An older service: Pi its Supervisor, Codex off, Antigravity on in auto
+        let line = |id: &str| json!({"id": id, "command": crate::agents::Facts::profile(crate::agents::adapter(id)).command});
+        let old = json!({"codexHooks": false, "profiles": [line("claude"), line("pi"), line("shell"), {"id": "antigravity", "command": "agy --mode auto"}], "supervisorProfile": "pi"});
+        let then = launch_choices(&old, Some("claude".into()), picker.clone());
+        assert!(then.legacy);
+        assert!(then.supervisor_agent.is_null(), "no new Supervisor on an agent this build gives no seat (review r5)");
+        // Antigravity in auto is not offered: this build starts it in accept-edits
+        assert_eq!(then.profiles.as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect::<Vec<_>>(), ["claude", "pi", "shell"]);
+        assert!(then.agent_profiles.is_empty(), "no role: that service reads it from its own files when it starts it (review r5)");
+        let claude_seat = json!({"profiles": [line("claude"), line("pi")], "supervisorProfile": "claude"});
+        // Not even on Claude: that service would start it bare, outside the role's limits (review r8)
+        assert!(launch_choices(&claude_seat, Some("claude".into()), picker.clone()).supervisor_agent.is_null());
+        let agy = json!({"profiles": [line("claude"), {"id": "antigravity", "command": "agy --mode auto"}], "supervisorProfile": "antigravity"});
+        assert!(launch_choices(&agy, None, Vec::new()).supervisor_agent.is_null(), "no Supervisor on a line this build would not start");
+        // ... and with no Supervisor chosen there, none is offered
+        let none = launch_choices(&json!({"profiles": [], "supervisorProfile": null}), Some("claude".into()), picker);
+        assert!(none.legacy && none.supervisor_agent.is_null() && none.agent_profiles.is_empty());
     }
 
     /// MCR-271: the runner restart's answer gives the page each resumed

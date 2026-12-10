@@ -4565,12 +4565,46 @@ thread_local! {
 }
 
 /// What a restart starts in place of a session, recorded before it ends.
+/// Whether a restart continues the session's conversation. Only a bare root
+/// Supervisor of an earlier build moving to its role's other agent starts a
+/// new one (MCR-406). Any other session keeps it, so a role refreshed onto
+/// another agent is refused by the launch before the old process is stopped,
+/// as it was before E2 (review r6, 1)
+fn keeps_conversation(bare_root: bool, launch_adapter: Option<&str>, profile: &str) -> bool {
+    !bare_root || launch_adapter.is_none_or(|a| a == profile)
+}
+
+/// Whether `agent`'s program is surely found where a session of it would
+/// start: a fresh check in that folder that finished and found it
+/// (`agent_check::found_now`, one login shell); a shell that did not answer
+/// is no proof (review r3). No test runs the person's login shell: there
+/// `AGENTS_MISSING` answers
+fn agent_found(agent: &str, folder: &Path) -> bool {
+    #[cfg(test)]
+    {
+        let _ = folder;
+        !AGENTS_MISSING.with(|m| m.borrow().iter().any(|a| a == agent))
+    }
+    #[cfg(not(test))]
+    {
+        crate::agent_check::found_now(agent, folder)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The agents a test says are not installed (`agent_found`)
+    static AGENTS_MISSING: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 pub struct Resume {
     id: String,
     req: Value,
     supervisor: bool,
     launch: Option<crate::profiles::Launchable>,
     resumed: bool,
+    /// Started fresh because it moved agent (a bare root Supervisor into its role): the page says so (review r17)
+    moved_agent: bool,
 }
 
 /// The runner restart's parts for this service (`upgrade::restart_runner`).
@@ -5065,7 +5099,8 @@ impl Harness {
     }
 
     /// The hosted supervisor session: the one already running, or a new one.
-    /// The selected harness in its own folder with the supervisor tools wired in.
+    /// The `roles.yaml` supervisor role (`profiles::supervisor`) in its own
+    /// folder with the supervisor tools wired in (MCR-406).
     fn supervisor(&self, req: &Value) -> Result<Value, String> {
         // Before anything is asked: a Supervisor started after this moment
         // was started for a request that ran beside this one
@@ -5077,8 +5112,7 @@ impl Harness {
             return Ok(found);
         }
         let folder = self.dir.join("supervisor");
-        let prefs = crate::harness_preferences::HarnessPreferences::load(&self.dir)?;
-        let profile = prefs.supervisor_profile.ok_or("Choose a supervisor in Settings → Harnesses")?;
+        let role = crate::profiles::supervisor(&self.dir)?;
         std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
         // Then the look again and the start under the one lock every start
         // takes: of two requests at once the second finds the first one's
@@ -5095,7 +5129,7 @@ impl Harness {
             let listed = self.runner(json!({"op": "list"}))?;
             match supervisor_listed(&listed, asked) {
                 Some(id) => Err(id),
-                None => Ok(self.launch_as(&json!({"profile": profile, "cwd": folder.display().to_string(), "name": "Supervisor", "cols": req["cols"], "rows": req["rows"]}), true, None, None, Origin::Operator)?),
+                None => Ok(self.launch_as(&json!({"profile": role.profile.id, "cwd": folder.display().to_string(), "name": "Supervisor", "cols": req["cols"], "rows": req["rows"]}), true, Some(role), None, Origin::Operator)?),
             }
         };
         match started {
@@ -5135,6 +5169,16 @@ impl Harness {
         self.not_while_runner_restarts()?;
         let _lifecycle = lock(&self.worktree_lifecycle);
         let plan = self.restart_plan(id, force, refresh)?;
+        // A bare Supervisor of an earlier build restarts as its role, perhaps
+        // on another agent (MCR-406): that agent is looked for in the folder
+        // before the running one is stopped (review r2, 1)
+        if let Some(l) = plan.launch.as_ref().filter(|l| plan.supervisor && plan.req["profile"].as_str().is_some_and(|old| old != l.profile.adapter)) {
+            let cwd = plan.req["cwd"].as_str().unwrap_or("");
+            if !agent_found(&l.profile.adapter, Path::new(cwd)) {
+                let (now, was) = (adapter(&l.profile.adapter).envelope().label, adapter(plan.req["profile"].as_str().unwrap_or("")).envelope().label);
+                return Err(format!("Not restarted: the Supervisor's role runs on {now}, which is not found in {cwd}. The Supervisor on {was} keeps running; install {now} (Settings → Agents) and restart again"));
+            }
+        }
         if !self.update(|s| s.restarting.insert(id.to_string())) {
             return Err("That session is already being restarted".into());
         }
@@ -5155,7 +5199,11 @@ impl Harness {
     fn restart_plan(&self, id: &str, force: bool, refresh: bool) -> Result<Resume, String> {
         let old = self.session(id)?;
         let recorded = lock(&self.store).sessions.get(id).and_then(|t| t.agent_profile.clone());
+        // A Supervisor started bare by an earlier build restarts as the
+        // supervisor role: no Supervisor is a bare launch (MCR-406)
+        let bare_root = recorded.is_none() && old["meta"]["role"] == "supervisor";
         let launch = match recorded {
+            None if bare_root => Some(crate::profiles::supervisor(&self.dir)?),
             None => None,
             Some(r) if refresh => Some(crate::profiles::refreshed(&self.dir, &r)?),
             Some(r) => Some(crate::profiles::pinned(&self.dir, &r)?),
@@ -5175,8 +5223,8 @@ impl Harness {
             None => None,
         };
         let profile = old["harness"]["profile"].as_str().unwrap_or("").to_string();
-        crate::harness_preferences::HarnessPreferences::load(&self.dir)?.require_enabled(&profile)?;
-        if !adapter(&profile).is_agent() {
+        // A bare root of any program restarts as the role (a Pi one too)
+        if !bare_root && !adapter(&profile).is_agent() {
             return Err("Only an agent session can be restarted; a shell has no conversation to continue".into());
         }
         // A plan's mark set ahead of its dialog (MCR-318): the session shows
@@ -5186,7 +5234,8 @@ impl Harness {
             return Err("The session is in the middle of a turn; restarting would cut it off. Wait for it, or restart with force".into());
         }
         let home = self.launch_home()?;
-        let resume = old["harness"]["agentSession"].as_str().filter(|c| find_resumable(&home, c).is_some()).map(str::to_owned);
+        let keep = keeps_conversation(bare_root, launch.as_ref().map(|l| l.profile.adapter.as_str()), &profile);
+        let resume = old["harness"]["agentSession"].as_str().filter(|c| keep && find_resumable(&home, c).is_some()).map(str::to_owned);
         let mut req = json!({"cwd": old["cwd"], "cols": old["cols"], "rows": old["rows"]});
         if old["harness"]["named"] == true {
             req["name"] = old["harness"]["name"].clone();
@@ -5198,13 +5247,13 @@ impl Harness {
         // Back into plan only if it was still planning (MCR-318): a session
         // the operator let out of plan is not put back by a restart
         req["plan"] = json!(lock(&self.store).sessions.get(id).is_some_and(|t| t.planning));
-        Ok(Resume { id: id.to_string(), req, supervisor: old["meta"]["role"] == "supervisor", launch, resumed: resume.is_some() })
+        Ok(Resume { id: id.to_string(), req, supervisor: old["meta"]["role"] == "supervisor", launch, resumed: resume.is_some(), moved_agent: !keep })
     }
 
     /// Start what `restart_plan` recorded, in place of the session, which
     /// is marked `restarting` by the caller, and move its records over.
     fn restart_launch(&self, plan: Resume) -> Result<Value, String> {
-        let Resume { id, req, supervisor, launch, resumed } = plan;
+        let Resume { id, req, supervisor, launch, resumed, moved_agent } = plan;
         let id = id.as_str();
         let started = self.launch_as(&req, supervisor, launch, Some(id), Origin::Agent);
         let new = match started {
@@ -5262,6 +5311,7 @@ impl Harness {
         let mut out = self.session(&new_id)?;
         out["replaced"] = json!(id);
         out["resumed"] = json!(resumed);
+        out["movedAgent"] = json!(moved_agent);
         Ok(out)
     }
 
@@ -5436,7 +5486,19 @@ impl Harness {
             (None, None) => asked.to_string(),
         };
         let label = profiles().iter().find(|p| p.id == profile).ok_or_else(|| format!("Unknown profile {profile:?}"))?.label;
-        crate::harness_preferences::HarnessPreferences::load(&self.dir)?.require_enabled(&profile)?;
+        // A role's retry names the agent its install check was for: a role that resolves to another now (its file
+        // changed after the page looked) is refused, never started on an agent nobody checked (review r15)
+        if let Some(expected) = req["agent"].as_str().filter(|a| !a.is_empty()) {
+            if expected != profile {
+                let was = profiles().iter().find(|p| p.id == expected).map_or(expected, |p| p.label);
+                return Err(format!("{asked} now starts {label}, not {was}: start it again from the menu"));
+            }
+        }
+        // A terminal (a shell, Pi), or an agent with no turn-end signal (OpenCode, Antigravity), takes no task
+        // on any path: nothing says when its turn ends, so the task would stay working for good (review r13, 1; r14, 3)
+        if req["task"].as_str().is_some_and(|t| !t.trim().is_empty()) && !adapter(&profile).is_agent() {
+            return Err(format!("{profile} takes no task: the harness can't tell when it finishes a turn. Start it without one and work in its terminal"));
+        }
         let worktree = if req["worktree"].is_null() {
             None
         } else {
@@ -5495,12 +5557,23 @@ impl Harness {
             if let Some(c) = chosen.take() {
                 chosen = Some(crate::profiles::below(c, live["meta"]["role"] == "supervisor")?.0);
             }
+            // Its profile's limit holds for every session that works for it, from session_create
+            // as from executor_create (MCR-406 review r9: the Supervisor is pinned to its role).
+            // The pin is read with the store unlocked
+            let up_ref = lock(&self.store).sessions.get(up).and_then(|t| t.agent_profile.clone());
+            let up_max = match up_ref {
+                Some(r) => crate::profiles::pinned(&self.dir, &r).map_err(|e| format!("Refused: the profile of the session it would work for cannot be read ({e})"))?.profile.limits.max_executors,
+                None => None,
+            };
             let store = lock(&self.store);
             if store.chain(up).len() + 1 > MAX_DEPTH {
                 return Err(format!("Refused: more than {MAX_DEPTH} levels of supervisors"));
             }
             if store.executors(up).len() >= MAX_EXECUTORS {
                 return Err(format!("Refused: that session already has {MAX_EXECUTORS} executors"));
+            }
+            if let Some(max) = up_max.filter(|max| store.executors(up).len() >= *max as usize) {
+                return Err(format!("Refused: the profile of the session it would work for allows {max} executors, and it has them"));
             }
         }
         let assigner = req["by"].as_str().unwrap_or("").to_string();
@@ -7353,7 +7426,16 @@ impl Harness {
                 if !adapter(asked.as_ref().map_or(profile.as_str(), |a| a.profile.adapter.as_str())).is_agent() {
                     return Err("An executor is an agent session: a profile id (see whoami and the guide), claude, codex or qwen".into());
                 }
+                // The root Supervisor is pinned to its role (MCR-406), but its
+                // executors were never lowered to it: the role limits how many
+                // it starts, and an executor that works for the root keeps
+                // delivery (MCR-136), as below an unpinned root
+                let root = mine["meta"]["role"] == "supervisor";
                 let (launch, lowered) = match (asked, &own) {
+                    (Some(a), Some(_)) if root => {
+                        let (l, notes) = crate::profiles::below(a, true)?;
+                        if crate::profiles::is_profile_id(&profile) { (Some(l), notes) } else { (None, notes) }
+                    }
                     (Some(a), Some(own)) => {
                         let (mut l, notes) = crate::profiles::lower_of(&a, own)?;
                         // Recorded whether or not it was lowered, for a refresh (16771 M2)
@@ -7621,13 +7703,15 @@ impl Harness {
             let writer = holding.then(|| self.writer(session));
             let typing = writer.as_ref().map(|w| lock(w));
             let payload = &payload;
+            // Asked of the file system before the store is locked (MCR-406 review r10)
+            let program = if event == crate::agents::CODEX_HOOK { this_program() } else { String::new() };
             let outcome = self.update(|s| {
                 if !holding && reported_conversation(event, payload).is_some_and(|id| !takes_conversation(s, session, event, id, payload)) {
                     return None;
                 }
                 let before = s.sessions.get(session).map(|t| (t.state.clone(), t.foreign.clone()));
                 if event == crate::agents::CODEX_HOOK && s.sessions.contains_key(session) {
-                    s.codex_hooks_seen = this_program();
+                    s.codex_hooks_seen = program.clone();
                 }
                 let ready = apply_hook(s, session, event, payload);
                 let tracked = s.sessions.get(session);
@@ -8166,23 +8250,15 @@ impl Harness {
                     let seconds = seconds.ok_or_else(|| format!("turnWaitSeconds: 0 (the default, {TURN_WAIT_DEFAULT_S}) or {} to {}", TURN_WAIT_RANGE_S.start(), TURN_WAIT_RANGE_S.end()))?;
                     self.update(|s| s.turn_wait_seconds = seconds);
                 }
-                let prefs = crate::harness_preferences::HarnessPreferences::load(&self.dir)?;
                 // The operator has seen what the load left out. Not while
                 // the service writes nothing: that must stay said
                 if req["storeNoticeSeen"] == true && !self.frozen {
                     self.update(|s| s.notice = None);
                 }
+                // The program's path is asked of the file system before the store is locked (review r10)
+                let program = this_program();
                 let s = lock(&self.store);
-                Ok(json!({ "outsideSupervisors": s.outside_supervisors, "codexHooks": s.codex_hooks, "codexHooksReporting": s.codex_hooks_seen == this_program(), "programQuery": s.program_query, "turnWaitSeconds": s.turn_wait_ms() / 1000, "storeNotice": s.notice, "profiles": prefs.profiles(), "supervisorProfile": prefs.supervisor_profile }))
-            }
-            "harness_preferences" => {
-                let _store = lock(&self.store);
-                if !req["preferences"].is_null() {
-                    let prefs: crate::harness_preferences::HarnessPreferences = serde_json::from_value(req["preferences"].clone()).map_err(|e| e.to_string())?;
-                    prefs.save(&self.dir)?;
-                }
-                let prefs = crate::harness_preferences::HarnessPreferences::load(&self.dir)?;
-                Ok(json!({"profiles": profiles(), "enabledProfiles": prefs.enabled_profiles, "supervisorProfile": prefs.supervisor_profile}))
+                Ok(json!({ "outsideSupervisors": s.outside_supervisors, "codexHooks": s.codex_hooks, "codexHooksReporting": s.codex_hooks_seen == program, "programQuery": s.program_query, "turnWaitSeconds": s.turn_wait_ms() / 1000, "storeNotice": s.notice }))
             }
             // The local model server and the agents it is given to: read, set
             // (`server`) or taken away (`clear`)
@@ -8345,11 +8421,10 @@ impl Harness {
                 let days = req["days"].as_u64().unwrap_or(3).clamp(1, 90);
                 let listed = self.sessions()?;
                 let running = lock(&self.store).taken_conversations(&listed);
-                let prefs = crate::harness_preferences::HarnessPreferences::load(&self.dir)?;
                 let allowed = has_session_workspace(&self.dir);
                 let list: Vec<Resumable> = resumable(&home, now_ms().saturating_sub(days * 86_400_000), 200)
                     .into_iter()
-                    .filter(|r| !running.contains(&r.id) && prefs.require_enabled(r.agent).is_ok())
+                    .filter(|r| !running.contains(&r.id))
                     .map(|mut r| {
                         if !allowed {
                             r.title = None;
@@ -8654,6 +8729,7 @@ impl Harness {
                 let mut brief = Self::brief(&s);
                 brief["replaced"] = s["replaced"].clone();
                 brief["resumed"] = s["resumed"].clone();
+                brief["movedAgent"] = s["movedAgent"].clone();
                 brief
             }),
             "session_end" => {
@@ -11062,7 +11138,8 @@ mod tests {
                 mcp: "C:\\cfg\\claude-mcp.json",
                 plugin: "C:\\cfg\\claude-plugin",
                 note: true,
-                supervisor: true,
+                // Only Claude takes the seat (MCR-406)
+                supervisor: adapter(profile).can_supervise(),
                 agent_session: Some(id),
                 task: Some("ignored on windows"),
                 ..Launch::default()
@@ -11241,16 +11318,21 @@ mod tests {
     }
 
     #[test]
-    fn disabled_profiles_are_refused_before_launch_and_cli_never_bypasses_approval() {
+    fn every_agent_is_on_and_cli_never_bypasses_approval() {
         let dir = Path::new("/tmp").join(format!("mcr-disabled-{}", runner::random_id()));
         std::fs::create_dir_all(&dir).unwrap();
         let harness = Harness::open(&dir);
-        assert!(harness.create(&json!({"profile": "pi", "cwd": "/tmp"}), Origin::Operator).unwrap_err().contains("disabled"));
-        assert!(!harness.tool("profiles_list", &json!({})).unwrap()["profiles"].as_array().unwrap().iter().any(|p| p["id"] == "pi"));
-        let saved = harness.control(&json!({"op": "harness_preferences", "preferences": {"enabledProfiles": ["pi"], "supervisorProfile": "pi"}})).unwrap();
-        assert_eq!(saved["supervisorProfile"], "pi");
-        assert_eq!(harness.tool("profiles_list", &json!({})).unwrap()["profiles"][0]["id"], "pi");
-        assert!(harness.create(&json!({"profile": "claude", "cwd": "/tmp"}), Origin::Operator).unwrap_err().contains("disabled"));
+        // No switch stands before a launch (MCR-406): what refuses one here is the missing runner, never an on/off
+        for profile in ["pi", "opencode", "antigravity", "claude"] {
+            let refused = harness.create(&json!({"profile": profile, "cwd": "/tmp"}), Origin::Operator).unwrap_err();
+            assert!(!refused.contains("disabled") && !refused.contains("Settings"), "{profile}: {refused}");
+        }
+        let listed = harness.tool("profiles_list", &json!({})).unwrap();
+        assert!(listed["profiles"].as_array().unwrap().iter().any(|p| p["id"] == "pi"));
+        assert!(listed["adapters"].as_array().unwrap().iter().all(|a| a["enabled"] == true && a.get("installed").is_some()));
+        assert!(harness.control(&json!({"op": "harness_preferences"})).is_err(), "the preferences op is gone");
+        let settings = harness.control(&json!({"op": "settings"})).unwrap();
+        assert!(settings.get("profiles").is_none() && settings.get("supervisorProfile").is_none());
         assert!(tool_cli(&dir, "terminal_write", None, true).unwrap_err().contains("approval"));
         assert!(tool_cli(&dir, "session_list", Some("[]".into()), true).unwrap_err().contains("JSON object"));
         std::fs::remove_dir_all(dir).unwrap();
@@ -11271,7 +11353,7 @@ mod tests {
         assert_eq!(adapter("claude")["level"], "C3");
         assert_eq!(adapter("claude")["supervisorSafe"], true);
         assert_eq!(adapter("codex")["level"], "C2");
-        assert_eq!(adapter("pi")["enabled"], false);
+        assert_eq!(adapter("pi")["enabled"], true, "every agent is on (MCR-406)");
         let implementer = out["agentProfiles"].as_array().unwrap().iter().find(|p| p["id"] == "implementer@implementer").unwrap().clone();
         assert_eq!(implementer["usable"], true);
         assert_eq!(implementer["origin"], "operator", "from the roles file");
@@ -11282,12 +11364,9 @@ mod tests {
         assert!(out["compare"]["differences"].as_array().unwrap().iter().any(|d| d["field"] == "adapter"));
         assert!(harness.tool("profiles_list", &json!({"compare": ["validator@codex"]})).unwrap_err().contains("two"));
         assert!(harness.tool("profiles_list", &json!({"compare": ["validator@codex", "implementer@bad"]})).unwrap_err().contains("no valid agent profile"));
-        // A disabled adapter makes its profiles unusable, with the reason
-        harness.control(&json!({"op": "harness_preferences", "preferences": {"enabledProfiles": ["claude", "shell"], "supervisorProfile": "claude"}})).unwrap();
-        let out = harness.tool("profiles_list", &json!({})).unwrap();
+        // No switch makes a profile unusable (MCR-406)
         let codex = out["agentProfiles"].as_array().unwrap().iter().find(|p| p["id"] == "validator@validator").unwrap().clone();
-        assert_eq!(codex["usable"], false);
-        assert!(codex["why"].as_str().unwrap().contains("disabled"));
+        assert_eq!(codex["usable"], true);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -11734,6 +11813,8 @@ mod tests {
         assert_eq!(record.ceiling.as_deref().map(|c| c.id.as_str()), Some("backlog@backlog"));
         // The lead's profile allows two executors: a third is refused (16771 M1)
         assert!(h.agent_tool("lead", "executor_create", &json!({"profile": "claude"})).unwrap_err().contains("allows 2 executors"));
+        // ... also as a session started for it through session_create (MCR-406 review r9)
+        assert!(h.tool("session_create", &json!({"profile": "claude", "cwd": cwd, "supervisor": "lead"})).unwrap_err().contains("allows 2 executors"), "the role's limit holds on every path");
         // A validator's allows none, so it starts no Codex that could edit what it reviews
         let validator = crate::profiles::choose(&dir, "validator@claude-opus").unwrap();
         crate::profiles::pin(&dir, &validator).unwrap();
@@ -12626,6 +12707,18 @@ mod tests {
         let out = h.agent_tool("root", "executor_create", &json!({"profile": "lead@claude-opus"})).unwrap();
         let delivering = out["id"].as_str().unwrap().to_string();
         assert!(launched(&delivering).delivers() && !record(&delivering).lowered);
+        // ... also once the root is pinned to its role (MCR-406 review r1, P1):
+        // the role is no ceiling for the root's executors, and a bare request stays bare
+        let role = crate::profiles::supervisor(&dir).unwrap();
+        crate::profiles::pin(&dir, &role).unwrap();
+        h.update(|s| s.sessions.get_mut("root").unwrap().agent_profile = Some(role.reference()));
+        let out = h.agent_tool("root", "executor_create", &json!({"profile": "lead@lead"})).unwrap();
+        let pinned_root = out["id"].as_str().unwrap().to_string();
+        assert!(launched(&pinned_root).delivers() && !record(&pinned_root).lowered, "{out}");
+        assert!(out["lowered"].as_array().is_none_or(|n| n.is_empty()), "{out}");
+        let out = h.agent_tool("root", "executor_create", &json!({"profile": "claude"})).unwrap();
+        assert!(lock(&h.store).sessions[out["id"].as_str().unwrap()].agent_profile.is_none(), "{out}");
+        h.update(|s| s.sessions.get_mut("root").unwrap().agent_profile = None);
 
         // session_create for another session: below a non-root session no delivery, below the root or nobody it keeps it
         let out = h.tool("session_create", &json!({"profile": "lead@claude-opus", "cwd": cwd, "supervisor": "bare"})).unwrap();
@@ -12664,6 +12757,91 @@ mod tests {
         let mut stream = Stream::connect(dir.join("runner.sock")).unwrap();
         writeln!(stream, "{}", json!({"op": "stop-test"})).unwrap();
         server.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_bare_root_moving_agent_starts_a_new_conversation() {
+        assert!(!keeps_conversation(true, Some("claude"), "pi"));
+        assert!(keeps_conversation(true, Some("claude"), "claude"));
+        // Review r6, 1: a role refreshed onto another agent keeps its conversation, so the launch refuses the change
+        assert!(keeps_conversation(false, Some("codex"), "claude"));
+        assert!(keeps_conversation(false, None, "claude"));
+    }
+
+    /// MCR-406: the Supervisor starts from its role, pinned; a bare one of an
+    /// earlier build (on Pi) restarts as the role, and only once the role's
+    /// agent is found in its folder: until then it keeps running (review r2, 1)
+    #[test]
+    #[cfg(unix)]
+    fn the_supervisor_is_its_roles_and_a_bare_one_moves_to_it() {
+        let dir = socket_test_dir("mcr-406-sup-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dunce::canonicalize(&dir).unwrap().display().to_string();
+        let listener = Listener::bind(dir.join("runner.sock")).unwrap();
+        let spawned: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let signalled: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (seen, hung) = (spawned.clone(), signalled.clone());
+        let folder = cwd.clone();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let out = match req["op"].as_str().unwrap() {
+                    "stop-test" => break,
+                    "hello" => json!({"protocol": runner::PROTOCOL}),
+                    "spawn" => {
+                        seen.lock().unwrap().push(req.clone());
+                        json!({})
+                    }
+                    "write" | "forget" => json!({}),
+                    "signal" => {
+                        hung.lock().unwrap().push(req["id"].as_str().unwrap().to_string());
+                        json!({})
+                    }
+                    "snapshot" => json!({"ok": true, "len": 0}),
+                    "list" => {
+                        let gone = hung.lock().unwrap().clone();
+                        let mut pi = json!({"id": "pi-sup", "cwd": folder, "meta": {"profile": "pi", "role": "supervisor"}});
+                        if gone.iter().any(|g| g == "pi-sup") {
+                            pi["exit"] = json!(0);
+                        }
+                        let mut sessions = vec![pi];
+                        sessions.extend(seen.lock().unwrap().iter().map(|r| json!({"id": r["id"], "cwd": r["cwd"], "meta": r["meta"]})));
+                        json!({ "sessions": sessions })
+                    }
+                    other => panic!("unexpected runner call {other}"),
+                };
+                writeln!(stream, "{out}").unwrap();
+            }
+        });
+        let h = Harness::open(&dir);
+        h.update(|s| {
+            s.sessions.insert("pi-sup".into(), Tracked { profile: "pi".into(), state: "idle".into(), cwd: cwd.clone(), ..Tracked::default() });
+        });
+        // Claude Code is not installed: nothing is stopped, and the error says what to do
+        AGENTS_MISSING.with(|m| *m.borrow_mut() = vec!["claude".into()]);
+        let refused = h.tool("session_restart", &json!({"session": "pi-sup", "force": true})).unwrap_err();
+        assert!(refused.contains("Claude Code, which is not found") && refused.contains("on Pi keeps running"), "{refused}");
+        assert!(lock(&signalled).is_empty() && lock(&spawned).is_empty());
+        assert!(!lock(&h.store).restarting.contains("pi-sup"));
+        // Found: the role is started, pinned, on Claude Code, with a new conversation
+        AGENTS_MISSING.with(|m| m.borrow_mut().clear());
+        let out = h.tool("session_restart", &json!({"session": "pi-sup", "force": true})).unwrap();
+        let new = out["id"].as_str().unwrap().to_string();
+        assert_eq!(lock(&signalled).as_slice(), ["pi-sup"]);
+        let record = lock(&h.store).sessions[&new].clone();
+        assert_eq!(record.profile, "claude");
+        assert_eq!(record.agent_profile.as_ref().map(|r| r.id.as_str()), Some("supervisor@supervisor"));
+        let spawn = lock(&spawned).last().cloned().unwrap();
+        assert_eq!(spawn["meta"]["role"], "supervisor");
+        assert!(spawn["meta"]["resume"].is_null(), "{spawn}");
+        // ... and the answer says why it is a new conversation (review r17)
+        assert_eq!((out["resumed"].clone(), out["movedAgent"].clone()), (json!(false), json!(true)), "{out}");
+
+        stop_test_runner(&dir, server);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -15030,6 +15208,15 @@ mod tests {
         let refused = |args: Value| harness.tool("session_create", &args).unwrap_err();
         assert!(refused(json!({"profile": "shell", "cwd": "/tmp", "task": "ls"})).contains("a task for a shell"));
         assert!(refused(json!({"profile": "pi", "cwd": "/tmp", "task": "go"})).contains("can't tell when this agent finishes"));
+        // The app's start, and any other path through the launch, refuses it too (review r13, 1)
+        let e = harness.launch_as(&json!({"profile": "pi", "cwd": "/tmp", "task": "go"}), false, None, None, Origin::Operator).unwrap_err();
+        assert!(e.contains("pi takes no task: the harness can't tell when it finishes a turn"), "{e}");
+        // A role's retry that expects another agent than the role now resolves to is refused (review r15)
+        let e = harness.launch_as(&json!({"profile": "lead@lead", "cwd": "/tmp", "agent": "codex"}), false, None, None, Origin::Operator).unwrap_err();
+        assert!(e.contains("lead@lead now starts Claude Code, not Codex"), "{e}");
+        let e = harness.launch_as(&json!({"profile": "lead@lead", "cwd": "/tmp", "agent": "claude"}), false, None, None, Origin::Operator).unwrap_err();
+        assert!(!e.contains("now starts"), "the expected agent passes: {e}");
+        assert!(lock(&harness.store).sessions.is_empty());
         // A resume names no profile: it is not taken for a shell (MCR-76), and an id without a transcript is `create`'s to refuse
         let none = "00000000-0000-4000-8000-000000000000";
         assert_eq!(refused(json!({"resume": none, "task": "go"})), format!("No Claude Code, Codex or Qwen Code session {none} to resume"));

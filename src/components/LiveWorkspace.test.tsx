@@ -2,8 +2,9 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { agents } from '../utils/agents';
 import LiveWorkspace, { EARLIER_RETRY_MS } from './LiveWorkspace';
-import { HARNESS_PREFERENCES_CHANGED, SESSIONS_MOVED, harnessApi, memoryApi, type AgentCheck, type Cockpit, type Hosted } from '../utils/harness';
+import { AGENTS_CHECKED, HARNESS_PREFERENCES_CHANGED, SESSIONS_MOVED, harnessApi, memoryApi, type AgentCheck, type Cockpit, type Hosted } from '../utils/harness';
 import { resetMemoryConnection } from '../memoryConnection';
 import { pickDirectory } from '../utils/tauri';
 import { createPlugin, pluginRegistry, type LiveControllerContext } from '../plugins';
@@ -16,7 +17,7 @@ import { hostedDetail } from './SessionRow';
 import { useSessionsLayout } from '../sessionsLayout';
 import { closeLeaf, leaves } from '@lambda-house/workbench';
 
-vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), spawn: vi.fn(), signal: vi.fn(), forget: vi.fn(), restart: vi.fn(), resumable: vi.fn(), storeNoticeSeen: vi.fn(), ack: vi.fn(), supervisor: vi.fn(), cockpit: vi.fn(), cockpitAct: vi.fn(), background: vi.fn(), allowBackground: vi.fn(), stopBackground: vi.fn(), agentCheck: vi.fn(), agentReady: vi.fn(), install: vi.fn(), askNotifications: vi.fn(), copyText: vi.fn() }, memoryApi: { status: vi.fn(), connect: vi.fn(), disconnect: vi.fn() } }));
+vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), spawn: vi.fn(), signal: vi.fn(), forget: vi.fn(), restart: vi.fn(), resumable: vi.fn(), storeNoticeSeen: vi.fn(), ack: vi.fn(), supervisor: vi.fn(), cockpit: vi.fn(), cockpitAct: vi.fn(), background: vi.fn(), allowBackground: vi.fn(), stopBackground: vi.fn(), agentCheck: vi.fn(), agentReady: vi.fn(), installedAgents: vi.fn(), install: vi.fn(), askNotifications: vi.fn(), copyText: vi.fn() }, memoryApi: { status: vi.fn(), connect: vi.fn(), disconnect: vi.fn() } }));
 vi.mock('./SessionRow', async importOriginal => {
   const original = await importOriginal<typeof import('./SessionRow')>();
   return { ...original, hostedDetail: vi.fn(original.hostedDetail) };
@@ -101,7 +102,7 @@ beforeEach(() => {
   useSessionsLayout.getState().reset('live');
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   host = document.createElement('div'); document.body.appendChild(host); root = createRoot(host);
-  vi.mocked(harnessApi.status).mockResolvedValue({ runner: { protocol: 1, pid: 7, version: '0.1.0', exe: '/x' }, profiles: [{ id: 'claude', label: 'Claude Code', command: 'claude', optional: false, canSupervise: true, taskTracking: true }, { id: 'codex', label: 'Codex', command: 'codex', optional: false, canSupervise: true, taskTracking: true }, { id: 'antigravity', label: 'Antigravity', command: 'agy --mode auto', optional: true, canSupervise: true, taskTracking: false }, { id: 'pi', label: 'Pi', command: 'pi', optional: true, canSupervise: true, taskTracking: false }, { id: 'opencode', label: 'OpenCode', command: 'opencode', optional: true, canSupervise: true, taskTracking: false }, { id: 'shell', label: 'Terminal', command: '', optional: false, canSupervise: false, taskTracking: false }], supervisorProfile: 'claude', home: '/Users/me' });
+  vi.mocked(harnessApi.status).mockResolvedValue({ runner: { protocol: 1, pid: 7, version: '0.1.0', exe: '/x' }, profiles: [{ id: 'claude', label: 'Claude Code', command: 'claude', canSupervise: true, taskTracking: true }, { id: 'codex', label: 'Codex', command: 'codex', canSupervise: true, taskTracking: true }, { id: 'antigravity', label: 'Antigravity', command: 'agy --mode accept-edits', canSupervise: true, taskTracking: false }, { id: 'pi', label: 'Pi', command: 'pi', canSupervise: true, taskTracking: false }, { id: 'opencode', label: 'OpenCode', command: 'opencode', canSupervise: true, taskTracking: false }, { id: 'shell', label: 'Terminal', command: '', canSupervise: false, taskTracking: false }], supervisorAgent: 'claude', home: '/Users/me' });
   vi.mocked(harnessApi.list).mockResolvedValue([ended, running]);
   vi.mocked(harnessApi.listSince).mockImplementation(async held => {
     const sessions = (await harnessApi.list()).map(({ lastOutput: _, ...row }) => row);
@@ -443,20 +444,230 @@ describe('Live workspace', () => {
     expect(button('Add project')).not.toBeNull();
   });
 
-  it('refreshes every launch choice after preferences change and keeps running sessions visible', async () => {
+  it('refreshes every launch choice after a change and keeps running sessions visible', async () => {
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
     const status = await vi.mocked(harnessApi.status).mock.results[0].value;
-    vi.mocked(harnessApi.status).mockResolvedValue({ ...status, profiles: [{ id: 'pi', label: 'Pi', command: 'pi', optional: true, canSupervise: true, taskTracking: false }], supervisorProfile: 'pi' });
+    vi.mocked(harnessApi.status).mockResolvedValue({ ...status, profiles: [{ id: 'pi', label: 'Pi', command: 'pi', canSupervise: false, taskTracking: false }], supervisorAgent: 'claude' });
     await act(async () => window.dispatchEvent(new Event(HARNESS_PREFERENCES_CHANGED))); await flush();
     await act(async () => button('Start a session in /work/repo').click());
     expect([...host.querySelectorAll('[role="menuitem"]')].map(b => b.textContent?.trim())).toEqual(['Pi']);
     expect(host.textContent).toContain('Fixing tests');
-    expect(host.querySelector('.hs-supervisor-open')?.getAttribute('title')).toContain('Supervisor harness: pi');
-    vi.mocked(harnessApi.status).mockResolvedValue({ ...status, profiles: [], supervisorProfile: null });
+    // The Supervisor's agent is its role's (MCR-406)
+    expect(host.querySelector('.hs-supervisor-open')?.getAttribute('title')).toContain('Supervisor: Claude Code');
+    vi.mocked(harnessApi.status).mockResolvedValue({ ...status, profiles: [], supervisorAgent: null });
     await act(async () => window.dispatchEvent(new Event(HARNESS_PREFERENCES_CHANGED))); await flush();
     expect(button('Start a session in /work/repo').disabled).toBe(true);
     expect((host.querySelector('.hs-supervisor-open') as HTMLButtonElement).disabled).toBe(true);
     expect(host.textContent).toContain('Fixing tests');
+  });
+
+  // Review r11: a new Supervisor needs its agent; the install check that found it missing for sure says so
+  it('opens no new Supervisor before the install check answered (review r12)', async () => {
+    let answer: (ids: string[] | null) => void = () => {};
+    vi.mocked(harnessApi.installedAgents).mockReturnValue(new Promise(resolve => { answer = resolve; }));
+    const status = await vi.mocked(harnessApi.status)();
+    vi.mocked(harnessApi.status).mockResolvedValue({ ...status, agents: [] });
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    const open = () => host.querySelector('.hs-supervisor-open') as HTMLButtonElement;
+    expect(open().disabled).toBe(true);
+    expect(open().getAttribute('title')).toContain('(looking for agents…)');
+    await act(async () => answer(['claude'])); await flush();
+    expect(open().disabled).toBe(false);
+  });
+
+  it('opens no new Supervisor whose agent the install check found missing', async () => {
+    vi.mocked(harnessApi.installedAgents).mockResolvedValue(['codex']);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    const open = host.querySelector('.hs-supervisor-open') as HTMLButtonElement;
+    expect(open.disabled).toBe(true);
+    expect(open.getAttribute('title')).toContain('Supervisor: Claude Code, not installed');
+    expect(harnessApi.supervisor).not.toHaveBeenCalled();
+    // When the check cannot tell (PATH reads the folder), it is offered
+    vi.mocked(harnessApi.installedAgents).mockResolvedValue(null);
+    await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
+    expect((host.querySelector('.hs-supervisor-open') as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  // Owner, 10 Dec 2026 (MCR-406): the "+" menu offers what is installed, and only the terminal when nothing is
+  describe('offers only installed agents', () => {
+    const plus = async () => {
+      await act(async () => button('Start a session in /work/repo').click());
+      return [...host.querySelectorAll('[role="menuitem"]')].map(b => ({ text: b.textContent?.trim(), disabled: (b as HTMLButtonElement).disabled }));
+    };
+    const withAgents = async () => {
+      const status = await harnessApi.status();
+      vi.mocked(harnessApi.status).mockResolvedValue({ ...status, agents: agents(), agentProfiles: [] });
+    };
+    it('lists the installed agents and the terminal', async () => {
+      await withAgents();
+      vi.mocked(harnessApi.installedAgents).mockResolvedValue(['claude', 'pi']);
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+      expect((await plus()).map(i => i.text)).toEqual(['Claude Code', 'Pi', 'Terminal']);
+    });
+    it('offers only the terminal when no agent is installed', async () => {
+      await withAgents();
+      vi.mocked(harnessApi.installedAgents).mockResolvedValue([]);
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+      expect((await plus()).map(i => i.text)).toEqual(['Terminal']);
+    });
+    it('says it is looking while the check has not answered', async () => {
+      await withAgents();
+      vi.mocked(harnessApi.installedAgents).mockReturnValue(new Promise(() => {}));
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+      expect(await plus()).toEqual([{ text: 'Terminal', disabled: false }, { text: 'Looking for agents…', disabled: true }]);
+    });
+    it('New agent starts on an agent before Pi, a terminal app (review r27, 2)', async () => {
+      let controller: LiveControllerContext | undefined;
+      pluginRegistry.register(createPlugin({ id: 'mcr-406-dialog-pi', name: 'Dialog', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
+      try {
+        await withAgents();
+        vi.mocked(harnessApi.installedAgents).mockResolvedValue(['pi', 'opencode']);
+        await act(async () => root.render(<LiveWorkspace active recentDirectories={['/Users/me/new']}/>)); await flush();
+        await act(async () => controller!.sidebarState!.openNewAgentInDir('/Users/me/new')); await flush();
+        const start = [...document.querySelectorAll('button')].find(b => b.textContent?.trim().startsWith('Start ')) as HTMLButtonElement;
+        expect(start.textContent?.trim()).toBe('Start OpenCode');
+      } finally {
+        pluginRegistry.unregister('mcr-406-dialog-pi');
+      }
+    });
+    it('New agent\'s default follows the offers until the person picks (review r28)', async () => {
+      let controller: LiveControllerContext | undefined;
+      pluginRegistry.register(createPlugin({ id: 'mcr-406-dialog-follow', name: 'Dialog', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
+      try {
+        await withAgents();
+        vi.mocked(harnessApi.installedAgents).mockResolvedValue(['pi']);
+        await act(async () => root.render(<LiveWorkspace active recentDirectories={['/Users/me/new']}/>)); await flush();
+        // OpenCode installed meanwhile; Settings' check makes Live ask again
+        vi.mocked(harnessApi.installedAgents).mockResolvedValue(['pi', 'opencode']);
+        await act(async () => { window.dispatchEvent(new Event(AGENTS_CHECKED)); }); await flush();
+        await act(async () => controller!.sidebarState!.openNewAgentInDir('/Users/me/new')); await flush();
+        const start = () => ([...document.querySelectorAll('button')].find(b => b.textContent?.trim().startsWith('Start ')) as HTMLButtonElement).textContent?.trim();
+        expect(start()).toBe('Start OpenCode');
+        // The person picks Pi: a later change of the offers keeps it
+        const pill = [...document.querySelectorAll('.hs-pill')].find(b => b.textContent?.includes('Pi')) as HTMLButtonElement;
+        await act(async () => pill.click()); await flush();
+        vi.mocked(harnessApi.installedAgents).mockResolvedValue(['pi', 'opencode', 'claude']);
+        await act(async () => { window.dispatchEvent(new Event(AGENTS_CHECKED)); }); await flush();
+        expect(start()).toBe('Start Pi');
+        // Pi goes away: the default stands in; Pi comes back: the person's pick does too (review r29)
+        vi.mocked(harnessApi.installedAgents).mockResolvedValue(['opencode', 'claude']);
+        await act(async () => { window.dispatchEvent(new Event(AGENTS_CHECKED)); }); await flush();
+        expect(start()).not.toBe('Start Pi');
+        vi.mocked(harnessApi.installedAgents).mockResolvedValue(['pi', 'opencode', 'claude']);
+        await act(async () => { window.dispatchEvent(new Event(AGENTS_CHECKED)); }); await flush();
+        expect(start()).toBe('Start Pi');
+      } finally {
+        pluginRegistry.unregister('mcr-406-dialog-follow');
+      }
+    });
+    it('New agent starts on an installed agent and offers no conversation of a missing one (review r1)', async () => {
+      let controller: LiveControllerContext | undefined;
+      pluginRegistry.register(createPlugin({ id: 'mcr-406-dialog', name: 'Dialog', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
+      try {
+        await withAgents();
+        // The check answers after the dialog is open (review r2): two renders
+        let answer: (ids: string[]) => void = () => {};
+        vi.mocked(harnessApi.installedAgents).mockReturnValue(new Promise(r => { answer = r; }));
+        vi.mocked(harnessApi.resumable).mockResolvedValue([{ agent: 'claude', id: 'c-1', cwd: '/Users/me/new', modified: 5, title: 'Claude talk' }, { agent: 'codex', id: 'x-1', cwd: '/Users/me/new', modified: 4, title: 'Codex talk' }]);
+        await act(async () => root.render(<LiveWorkspace active recentDirectories={['/Users/me/new']}/>)); await flush();
+        await act(async () => controller!.sidebarState!.openNewAgentInDir('/Users/me/new')); await flush();
+        // While it looks: no conversation to pick, and Terminal is not taken as the choice
+        expect([...document.querySelectorAll('.hs-session-pick')].some(b => b.textContent?.includes('talk'))).toBe(false);
+        expect(document.body.textContent).not.toContain('No past sessions recorded');
+        const startButton = () => [...document.querySelectorAll('button')].find(b => b.textContent?.trim().startsWith('Start ')) as HTMLButtonElement;
+        expect(startButton().textContent?.trim()).not.toBe('Start Terminal');
+        await act(async () => answer(['codex'])); await flush();
+        const start = startButton();
+        expect(start.textContent?.trim()).toBe('Start Codex');
+        expect(start.disabled).toBe(false);
+        const picks = [...document.querySelectorAll('.hs-session-pick')].map(b => b.textContent ?? '');
+        expect(picks.some(t => t.includes('Codex talk'))).toBe(true);
+        expect(picks.some(t => t.includes('Claude talk'))).toBe(false);
+      } finally {
+        pluginRegistry.unregister('mcr-406-dialog');
+      }
+    });
+    // Review r18: an older service that starts none of them with this build's line says what to do in the dialog
+    it.each([
+      [['antigravity'], 'Background processes says why it was not updated'],
+      [[], 'No agent was found on your PATH. Settings → Agents shows what it found, and the install guides.'],
+    ])('says what to do when an older service starts none of the agents (installed: %j)', async (installed, says) => {
+      let controller: LiveControllerContext | undefined;
+      pluginRegistry.register(createPlugin({ id: 'mcr-406-legacy-empty', name: 'Dialog', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
+      try {
+        const status = await harnessApi.status();
+        vi.mocked(harnessApi.status).mockResolvedValue({ ...status, agents: agents(), agentProfiles: [], legacyService: true, profiles: [] });
+        vi.mocked(harnessApi.installedAgents).mockResolvedValue(installed);
+        await act(async () => root.render(<LiveWorkspace active recentDirectories={['/Users/me/new']}/>)); await flush();
+        await act(async () => controller!.sidebarState!.openNewAgentInDir('/Users/me/new')); await flush();
+        // It points where the reason is, not at a restart button that is not there; nothing installed is said as such (review r19, 1)
+        expect(document.body.textContent).toContain(says);
+      } finally {
+        pluginRegistry.unregister('mcr-406-legacy-empty');
+      }
+    });
+    // Review r16, 2: a folder whose past sessions are all of agents not installed says so, not that none were recorded
+    it('says a folder has past sessions of agents not installed', async () => {
+      let controller: LiveControllerContext | undefined;
+      pluginRegistry.register(createPlugin({ id: 'mcr-406-missing', name: 'Dialog', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
+      try {
+        await withAgents();
+        vi.mocked(harnessApi.installedAgents).mockResolvedValue(['claude']);
+        vi.mocked(harnessApi.resumable).mockResolvedValue([{ agent: 'codex', id: 'x-1', cwd: '/Users/me/new', modified: 4, title: 'Codex talk' }]);
+        await act(async () => root.render(<LiveWorkspace active recentDirectories={['/Users/me/new']}/>)); await flush();
+        await act(async () => controller!.sidebarState!.openNewAgentInDir('/Users/me/new')); await flush();
+        expect(document.body.textContent).toContain('This folder has past sessions, but not of an installed agent.');
+        expect(document.body.textContent).not.toContain('No past sessions recorded');
+      } finally {
+        pluginRegistry.unregister('mcr-406-missing');
+      }
+    });
+    // Review r16, 1: a role's first start names the agent this page checked, so the service refuses it if the
+    // role moved meanwhile
+    it('a first start of a role sends the agent it checked', async () => {
+      let controller: LiveControllerContext | undefined;
+      pluginRegistry.register(createPlugin({ id: 'mcr-406-role', name: 'Start', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
+      try {
+        const status = await harnessApi.status();
+        vi.mocked(harnessApi.status).mockResolvedValue({ ...status, agents: agents(), agentProfiles: [{ id: 'dev@dev', label: 'dev', adapter: 'codex', role: 'dev', usable: true } as never] });
+        vi.mocked(harnessApi.installedAgents).mockResolvedValue(['codex']);
+        vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: true, check: { checked: 'done', shell: 'zsh', posix: true, agents: [{ id: 'codex', path: '/opt/bin/codex', function: false, version: '0.80.0' }] } });
+        vi.mocked(harnessApi.spawn).mockResolvedValue(running);
+        await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+        await act(async () => { await controller!.sidebarState!.startSession('dev@dev', '/work/repo'); }); await flush();
+        expect(harnessApi.agentReady).toHaveBeenCalledWith('codex', '/work/repo');
+        expect(harnessApi.spawn).toHaveBeenCalledWith('dev@dev', '/work/repo', 120, 32, undefined, undefined, undefined, 'codex');
+      } finally {
+        pluginRegistry.unregister('mcr-406-role');
+      }
+    });
+    // Review r19, 3: a check Settings → Agents completed updates this page's menus at once
+    it('offers an agent a check in Settings found, without waiting for the next focus', async () => {
+      await withAgents();
+      vi.mocked(harnessApi.installedAgents).mockResolvedValue(['claude']);
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+      vi.mocked(harnessApi.installedAgents).mockResolvedValue(['claude', 'codex']);
+      await act(async () => { window.dispatchEvent(new Event(AGENTS_CHECKED)); }); await flush();
+      expect((await plus()).map(i => i.text)).toEqual(['Claude Code', 'Codex', 'Terminal']);
+    });
+    // Review r22, 3: an ask that a later one overtook changes nothing when it answers last
+    it('keeps the newest ask of the installed list when an older one answers last', async () => {
+      await withAgents();
+      vi.mocked(harnessApi.installedAgents).mockResolvedValue(['claude']);
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+      let old: (ids: string[]) => void = () => {};
+      vi.mocked(harnessApi.installedAgents).mockReturnValueOnce(new Promise(r => { old = r; })).mockResolvedValueOnce(['claude', 'codex']);
+      await act(async () => { window.dispatchEvent(new Event('focus')); }); await flush();
+      await act(async () => { window.dispatchEvent(new Event(AGENTS_CHECKED)); }); await flush();
+      await act(async () => old(['claude'])); await flush();
+      expect((await plus()).map(i => i.text)).toEqual(['Claude Code', 'Codex', 'Terminal']);
+    });
+    it('offers every agent when the shell could not tell, and the start checks its own', async () => {
+      await withAgents();
+      vi.mocked(harnessApi.installedAgents).mockResolvedValue(null);
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+      expect((await plus()).map(i => i.text)).toEqual(['Claude Code', 'Codex', 'Antigravity', 'Pi', 'OpenCode', 'Terminal']);
+    });
   });
 
   it('says on a delivering profile in the "+" menu that it pushes and merges without asking (MCR-251 17755)', async () => {
@@ -545,7 +756,7 @@ describe('Live workspace', () => {
     expect(host.querySelector('[role="menu"]')).toBeNull();
     const item = (text: string) => [...host.querySelectorAll('[role="menuitem"]')].find(b => b.textContent?.includes(text)) as HTMLButtonElement;
     await act(async () => button('Actions for Fixing tests').click());
-    expect([...host.querySelectorAll('[role="menuitem"]')].map(b => b.textContent?.trim())).toEqual(['New executor (Claude Code) · Beta', 'New executor (Codex) · Beta', 'New executor (Qwen Code) · Beta', 'Connect to supervisor…', 'Colour…', 'Copy reference', 'Restart (reload settings)', 'Close session']);
+    expect([...host.querySelectorAll('[role="menuitem"]')].map(b => b.textContent?.trim())).toEqual(['New executor (Claude Code) · Beta', 'New executor (Codex) · Beta', 'Connect to supervisor…', 'Colour…', 'Copy reference', 'Restart (reload settings)', 'Close session']);
     await act(async () => item('Copy reference').click()); await flush();
     // A pointer, not a paragraph: the id the mcr tools take, and the name for the reader
     expect(copy.mock.calls[0][0]).toBe("mcr:r1 'Fixing tests'");
@@ -633,6 +844,20 @@ describe('Live workspace', () => {
     vi.mocked(harnessApi.list).mockResolvedValue([{ ...running, exit: ended.exit }]);
     await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
     expect(harnessApi.forget).toHaveBeenCalledExactlyOnceWith('r1');
+  });
+
+  // Review r17: a bare Supervisor of an earlier build restarts into its role on another agent, with a new conversation
+  it('says a restart that moved agent started a new conversation for that reason', async () => {
+    const codex: Hosted = { ...running, meta: { ...running.meta, profile: 'codex' }, harness: { ...running.harness!, profile: 'codex' } };
+    vi.mocked(harnessApi.list).mockResolvedValue([codex]);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    const fresh: Hosted = { ...running, id: 'r2' };
+    vi.mocked(harnessApi.restart).mockResolvedValue({ ...fresh, replaced: 'r1', resumed: false, movedAgent: true });
+    vi.mocked(harnessApi.list).mockResolvedValue([fresh]);
+    await act(async () => button('Actions for Fixing tests').click());
+    await act(async () => ([...host.querySelectorAll('[role="menuitem"]')].find(b => b.textContent?.includes('Restart')) as HTMLButtonElement).click()); await flush();
+    expect(host.textContent).toContain('Fixing tests now runs Claude Code, as its role says, so it started a new conversation: the earlier one belongs to Codex.');
+    expect(host.textContent).not.toContain('had no saved conversation');
   });
 
   it('gives a session restarted in a pane that is not the selected one its terminal', async () => {
@@ -1283,7 +1508,7 @@ describe('Live workspace', () => {
     vi.mocked(harnessApi.list).mockResolvedValue([]);
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
     const card = () => host.querySelector('[aria-label="Welcome"]') as HTMLElement | null;
-    expect(card()!.querySelector('.hs-welcome-here')!.textContent).toMatch(/^On this (Mac|computer): ✓ Claude Code 2\.1\.326 · ✗ Codex not found · ✗ Qwen Code not found$/);
+    expect(card()!.querySelector('.hs-welcome-here')!.textContent).toMatch(/^On this (Mac|computer): ✓ Claude Code 2\.1\.326 · ✗ Codex not found · ✗ Qwen Code not found · ✗ Antigravity not found · ✗ OpenCode not found$/);
     expect(harnessApi.list).not.toHaveBeenCalled();
     expect(host.querySelector('[role="alert"]')).toBeNull();
     // The Supervisor's line waits for the service: there is no status yet
@@ -1653,9 +1878,12 @@ describe('a missing agent (MCR-281)', () => {
     // The install ends with 0: the check runs again and offers the start it was for
     vi.mocked(harnessApi.agentCheck).mockResolvedValue(withClaude);
     vi.mocked(harnessApi.list).mockResolvedValue([ended, running, { ...installer, exit: { code: 0, signal: null, at: 9 } }]);
+    vi.mocked(harnessApi.installedAgents).mockClear();
     await focus();
     expect(harnessApi.agentCheck).toHaveBeenCalledTimes(1);
     expect(panel()!.textContent).toContain('Claude Code 2.1.326 is installed.');
+    // ... and the start menus ask again which agents are installed, besides the focus's own ask (MCR-406 review r1)
+    expect(vi.mocked(harnessApi.installedAgents).mock.calls.length).toBeGreaterThanOrEqual(2);
     vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: true, check: withClaude });
     vi.mocked(harnessApi.spawn).mockResolvedValue(running);
     await act(async () => byText('Start Claude Code here').click()); await flush();
@@ -1763,6 +1991,21 @@ describe('a missing agent (MCR-281)', () => {
     expect(harnessApi.spawn).not.toHaveBeenCalled();
   });
 
+  it('offers no start in the panel of a Supervisor that ended on another agent than its role names (review r13, 2)', async () => {
+    const boss: Hosted = { ...running, id: 'sup1', started: 1, meta: { profile: 'codex', name: 'Supervisor', role: 'supervisor' } };
+    vi.mocked(harnessApi.list).mockResolvedValue([boss]);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    await act(async () => (host.querySelector('.hs-supervisor-open') as HTMLButtonElement).click()); await flush();
+    // It ends at once; the check finds Codex, but the role names Claude (review r14, 4: Codex found, so Start would show)
+    vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: true, check: { ...without, agents: [{ id: 'claude', path: null, function: false, version: null }, { id: 'codex', path: '/opt/bin/codex', function: false, version: '0.80.0' }] } });
+    vi.mocked(harnessApi.list).mockResolvedValue([{ ...boss, exit: { code: 127, signal: null, at: 900 }, missingAgent: 'codex' }]);
+    await focus();
+    expect(host.querySelector('[aria-label="Install Codex"]')).not.toBeNull();
+    expect(byText('Start Codex here')).toBeUndefined();
+    expect(byText('Start anyway')).toBeUndefined();
+    expect(harnessApi.supervisor).not.toHaveBeenCalled();
+  });
+
   it('starts the Supervisor again as the Supervisor after it ended with "not found" (MCR-320 review r2, 4)', async () => {
     const boss: Hosted = { ...running, id: 'sup1', started: 1, meta: { profile: 'claude', name: 'Supervisor', role: 'supervisor' } };
     vi.mocked(harnessApi.list).mockResolvedValue([]);
@@ -1839,6 +2082,49 @@ describe('a missing agent (MCR-281)', () => {
     } finally { pluginRegistry.unregister('mcr-281-start'); }
   });
 
+  // MCR-406 review r4: asked when the start is sent, so neither a plugin nor a role that moved to another agent reaches
+  // an older service with what it starts in `auto`
+  it('sends no start the running older service does not offer, from a plugin or a role (and no role at all: r5)', async () => {
+    const status = await harnessApi.status();
+    vi.mocked(harnessApi.status).mockResolvedValue({ ...status, legacyService: true, profiles: status.profiles.filter(p => p.id !== 'antigravity'),
+      agentProfiles: [{ id: 'dev@dev', label: 'dev', adapter: 'claude', role: 'dev', usable: true } as never] });
+    let controller: LiveControllerContext | undefined;
+    pluginRegistry.register(createPlugin({ id: 'mcr-406-legacy', name: 'Start', setup(api) { api.overrideComponent('live:sidebar', ctx => { controller = ctx.controller; return ctx.defaultRender(); }); } }));
+    try {
+      vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: true, check: withClaude });
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+      for (const id of ['antigravity', 'ops@ops', 'dev@dev']) {
+        let failure: unknown;
+        await act(async () => { await controller!.sidebarState!.startSession(id, '/work/repo').catch(e => { failure = e; }); }); await flush();
+        expect((failure as Error).message, id).toContain('is not started by the running harness service');
+      }
+      expect(harnessApi.spawn).not.toHaveBeenCalled();
+      // What it does offer, a bare agent on this build's line, still starts
+      vi.mocked(harnessApi.spawn).mockResolvedValue(running);
+      await act(async () => { await controller!.sidebarState!.startSession('claude', '/work/repo'); }); await flush();
+      expect(harnessApi.spawn).toHaveBeenCalledWith('claude', '/work/repo', 120, 32);
+    } finally { pluginRegistry.unregister('mcr-406-legacy'); }
+  });
+
+  // Review r5: the Journal knows a conversation's agent though Live's list (14 days) does not hold it
+  it('a Journal retry under an older service keeps Start for an agent it offers', async () => {
+    const status = await harnessApi.status();
+    vi.mocked(harnessApi.status).mockResolvedValue({ ...status, legacyService: true, profiles: status.profiles.filter(p => p.id !== 'antigravity') });
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    await act(async () => useSessionsView.getState().openMissing({ agent: 'claude', cwd: '/work/repo', resume: 'old-1', check: without })); await flush();
+    vi.mocked(harnessApi.spawn).mockResolvedValue(running);
+    await act(async () => byText('Start anyway').click()); await flush();
+    expect(harnessApi.spawn).toHaveBeenCalledWith('', '', 120, 32, 'old-1');    // Start asks the install check for the Journal's agent, in its folder, though Live's list does not hold it (review r6, 3)
+    vi.mocked(harnessApi.spawn).mockClear();
+    // Check again found it; then it was removed, and the kept answer (5 minutes) ran out before Start: the
+    // backend asks the shell again (review r7, 4). Within those minutes the 127 backstop catches a removal
+    await act(async () => useSessionsView.getState().openMissing({ agent: 'claude', cwd: '/work/repo', resume: 'old-2', check: withClaude })); await flush();
+    vi.mocked(harnessApi.agentReady).mockClear().mockResolvedValue({ ready: false, check: without });
+    await act(async () => byText('Start Claude Code here').click()); await flush();
+    expect(harnessApi.agentReady).toHaveBeenCalledWith('claude', '/work/repo');
+    expect(harnessApi.spawn).not.toHaveBeenCalled();
+  });
+
   it('Install for me on the welcome card keeps the card: its terminal is not a first session (review 17904 P2-2)', async () => {
     const status = await harnessApi.status();
     vi.mocked(harnessApi.status).mockRejectedValueOnce(new Error('Background processes are not allowed'));
@@ -1851,7 +2137,7 @@ describe('a missing agent (MCR-281)', () => {
     vi.mocked(harnessApi.status).mockResolvedValue(status);
     await act(async () => byText('Allow and continue…').click()); await flush();
     const card = () => host.querySelector('[aria-label="Welcome"]') as HTMLElement | null;
-    expect(card()!.querySelector('strong')!.textContent).toBe('No Claude Code, Codex or Qwen Code found');
+    expect(card()!.querySelector('strong')!.textContent).toBe('No Claude Code, Codex, Qwen Code, Antigravity or OpenCode found');
     vi.mocked(harnessApi.install).mockResolvedValue(installer);
     vi.mocked(harnessApi.list).mockResolvedValue([installer]);
     await act(async () => byText('Install for me').click()); await flush();
@@ -1870,6 +2156,55 @@ describe('a missing agent (MCR-281)', () => {
     vi.mocked(harnessApi.spawn).mockResolvedValue({ ...running, cwd: '/Users/me/work/app' });
     await act(async () => byText('Start Claude Code').click()); await flush();
     expect(harnessApi.spawn).toHaveBeenCalledWith('claude', '/Users/me/work/app', 120, 32);
+  });
+
+  // MCR-406 review r3: an older service that outlived the update starts Antigravity in auto; a retry
+  // after an install never asks it to, as the menus never offer it
+  it('offers no start again of an agent the running service does not offer', async () => {
+    const status = await harnessApi.status();
+    vi.mocked(harnessApi.status).mockResolvedValue({ ...status, legacyService: true, profiles: status.profiles.filter(p => p.id !== 'antigravity') });
+    const agy = { ...running, meta: { ...running.meta, profile: 'antigravity', label: 'Antigravity' }, harness: { ...running.harness!, profile: 'antigravity' } };
+    vi.mocked(harnessApi.list).mockResolvedValue([agy]);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    await act(async () => rows().find(r => r.textContent?.includes('Fixing tests'))!.querySelector('button')!.click()); await flush();
+    vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: true, check: withClaude });
+    vi.mocked(harnessApi.list).mockResolvedValue([{ ...agy, exit: { code: 127, signal: null, at: 900 }, missingAgent: 'antigravity' }]);
+    await focus();
+    expect(host.querySelector('[aria-label="Install Antigravity"]')!.textContent).toContain('exit 127');
+    expect(byText('Start Antigravity here')).toBeUndefined();
+    expect(byText('Start anyway')).toBeUndefined();
+    expect(harnessApi.spawn).not.toHaveBeenCalled();
+  });
+
+  // Review r14, 1 and 4: a role's retry starts the role, so only while the role is still on the agent the panel
+  // checked; asked with Codex found (Start) and missing (Start anyway), so neither button can hide behind the check
+  // Review r15: an earlier name the list does not hold (validator@codex) is the service's to resolve, so it is offered;
+  // every role retry sends the agent it expects, and the service refuses a role that now resolves to another
+  it.each([
+    ['still on Codex', 'dev@dev', 'codex', true, true],
+    ['still on Codex', 'dev@dev', 'codex', true, false],
+    ['moved to Claude', 'dev@dev', 'claude', false, true],
+    ['moved to Claude', 'dev@dev', 'claude', false, false],
+    ['known to the service by an earlier name', 'validator@codex', 'codex', true, true],
+  ])('a role session that ended with "not found" offers its start again only while the role is %s', async (_, id, adapter, offered, found) => {
+    const status = await harnessApi.status();
+    vi.mocked(harnessApi.status).mockResolvedValue({ ...status, agentProfiles: [{ id: 'dev@dev', label: 'dev', adapter, role: 'dev', usable: true } as never] });
+    const dev = { ...running, meta: { ...running.meta, profile: 'codex' }, harness: { ...running.harness!, profile: 'codex', agentProfile: { id, version: 1 } } } as Hosted;
+    vi.mocked(harnessApi.list).mockResolvedValue([dev]);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    await act(async () => rows().find(r => r.textContent?.includes('Fixing tests'))!.querySelector('button')!.click()); await flush();
+    const withCodex: AgentCheck = { ...without, agents: [{ id: 'claude', path: null, function: false, version: null }, { id: 'codex', path: '/opt/bin/codex', function: false, version: '0.80.0' }] };
+    vi.mocked(harnessApi.agentReady).mockResolvedValue({ ready: found, check: found ? withCodex : without });
+    vi.mocked(harnessApi.list).mockResolvedValue([{ ...dev, exit: { code: 127, signal: null, at: 900 }, missingAgent: 'codex' }]);
+    await focus();
+    const button = found ? 'Start Codex here' : 'Start anyway';
+    expect(host.querySelector('[aria-label="Install Codex"]')).not.toBeNull();
+    expect(!!byText(button), button).toBe(offered);
+    expect(harnessApi.spawn).not.toHaveBeenCalled();
+    if (!offered) return;
+    vi.mocked(harnessApi.spawn).mockResolvedValue(running);
+    await act(async () => byText(button).click()); await flush();
+    expect(harnessApi.spawn).toHaveBeenCalledWith(id, '/work/repo', 120, 32, undefined, undefined, false, 'codex');
   });
 
   it('shows the panel in the pane of an agent session that ended at once with "not found"', async () => {

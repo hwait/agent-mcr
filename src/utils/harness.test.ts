@@ -79,6 +79,21 @@ describe('harness helpers', () => {
     expect(canRestart(qwen('Qwen - api'))).toBe(true);
     expect(canRestart({ ...qwen('Qwen - api'), exit: { code: 0, signal: null, at: 1 } })).toBe(false);
   });
+  it('restarts an agent and the Supervisor on whatever it runs, never a terminal (MCR-406 review r1)', () => {
+    const on = (profile: string, role?: string) => hosted({ cwd: '/w', meta: { profile, label: profile, ...(role ? { role } : {}) } });
+    expect(canRestart(on('claude'))).toBe(true);
+    expect(canRestart(on('pi'))).toBe(false);
+    expect(canRestart(on('shell'))).toBe(false);
+    // A bare Supervisor of an earlier build on Pi: Restart reaches its move to the role
+    expect(canRestart(on('pi', 'supervisor'))).toBe(true);
+    expect(canRestart({ ...on('pi', 'supervisor'), exit: { code: 0, signal: null, at: 1 } })).toBe(false);
+    // ... not under an older service, whose restart refuses it (review r2)
+    expect(canRestart(on('pi', 'supervisor'), true)).toBe(false);
+    expect(canRestart(on('claude', 'supervisor'), true)).toBe(true);
+    // ... nor a bare Codex one there: the older service would start another bare Codex Supervisor (review r6, 2)
+    expect(canRestart(on('codex', 'supervisor'), true)).toBe(false);
+    expect(canRestart(on('codex', 'supervisor'))).toBe(true);
+  });
   it('escapes pasted paths the way Terminal does for dropped files', () => {
     expect(shellQuote('/Users/me/Library/Caches/agent-mcr/a.png')).toBe('/Users/me/Library/Caches/agent-mcr/a.png');
     expect(shellQuote("/tmp/my shot (1)'s.png")).toBe("/tmp/my\\ shot\\ \\(1\\)\\'s.png");

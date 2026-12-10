@@ -5,8 +5,9 @@ use super::super::sh;
 #[cfg(any(unix, test))]
 use super::super::Launch;
 use super::super::{Adapter, Interrupt};
-use super::super::envelope::{Conversation, Envelope, History, Intake, Kind, Mcp, Note, Prompt, Signals, State, Store, Surface, UnderRoot};
+use super::super::envelope::{Conversation, Envelope, History, Install, Intake, Kind, Screen, Mcp, Note, Prompt, Signals, State, Store, Surface, UnderRoot};
 use super::super::Expresses;
+use crate::features::Channel;
 
 pub struct Pi;
 
@@ -15,9 +16,10 @@ pub static ENVELOPE: Envelope = Envelope {
     id: "pi",
     label: "Pi",
     command: "pi",
-    kind: Kind::Agent,
-    optional: true,
-    seat: true,
+    kind: Kind::Terminal,
+    screen: Screen::Own,
+    install: Install { docs: Some("https://github.com/earendil-works/pi/tree/main/packages/coding-agent"), version: true },
+    channel: Channel::Alpha,
     signals: Signals { state: State::None, prompt: Prompt::None, conversation: Conversation::None, empty_box: false, faint_placeholder: false, child_dialogs_outlive_turn: false, nested: None, title_prefix: None },
     intake: Intake { mcp: Mcp::None, note: Note::SystemPrompt },
     surface: Surface { expresses: Expresses::NONE, bare_mode: None, under_root: UnderRoot::Nothing, private_tmp: false, supervision: false },

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { FlaskConical, Info, Server, Terminal, Users } from 'lucide-react';
+import { Bot, FlaskConical, Info, Server, Terminal, Users } from 'lucide-react';
 import { Button, SettingRow } from '@lambda-house/ui';
 import { SettingsSection, pluginsTab, type SettingsTab } from '@lambda-house/workbench';
 import { getAppVersion } from '../utils/tauri';
@@ -14,6 +14,7 @@ import { pluginRegistry } from '../plugins';
 import HarnessSettingsSection from './HarnessSettingsSection';
 import LocalModelServerSettings from './LocalModelServer';
 import RolesSettings from './RolesSettings';
+import AgentsSettings from './AgentsSettings';
 import FeaturesSettings, { FeatureGate } from './FeaturesSettings';
 import { FEATURE } from '../utils/features';
 
@@ -80,6 +81,7 @@ const About: React.FC = () => {
 export function appSettingsTabs(): SettingsTab[] {
   return [
     { id: 'about', label: 'About', icon: <Info size={15} />, group: 'Application', order: 90, render: () => <About /> },
+    { id: 'agents', label: 'Agents', icon: <Bot size={15} />, group: 'Workspace & Agent', order: 69, render: () => <AgentsSettings /> },
     { id: 'harnesses', label: 'Harnesses', icon: <Terminal size={15} />, group: 'Workspace & Agent', order: 70, render: () => <HarnessSettingsSection /> },
     { id: 'roles', label: 'Roles', icon: <Users size={15} />, group: 'Workspace & Agent', order: 71, render: () => <FeatureGate id={FEATURE.supervision}><RolesSettings /></FeatureGate> },
     { id: 'local-model', label: 'Local model server', icon: <Server size={15} />, group: 'Workspace & Agent', order: 72, render: () => <FeatureGate id={FEATURE.localModel}><LocalModelServerSettings /></FeatureGate> },
