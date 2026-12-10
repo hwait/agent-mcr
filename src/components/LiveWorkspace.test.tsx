@@ -762,6 +762,20 @@ describe('Live workspace', () => {
     expect(harnessApi.forget).toHaveBeenCalledExactlyOnceWith('r1');
   });
 
+  // Review r17: a bare Supervisor of an earlier build restarts into its role on another agent, with a new conversation
+  it('says a restart that moved agent started a new conversation for that reason', async () => {
+    const codex: Hosted = { ...running, meta: { ...running.meta, profile: 'codex' }, harness: { ...running.harness!, profile: 'codex' } };
+    vi.mocked(harnessApi.list).mockResolvedValue([codex]);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    const fresh: Hosted = { ...running, id: 'r2' };
+    vi.mocked(harnessApi.restart).mockResolvedValue({ ...fresh, replaced: 'r1', resumed: false, movedAgent: true });
+    vi.mocked(harnessApi.list).mockResolvedValue([fresh]);
+    await act(async () => button('Actions for Fixing tests').click());
+    await act(async () => ([...host.querySelectorAll('[role="menuitem"]')].find(b => b.textContent?.includes('Restart')) as HTMLButtonElement).click()); await flush();
+    expect(host.textContent).toContain('Fixing tests now runs Claude Code, as its role says, so it started a new conversation: the earlier one belongs to Codex.');
+    expect(host.textContent).not.toContain('had no saved conversation');
+  });
+
   it('gives a session restarted in a pane that is not the selected one its terminal', async () => {
     const shell: Hosted = { ...ended, id: 's1', started: 3, exit: null };
     vi.mocked(harnessApi.list).mockResolvedValue([shell, running]);

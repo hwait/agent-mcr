@@ -4524,6 +4524,8 @@ pub struct Resume {
     supervisor: bool,
     launch: Option<crate::profiles::Launchable>,
     resumed: bool,
+    /// Started fresh because it moved agent (a bare root Supervisor into its role): the page says so (review r17)
+    moved_agent: bool,
 }
 
 /// The runner restart's parts for this service (`upgrade::restart_runner`).
@@ -5166,13 +5168,13 @@ impl Harness {
         // Back into plan only if it was still planning (MCR-318): a session
         // the operator let out of plan is not put back by a restart
         req["plan"] = json!(lock(&self.store).sessions.get(id).is_some_and(|t| t.planning));
-        Ok(Resume { id: id.to_string(), req, supervisor: old["meta"]["role"] == "supervisor", launch, resumed: resume.is_some() })
+        Ok(Resume { id: id.to_string(), req, supervisor: old["meta"]["role"] == "supervisor", launch, resumed: resume.is_some(), moved_agent: !keep })
     }
 
     /// Start what `restart_plan` recorded, in place of the session, which
     /// is marked `restarting` by the caller, and move its records over.
     fn restart_launch(&self, plan: Resume) -> Result<Value, String> {
-        let Resume { id, req, supervisor, launch, resumed } = plan;
+        let Resume { id, req, supervisor, launch, resumed, moved_agent } = plan;
         let id = id.as_str();
         let started = self.launch_as(&req, supervisor, launch, Some(id), Origin::Agent);
         let new = match started {
@@ -5230,6 +5232,7 @@ impl Harness {
         let mut out = self.session(&new_id)?;
         out["replaced"] = json!(id);
         out["resumed"] = json!(resumed);
+        out["movedAgent"] = json!(moved_agent);
         Ok(out)
     }
 
@@ -8515,6 +8518,7 @@ impl Harness {
                 let mut brief = Self::brief(&s);
                 brief["replaced"] = s["replaced"].clone();
                 brief["resumed"] = s["resumed"].clone();
+                brief["movedAgent"] = s["movedAgent"].clone();
                 brief
             }),
             "session_end" => {
@@ -12623,6 +12627,8 @@ mod tests {
         let spawn = lock(&spawned).last().cloned().unwrap();
         assert_eq!(spawn["meta"]["role"], "supervisor");
         assert!(spawn["meta"]["resume"].is_null(), "{spawn}");
+        // ... and the answer says why it is a new conversation (review r17)
+        assert_eq!((out["resumed"].clone(), out["movedAgent"].clone()), (json!(false), json!(true)), "{out}");
 
         stop_test_runner(&dir, server);
         std::fs::remove_dir_all(dir).unwrap();

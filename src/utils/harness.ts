@@ -782,7 +782,8 @@ export const harnessApi = {
   turnWait: (seconds: number) => invoke<number>('harness_turn_wait', { seconds }),
   supervisor: (cols: number, rows: number) => invoke<Hosted>('harness_supervisor', { cols, rows }),
   /** End the agent and continue its conversation in a new process; the session id changes */
-  restart: (id: string) => invoke<Hosted & { replaced: string; resumed: boolean }>('harness_restart', { id }),
+  /** `movedAgent`: it started fresh on another agent (a bare Supervisor of an earlier build into its role); absent from an older service */
+  restart: (id: string) => invoke<Hosted & { replaced: string; resumed: boolean; movedAgent?: boolean }>('harness_restart', { id }),
   resumable: () => invoke<{ sessions: Resumable[] }>('harness_resumable').then(r => r.sessions),
   /** What sessions reported to the person, and the live notes of the bulletin board */
   board: () => invoke<Board>('harness_board'),

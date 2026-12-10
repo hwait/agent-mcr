@@ -997,7 +997,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     harnessApi.restart(h.id).then(async fresh => {
       await refresh();
       moveSessions(new Map([[h.id, fresh.id]]));
-      if (!fresh.resumed) setError(`${sessionLabel(h)} had no saved conversation to continue: it started fresh in the same folder.`);
+      if (fresh.movedAgent) setError(`${sessionLabel(h)} now runs ${agentLabel(fresh.meta.profile)}, as its role says, so it started a new conversation: the earlier one belongs to ${agentLabel(h.meta.profile)}.`);
+      else if (!fresh.resumed) setError(`${sessionLabel(h)} had no saved conversation to continue: it started fresh in the same folder.`);
     }).catch(e => { setError(err(e)); void refresh(); });
   };
   // The runner restart from Settings (MCR-271): read the list, then move what it resumed, and read the
